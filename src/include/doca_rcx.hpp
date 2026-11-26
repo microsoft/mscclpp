@@ -35,6 +35,32 @@ struct DocaRcxMemoryView {
   uint32_t rkey = 0;
 };
 
+struct DocaRcxProgress {
+  uint64_t posted = 0;
+  uint64_t completed = 0;
+  uint64_t received = 0;
+  int32_t error = 0;
+  uint32_t receiveInitialized = 0;
+};
+
+// One exclusive GPU thread owns each posting or receive path.
+#ifdef __CUDACC__
+#define MSCCLPP_DOCA_DEVICE __device__
+#else
+#define MSCCLPP_DOCA_DEVICE
+#endif
+struct DocaRcxDeviceHandle {
+  doca_gpu_dev_verbs_qp* qp = nullptr;
+  DocaRcxProgress* progress = nullptr;
+
+  MSCCLPP_DOCA_DEVICE int initializeReceive() const;
+  MSCCLPP_DOCA_DEVICE int put(DocaRcxMemoryView local, size_t sourceOffset, DocaRcxMemoryView remote,
+                              size_t destinationOffset, size_t bytes, uint32_t immediate) const;
+  MSCCLPP_DOCA_DEVICE int flush(uint64_t timeoutNs) const;
+  MSCCLPP_DOCA_DEVICE int receive(uint32_t immediate, uint64_t timeoutNs) const;
+};
+#undef MSCCLPP_DOCA_DEVICE
+
 // Payload registration on the same caller-owned PD imported by DocaRcxQp.
 // Retains the CUDA allocation owner; the caller must keep the PD/context alive.
 // Quiesce GPU/NIC use before closing or destroying the registration.
@@ -66,6 +92,8 @@ class DocaRcxQp {
   void connect(const DocaRcxAddress& remote);
   void verifyReady() const;
   doca_gpu_dev_verbs_qp* gpuHandle() const;
+  DocaRcxDeviceHandle deviceHandle() const;
+  DocaRcxProgress progress() const;
   // Checked teardown; destruction fails fast if resource release fails.
   void close();
 

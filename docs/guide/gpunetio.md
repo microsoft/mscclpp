@@ -51,6 +51,20 @@ Callers must finish all GPU/NIC use before closing the registration.
 `DocaRcxTest.DataDirectLogicalSubranges` checks aligned, offset and cross-page registrations,
 logical bounds and allocation lifetime without posting transfers.
 
+The internal CUDA header `doca_rcx_device.cuh` provides a minimal SDK-only GPU path.
+One exclusive GPU thread owns each posting/receive path. `put` issues a Write-with-Immediate
+and admits one outstanding operation; `flush` waits for local completion before source reuse.
+Initialize immutable notification RQ descriptors once, then run `receive` progress on the peer.
+Successful receive CQ polling acquires payload visibility, publishes the CQ consumer DBR, and
+replenishes RQ credits. CQ overrun checking remains enabled.
+
+All device methods return explicit status codes. Polling uses a finite nanosecond deadline;
+completion/protocol errors are sticky and require QP recreation, not retrying the failed operation.
+Callers must quiesce both GPU and NIC use before releasing QPs or registrations; a timeout does
+not establish completion. The internal `GpuPutFlush` test validates GPU-produced payloads in both
+directions and immediate source reuse after flush. `GpuReceiveDeadline` tests an empty receive
+without posting network work. This still does not select or replace the public Device backend.
+
 ## Requirements
 
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR

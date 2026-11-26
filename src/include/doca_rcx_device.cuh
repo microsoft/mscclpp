@@ -1,0 +1,147 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+#ifndef MSCCLPP_DOCA_RCX_DEVICE_CUH_
+#define MSCCLPP_DOCA_RCX_DEVICE_CUH_
+
+#include <cerrno>
+#include <cuda/atomic>
+#include <doca_gpunetio_dev_verbs_cq.cuh>
+#include <doca_gpunetio_dev_verbs_qp.cuh>
+
+#include "doca_rcx.hpp"
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#error "The SDK RCX GPU path requires Hopper or newer"
+#endif
+
+namespace mscclpp::detail {
+namespace doca_rcx {
+
+__device__ inline uint64_t timeNs() {
+  uint64_t value;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(value));
+  return value;
+}
+
+template <doca_gpu_dev_verbs_qp_type Type>
+__device__ inline int waitCompletion(doca_gpu_dev_verbs_cq* cq, uint64_t ticket, uint64_t timeoutNs) {
+  const uint64_t start = timeNs();
+  for (;;) {
+    const int status =
+        doca_gpu_dev_verbs_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE, Type>(cq, ticket);
+    if (status != EBUSY) return status;
+    if (timeNs() - start >= timeoutNs) return -ETIMEDOUT;
+    __nanosleep(64);
+  }
+}
+
+// The SDK poll advances cqe_ci, but does not publish the CQ consumer DBR.
+// Keep the full-width software index; mask only the hardware doorbell value.
+__device__ inline void releaseCompletion(doca_gpu_dev_verbs_cq* cq, uint64_t consumer) {
+  cuda::atomic_ref<uint32_t, cuda::thread_scope_system> doorbell(*cq->dbrec);
+  doorbell.store(doca_gpu_dev_verbs_bswap32(static_cast<uint32_t>(consumer) & DOCA_GPUNETIO_VERBS_CQE_CI_MASK),
+                 cuda::memory_order_release);
+}
+
+__device__ inline bool contains(DocaRcxMemoryView view, size_t offset, size_t bytes) {
+  return view.address != 0 && offset <= view.bytes && bytes <= view.bytes - offset &&
+         offset <= UINT64_MAX - view.address && bytes <= UINT64_MAX - (view.address + offset);
+}
+
+__device__ inline uint32_t memoryKey(uint32_t hostKey) {
+#if DOCA_GPUNETIO_VERBS_MKEY_SWAPPED == 1
+  return doca_gpu_dev_verbs_bswap32(hostKey);
+#else
+  return hostKey;
+#endif
+}
+
+}  // namespace doca_rcx
+
+__device__ inline int DocaRcxDeviceHandle::initializeReceive() const {
+  if (!qp || !progress) return -EINVAL;
+  if (progress->error) return progress->error;
+  if (progress->receiveInitialized) return -EALREADY;
+  const uint32_t depth = qp->rq_wqe_num;
+  if (!depth) return -EINVAL;
+  const auto first = doca_gpu_dev_verbs_reserve_wq_slots<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE,
+                                                         DOCA_GPUNETIO_VERBS_QP_RQ, false>(qp, depth);
+  if (first != 0) return progress->error = -EPROTO;
+  for (uint32_t index = 0; index < depth; ++index) {
+    auto* descriptor = doca_gpu_dev_verbs_get_rwqe_ptr(qp, index);
+    doca_gpu_dev_verbs_wqe_prepare_recv(qp, descriptor, 0, doca_gpu_dev_verbs_bswap32(0x100), 0);
+  }
+  doca_gpu_dev_verbs_mark_wqes_ready<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE, DOCA_GPUNETIO_VERBS_QP_RQ>(
+      qp, 0, depth - 1);
+  doca_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT,
+                                DOCA_GPUNETIO_VERBS_QP_RQ>(qp, depth);
+  progress->receiveInitialized = 1;
+  return 0;
+}
+
+__device__ inline int DocaRcxDeviceHandle::put(DocaRcxMemoryView local, size_t sourceOffset, DocaRcxMemoryView remote,
+                                               size_t destinationOffset, size_t bytes, uint32_t immediate) const {
+  if (!qp || !progress || !bytes || !doca_rcx::contains(local, sourceOffset, bytes) ||
+      !doca_rcx::contains(remote, destinationOffset, bytes)) {
+    return -EINVAL;
+  }
+  if (progress->error) return progress->error;
+  if (bytes > DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE) return -EMSGSIZE;
+  // Stage 3 deliberately admits one operation until flush retires it.
+  if (progress->posted != progress->completed) return -EBUSY;
+  const auto ticket = doca_gpu_dev_verbs_reserve_wq_slots<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE,
+                                                          DOCA_GPUNETIO_VERBS_QP_SQ, false>(qp, 1);
+  if (ticket != progress->posted) return progress->error = -EPROTO;
+  auto* descriptor = doca_gpu_dev_verbs_get_wqe_ptr(qp, ticket);
+  doca_gpu_dev_verbs_wqe_prepare_write(qp, descriptor, static_cast<uint16_t>(ticket),
+                                       DOCA_GPUNETIO_MLX5_OPCODE_RDMA_WRITE_IMM, DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE,
+                                       doca_gpu_dev_verbs_bswap32(immediate), remote.address + destinationOffset,
+                                       doca_rcx::memoryKey(remote.rkey), local.address + sourceOffset,
+                                       doca_rcx::memoryKey(local.lkey), static_cast<uint32_t>(bytes));
+  doca_gpu_dev_verbs_mark_wqes_ready<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE>(qp, ticket, ticket);
+  doca_gpu_dev_verbs_submit<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS,
+                            DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB>(qp, ticket + 1);
+  progress->posted = ticket + 1;
+  return 0;
+}
+
+__device__ inline int DocaRcxDeviceHandle::flush(uint64_t timeoutNs) const {
+  if (!qp || !progress || !timeoutNs) return -EINVAL;
+  if (progress->error) return progress->error;
+  if (progress->posted == progress->completed) return 0;
+  auto* cq = doca_gpu_dev_verbs_qp_get_cq_sq(qp);
+  if (!cq || !cq->dbrec) return progress->error = -EFAULT;
+  const int status = doca_rcx::waitCompletion<DOCA_GPUNETIO_VERBS_QP_SQ>(cq, progress->completed, timeoutNs);
+  if (status) return progress->error = status;
+  ++progress->completed;
+  doca_rcx::releaseCompletion(cq, progress->completed);
+  return 0;
+}
+
+__device__ inline int DocaRcxDeviceHandle::receive(uint32_t immediate, uint64_t timeoutNs) const {
+  if (!qp || !progress || !timeoutNs || !progress->receiveInitialized) return -EINVAL;
+  if (progress->error) return progress->error;
+  auto* cq = doca_gpu_dev_verbs_qp_get_cq_rq(qp);
+  if (!cq || !cq->dbrec) return progress->error = -EFAULT;
+  const auto ticket = progress->received;
+  const int status = doca_rcx::waitCompletion<DOCA_GPUNETIO_VERBS_QP_RQ>(cq, ticket, timeoutNs);
+  if (status) return progress->error = status;
+  auto* completion = reinterpret_cast<mlx5_cqe64*>(cq->cqe_daddr) + (ticket & cq->cqe_mask);
+  const auto opcode =
+      doca_gpu_dev_verbs_load_relaxed_sys_global(&completion->op_own) >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
+  const auto observed =
+      doca_gpu_dev_verbs_bswap32(doca_gpu_dev_verbs_load_relaxed_sys_global(&completion->imm_inval_pkey));
+  if (opcode != MLX5_CQE_RESP_WR_IMM || observed != immediate) return progress->error = -EPROTO;
+  ++progress->received;
+  doca_rcx::releaseCompletion(cq, progress->received);
+  // RCX receive descriptors are immutable; replenish credits without reconstructing WR IDs.
+  doca_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT,
+                                DOCA_GPUNETIO_VERBS_QP_RQ>(qp,
+                                                           static_cast<uint32_t>(progress->received + qp->rq_wqe_num));
+  return 0;
+}
+
+}  // namespace mscclpp::detail
+
+#endif  // MSCCLPP_DOCA_RCX_DEVICE_CUH_

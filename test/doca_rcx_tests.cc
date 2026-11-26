@@ -5,12 +5,15 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <vector>
 
 #include "doca_rcx.hpp"
+#include "doca_rcx_test_kernels.hpp"
 #include "framework.hpp"
 
 namespace {
@@ -173,11 +176,158 @@ void runScoped(F exercise) {
   }
 }
 
+std::shared_ptr<void> allocateCuda(size_t bytes) {
+  void* raw = nullptr;
+  CUDA_CHECK(cudaMalloc(&raw, bytes));
+  return {raw, freeAllocation};
+}
+
+void checkGpuLaunch(cudaError_t status) {
+  if (status != cudaSuccess) {
+    std::cerr << "GPU operation failed: " << cudaGetErrorString(status) << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+    std::terminate();
+  }
+}
+
+int kernelStatus(int* deviceStatus) {
+  checkGpuLaunch(cudaDeviceSynchronize());
+  int result = 0;
+  checkGpuLaunch(cudaMemcpy(&result, deviceStatus, sizeof(result), cudaMemcpyDeviceToHost));
+  return result;
+}
+
+void exerciseGpuPayload(ibv_pd* pd) {
+  using namespace mscclpp::detail;
+  using namespace mscclpp::test;
+  constexpr size_t allocationBytes = 2 * 1024 * 1024;
+  constexpr size_t largestPayload = 1024 * 1024;
+  const int rank = utils::getMPIRank();
+  DocaRcxQp qp(pd, {});
+  const auto address = qp.address();
+  DocaRcxAddress peer{};
+  checkIb(MPI_Sendrecv(&address, sizeof(address), MPI_BYTE, 1 - rank, 100, &peer, sizeof(peer), MPI_BYTE, 1 - rank, 100,
+                       MPI_COMM_WORLD, MPI_STATUS_IGNORE),
+          "MPI_Sendrecv(payload QP)");
+  qp.connect(peer);
+  auto sourceOwner = allocateCuda(allocationBytes);
+  auto destinationOwner = allocateCuda(allocationBytes);
+  DocaRcxMemory source(pd, sourceOwner, 512, largestPayload + 64);
+  DocaRcxMemory destination(pd, destinationOwner, 65504, largestPayload + 64);
+  const auto localSource = source.view(0, largestPayload + 64);
+  const auto localDestination = destination.view(0, largestPayload + 64);
+  DocaRcxMemoryView remoteDestination{};
+  checkIb(MPI_Sendrecv(&localDestination, sizeof(localDestination), MPI_BYTE, 1 - rank, 101, &remoteDestination,
+                       sizeof(remoteDestination), MPI_BYTE, 1 - rank, 101, MPI_COMM_WORLD, MPI_STATUS_IGNORE),
+          "MPI_Sendrecv(payload registration)");
+  auto resultOwner = allocateCuda(sizeof(int));
+  auto* result = static_cast<int*>(resultOwner.get());
+  const auto handle = qp.deviceHandle();
+  checkGpuLaunch(flushRcx(handle, result));
+  ASSERT_EQ(kernelStatus(result), 0);
+  checkGpuLaunch(rejectRcxBounds(handle, localSource, remoteDestination, result));
+  ASSERT_EQ(kernelStatus(result), -EINVAL);
+  ASSERT_EQ(qp.progress().posted, uint64_t{0});
+  checkGpuLaunch(initializeRcxReceive(handle, result));
+  ASSERT_EQ(kernelStatus(result), 0);
+  checkGpuLaunch(initializeRcxReceive(handle, result));
+  ASSERT_EQ(kernelStatus(result), -EALREADY);
+  checkIb(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(receive ready)");
+
+  uint32_t token = 0x12340000;
+  for (const size_t bytes : {size_t{1}, size_t{64}, size_t{4096}, largestPayload}) {
+    for (int sender = 0; sender < 2; ++sender) {
+      ++token;
+      CUDA_CHECK(cudaMemset(reinterpret_cast<void*>(localDestination.address), 0xd3, localDestination.bytes));
+      checkIb(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(payload phase)");
+      if (rank == sender) {
+        checkGpuLaunch(sendRcxPayload(handle, localSource, remoteDestination, bytes, token, result));
+      } else {
+        checkGpuLaunch(receiveRcxPayload(handle, token, result));
+      }
+      const int status = kernelStatus(result);
+      if (status != 0) {
+        // Do not unwind registrations while a timed-out NIC operation may still be active.
+        std::cerr << "GPU put/flush/receive failed: " << status << std::endl;
+        MPI_Abort(MPI_COMM_WORLD, 1);
+        std::terminate();
+      }
+      std::vector<uint8_t> contents(bytes);
+      if (rank != sender) {
+        CUDA_CHECK(cudaMemcpy(contents.data(),
+                              reinterpret_cast<void*>(localDestination.address + kRcxDestinationOffset), bytes,
+                              cudaMemcpyDeviceToHost));
+        for (size_t index = 0; index < bytes; ++index) {
+          if (contents[index] != rcxPayloadValue(index, token)) {
+            throw std::runtime_error("GPU payload mismatch at byte " + std::to_string(index));
+          }
+        }
+        uint8_t guard[kRcxDestinationOffset]{};
+        CUDA_CHECK(cudaMemcpy(guard, reinterpret_cast<void*>(localDestination.address), sizeof(guard),
+                              cudaMemcpyDeviceToHost));
+        ASSERT_TRUE(std::all_of(std::begin(guard), std::end(guard), [](auto value) { return value == 0xd3; }));
+        CUDA_CHECK(cudaMemcpy(guard, reinterpret_cast<void*>(localDestination.address + kRcxDestinationOffset + bytes),
+                              sizeof(guard), cudaMemcpyDeviceToHost));
+        ASSERT_TRUE(std::all_of(std::begin(guard), std::end(guard), [](auto value) { return value == 0xd3; }));
+      } else {
+        CUDA_CHECK(cudaMemcpy(contents.data(), reinterpret_cast<void*>(localSource.address + kRcxSourceOffset), bytes,
+                              cudaMemcpyDeviceToHost));
+        ASSERT_TRUE(std::all_of(contents.begin(), contents.end(), [](auto value) { return value == 0xee; }));
+      }
+      checkIb(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(payload validated)");
+      std::cout << "SDK_GPU_PAYLOAD_VALIDATED rank=" << rank << " sender=" << sender << " bytes=" << bytes
+                << " token=" << token << " source_reused_after_flush=1\n";
+    }
+  }
+  const auto progress = qp.progress();
+  ASSERT_EQ(progress.posted, uint64_t{4});
+  ASSERT_EQ(progress.completed, uint64_t{4});
+  ASSERT_EQ(progress.received, uint64_t{4});
+  ASSERT_EQ(progress.error, 0);
+  checkGpuLaunch(flushRcx(handle, result));
+  ASSERT_EQ(kernelStatus(result), 0);
+  qp.close();
+  source.close();
+  destination.close();
+}
+
+void exerciseReceiveDeadline(ibv_pd* pd) {
+  using namespace mscclpp::detail;
+  using namespace mscclpp::test;
+  const int rank = utils::getMPIRank();
+  DocaRcxQp qp(pd, {});
+  const auto local = qp.address();
+  DocaRcxAddress peer{};
+  checkIb(MPI_Sendrecv(&local, sizeof(local), MPI_BYTE, 1 - rank, 200, &peer, sizeof(peer), MPI_BYTE, 1 - rank, 200,
+                       MPI_COMM_WORLD, MPI_STATUS_IGNORE),
+          "MPI_Sendrecv(deadline QP)");
+  qp.connect(peer);
+  auto resultOwner = allocateCuda(sizeof(int));
+  auto* result = static_cast<int*>(resultOwner.get());
+  const auto handle = qp.deviceHandle();
+  checkGpuLaunch(initializeRcxReceive(handle, result));
+  ASSERT_EQ(kernelStatus(result), 0);
+  // Neither participant posts work, so a bounded empty receive must time out.
+  checkGpuLaunch(receiveRcxPayload(handle, 0, result, 1'000'000));
+  ASSERT_EQ(kernelStatus(result), -ETIMEDOUT);
+  checkGpuLaunch(flushRcx(handle, result));
+  ASSERT_EQ(kernelStatus(result), -ETIMEDOUT);
+  const auto progress = qp.progress();
+  ASSERT_EQ(progress.error, -ETIMEDOUT);
+  ASSERT_EQ(progress.posted, uint64_t{0});
+  ASSERT_EQ(progress.received, uint64_t{0});
+  qp.close();
+}
+
 }  // namespace
 
 TEST(DocaRcxTest, CreateConnectExportAndRelease) { runScoped(exerciseLifecycle); }
 
 TEST(DocaRcxTest, DataDirectLogicalSubranges) { runScoped(exerciseRegistration); }
+
+TEST(DocaRcxTest, GpuPutFlush) { runScoped(exerciseGpuPayload); }
+
+TEST(DocaRcxTest, GpuReceiveDeadline) { runScoped(exerciseReceiveDeadline); }
 
 int main(int argc, char* argv[]) {
   const int result = RUN_ALL_TESTS();

@@ -261,6 +261,8 @@ struct DocaRcxQp::Impl {
                                          return doca_gpu_verbs_unexport_qp(gpu.get(), ptr);
                                        }};
   doca_gpu_dev_verbs_qp* gpuQp = nullptr;
+  Resource<void> progressMemory{"doca_gpu_mem_free(progress)",
+                                [this](void* ptr) { return doca_gpu_mem_free(gpu.get(), ptr); }};
 
   void createCq(GpuRegion& ring, Resource<doca_verbs_cq>& cq) {
     const size_t ringBytes = config.queueDepth * sizeof(mlx5_cqe64);
@@ -365,10 +367,14 @@ struct DocaRcxQp::Impl {
           "doca_gpu_verbs_export_qp");
     check(doca_gpu_verbs_get_qp_dev(exported.get(), &gpuQp), "doca_gpu_verbs_get_qp_dev");
     if (!gpuQp) throw std::runtime_error("SDK exported a null GPU QP handle");
+    check(doca_gpu_mem_alloc(gpu.get(), pageSize(), pageSize(), DOCA_GPU_MEM_TYPE_GPU, progressMemory.out(), nullptr),
+          "doca_gpu_mem_alloc(progress)");
+    checkCuda(cudaMemset(progressMemory.get(), 0, sizeof(DocaRcxProgress)), "cudaMemset(progress)");
   }
 
   void close() {
     closing = true;
+    progressMemory.close();
     exported.close();
     gpuQp = nullptr;
     qp.close();
@@ -406,6 +412,19 @@ DocaRcxAddress DocaRcxQp::address() const {
 doca_gpu_dev_verbs_qp* DocaRcxQp::gpuHandle() const {
   if (!impl_ || impl_->closing) throw std::logic_error("RCX QP is closing or closed");
   return impl_->gpuQp;
+}
+
+DocaRcxDeviceHandle DocaRcxQp::deviceHandle() const {
+  verifyReady();
+  return {impl_->gpuQp, static_cast<DocaRcxProgress*>(impl_->progressMemory.get())};
+}
+
+DocaRcxProgress DocaRcxQp::progress() const {
+  if (!impl_ || impl_->closing) throw std::logic_error("RCX QP is closing or closed");
+  DocaRcxProgress result{};
+  checkCuda(cudaMemcpy(&result, impl_->progressMemory.get(), sizeof(result), cudaMemcpyDeviceToHost),
+            "cudaMemcpy(progress)");
+  return result;
 }
 
 void DocaRcxQp::connect(const DocaRcxAddress& remote) {
