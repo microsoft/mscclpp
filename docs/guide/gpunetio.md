@@ -51,7 +51,7 @@ Callers must finish all GPU/NIC use before closing the registration.
 `DocaRcxTest.DataDirectLogicalSubranges` checks aligned, offset and cross-page registrations,
 logical bounds and allocation lifetime without posting transfers.
 
-The internal CUDA header `doca_rcx_device.cuh` provides a minimal SDK-only GPU path.
+The detail CUDA header `mscclpp/doca_rcx_primitives.hpp` provides a minimal SDK-only GPU path.
 One exclusive GPU thread owns a handle. `put` issues a Write-with-Immediate and admits up to
 `DocaRcxConfig::maxOutstanding` operations (default 1, bounded by queue depth).
 `flush` retires all admitted operations under one deadline before source reuse.
@@ -91,9 +91,87 @@ completion/protocol errors are sticky and require QP recreation, not retrying th
 Callers must quiesce both GPU and NIC use before releasing QPs or registrations; a timeout does
 not establish completion. The internal `GpuPutFlush` test validates GPU-produced payloads in both
 directions and immediate source reuse after flush. `GpuReceiveDeadline` tests an empty receive
-without posting network work. This still does not select or replace the public Device backend.
+without posting network work. The resource-only option does not select or replace the public Device backend.
 
-## Requirements
+## SDK-only public MRC/RCX backend
+
+`MSCCLPP_USE_DOCA_RCX=ON` instead selects a separate SDK-only build of `libmscclpp`, its static
+library and the public `PortChannel<PortChannelBackend::Device>` backend. The entire bundled OSS
+GPUNetIO build/header graph is omitted; do not load this variant alongside an OSS-backed
+`libmscclpp` or compile consumers against the other variant's handle layout. SDK headers/runtime,
+CUDA, mlx5 Direct Verbs and RCX subtype 0 support are required. `MSCCLPP_USE_MRC` remains OFF.
+Point `MSCCLPP_DOCA_ROOT` at the SDK prefix; consumers using the CMake library target inherit the
+SDK include paths and `MSCCLPP_USE_DOCA_RCX` definition. Independently built consumers must supply
+that definition and the matching external SDK include/library paths themselves.
+
+Select `EndpointConfig::Ib::Mode::DocaRcx` on **both** GPU endpoints, then construct the semaphore
+and Device PortChannel as in the native example below. Native `Device` mode is rejected in this
+variant, and `DocaRcx` is rejected in default builds. Mixed endpoint modes are rejected before
+connecting/posting. Neither NIC remote reads nor NIC remote atomics are enabled or posted.
+
+```cpp
+cfg.device = {mscclpp::DeviceType::GPU, gpuId};
+cfg.ib.mode = mscclpp::EndpointConfig::Ib::Mode::DocaRcx;
+// In the single GPU thread owning the QP:
+channel.putWithSignal<decltype(channel)::Concurrency::Exclusive>(offset, bytes);
+channel.flush<decltype(channel)::Concurrency::Exclusive>();
+// The peer's QP owner drives receive progress through channel.wait() or channel.poll().
+```
+
+Only **one exclusive GPU thread per QP** may post or drive progress. Specify
+`Concurrency::Exclusive` on posting/flush methods; the default `Device` and `Block` modes
+fail explicitly, including in Release builds. Different channels sharing a connection share
+that QP owner. Other GPU consumers may acquire-observe receiver-local signal/counter words,
+but may not call that QP's wait/poll/post methods concurrently.
+
+GPU registration reuses aligned PCIe DMA-BUF Data Direct registration with logical bounds and
+no ordinary-MR fallback. Source/destination descriptors must represent GPU memory on the
+appropriate endpoint. Public `RegisteredMemory` retains its context/PD, **not** the application's
+raw allocation. Keep every allocation and registration alive until bilateral GPU/NIC quiescence.
+Small registered semaphore tokens and private control buffers use retained, padded, aligned GPU
+allocations rather than the NVLS token pool.
+
+Finish all registrations and semaphore/channel construction before extracting any final GPU
+handles. Each QP's first handle extraction snapshots a bounded logical GPU-region whitelist.
+Later extraction rejects a changed registration set; it never replaces a table a running kernel
+could retain. Keep **all** snapshotted registrations alive through GPU use, not just the two
+regions bound to one channel.
+
+Data puts use Write-with-Immediate. Signals and accumulations use a 64-slot immutable command
+ring carrying a full-width sequence, target address/key and 64-bit delta. After acquiring the
+receive CQ, the QP owner validates the logical target and applies a **receiver-local**
+system-scope GPU atomic addition. Public signed additions preserve native modulo-2^64 behavior,
+including negative operands; this intentionally differs from the overflow-rejecting unsigned
+qualification primitive. Semaphore generations must not wrap 64 bits.
+
+Cumulative full-width Write-with-Immediate acknowledgments report command application. Reusing
+a command slot requires both local WQE completion and peer acknowledgment. Acknowledgment receive
+slots are protected by the same 64-command credit window, separated from cached owner state;
+transmit staging remains immutable until local completion. Explicit C++/system fences order payload
+and WQE publication, and acquire completion before consuming records. DMA mailbox words use
+L1-bypassing loads after that acquire; the SDK's `L1::no_allocate` policy alone does not prevent
+stale L1 hits. `wait`, `poll`, posting backpressure
+and `flush` all pump receive/SQ progress and pending acknowledgments. Public `flush` drains local
+requests **and** waits for peer command application, a stronger condition than native local-only
+flush. Both QP owners must remain able to make progress. This control acknowledgment does not
+mean the peer application has consumed payload storage: arrange a separate application handshake
+before overwriting its unread destination slots.
+
+Public waits/backpressure use a five-second wall-clock deadline, with nonnegative `maxSpinCount`
+as an additional bound. Negative spin counts do not disable that deadline. Errors remain sticky,
+print their status and trap even in Release. A timeout/error is not quiescence: preserve owners,
+reconcile both participants and recreate the QP rather than replaying uncertain operations.
+Host-side Connection writes/signals/accumulation/flush are rejected.
+
+With tests enabled, `doca_rcx_port_channel_tests` links the actual SDK-only `libmscclpp` and uses
+real Context/Endpoint/Connection/PortChannel objects. Its supported MRC cases cover bidirectional
+1-byte through 1-MiB GPU payloads, guards, another warp's signal-acquire visibility, immediate source
+reuse after flush, windows 8/64, partial batches, control-ring and 16-bit WQE wrap, full-width
+semaphore carry and signed accumulation. These are correctness checks, not native-backend
+performance-regression claims. Select only these exact tests on explicitly reserved, qualified
+participants; do not run the existing native Device/atomic tests as MRC assertions.
+
+## Native OSS backend requirements
 
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR
   (`DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_BF`). Device code must target `sm_90` or newer.
@@ -101,7 +179,7 @@ without posting network work. This still does not select or replace the public D
   mode.
 - The local endpoint must be on a GPU (`EndpointConfig::device.type == DeviceType::GPU`).
 
-## Usage
+## Native OSS backend usage
 
 Create the connection with `EndpointConfig::Ib::Mode::Device` and construct the `PortChannel` directly from the
 semaphore and registered memories (`PortChannel<PortChannelBackend::Device>` is deduced automatically from the

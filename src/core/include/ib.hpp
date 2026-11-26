@@ -8,6 +8,12 @@
 #include <memory>
 #include <mscclpp/core.hpp>
 #include <string>
+#ifdef MSCCLPP_USE_DOCA_RCX
+#include <mscclpp/doca_rcx_types.hpp>
+#include <mutex>
+#include <utility>
+#include <vector>
+#endif
 
 // Forward declarations of IB structures
 struct ibv_context;
@@ -23,10 +29,19 @@ struct ibv_sge;
 namespace mscclpp {
 
 struct GpuNetIoDevice;
+class IbCtx;
+#ifdef MSCCLPP_USE_DOCA_RCX
+namespace detail {
+class DocaRcxMemory;
+}
+#endif
 
 struct IbMrInfo {
   uint64_t addr;
   uint32_t rkey;
+#ifdef MSCCLPP_USE_DOCA_RCX
+  bool gpuDataDirect;
+#endif
 };
 
 class IbMr {
@@ -43,6 +58,11 @@ class IbMr {
   ibv_mr* mr_;
   void* buff_;
   std::size_t size_;
+#ifdef MSCCLPP_USE_DOCA_RCX
+  std::unique_ptr<detail::DocaRcxMemory> sdkMemory_;
+  IbCtx* sdkContext_ = nullptr;
+  int gpuId_ = -1;
+#endif
 
   friend class IbCtx;
 };
@@ -157,6 +177,9 @@ class IbCtx {
 
   /// DOCA GPUNetIO handles opened on this device's protection domain, created on first use. Requires GPUNetIO.
   GpuNetIoDevice& gpuNetIoDevice();
+#ifdef MSCCLPP_USE_DOCA_RCX
+  std::pair<uint64_t, std::vector<detail::DocaRcxMemoryView>> sdkMemorySnapshot(int gpuId) const;
+#endif
 #else
   IbCtx([[maybe_unused]] const std::string& devName) {}
   ~IbCtx() {}
@@ -188,6 +211,13 @@ class IbCtx {
   bool isVF_;
 #if defined(USE_IBVERBS)
   std::unique_ptr<GpuNetIoDevice> gpuNetIoDevice_;
+#endif
+#ifdef MSCCLPP_USE_DOCA_RCX
+  void unregisterSdkMemory(const IbMr* memory);
+  mutable std::mutex sdkMutex_;
+  std::vector<const IbMr*> sdkMemories_;
+  uint64_t sdkMemoryVersion_ = 0;
+  friend class IbMr;
 #endif
 };
 

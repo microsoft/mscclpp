@@ -1,5 +1,5 @@
-add_subdirectory(core)
-add_subdirectory(ext)
-if(MSCCLPP_BUILD_DOCA_RCX)
+if(MSCCLPP_BUILD_DOCA_RCX OR MSCCLPP_USE_DOCA_RCX)
     add_subdirectory(doca_sdk)
 endif()
+add_subdirectory(core)
+add_subdirectory(ext)

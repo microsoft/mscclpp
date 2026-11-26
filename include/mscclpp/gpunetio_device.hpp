@@ -4,6 +4,10 @@
 #ifndef MSCCLPP_GPUNETIO_DEVICE_HPP_
 #define MSCCLPP_GPUNETIO_DEVICE_HPP_
 
+#ifdef MSCCLPP_USE_DOCA_RCX
+#include "doca_rcx_backend.hpp"
+#else
+
 #include <cstdint>
 
 #include "assert_device.hpp"
@@ -388,4 +392,5 @@ using DeviceBackendHandle = detail::GpuNetIoDeviceHandle;
 
 }  // namespace mscclpp
 
+#endif  // MSCCLPP_USE_DOCA_RCX
 #endif  // MSCCLPP_GPUNETIO_DEVICE_HPP_

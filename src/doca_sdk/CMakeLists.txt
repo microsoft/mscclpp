@@ -20,9 +20,15 @@ foreach(component gpunetio verbs common)
               "/opt/mellanox/doca/lib/${CMAKE_LIBRARY_ARCHITECTURE}" REQUIRED)
 endforeach()
 
-# Never link this target into libmscclpp while it embeds the overlapping OSS symbols.
-add_library(mscclpp_doca_rcx STATIC doca_rcx.cc)
-target_include_directories(mscclpp_doca_rcx PUBLIC "${PROJECT_SOURCE_DIR}/src/include")
+# The public SDK variant excludes OSS objects entirely.
+set(resource_type STATIC)
+if(MSCCLPP_USE_DOCA_RCX)
+    set(resource_type OBJECT)
+endif()
+add_library(mscclpp_doca_rcx ${resource_type} doca_rcx.cc doca_rcx_init.cu)
+set_target_properties(mscclpp_doca_rcx PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(mscclpp_doca_rcx PUBLIC
+    "${PROJECT_SOURCE_DIR}/src/include" "${PROJECT_SOURCE_DIR}/include")
 target_include_directories(mscclpp_doca_rcx SYSTEM PRIVATE
     "${DOCA_GPUNETIO_INCLUDE_DIR}" "${DOCA_VERBS_INCLUDE_DIR}" ${IBVERBS_INCLUDE_DIRS} ${MLX5_INCLUDE_DIRS})
 target_compile_definitions(mscclpp_doca_rcx PRIVATE DOCA_ALLOW_EXPERIMENTAL_API)

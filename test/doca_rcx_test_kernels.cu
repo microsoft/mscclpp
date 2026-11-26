@@ -1,7 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#include "doca_rcx_device.cuh"
+#include <mscclpp/doca_rcx_primitives.hpp>
+
 #include "doca_rcx_test_kernels.hpp"
 
 namespace mscclpp::test {

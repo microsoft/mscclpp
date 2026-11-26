@@ -26,7 +26,11 @@ constexpr DeviceHandle defaultDevice;
 constexpr mscclpp::BasePortChannelDeviceHandle<> defaultHostBase;
 constexpr DeviceBase defaultDeviceBase;
 static_assert(defaultHost.src_ == 0 && defaultDevice.srcMemory_.addr == 0);
+#ifdef MSCCLPP_USE_DOCA_RCX
+static_assert(defaultHostBase.semaphoreId_ == 0 && defaultDeviceBase.device_.primitive.qp == nullptr);
+#else
 static_assert(defaultHostBase.semaphoreId_ == 0 && defaultDeviceBase.device_.qp == nullptr);
+#endif
 static_assert(!std::is_assignable_v<mscclpp::BasePortChannelDeviceHandle<>&, DeviceBase>);
 static_assert(!std::is_assignable_v<DeviceBase&, mscclpp::BasePortChannelDeviceHandle<>>);
 

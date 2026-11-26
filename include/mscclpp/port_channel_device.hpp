@@ -301,7 +301,7 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::Device> {
   /// @param src The source memory region.
   /// @param srcOffset The offset into the source memory region.
   /// @param size The size of the transfer.
-  /// @param maxSpinCount The maximum number of spin counts before asserting. Never assert if negative.
+  /// @param maxSpinCount Maximum spin count; negative disables the spin-count bound.
   /// @param slotIdx Per-block exclusive-thread slot index, or -1 for the linear thread index. Out-of-range indices use
   /// doorbells.
   template <Concurrency Mode = Concurrency::Device,
@@ -321,7 +321,7 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::Device> {
   /// @param src The source memory region.
   /// @param offset The common offset into the destination and source memory regions.
   /// @param size The size of the transfer.
-  /// @param maxSpinCount The maximum number of spin counts before asserting. Never assert if negative.
+  /// @param maxSpinCount Maximum spin count; negative disables the spin-count bound.
   /// @param slotIdx Per-block exclusive-thread slot index, or -1 for the linear thread index. Out-of-range indices use
   /// doorbells.
   template <Concurrency Mode = Concurrency::Device,
@@ -334,7 +334,7 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::Device> {
 
   /// Flush pending operations on the channel via the device backend.
   /// @tparam Mode Caller concurrency scope.
-  /// @param maxSpinCount The maximum number of spin counts before asserting. Never assert if negative.
+  /// @param maxSpinCount Maximum spin count; negative disables it. SDK-only flushes retain a wall-clock deadline.
   template <Concurrency Mode = Concurrency::Device>
   MSCCLPP_DEVICE_INLINE void flush(int64_t maxSpinCount = 1000000) {
     device_.flush<Mode>(maxSpinCount);
@@ -384,11 +384,22 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::Device> {
 
   /// Check if the port channel has been signaled.
   /// @return true if the port channel has been signaled.
-  MSCCLPP_DEVICE_INLINE bool poll() { return semaphore_.poll(); }
+  MSCCLPP_DEVICE_INLINE bool poll() {
+#ifdef MSCCLPP_USE_DOCA_RCX
+    device_.pump();
+#endif
+    return semaphore_.poll();
+  }
 
   /// Wait for the port channel to be signaled.
-  /// @param maxSpinCount The maximum number of spin counts before asserting. Never assert if negative.
-  MSCCLPP_DEVICE_INLINE void wait(int64_t maxSpinCount = 10000000) { semaphore_.wait(maxSpinCount); }
+  /// @param maxSpinCount Maximum spin count; negative disables it. SDK-only waits retain a wall-clock deadline.
+  MSCCLPP_DEVICE_INLINE void wait(int64_t maxSpinCount = 10000000) {
+#ifdef MSCCLPP_USE_DOCA_RCX
+    device_.waitSemaphore(semaphore_.inboundToken, semaphore_.expectedInboundToken, maxSpinCount);
+#else
+    semaphore_.wait(maxSpinCount);
+#endif
+  }
 
 #endif  // defined(MSCCLPP_DEVICE_COMPILE)
 };

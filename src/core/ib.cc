@@ -2,6 +2,9 @@
 // Licensed under the MIT license.
 
 #include "ib.hpp"
+#ifdef MSCCLPP_USE_DOCA_RCX
+#include "doca_rcx.hpp"
+#endif
 
 #include <arpa/inet.h>
 #include <malloc.h>
@@ -82,6 +85,14 @@ IbMr::IbMr(ibv_pd* pd, void* buff, std::size_t size, bool isDataDirect) : mr_(nu
 
   int gpuId = detail::gpuIdFromAddress(buff_);
   bool isGpuBuff = (gpuId != -1);
+#ifdef MSCCLPP_USE_DOCA_RCX
+  if (isGpuBuff) {
+    sdkMemory_ = detail::DocaRcxMemory::borrow(pd, buff, size);
+    gpuId_ = gpuId;
+    size_ = size;
+    return;
+  }
+#endif
   if (isGpuBuff && isDmabufSupportedByGpu(gpuId)) {
 #if !defined(MSCCLPP_USE_ROCM)
     int fd = -1;
@@ -158,18 +169,39 @@ IbMr::IbMr(ibv_pd* pd, void* buff, std::size_t size, bool isDataDirect) : mr_(nu
   size_ = pages * pageSize;
 }
 
-IbMr::~IbMr() { IBVerbs::ibv_dereg_mr(mr_); }
+IbMr::~IbMr() {
+#ifdef MSCCLPP_USE_DOCA_RCX
+  if (sdkMemory_) {
+    if (sdkContext_) sdkContext_->unregisterSdkMemory(this);
+    return;
+  }
+#endif
+  IBVerbs::ibv_dereg_mr(mr_);
+}
 
 IbMrInfo IbMr::getInfo() const {
   IbMrInfo info;
   info.addr = reinterpret_cast<uint64_t>(buff_);
+#ifdef MSCCLPP_USE_DOCA_RCX
+  info.gpuDataDirect = false;
+  if (sdkMemory_) {
+    info.rkey = sdkMemory_->view(0, size_).rkey;
+    info.gpuDataDirect = true;
+    return info;
+  }
+#endif
   info.rkey = mr_->rkey;
   return info;
 }
 
 const void* IbMr::getBuff() const { return buff_; }
 
-uint32_t IbMr::getLkey() const { return mr_->lkey; }
+uint32_t IbMr::getLkey() const {
+#ifdef MSCCLPP_USE_DOCA_RCX
+  if (sdkMemory_) return sdkMemory_->view(0, size_).lkey;
+#endif
+  return mr_->lkey;
+}
 
 IbQp::IbQp(ibv_context* ctx, ibv_pd* pd, int portNum, int gidIndex, int maxSendCqSize, int maxSendCqPollNum,
            int maxSendWr, int maxRecvWr, int maxWrPerSend, bool noAtomic)
@@ -645,8 +677,34 @@ IbQpInfo IbCtx::getPortInfo(int& port, int gidIndex) const {
 }
 
 std::unique_ptr<const IbMr> IbCtx::registerMr(void* buff, std::size_t size) {
-  return std::unique_ptr<const IbMr>(new IbMr(pd_, buff, size, isDataDirect_));
+  auto memory = std::unique_ptr<IbMr>(new IbMr(pd_, buff, size, isDataDirect_));
+#ifdef MSCCLPP_USE_DOCA_RCX
+  if (memory->sdkMemory_) {
+    std::lock_guard lock(sdkMutex_);
+    sdkMemories_.push_back(memory.get());
+    memory->sdkContext_ = this;
+    ++sdkMemoryVersion_;
+  }
+#endif
+  return memory;
 }
+
+#ifdef MSCCLPP_USE_DOCA_RCX
+std::pair<uint64_t, std::vector<detail::DocaRcxMemoryView>> IbCtx::sdkMemorySnapshot(int gpuId) const {
+  std::lock_guard lock(sdkMutex_);
+  std::vector<detail::DocaRcxMemoryView> regions;
+  for (const auto* memory : sdkMemories_) {
+    if (memory->gpuId_ == gpuId) regions.push_back(memory->sdkMemory_->view(0, memory->size_));
+  }
+  return {sdkMemoryVersion_, std::move(regions)};
+}
+
+void IbCtx::unregisterSdkMemory(const IbMr* memory) {
+  std::lock_guard lock(sdkMutex_);
+  sdkMemories_.erase(std::remove(sdkMemories_.begin(), sdkMemories_.end(), memory), sdkMemories_.end());
+  ++sdkMemoryVersion_;
+}
+#endif
 
 bool IbCtx::supportsRdmaAtomics() const { return supportsRdmaAtomics_; }
 

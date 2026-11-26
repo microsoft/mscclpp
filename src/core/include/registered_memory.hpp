@@ -29,6 +29,10 @@ struct TransportInfo {
 };
 
 struct RegisteredMemory::Impl {
+#ifdef MSCCLPP_USE_DOCA_RCX
+  // Declared first so registrations are destroyed before their context/PD owner.
+  std::shared_ptr<Context> contextOwner;
+#endif
   // This is the data pointer returned by RegisteredMemory::data(), which may be different from the original data
   // pointer for deserialized remote memory.
   void* data;

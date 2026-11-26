@@ -1,15 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#ifndef MSCCLPP_DOCA_RCX_DEVICE_CUH_
-#define MSCCLPP_DOCA_RCX_DEVICE_CUH_
+#ifndef MSCCLPP_DOCA_RCX_PRIMITIVES_HPP_
+#define MSCCLPP_DOCA_RCX_PRIMITIVES_HPP_
 
 #include <cerrno>
 #include <cuda/atomic>
 #include <doca_gpunetio_dev_verbs_cq.cuh>
 #include <doca_gpunetio_dev_verbs_qp.cuh>
 
-#include "doca_rcx.hpp"
+#include "doca_rcx_types.hpp"
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
 #error "The SDK RCX GPU path requires Hopper or newer"
@@ -32,7 +32,10 @@ __device__ inline int waitCompletion(doca_gpu_dev_verbs_cq* cq, uint64_t ticket,
   for (;;) {
     const int status =
         doca_gpu_dev_verbs_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE, Type>(cq, ticket);
-    if (status != EBUSY) return status;
+    if (status != EBUSY) {
+      if (!status) cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+      return status;
+    }
     if (timeNs() - start >= timeoutNs) return -ETIMEDOUT;
     __nanosleep(64);
   }
@@ -63,6 +66,19 @@ __device__ inline uint32_t memoryKey(uint32_t hostKey) {
 #endif
 }
 
+// After acquiring the receive CQ, bypass L1: SDK L1::no_allocate loads can still hit stale cached DMA words.
+__device__ inline uint64_t loadDmaWord(const uint64_t* address) {
+  uint64_t value;
+  asm volatile("ld.global.cg.u64 %0, [%1];" : "=l"(value) : "l"(address) : "memory");
+  return value;
+}
+
+__device__ inline uint32_t loadDmaWord(const uint32_t* address) {
+  uint32_t value;
+  asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(value) : "l"(address) : "memory");
+  return value;
+}
+
 __device__ inline void releaseReceive(doca_gpu_dev_verbs_qp* qp, doca_gpu_dev_verbs_cq* cq, uint64_t received) {
   releaseCompletion(cq, received);
   // RCX receive descriptors are immutable; only the producer DBR changes.
@@ -87,6 +103,7 @@ __device__ inline int DocaRcxDeviceHandle::initializeReceive() const {
   }
   doca_gpu_dev_verbs_mark_wqes_ready<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE, DOCA_GPUNETIO_VERBS_QP_RQ>(
       qp, 0, depth - 1);
+  cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
   doca_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT,
                                 DOCA_GPUNETIO_VERBS_QP_RQ>(qp, depth);
   progress->receiveInitialized = 1;
@@ -116,6 +133,8 @@ __device__ inline int DocaRcxDeviceHandle::put(DocaRcxMemoryView local, size_t s
                                        doca_rcx::memoryKey(remote.rkey), local.address + sourceOffset,
                                        doca_rcx::memoryKey(local.lkey), static_cast<uint32_t>(bytes));
   doca_gpu_dev_verbs_mark_wqes_ready<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE>(qp, ticket, ticket);
+  // SDK inline PTX fences lack compiler memory clobbers; order caller payload stores as well as WQE stores.
+  cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
   doca_gpu_dev_verbs_submit<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS,
                             DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB>(qp, ticket + 1);
   progress->posted = ticket + 1;
@@ -141,6 +160,46 @@ __device__ inline int DocaRcxDeviceHandle::flush(uint64_t timeoutNs) const {
     ++progress->completed;
   }
   doca_rcx::releaseCompletion(cq, progress->completed);
+  return 0;
+}
+
+__device__ inline int DocaRcxDeviceHandle::pollSend() const {
+  if (!qp || !progress) return -EINVAL;
+  if (progress->error) return progress->error;
+  if (progress->completed > progress->posted || progress->posted - progress->completed > maxOutstanding)
+    return progress->error = -EPROTO;
+  if (progress->completed == progress->posted) return -EBUSY;
+  auto* cq = doca_gpu_dev_verbs_qp_get_cq_sq(qp);
+  if (!cq || !cq->dbrec) return progress->error = -EFAULT;
+  const int status =
+      doca_gpu_dev_verbs_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE, DOCA_GPUNETIO_VERBS_QP_SQ>(
+          cq, progress->completed);
+  if (status == EBUSY) return -EBUSY;
+  if (status) return progress->error = status;
+  cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+  doca_rcx::releaseCompletion(cq, ++progress->completed);
+  return 0;
+}
+
+__device__ inline int DocaRcxDeviceHandle::pollReceive(uint32_t* immediate) const {
+  if (!qp || !progress || !immediate || !progress->receiveInitialized) return -EINVAL;
+  if (progress->error) return progress->error;
+  auto* cq = doca_gpu_dev_verbs_qp_get_cq_rq(qp);
+  if (!cq || !cq->dbrec) return progress->error = -EFAULT;
+  if (progress->received >= UINT64_MAX - qp->rq_wqe_num) return progress->error = -EOVERFLOW;
+  const auto ticket = progress->received;
+  const int status =
+      doca_gpu_dev_verbs_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE, DOCA_GPUNETIO_VERBS_QP_RQ>(
+          cq, ticket);
+  if (status == EBUSY) return -EBUSY;
+  if (status) return progress->error = status;
+  cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+  auto* entry = reinterpret_cast<mlx5_cqe64*>(cq->cqe_daddr) + (ticket & cq->cqe_mask);
+  if ((doca_gpu_dev_verbs_load_relaxed_sys_global(&entry->op_own) >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT) !=
+      MLX5_CQE_RESP_WR_IMM)
+    return progress->error = -EPROTO;
+  *immediate = doca_gpu_dev_verbs_bswap32(doca_gpu_dev_verbs_load_relaxed_sys_global(&entry->imm_inval_pkey));
+  doca_rcx::releaseReceive(qp, cq, ++progress->received);
   return 0;
 }
 
@@ -193,8 +252,7 @@ __device__ inline int DocaRcxDeviceHandle::receiveSignal(DocaRcxMemoryView mailb
     return -EINVAL;
   const int status = receive(doca_rcx::signalImmediate, timeoutNs);
   if (status) return status;
-  const auto observed =
-      doca_gpu_dev_verbs_load_relaxed_sys_global(reinterpret_cast<uint64_t*>(mailbox.address + offset));
+  const auto observed = doca_rcx::loadDmaWord(reinterpret_cast<const uint64_t*>(mailbox.address + offset));
   cuda::atomic_ref<uint64_t, cuda::thread_scope_system> value(state->value);
   if (observed != expected || observed < value.load(cuda::memory_order_relaxed)) return progress->error = -EPROTO;
   value.store(observed, cuda::memory_order_release);
@@ -217,7 +275,7 @@ __device__ inline int DocaRcxDeviceHandle::receiveAccumulation(DocaRcxMemoryView
   const uint64_t start = doca_rcx::timeNs();
   const int status = receive(doca_rcx::accumulationImmediate, timeoutNs);
   if (status) return status;
-  const auto delta = doca_gpu_dev_verbs_load_relaxed_sys_global(reinterpret_cast<uint64_t*>(mailbox.address + offset));
+  const auto delta = doca_rcx::loadDmaWord(reinterpret_cast<const uint64_t*>(mailbox.address + offset));
   cuda::atomic_ref<uint64_t, cuda::thread_scope_system> value(accumulator->value);
   uint64_t current = value.load(cuda::memory_order_relaxed);
   for (;;) {
@@ -243,4 +301,4 @@ __device__ inline int waitDocaRcxSignal(DocaRcxSignalState* state, uint64_t expe
 
 }  // namespace mscclpp::detail
 
-#endif  // MSCCLPP_DOCA_RCX_DEVICE_CUH_
+#endif  // MSCCLPP_DOCA_RCX_PRIMITIVES_HPP_

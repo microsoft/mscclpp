@@ -73,7 +73,13 @@ MSCCLPP_API_CPP PortChannel<Backend>::PortChannel(std::shared_ptr<PortDevice2Dev
       src_(0),
       dstMemory_(std::move(dst)),
       srcMemory_(std::move(src)) {
+#ifdef MSCCLPP_USE_DOCA_RCX
+  auto connection = BaseConnection::getImpl(this->semaphore_->connection());
+  connection->getDeviceMemoryInfo(dstMemory_);
+  connection->getDeviceMemoryInfo(srcMemory_);
+#else
   deviceHandle();  // Resolve and validate both registrations before publishing the channel.
+#endif
 }
 
 template <PortChannelBackend Backend>

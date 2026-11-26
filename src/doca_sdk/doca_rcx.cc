@@ -224,6 +224,28 @@ DocaRcxMemory::DocaRcxMemory(ibv_pd* pd, std::shared_ptr<void> allocationOwner, 
 
 DocaRcxMemory::~DocaRcxMemory() = default;
 
+std::unique_ptr<DocaRcxMemory> DocaRcxMemory::borrow(ibv_pd* pd, void* address, size_t bytes) {
+  return std::make_unique<DocaRcxMemory>(pd, std::shared_ptr<void>(address, [](void*) {}), 0, bytes);
+}
+
+std::shared_ptr<void> allocateDocaRcxBuffer(size_t bytes) {
+  const size_t page = pageSize();
+  if (!bytes || bytes > SIZE_MAX - 2 * page) throw std::invalid_argument("Invalid SDK GPU buffer size");
+  const size_t allocated = ((bytes + page - 1) / page + 1) * page;
+  void* raw = nullptr;
+  checkCuda(cudaMalloc(&raw, allocated), "cudaMalloc(SDK buffer)");
+  std::shared_ptr<void> owner(raw, [](void* ptr) {
+    const auto status = cudaFree(ptr);
+    if (status != cudaSuccess) {
+      std::fprintf(stderr, "cudaFree(SDK buffer) failed: %s\n", cudaGetErrorString(status));
+      std::terminate();
+    }
+  });
+  checkCuda(cudaMemset(raw, 0, allocated), "cudaMemset(SDK buffer)");
+  const auto aligned = (reinterpret_cast<uintptr_t>(raw) + page - 1) & ~(page - 1);
+  return std::shared_ptr<void>(owner, reinterpret_cast<void*>(aligned));
+}
+
 DocaRcxMemoryView DocaRcxMemory::view(size_t offset, size_t bytes) const {
   if (!impl_ || !impl_->mr) throw std::logic_error("Data Direct registration is closed");
   if (offset > impl_->logicalBytes || bytes > impl_->logicalBytes - offset) {

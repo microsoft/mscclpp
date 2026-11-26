@@ -1587,6 +1587,7 @@ TEST(PortChannelFanInTest, AccumulateIb) {
 TEST(PortChannelFanInTest, AccumulateEthernet) { testFanIn(false, false, true); }
 
 // GPUNetIO (IbMode::Device): the same PortChannel workflows with GPU threads posting RDMA work requests directly.
+#ifndef MSCCLPP_USE_DOCA_RCX
 #if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS)
 // GPUNetIO submits through BlueFlame, which requires Hopper or newer. Check every rank before any connection setup so
 // that an unsupported rank cannot leave a supported peer waiting for its endpoint.
@@ -1882,3 +1883,4 @@ TEST(PortChannelFanInTest, AccumulateIbDeviceMode) {
   REQUIRE_GPUNETIO;
   testFanIn(false, true, false, IbMode::Device);
 }
+#endif  // !defined(MSCCLPP_USE_DOCA_RCX)

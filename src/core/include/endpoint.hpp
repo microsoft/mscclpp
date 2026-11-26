@@ -32,6 +32,9 @@ struct Endpoint::Impl {
   IbQpInfo ibQpInfo_;
   // Only used for EndpointConfig::Ib::Mode::Device, in place of ibQp_.
   std::shared_ptr<GpuNetIoQp> gpuNetIoQp_;
+#ifdef MSCCLPP_USE_DOCA_RCX
+  detail::DocaRcxControlAddress rcxControl_{};
+#endif
 
   // The following are only used for Ethernet and are undefined for other transports.
   std::unique_ptr<Socket> socket_;

@@ -11,6 +11,9 @@
 #include "logger.hpp"
 #include "registered_memory.hpp"
 #include "serialization.hpp"
+#ifdef MSCCLPP_USE_DOCA_RCX
+#include "doca_rcx.hpp"
+#endif
 
 namespace mscclpp {
 
@@ -30,6 +33,12 @@ struct SemaphoreStub::Impl {
 };
 
 std::shared_ptr<uint64_t> SemaphoreStub::Impl::gpuCallocToken([[maybe_unused]] std::shared_ptr<Context> context) {
+#ifdef MSCCLPP_USE_DOCA_RCX
+  if (BaseConnection::getImpl(connection_)->isDeviceBackend()) {
+    auto owner = detail::allocateDocaRcxBuffer(sizeof(uint64_t));
+    return std::shared_ptr<uint64_t>(owner, static_cast<uint64_t*>(owner.get()));
+  }
+#endif
 #if (CUDA_NVLS_API_AVAILABLE)
   if (isNvlsSupported()) {
     return context->pimpl_->getToken();

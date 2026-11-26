@@ -57,6 +57,7 @@ option(MSCCLPP_USE_ROCM "Use AMD/ROCm." OFF)
 option(MSCCLPP_USE_IB "Use InfiniBand." ON)
 option(MSCCLPP_USE_MRC "Enable MRC support" OFF)
 option(MSCCLPP_BUILD_DOCA_RCX "Build isolated SDK-only RCX resources (not the public Device backend)." OFF)
+option(MSCCLPP_USE_DOCA_RCX "Use the SDK-only DocaRcx public Device backend instead of bundled OSS GPUNetIO." OFF)
 option(MSCCLPP_BYPASS_GPU_CHECK "Bypass GPU check." OFF)
 option(MSCCLPP_NPKIT_FLAGS "Set NPKIT flags" OFF)
 option(MSCCLPP_ENABLE_COVERAGE "Enable code coverage" OFF)
@@ -290,7 +291,7 @@ FetchContent_Declare(json
 )
 FetchContent_MakeAvailable(json)
 
-if(MSCCLPP_USE_IB AND MSCCLPP_USE_CUDA AND NOT MSCCLPP_USE_ROCM)
+if(MSCCLPP_USE_IB AND MSCCLPP_USE_CUDA AND NOT MSCCLPP_USE_ROCM AND NOT MSCCLPP_USE_DOCA_RCX)
     include(GpuNetIo)
 endif()
 

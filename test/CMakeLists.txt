@@ -67,7 +67,7 @@ target_include_directories(mp_unit_tests ${TEST_INC_COMMON} ${TEST_INC_INTERNAL}
 add_subdirectory(mp_unit)
 add_test(NAME mp_unit_tests COMMAND ${CMAKE_CURRENT_BINARY_DIR}/run_mpi_test.sh mp_unit_tests 2)
 
-if(MSCCLPP_BUILD_DOCA_RCX)
+if(MSCCLPP_BUILD_DOCA_RCX OR MSCCLPP_USE_DOCA_RCX)
     # SDK and OSS GPUNetIO descriptors and exported symbols are incompatible.
     add_executable(doca_rcx_tests doca_rcx_tests.cc doca_rcx_test_kernels.cu)
     target_include_directories(doca_rcx_tests ${TEST_INC_COMMON})
@@ -78,4 +78,10 @@ if(MSCCLPP_BUILD_DOCA_RCX)
 endif()
 
 # mscclpp-test
+if(MSCCLPP_USE_DOCA_RCX)
+    add_executable(doca_rcx_port_channel_tests doca_rcx_port_channel_tests.cu)
+    target_include_directories(doca_rcx_port_channel_tests ${TEST_INC_COMMON})
+    target_link_libraries(doca_rcx_port_channel_tests PRIVATE ${TEST_LIBS_COMMON} test_framework MPI::MPI_CXX)
+endif()
+
 add_subdirectory(mscclpp-test)

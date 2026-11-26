@@ -393,7 +393,8 @@ struct EndpointConfig {
       Default,       // Use the MSCCLPP_IBV_MODE environment variable (or "host" if unset).
       Host,          // Use the host stack with RDMA atomics.
       HostNoAtomic,  // Use the host stack with write-with-immediate signaling (no RDMA atomics).
-      Device         // GPU-initiated RDMA: PortChannel device operations post work requests directly from the GPU
+      Device,        // GPU-initiated RDMA using bundled OSS GPUNetIO.
+      DocaRcx        ///< SDK-only MRC/RCX Device backend; requires MSCCLPP_USE_DOCA_RCX.
     };
 
     static constexpr int DefaultPort = -1;
