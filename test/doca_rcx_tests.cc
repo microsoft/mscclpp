@@ -384,6 +384,82 @@ void exerciseGpuWindow(ibv_pd* pd) {
   }
 }
 
+void exerciseGpuSignal(ibv_pd* pd) {
+  using namespace mscclpp::detail;
+  using namespace mscclpp::test;
+  const int rank = utils::getMPIRank();
+  DocaRcxConfig config;
+  config.maxOutstanding = 2;
+  DocaRcxQp qp(pd, config);
+  const auto address = qp.address();
+  DocaRcxAddress peer{};
+  checkIb(MPI_Sendrecv(&address, sizeof(address), MPI_BYTE, 1 - rank, 400, &peer, sizeof(peer), MPI_BYTE, 1 - rank, 400,
+                       MPI_COMM_WORLD, MPI_STATUS_IGNORE),
+          "MPI_Sendrecv(signal QP)");
+  qp.connect(peer);
+  auto sourceOwner = allocateCuda(2 * 1024 * 1024);
+  auto destinationOwner = allocateCuda(2 * 1024 * 1024);
+  DocaRcxMemory source(pd, sourceOwner, 512, kRcxWindowRegionBytes);
+  DocaRcxMemory destination(pd, destinationOwner, 65504, kRcxWindowRegionBytes);
+  const auto localSource = source.view(0, kRcxWindowRegionBytes);
+  const auto localDestination = destination.view(0, kRcxWindowRegionBytes);
+  DocaRcxMemoryView remote{};
+  checkIb(MPI_Sendrecv(&localDestination, sizeof(localDestination), MPI_BYTE, 1 - rank, 401, &remote, sizeof(remote),
+                       MPI_BYTE, 1 - rank, 401, MPI_COMM_WORLD, MPI_STATUS_IGNORE),
+          "MPI_Sendrecv(signal registration)");
+  auto resultOwner = allocateCuda(sizeof(DocaRcxSignalTestResult));
+  auto* result = static_cast<DocaRcxSignalTestResult*>(resultOwner.get());
+  auto stateOwner = allocateCuda(sizeof(DocaRcxSignalState));
+  auto* state = static_cast<DocaRcxSignalState*>(stateOwner.get());
+  CUDA_CHECK(cudaMemset(state, 0, sizeof(*state)));
+  auto initOwner = allocateCuda(sizeof(int));
+  auto* init = static_cast<int*>(initOwner.get());
+  checkGpuLaunch(waitRcxSignal(state, 1, 0, init));
+  ASSERT_EQ(kernelStatus(init), -EINVAL);
+  checkGpuLaunch(waitRcxSignal(state, 1, 1'000'000, init));
+  ASSERT_EQ(kernelStatus(init), -ETIMEDOUT);
+  const auto handle = qp.deviceHandle();
+  checkGpuLaunch(initializeRcxReceive(handle, init));
+  ASSERT_EQ(kernelStatus(init), 0);
+  const uint64_t tokens[] = {1, (uint64_t{1} << 32) | 1, (uint64_t{1} << 40) | 1, (uint64_t{1} << 40) | 0xffffffffU,
+                             (uint64_t{1} << 40) + (uint64_t{1} << 32)};
+  auto phase = [&](uint64_t wireValue, uint64_t expected, int sender, bool mismatch) {
+    CUDA_CHECK(cudaMemset(result, 0, sizeof(*result)));
+    checkIb(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(signal ready)");
+    checkGpuLaunch(runRcxSignal(handle, localSource, localDestination, remote, state, wireValue, expected,
+                                rank == sender, mismatch, result));
+    checkGpuLaunch(cudaDeviceSynchronize());
+    DocaRcxSignalTestResult actual{};
+    checkGpuLaunch(cudaMemcpy(&actual, result, sizeof(actual), cudaMemcpyDeviceToHost));
+    const int expectedOwner = mismatch && rank != sender ? -EPROTO : 0;
+    if (actual.owner != expectedOwner || actual.observer) {
+      std::cerr << "GPU signal failed: rank=" << rank << " owner=" << actual.owner << " observer=" << actual.observer
+                << std::endl;
+      MPI_Abort(MPI_COMM_WORLD, 1);
+      std::terminate();
+    }
+    checkIb(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(signal consumed)");
+    DocaRcxSignalState observed{};
+    CUDA_CHECK(cudaMemcpy(&observed, state, sizeof(observed), cudaMemcpyDeviceToHost));
+    if (rank != sender) ASSERT_EQ(observed.value, mismatch ? tokens[4] : expected);
+    std::cout << "SDK_GPU_SIGNAL_VALIDATED rank=" << rank << " sender=" << sender << " token=" << expected
+              << " mismatch=" << mismatch << " observer_acquire_payload=" << !mismatch << "\n";
+  };
+  for (const auto token : tokens) {
+    for (int sender = 0; sender < 2; ++sender) phase(token, token, sender, false);
+  }
+  // Same low 32 bits must not alias a different full-width token or publish a new value.
+  phase(tokens[4], tokens[4] + (uint64_t{1} << 40), 0, true);
+  const auto progress = qp.progress();
+  ASSERT_EQ(progress.posted, uint64_t{10} + (rank == 0 ? 1 : 0));
+  ASSERT_EQ(progress.completed, progress.posted);
+  ASSERT_EQ(progress.received, uint64_t{10} + (rank == 1 ? 1 : 0));
+  ASSERT_EQ(progress.error, rank == 1 ? -EPROTO : 0);
+  qp.close();
+  source.close();
+  destination.close();
+}
+
 }  // namespace
 
 TEST(DocaRcxTest, CreateConnectExportAndRelease) { runScoped(exerciseLifecycle); }
@@ -394,6 +470,7 @@ TEST(DocaRcxTest, GpuPutFlush) { runScoped(exerciseGpuPayload); }
 
 TEST(DocaRcxTest, GpuReceiveDeadline) { runScoped(exerciseReceiveDeadline); }
 TEST(DocaRcxTest, GpuWindowWrap) { runScoped(exerciseGpuWindow); }
+TEST(DocaRcxTest, GpuFullWidthSignal) { runScoped(exerciseGpuSignal); }
 
 int main(int argc, char* argv[]) {
   const int result = RUN_ALL_TESTS();

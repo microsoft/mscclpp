@@ -18,6 +18,8 @@
 namespace mscclpp::detail {
 namespace doca_rcx {
 
+constexpr uint32_t signalImmediate = 0x5349474e;
+
 __device__ inline uint64_t timeNs() {
   uint64_t value;
   asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(value));
@@ -46,6 +48,10 @@ __device__ inline void releaseCompletion(doca_gpu_dev_verbs_cq* cq, uint64_t con
 __device__ inline bool contains(DocaRcxMemoryView view, size_t offset, size_t bytes) {
   return view.address != 0 && offset <= view.bytes && bytes <= view.bytes - offset &&
          offset <= UINT64_MAX - view.address && bytes <= UINT64_MAX - (view.address + offset);
+}
+
+__device__ inline bool containsWord(DocaRcxMemoryView view, size_t offset) {
+  return contains(view, offset, sizeof(uint64_t)) && (view.address + offset) % alignof(uint64_t) == 0;
 }
 
 __device__ inline uint32_t memoryKey(uint32_t hostKey) {
@@ -169,6 +175,39 @@ __device__ inline int DocaRcxDeviceHandle::receiveBatch(uint32_t firstImmediate,
     ++progress->received;
   }
   doca_rcx::releaseReceive(qp, cq, progress->received);
+  return 0;
+}
+
+__device__ inline int DocaRcxDeviceHandle::signal(DocaRcxMemoryView local, size_t sourceOffset,
+                                                  DocaRcxMemoryView remote, size_t destinationOffset) const {
+  if (!doca_rcx::containsWord(local, sourceOffset) || !doca_rcx::containsWord(remote, destinationOffset))
+    return -EINVAL;
+  return put(local, sourceOffset, remote, destinationOffset, sizeof(uint64_t), doca_rcx::signalImmediate);
+}
+
+__device__ inline int DocaRcxDeviceHandle::receiveSignal(DocaRcxMemoryView mailbox, size_t offset, uint64_t expected,
+                                                         DocaRcxSignalState* state, uint64_t timeoutNs) const {
+  if (!state || reinterpret_cast<uintptr_t>(state) % alignof(DocaRcxSignalState) != 0 ||
+      !doca_rcx::containsWord(mailbox, offset))
+    return -EINVAL;
+  const int status = receive(doca_rcx::signalImmediate, timeoutNs);
+  if (status) return status;
+  const auto observed =
+      doca_gpu_dev_verbs_load_relaxed_sys_global(reinterpret_cast<uint64_t*>(mailbox.address + offset));
+  cuda::atomic_ref<uint64_t, cuda::thread_scope_system> value(state->value);
+  if (observed != expected || observed < value.load(cuda::memory_order_relaxed)) return progress->error = -EPROTO;
+  value.store(observed, cuda::memory_order_release);
+  return 0;
+}
+
+__device__ inline int waitDocaRcxSignal(DocaRcxSignalState* state, uint64_t expected, uint64_t timeoutNs) {
+  if (!state || !timeoutNs || reinterpret_cast<uintptr_t>(state) % alignof(DocaRcxSignalState) != 0) return -EINVAL;
+  cuda::atomic_ref<uint64_t, cuda::thread_scope_system> value(state->value);
+  const uint64_t start = doca_rcx::timeNs();
+  while (value.load(cuda::memory_order_acquire) < expected) {
+    if (doca_rcx::timeNs() - start >= timeoutNs) return -ETIMEDOUT;
+    __nanosleep(64);
+  }
   return 0;
 }
 

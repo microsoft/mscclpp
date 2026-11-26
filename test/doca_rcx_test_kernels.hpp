@@ -18,12 +18,25 @@ constexpr size_t kRcxWindowPayloadBytes = 64;
 constexpr size_t kRcxAckOffset = 64 * kRcxSlotBytes;
 constexpr size_t kRcxWindowRegionBytes = kRcxAckOffset + 64;
 
+struct DocaRcxSignalTestResult {
+  int owner = 0;
+  int observer = 0;
+};
+
 #ifdef __CUDACC__
 __host__ __device__
 #endif
     inline uint8_t
     rcxPayloadValue(size_t index, uint32_t token) {
   return static_cast<uint8_t>((index * 17) ^ token ^ (token >> 8));
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+    inline uint8_t
+    rcxSignalPayloadValue(size_t index, uint64_t token) {
+  return static_cast<uint8_t>((index * 17) ^ token ^ (token >> 8) ^ (token >> 32) ^ (token >> 40));
 }
 
 cudaError_t initializeRcxReceive(detail::DocaRcxDeviceHandle handle, int* result);
@@ -37,6 +50,12 @@ cudaError_t receiveRcxPayload(detail::DocaRcxDeviceHandle handle, uint32_t token
 cudaError_t runRcxWindow(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemoryView localSource,
                          detail::DocaRcxMemoryView localDestination, detail::DocaRcxMemoryView remoteSource,
                          detail::DocaRcxMemoryView remoteDestination, uint32_t total, bool sender, int* result);
+
+cudaError_t runRcxSignal(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemoryView localSource,
+                         detail::DocaRcxMemoryView localDestination, detail::DocaRcxMemoryView remoteDestination,
+                         detail::DocaRcxSignalState* state, uint64_t wireValue, uint64_t expected, bool sender,
+                         bool mismatch, DocaRcxSignalTestResult* result);
+cudaError_t waitRcxSignal(detail::DocaRcxSignalState* state, uint64_t expected, uint64_t timeoutNs, int* result);
 
 }  // namespace mscclpp::test
 

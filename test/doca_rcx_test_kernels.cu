@@ -101,6 +101,54 @@ __global__ void window(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemory
   *result = exerciseWindow(handle, localSource, localDestination, remoteSource, remoteDestination, total, sender);
 }
 
+__global__ void signal(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemoryView localSource,
+                       detail::DocaRcxMemoryView localDestination, detail::DocaRcxMemoryView remoteDestination,
+                       detail::DocaRcxSignalState* state, uint64_t wireValue, uint64_t expected, bool sender,
+                       bool mismatch, DocaRcxSignalTestResult* result) {
+  constexpr uint32_t payloadImmediate = 0x50555421;
+  if (threadIdx.x == 0) {
+    int status = 0;
+    if (sender) {
+      auto* source = reinterpret_cast<uint8_t*>(localSource.address);
+      if (!mismatch) {
+        for (size_t index = 0; index < kRcxWindowPayloadBytes; ++index) {
+          source[kRcxSourceOffset + index] = rcxSignalPayloadValue(index, wireValue);
+        }
+        status = handle.put(localSource, kRcxSourceOffset, remoteDestination, kRcxDestinationOffset,
+                            kRcxWindowPayloadBytes, payloadImmediate);
+      }
+      *reinterpret_cast<uint64_t*>(source + kRcxAckOffset) = wireValue;
+      if (!status) status = handle.signal(localSource, kRcxAckOffset, remoteDestination, kRcxAckOffset);
+      if (!status) status = handle.flush(kRcxTimeoutNs);
+      if (!status) {
+        for (size_t index = 0; index < kRcxWindowPayloadBytes; ++index) source[kRcxSourceOffset + index] = 0xee;
+        *reinterpret_cast<uint64_t*>(source + kRcxAckOffset) = 0;
+      }
+    } else {
+      if (!mismatch) status = handle.receive(payloadImmediate, kRcxTimeoutNs);
+      if (!status) status = handle.receiveSignal(localDestination, kRcxAckOffset, expected, state, kRcxTimeoutNs);
+    }
+    result->owner = status;
+  } else if (threadIdx.x == 32 && !sender && !mismatch) {
+    int status = detail::waitDocaRcxSignal(state, expected, kRcxTimeoutNs);
+    if (!status) {
+      auto* destination = reinterpret_cast<uint8_t*>(localDestination.address);
+      for (size_t index = 0; index < kRcxWindowPayloadBytes; ++index) {
+        if (doca_gpu_dev_verbs_load_relaxed_sys_global(destination + kRcxDestinationOffset + index) !=
+            rcxSignalPayloadValue(index, expected)) {
+          status = -EBADMSG;
+          break;
+        }
+      }
+    }
+    result->observer = status;
+  }
+}
+
+__global__ void waitSignal(detail::DocaRcxSignalState* state, uint64_t expected, uint64_t timeoutNs, int* result) {
+  *result = detail::waitDocaRcxSignal(state, expected, timeoutNs);
+}
+
 }  // namespace
 
 cudaError_t initializeRcxReceive(detail::DocaRcxDeviceHandle handle, int* result) {
@@ -134,6 +182,20 @@ cudaError_t runRcxWindow(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemo
                          detail::DocaRcxMemoryView localDestination, detail::DocaRcxMemoryView remoteSource,
                          detail::DocaRcxMemoryView remoteDestination, uint32_t total, bool sender, int* result) {
   window<<<1, 1>>>(handle, localSource, localDestination, remoteSource, remoteDestination, total, sender, result);
+  return cudaGetLastError();
+}
+
+cudaError_t runRcxSignal(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemoryView localSource,
+                         detail::DocaRcxMemoryView localDestination, detail::DocaRcxMemoryView remoteDestination,
+                         detail::DocaRcxSignalState* state, uint64_t wireValue, uint64_t expected, bool sender,
+                         bool mismatch, DocaRcxSignalTestResult* result) {
+  signal<<<1, 64>>>(handle, localSource, localDestination, remoteDestination, state, wireValue, expected, sender,
+                    mismatch, result);
+  return cudaGetLastError();
+}
+
+cudaError_t waitRcxSignal(detail::DocaRcxSignalState* state, uint64_t expected, uint64_t timeoutNs, int* result) {
+  waitSignal<<<1, 1>>>(state, expected, timeoutNs, result);
   return cudaGetLastError();
 }
 

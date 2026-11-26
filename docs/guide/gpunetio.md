@@ -66,6 +66,16 @@ the peer's unread destination storage; local flush alone permits only local sour
 partial final batches, full-window backpressure, CQ/RQ ring reuse and 16-bit WQE counter wrap.
 Its acknowledgments are ordinary Write-with-Immediate operations, not remote atomics.
 
+`signal` sends an aligned, caller-prepared 64-bit staging word with a typed notification.
+Keep each staging word immutable until flush. `receiveSignal` acquires the CQ, validates the
+entire expected token (not only its low 32 bits), and release-publishes an absolute value to
+`DocaRcxSignalState`. Tokens must be monotonically ordered for each state, with one publishing
+owner. `waitDocaRcxSignal` uses an acquire load and a bounded deadline for other GPU consumers.
+These state operations are local GPU/system-scope atomics, never NIC remote atomic operations.
+Mailbox storage must remain stable until receiver consumption is acknowledged.
+`GpuFullWidthSignal` checks another warp's payload visibility, same-low-32-bit token rejection,
+source reuse and a local wait deadline without posting network work.
+
 All device methods return explicit status codes. Polling uses a finite nanosecond deadline;
 completion/protocol errors are sticky and require QP recreation, not retrying the failed operation.
 Callers must quiesce both GPU and NIC use before releasing QPs or registrations; a timeout does

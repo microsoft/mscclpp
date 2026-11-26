@@ -44,6 +44,10 @@ struct DocaRcxProgress {
   uint32_t receiveInitialized = 0;
 };
 
+struct DocaRcxSignalState {
+  uint64_t value = 0;
+};
+
 // One exclusive GPU thread owns each posting or receive path.
 #ifdef __CUDACC__
 #define MSCCLPP_DOCA_DEVICE __device__
@@ -61,7 +65,12 @@ struct DocaRcxDeviceHandle {
   MSCCLPP_DOCA_DEVICE int flush(uint64_t timeoutNs) const;
   MSCCLPP_DOCA_DEVICE int receive(uint32_t immediate, uint64_t timeoutNs) const;
   MSCCLPP_DOCA_DEVICE int receiveBatch(uint32_t firstImmediate, uint32_t count, uint64_t timeoutNs) const;
+  MSCCLPP_DOCA_DEVICE int signal(DocaRcxMemoryView local, size_t sourceOffset, DocaRcxMemoryView remote,
+                                 size_t destinationOffset) const;
+  MSCCLPP_DOCA_DEVICE int receiveSignal(DocaRcxMemoryView mailbox, size_t offset, uint64_t expected,
+                                        DocaRcxSignalState* state, uint64_t timeoutNs) const;
 };
+MSCCLPP_DOCA_DEVICE int waitDocaRcxSignal(DocaRcxSignalState* state, uint64_t expected, uint64_t timeoutNs);
 #undef MSCCLPP_DOCA_DEVICE
 
 // Payload registration on the same caller-owned PD imported by DocaRcxQp.
