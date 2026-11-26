@@ -172,8 +172,16 @@ int TestRegistry::runAllTests(int argc, char* argv[]) {
 
   // Parse command line arguments
   std::string filter;
+  std::string exactFilter;
   bool excludePerfTests = false;
   bool onlyPerfTests = false;
+
+  auto invalidExactFilter = [](const std::string& message) {
+    if (gMpiRank == 0) {
+      std::cerr << "Invalid --exact-filter: " << message << std::endl;
+    }
+    return 2;
+  };
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -182,10 +190,31 @@ int TestRegistry::runAllTests(int argc, char* argv[]) {
     } else if (arg == "--filter" && i + 1 < argc) {
       filter = argv[i + 1];
       ++i;
+    } else if (arg.find("--exact-filter=") == 0) {
+      exactFilter = arg.substr(15);
+    } else if (arg == "--exact-filter") {
+      if (i + 1 == argc || std::string(argv[i + 1]).find("--") == 0) {
+        return invalidExactFilter("expected a test name");
+      }
+      exactFilter = argv[++i];
     } else if (arg == "--exclude-perf-tests") {
       excludePerfTests = true;
     } else if (arg == "--only-perf-tests") {
       onlyPerfTests = true;
+    }
+    if ((arg == "--exact-filter" || arg.find("--exact-filter=") == 0) && exactFilter.empty()) {
+      return invalidExactFilter("expected a nonempty test name");
+    }
+  }
+
+  if (!exactFilter.empty()) {
+    const bool selected = std::any_of(tests_.begin(), tests_.end(), [&](const auto& entry) {
+      const std::string fullName = entry.suiteName + "." + entry.testName;
+      return fullName == exactFilter && matchesFilter(fullName, filter) && !(excludePerfTests && entry.isPerfTest) &&
+             !(onlyPerfTests && !entry.isPerfTest);
+    });
+    if (!selected) {
+      return invalidExactFilter("'" + exactFilter + "' selects no test after applying all filters");
     }
   }
 
@@ -218,7 +247,7 @@ int TestRegistry::runAllTests(int argc, char* argv[]) {
       skippedByFilter++;
       continue;
     }
-    if (!matchesFilter(fullName, filter)) {
+    if (!matchesFilter(fullName, filter) || (!exactFilter.empty() && fullName != exactFilter)) {
       skippedByFilter++;
       continue;
     }
@@ -238,7 +267,7 @@ int TestRegistry::runAllTests(int argc, char* argv[]) {
 
     if (excludePerfTests && entry.isPerfTest) continue;
     if (onlyPerfTests && !entry.isPerfTest) continue;
-    if (!matchesFilter(fullName, filter)) continue;
+    if (!matchesFilter(fullName, filter) || (!exactFilter.empty() && fullName != exactFilter)) continue;
 
     gCurrentTestPassed = true;
     gCurrentTestFailureMessage.clear();

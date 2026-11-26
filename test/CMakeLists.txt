@@ -44,6 +44,15 @@ add_library(test_framework STATIC framework.cc)
 target_include_directories(test_framework PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${TEST_INC_COMMON})
 target_link_libraries(test_framework PUBLIC MPI::MPI_CXX)
 
+add_executable(framework_cli_tests framework_cli_tests.cc)
+target_link_libraries(framework_cli_tests PRIVATE test_framework ${GPU_LIBRARIES})
+target_include_directories(framework_cli_tests ${TEST_INC_COMMON})
+add_test(NAME framework_cli_tests
+    COMMAND ${CMAKE_COMMAND} -DTEST_EXECUTABLE=$<TARGET_FILE:framework_cli_tests>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/framework_cli_tests.cmake)
+set_tests_properties(framework_cli_tests PROPERTIES
+    ENVIRONMENT "OMPI_MCA_pml=ob1;OMPI_MCA_btl=self,tcp;OMPI_MCA_coll=^hcoll,ucc")
+
 # Unit tests
 add_executable(unit_tests)
 target_link_libraries(unit_tests ${TEST_LIBS_COMMON} test_framework)
