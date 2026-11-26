@@ -93,6 +93,10 @@ not establish completion. The internal `GpuPutFlush` test validates GPU-produced
 directions and immediate source reuse after flush. `GpuReceiveDeadline` tests an empty receive
 without posting network work. The resource-only option does not select or replace the public Device backend.
 
+Resource-only primitives do not automatically insert the public backend's receive-DMA consistency
+barrier described below. Their existing qualification does not cover sustained large-payload
+consumption inside running GPU kernels; such consumers require explicit receiver-side DMA synchronization.
+
 ## SDK-only public MRC/RCX backend
 
 `MSCCLPP_USE_DOCA_RCX=ON` instead selects a separate SDK-only build of `libmscclpp`, its static
@@ -148,9 +152,15 @@ Cumulative full-width Write-with-Immediate acknowledgments report command applic
 a command slot requires both local WQE completion and peer acknowledgment. Acknowledgment receive
 slots are protected by the same 64-command credit window, separated from cached owner state;
 transmit staging remains immutable until local completion. Explicit C++/system fences order payload
-and WQE publication, and acquire completion before consuming records. DMA mailbox words use
-L1-bypassing loads after that acquire; the SDK's `L1::no_allocate` policy alone does not prevent
-stale L1 hits. `wait`, `poll`, posting backpressure
+and WQE publication. Receive CQ acquisition alone does not establish visibility of concurrent
+Data Direct writes to a running GPU kernel. Before consuming each received notification, the owner
+completes the SDK's local DUMP memory-consistency readback using a reserved control-buffer byte.
+A separate, self-connected SDK QP carries only these local DUMPs, so visibility cannot wait behind
+network SQ/RNR progress. The same exclusive GPU owner services both QPs; neither remote reads nor
+NIC atomics are enabled. This adds a local NIC completion per receive and increases small-message
+overhead. DMA mailbox words then use L1-bypassing loads; the SDK's `L1::no_allocate` policy alone does
+not prevent stale L1 hits. Independently built GPU consumers must be rebuilt with the matching
+SDK-only library and headers. `wait`, `poll`, posting backpressure
 and `flush` all pump receive/SQ progress and pending acknowledgments. Public `flush` drains local
 requests **and** waits for peer command application, a stronger condition than native local-only
 flush. Both QP owners must remain able to make progress. This control acknowledgment does not
@@ -167,7 +177,8 @@ With tests enabled, `doca_rcx_port_channel_tests` links the actual SDK-only `lib
 real Context/Endpoint/Connection/PortChannel objects. Its supported MRC cases cover bidirectional
 1-byte through 1-MiB GPU payloads, guards, another warp's signal-acquire visibility, immediate source
 reuse after flush, windows 8/64, partial batches, control-ring and 16-bit WQE wrap, full-width
-semaphore carry and signed accumulation. These are correctness checks, not native-backend
+semaphore carry, signed accumulation and sustained 1-MiB/window-8 transfers with per-message payload,
+guard and immediate source-reuse checks in both directions. These are correctness checks, not native-backend
 performance-regression claims. Select only these exact tests on explicitly reserved, qualified
 participants; do not run the existing native Device/atomic tests as MRC assertions.
 

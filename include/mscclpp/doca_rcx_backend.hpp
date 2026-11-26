@@ -31,6 +31,7 @@ constexpr uint32_t rcxCommandSlots = 64;
 constexpr size_t rcxRingBytes = rcxCommandSlots * sizeof(DocaRcxCommand);
 constexpr size_t rcxTransmitAck = 2 * rcxRingBytes;
 constexpr size_t rcxAckStride = 128;
+constexpr size_t rcxDmaScratch = rcxTransmitAck + rcxAckStride / 2;
 constexpr size_t rcxReceiveAck = rcxTransmitAck + rcxAckStride;
 constexpr size_t rcxAckBytes = rcxCommandSlots * rcxAckStride;
 constexpr size_t rcxStateOffset = rcxReceiveAck + rcxAckBytes;
@@ -47,6 +48,7 @@ constexpr size_t rcxControlBytes = rcxStateOffset + sizeof(DocaRcxControlState);
 
 struct GpuNetIoDeviceHandle {
   DocaRcxDeviceHandle primitive{};
+  DocaRcxDeviceHandle consistency{};
   DocaRcxMemoryView localControl{};
   DocaRcxControlAddress remoteControl{};
   DocaRcxControlState* control = nullptr;
@@ -72,7 +74,8 @@ struct GpuNetIoDeviceHandle {
   }
 
   MSCCLPP_DEVICE_INLINE void pump() const {
-    check(!primitive.qp || !primitive.progress || !control || !primitive.maxOutstanding || !localControl.address
+    check(!primitive.qp || !primitive.progress || !consistency.qp || !consistency.progress || !control ||
+                  !primitive.maxOutstanding || !localControl.address
               ? -EINVAL
               : primitive.progress->error);
     for (uint32_t i = 0; i < primitive.maxOutstanding; ++i) {
@@ -85,6 +88,8 @@ struct GpuNetIoDeviceHandle {
       const int status = primitive.pollReceive(&immediate);
       if (status == -EBUSY) break;
       check(status, "receive completion");
+      check(doca_rcx::completeReceiveDma(consistency, localControl, rcxDmaScratch, timeoutNs),
+            "receive DMA consistency");
       if (immediate == dataImmediate) continue;
       if ((immediate & ~(rcxCommandSlots - 1)) == acknowledgmentImmediate) {
         const uint32_t slot = immediate & (rcxCommandSlots - 1);

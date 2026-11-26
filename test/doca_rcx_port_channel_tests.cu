@@ -19,6 +19,8 @@ constexpr auto exclusive = Handle::Concurrency::Exclusive;
 constexpr size_t regionBytes = 1024 * 1024 + 8192;
 constexpr size_t payloadOffset = 512;
 constexpr size_t counterOffset = 4096;
+constexpr uint32_t largeWindowSize = 8;
+constexpr size_t largeRegionBytes = largeWindowSize * (1024 * 1024 + 128) + 1024;
 
 void mpiCheck(int status) {
   if (status != MPI_SUCCESS) throw std::runtime_error("Public SDK test MPI operation failed");
@@ -36,9 +38,9 @@ std::vector<char> exchange(const std::vector<char>& local) {
   return remote;
 }
 
-std::shared_ptr<void> allocate() {
+std::shared_ptr<void> allocate(size_t bytes = 2 * 1024 * 1024) {
   void* pointer = nullptr;
-  CUDA_CHECK(cudaMalloc(&pointer, 2 * 1024 * 1024));
+  CUDA_CHECK(cudaMalloc(&pointer, bytes));
   return std::shared_ptr<void>(pointer, [](void* value) {
     const auto status = cudaFree(value);
     if (status != cudaSuccess) {
@@ -50,8 +52,8 @@ std::shared_ptr<void> allocate() {
 
 struct Fixture {
   std::shared_ptr<mscclpp::Context> context = mscclpp::Context::create();
-  std::shared_ptr<void> sourceOwner = allocate();
-  std::shared_ptr<void> destinationOwner = allocate();
+  std::shared_ptr<void> sourceOwner;
+  std::shared_ptr<void> destinationOwner;
   unsigned char* source = static_cast<unsigned char*>(sourceOwner.get()) + 512;
   unsigned char* destination = static_cast<unsigned char*>(destinationOwner.get()) + 65504;
   mscclpp::RegisteredMemory sourceMemory;
@@ -61,7 +63,9 @@ struct Fixture {
   std::unique_ptr<Channel> channel;
   Handle handle;
 
-  Fixture() {
+  explicit Fixture(size_t bytes = regionBytes)
+      : sourceOwner(allocate(std::max(size_t{2 * 1024 * 1024}, bytes + 2 * 65536))),
+        destinationOwner(allocate(std::max(size_t{2 * 1024 * 1024}, bytes + 2 * 65536))) {
     const char* hca = std::getenv("MSCCLPP_DOCA_HCA");
     if (!hca || !*hca) throw std::runtime_error("Specify the exact qualified MSCCLPP_DOCA_HCA");
     const char* selected = std::getenv("MSCCLPP_HCA_DEVICES");
@@ -76,8 +80,8 @@ struct Fixture {
     auto local = context->createEndpoint(config);
     auto remote = mscclpp::Endpoint::deserialize(exchange(local.serialize()));
     connection = context->connect(local, remote);
-    sourceMemory = context->registerMemory(source, regionBytes, config.transport);
-    destinationMemory = context->registerMemory(destination, regionBytes, config.transport);
+    sourceMemory = context->registerMemory(source, bytes, config.transport);
+    destinationMemory = context->registerMemory(destination, bytes, config.transport);
     auto remoteMemory = mscclpp::RegisteredMemory::deserialize(exchange(destinationMemory.serialize()));
     mscclpp::SemaphoreStub localStub(connection);
     auto remoteStub = mscclpp::SemaphoreStub::deserialize(exchange(localStub.serialize()));
@@ -181,6 +185,57 @@ __global__ void accumulation(Handle channel, unsigned char* source, unsigned cha
   }
 }
 
+__global__ void largeWindow(Handle channel, unsigned char* source, unsigned char* destination, size_t bytes,
+                            uint32_t count, int rank, int sender, int* result) {
+  for (uint32_t first = 0; first < count; first += largeWindowSize) {
+    if (rank == sender) {
+      for (size_t index = threadIdx.x; index < largeWindowSize * bytes; index += blockDim.x) {
+        const uint32_t slot = static_cast<uint32_t>(index / bytes);
+        const size_t byte = index % bytes;
+        source[payloadOffset + slot * (bytes + 128) + byte] = pattern(first + slot + 1, byte, sender);
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      if (rank == sender) {
+        for (uint32_t slot = 0; slot < largeWindowSize; ++slot)
+          channel.putWithSignal<exclusive>(payloadOffset + slot * (bytes + 128), bytes);
+        channel.flush<exclusive>(-1);
+      } else {
+        for (uint32_t slot = 0; slot < largeWindowSize; ++slot) channel.wait(-1);
+      }
+    }
+    __syncthreads();
+    for (size_t index = threadIdx.x; index < largeWindowSize * bytes; index += blockDim.x) {
+      const uint32_t slot = static_cast<uint32_t>(index / bytes);
+      const size_t byte = index % bytes;
+      const size_t offset = payloadOffset + slot * (bytes + 128) + byte;
+      if (rank == sender) {
+        source[offset] = 0xee;
+      } else if (static_cast<volatile unsigned char*>(destination)[offset] != pattern(first + slot + 1, byte, sender)) {
+        atomicExch(result, 1);
+      }
+    }
+    if (rank != sender) {
+      for (uint32_t index = threadIdx.x; index < largeWindowSize * 32; index += blockDim.x) {
+        const uint32_t slot = index / 32, byte = index % 32;
+        const size_t base = payloadOffset + slot * (bytes + 128);
+        const size_t offset = byte < 16 ? base - 16 + byte : base + bytes + byte - 16;
+        if (static_cast<volatile unsigned char*>(destination)[offset] != 0xa5) atomicExch(result, 2);
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      if (rank == sender)
+        channel.wait(-1);
+      else
+        channel.signal<exclusive>();
+      channel.flush<exclusive>(-1);
+    }
+    __syncthreads();
+  }
+}
+
 void checkGpu(cudaError_t status) {
   if (status != cudaSuccess) {
     std::cerr << "Public SDK GPU failure: " << cudaGetErrorString(status) << "\n";
@@ -192,7 +247,8 @@ void checkGpu(cudaError_t status) {
 void runPublic(int kind) {
   ASSERT_EQ(mscclpp::test::utils::getMPISize(), 2);
   CUDA_CHECK(cudaSetDevice(0));
-  Fixture fixture;
+  const size_t registeredBytes = kind == 3 ? largeRegionBytes : regionBytes;
+  Fixture fixture(registeredBytes);
   auto resultsOwner = allocate();
   auto* result = static_cast<int*>(resultsOwner.get());
   try {
@@ -204,10 +260,12 @@ void runPublic(int kind) {
     }
     const int rank = mscclpp::test::utils::getMPIRank();
     const size_t sizes[]{1, 64, 4096, 1024 * 1024};
+    const size_t largeSizes[]{65536, 1024 * 1024};
+    uint64_t expectedCommands = 0, expectedReceivedCommands = 0;
     for (int sender = 0; sender < 2; ++sender) {
-      const int cases = kind == 0 ? 4 : (kind == 1 ? 2 : 1);
+      const int cases = kind == 0 ? 4 : ((kind == 1 || kind == 3) ? 2 : 1);
       for (int iteration = 0; iteration < cases; ++iteration) {
-        checkGpu(cudaMemset(fixture.destination, 0xa5, regionBytes));
+        checkGpu(cudaMemset(fixture.destination, 0xa5, registeredBytes));
         const uint64_t initial = 10;
         if (kind == 2)
           checkGpu(cudaMemcpy(fixture.destination + counterOffset, &initial, sizeof(initial), cudaMemcpyHostToDevice));
@@ -221,8 +279,14 @@ void runPublic(int kind) {
         } else if (kind == 1) {
           window<<<1, 1>>>(fixture.handle, fixture.source, fixture.destination, rank, sender,
                            iteration == 0 ? 65541 : 197, iteration == 0 ? 8 : 64, result);
-        } else {
+        } else if (kind == 2) {
           accumulation<<<1, 1>>>(fixture.handle, fixture.source, fixture.destination, rank, sender, result);
+        } else {
+          const uint32_t count = iteration == 0 ? 128 : 1024;
+          largeWindow<<<1, 256>>>(fixture.handle, fixture.source, fixture.destination, largeSizes[iteration], count,
+                                  rank, sender, result);
+          expectedCommands += rank == sender ? count : count / largeWindowSize;
+          expectedReceivedCommands += rank != sender ? count : count / largeWindowSize;
         }
         checkGpu(cudaGetLastError());
         checkGpu(cudaDeviceSynchronize());
@@ -243,10 +307,14 @@ void runPublic(int kind) {
         ASSERT_EQ(progress.completed, progress.posted);
         ASSERT_EQ(control.acknowledged, control.transmitted);
         if (kind == 1 && rank == sender) ASSERT_GT(progress.posted, uint64_t{65536});
+        if (kind == 3) {
+          ASSERT_EQ(control.transmitted, expectedCommands);
+          ASSERT_EQ(control.received, expectedReceivedCommands);
+        }
         std::cout << "SDK_PUBLIC_CHANNEL_VALIDATED rank=" << rank << " kind=" << kind << " sender=" << sender
-                  << " bytes=" << (kind == 0 ? sizes[iteration] : 64) << " posted=" << progress.posted
-                  << " received=" << progress.received << " commands=" << control.transmitted
-                  << " command_acks=" << control.acknowledged << "\n";
+                  << " bytes=" << (kind == 0 ? sizes[iteration] : (kind == 3 ? largeSizes[iteration] : 64))
+                  << " posted=" << progress.posted << " received=" << progress.received
+                  << " commands=" << control.transmitted << " command_acks=" << control.acknowledged << "\n";
       }
     }
     if (kind == 2) {
@@ -255,7 +323,8 @@ void runPublic(int kind) {
       ASSERT_GT(token, uint64_t{1} << 32);
     }
     // Handle publication freezes its target whitelist; do not replace it while a kernel could retain the old table.
-    auto additional = fixture.context->registerMemory(fixture.source + regionBytes, 64, fixture.connection.transport());
+    auto additional =
+        fixture.context->registerMemory(fixture.source + registeredBytes, 64, fixture.connection.transport());
     bool rejected = false;
     try {
       fixture.channel->deviceHandle();
@@ -285,6 +354,7 @@ void scoped(int kind) {
 TEST(DocaRcxPortChannelTest, PutSignalWaitAndSourceReuse) { scoped(0); }
 TEST(DocaRcxPortChannelTest, WindowAndQueueWrap) { scoped(1); }
 TEST(DocaRcxPortChannelTest, FullWidthSignalAndSignedAccumulation) { scoped(2); }
+TEST(DocaRcxPortChannelTest, LargeWindowDmaVisibility) { scoped(3); }
 
 int main(int argc, char* argv[]) {
   const int result = RUN_ALL_TESTS();

@@ -21,6 +21,7 @@ struct GpuNetIoQp::Impl {
   IbCtx& context;
   int gpuId;
   std::unique_ptr<detail::DocaRcxQp> qp;
+  std::unique_ptr<detail::DocaRcxQp> consistencyQp;
   std::shared_ptr<void> controlAllocation;
   std::unique_ptr<detail::DocaRcxMemory> controlMemory;
   detail::DocaRcxControlAddress remoteControl{};
@@ -35,6 +36,12 @@ struct GpuNetIoQp::Impl {
     config.port = static_cast<uint8_t>(port);
     config.gidIndex = static_cast<uint8_t>(gidIndex);
     qp = std::make_unique<detail::DocaRcxQp>(context.getPd(), config);
+    auto consistencyConfig = config;
+    consistencyConfig.queueDepth = detail::rcxCommandSlots;
+    consistencyConfig.maxOutstanding = 1;
+    consistencyQp = std::make_unique<detail::DocaRcxQp>(context.getPd(), consistencyConfig);
+    // Only local DUMPs use this queue; never let receive visibility wait behind network SQ/RNR progress.
+    consistencyQp->connect(consistencyQp->address());
     controlAllocation = detail::allocateDocaRcxBuffer(detail::rcxControlBytes);
     controlMemory =
         std::make_unique<detail::DocaRcxMemory>(context.getPd(), controlAllocation, 0, detail::rcxControlBytes);
@@ -42,6 +49,7 @@ struct GpuNetIoQp::Impl {
 
   ~Impl() {
     CudaDeviceGuard guard(gpuId);
+    consistencyQp.reset();
     qp.reset();
     controlMemory.reset();
     registry.reset();
@@ -113,6 +121,7 @@ DeviceBackendHandle GpuNetIoQp::sdkHandle() const {
   }
   DeviceBackendHandle handle{};
   handle.primitive = impl_->qp->deviceHandle();
+  handle.consistency = impl_->consistencyQp->deviceHandle();
   handle.localControl = impl_->controlMemory->view(0, detail::rcxControlBytes);
   handle.remoteControl = impl_->remoteControl;
   handle.control = reinterpret_cast<detail::DocaRcxControlState*>(handle.localControl.address + detail::rcxStateOffset);

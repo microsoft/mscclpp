@@ -86,6 +86,34 @@ __device__ inline void releaseReceive(doca_gpu_dev_verbs_qp* qp, doca_gpu_dev_ve
                                 DOCA_GPUNETIO_VERBS_QP_RQ>(qp, static_cast<uint32_t>(received + qp->rq_wqe_num));
 }
 
+// A receive CQE is not a GPU DMA-visibility barrier. DUMP performs the SDK's local memory-consistency readback.
+__device__ inline int completeReceiveDma(DocaRcxDeviceHandle handle, DocaRcxMemoryView scratch, size_t offset,
+                                         uint64_t timeoutNs) {
+  if (!handle.qp || !handle.progress || !handle.maxOutstanding || !timeoutNs || !contains(scratch, offset, 1))
+    return -EINVAL;
+  const uint64_t start = timeNs();
+  const int pending = handle.flush(timeoutNs);
+  if (pending) return pending;
+  if (handle.progress->posted == UINT64_MAX) return handle.progress->error = -EOVERFLOW;
+  if (timeNs() - start >= timeoutNs) return handle.progress->error = -ETIMEDOUT;
+  auto* qp = handle.qp;
+  const auto ticket = doca_gpu_dev_verbs_reserve_wq_slots<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE,
+                                                          DOCA_GPUNETIO_VERBS_QP_SQ, false>(qp, 1);
+  if (ticket != handle.progress->posted) return handle.progress->error = -EPROTO;
+  auto* descriptor = doca_gpu_dev_verbs_get_wqe_ptr(qp, ticket);
+  doca_gpu_dev_verbs_wqe_prepare_dump(qp, descriptor, static_cast<uint16_t>(ticket),
+                                      DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE, scratch.address + offset,
+                                      memoryKey(scratch.lkey), 1);
+  doca_gpu_dev_verbs_mark_wqes_ready<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE>(qp, ticket, ticket);
+  cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
+  doca_gpu_dev_verbs_submit<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS,
+                            DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB>(qp, ticket + 1);
+  handle.progress->posted = ticket + 1;
+  const uint64_t elapsed = timeNs() - start;
+  if (elapsed >= timeoutNs) return handle.progress->error = -ETIMEDOUT;
+  return handle.flush(timeoutNs - elapsed);
+}
+
 }  // namespace doca_rcx
 
 __device__ inline int DocaRcxDeviceHandle::initializeReceive() const {
