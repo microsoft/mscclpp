@@ -19,6 +19,28 @@ cmake -DFETCHCONTENT_SOURCE_DIR_GPUNETIO=/path/to/gpunetio ..
 
 The GPUNetIO license is installed to `share/licenses/mscclpp/gpunetio`.
 
+## Isolated SDK RCX qualification
+
+`MSCCLPP_BUILD_DOCA_RCX=ON` additionally builds the internal `mscclpp_doca_rcx` resource target
+and, with tests enabled, `doca_rcx_tests`. This is a staged resource-lifecycle qualification path,
+**not** an implementation of the public Device channel backend. The existing backend remains unchanged.
+It requires the DOCA SDK host libraries and GPUNetIO SDK headers/runtime, including `doca_verbs_mp.h`
+with RCX support. Use `MSCCLPP_DOCA_ROOT` for a non-default SDK prefix; missing components fail configuration.
+The legacy `MSCCLPP_USE_MRC` option must remain OFF.
+
+The test executable deliberately does not link `libmscclpp`: its embedded OSS GPUNetIO symbols and
+descriptor layouts are incompatible with the SDK. Do not link the SDK resource target into an
+application using that OSS backend. No SDK headers or binaries are redistributed by this target.
+
+On two explicitly reserved, RCX-capable participants, set `CUDA_VISIBLE_DEVICES` to the chosen GPU and
+`MSCCLPP_DOCA_HCA` to each participant's exact HCA, then launch `doca_rcx_tests` with two MPI ranks and
+`--exact-filter=DocaRcxTest.CreateConnectExportAndRelease`. The current qualification uses port 1,
+GID index 3 and RCX subtype 0. MPI must use an independently working control transport, such as TCP.
+The test creates, connects, queries and exports SDK QPs with remote reads and atomics disabled,
+then verifies teardown preserves the caller-owned verbs context and PD. It posts no GPU transfers.
+The SDK requires a positive read/atomic capacity value (1 here); this does not enable access:
+remote-read permission is disabled and the atomic mode is explicitly `NONE`, both checked by QP query.
+
 ## Requirements
 
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR

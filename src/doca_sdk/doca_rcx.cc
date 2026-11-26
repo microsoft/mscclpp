@@ -1,0 +1,390 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+#include "doca_rcx.hpp"
+
+#include <cuda_runtime_api.h>
+#include <doca_dev.h>
+#include <doca_gpunetio.h>
+#include <doca_gpunetio_verbs_def.h>
+#include <doca_uar.h>
+#include <doca_umem.h>
+#include <doca_verbs.h>
+#include <doca_verbs_bridge.h>
+#include <doca_verbs_mp.h>
+#include <infiniband/mlx5dv.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace mscclpp::detail {
+namespace {
+
+void check(doca_error_t status, const char* operation) {
+  if (status != DOCA_SUCCESS) {
+    throw std::runtime_error(std::string(operation) + ": " + doca_error_get_descr(status));
+  }
+}
+
+void checkCuda(cudaError_t status, const char* operation) {
+  if (status != cudaSuccess) {
+    throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+  }
+}
+
+template <typename T>
+class Resource {
+ public:
+  Resource(const char* name, std::function<doca_error_t(T*)> destroy) : name_(name), destroy_(std::move(destroy)) {}
+  ~Resource() {
+    if (value_) {
+      const auto status = destroy_(value_);
+      if (status != DOCA_SUCCESS) {
+        std::fprintf(stderr, "%s: %s; refusing to release dependent resources\n", name_, doca_error_get_descr(status));
+        std::terminate();
+      }
+    }
+  }
+  Resource(const Resource&) = delete;
+  Resource& operator=(const Resource&) = delete;
+  T* get() const { return value_; }
+  T** out() {
+    if (value_) throw std::logic_error(std::string(name_) + ": resource already initialized");
+    return &value_;
+  }
+  void close() {
+    if (value_) {
+      check(destroy_(value_), name_);
+      value_ = nullptr;
+    }
+  }
+
+ private:
+  const char* name_;
+  std::function<doca_error_t(T*)> destroy_;
+  T* value_ = nullptr;
+};
+
+size_t pageSize() {
+  const long page = sysconf(_SC_PAGESIZE);
+  if (page <= 0) throw std::runtime_error("sysconf(_SC_PAGESIZE) failed");
+  return static_cast<size_t>(page);
+}
+
+doca_mtu_size mtuFromBytes(uint32_t bytes) {
+  switch (bytes) {
+    case 256:
+      return DOCA_MTU_SIZE_256_BYTES;
+    case 512:
+      return DOCA_MTU_SIZE_512_BYTES;
+    case 1024:
+      return DOCA_MTU_SIZE_1K_BYTES;
+    case 2048:
+      return DOCA_MTU_SIZE_2K_BYTES;
+    case 4096:
+      return DOCA_MTU_SIZE_4K_BYTES;
+    default:
+      throw std::invalid_argument("Invalid RCX path MTU");
+  }
+}
+
+struct GpuRegion {
+  doca_gpu* gpu = nullptr;
+  Resource<void> memory{"doca_gpu_mem_free", [this](void* ptr) { return doca_gpu_mem_free(gpu, ptr); }};
+  Resource<doca_umem> umem{"doca_umem_destroy", doca_umem_destroy};
+
+  void allocate(doca_gpu* owner, doca_dev* device, size_t bytes) {
+    gpu = owner;
+    const size_t page = pageSize();
+    const size_t size = ((bytes + page - 1) / page) * page;
+    check(doca_gpu_mem_alloc(gpu, size, page, DOCA_GPU_MEM_TYPE_GPU, memory.out(), nullptr), "doca_gpu_mem_alloc");
+    checkCuda(cudaMemset(memory.get(), 0, size), "cudaMemset(queue)");
+    check(doca_umem_gpu_create(gpu, device, memory.get(), size, DOCA_ACCESS_FLAG_LOCAL_READ_WRITE, umem.out()),
+          "doca_umem_gpu_create(queue)");
+  }
+  void close() {
+    umem.close();
+    memory.close();
+  }
+};
+
+}  // namespace
+
+struct DocaRcxQp::Impl {
+  DocaRcxConfig config;
+  DocaRcxAddress local;
+  bool connected = false;
+  bool connectionAttempted = false;
+  bool closing = false;
+  Resource<doca_verbs_context> context{"doca_verbs_context_destroy", doca_verbs_context_destroy};
+  Resource<doca_dev> device{"doca_dev_close", doca_dev_close};
+  Resource<doca_verbs_pd> pd{"doca_verbs_pd_destroy", doca_verbs_pd_destroy};
+  Resource<doca_gpu> gpu{"doca_gpu_destroy", doca_gpu_destroy};
+  Resource<doca_uar> uar{"doca_uar_destroy", doca_uar_destroy};
+  GpuRegion sendRing;
+  Resource<doca_verbs_cq> sendCq{"doca_verbs_cq_destroy(send)", doca_verbs_cq_destroy};
+  GpuRegion recvRing;
+  Resource<doca_verbs_cq> recvCq{"doca_verbs_cq_destroy(recv)", doca_verbs_cq_destroy};
+  GpuRegion qpRing;
+  GpuRegion qpDbr;
+  Resource<doca_verbs_qp> qp{"doca_verbs_qp_destroy", doca_verbs_qp_destroy};
+  Resource<doca_gpu_verbs_qp> exported{"doca_gpu_verbs_unexport_qp", [this](doca_gpu_verbs_qp* ptr) {
+                                         return doca_gpu_verbs_unexport_qp(gpu.get(), ptr);
+                                       }};
+  doca_gpu_dev_verbs_qp* gpuQp = nullptr;
+
+  void createCq(GpuRegion& ring, Resource<doca_verbs_cq>& cq) {
+    const size_t ringBytes = config.queueDepth * sizeof(mlx5_cqe64);
+    ring.allocate(gpu.get(), device.get(), ringBytes + 2 * sizeof(uint32_t));
+    std::vector<mlx5_cqe64> initial(config.queueDepth);
+    for (auto& entry : initial) {
+      entry.op_own = (MLX5_CQE_INVALID << DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT) | MLX5_CQE_OWNER_MASK;
+    }
+    checkCuda(cudaMemcpy(ring.memory.get(), initial.data(), ringBytes, cudaMemcpyHostToDevice), "cudaMemcpy(CQ ring)");
+    Resource<doca_verbs_cq_attr> attr{"doca_verbs_cq_attr_destroy", doca_verbs_cq_attr_destroy};
+    check(doca_verbs_cq_attr_create(attr.out()), "doca_verbs_cq_attr_create");
+    check(doca_verbs_cq_attr_set_external_datapath_en(attr.get(), 1), "CQ external datapath");
+    check(doca_verbs_cq_attr_set_external_umem(attr.get(), ring.umem.get(), 0), "CQ UMEM");
+    check(doca_verbs_cq_attr_set_external_uar(attr.get(), uar.get()), "CQ UAR");
+    check(doca_verbs_cq_attr_set_cq_size(attr.get(), config.queueDepth), "CQ depth");
+    check(doca_verbs_cq_attr_set_cq_overrun(attr.get(), 0), "CQ reject overrun");
+    check(doca_verbs_cq_create(context.get(), attr.get(), cq.out()), "doca_verbs_cq_create");
+    attr.close();
+  }
+
+  void initialize(ibv_pd* callerPd, const DocaRcxConfig& settings) {
+    config = settings;
+    ibv_port_attr port{};
+    if (ibv_query_port(callerPd->context, config.port, &port) != 0 || port.state != IBV_PORT_ACTIVE) {
+      throw std::runtime_error("RCX port query failed or port is not active");
+    }
+    ibv_gid gid{};
+    if (ibv_query_gid(callerPd->context, config.port, config.gidIndex, &gid) != 0) {
+      throw std::runtime_error("RCX GID query failed");
+    }
+    std::copy(std::begin(gid.raw), std::end(gid.raw), local.gid.begin());
+    if (std::all_of(local.gid.begin(), local.gid.end(), [](auto byte) { return byte == 0; })) {
+      throw std::runtime_error("RCX GID is unassigned");
+    }
+    local.lid = port.lid;
+    local.linkLayer = port.link_layer;
+    switch (port.active_mtu) {
+      case IBV_MTU_256:
+        local.mtu = 256;
+        break;
+      case IBV_MTU_512:
+        local.mtu = 512;
+        break;
+      case IBV_MTU_1024:
+        local.mtu = 1024;
+        break;
+      case IBV_MTU_2048:
+        local.mtu = 2048;
+        break;
+      case IBV_MTU_4096:
+        local.mtu = 4096;
+        break;
+      default:
+        throw std::runtime_error("Unsupported RCX active MTU");
+    }
+    check(
+        doca_verbs_bridge_verbs_context_import(callerPd->context, DOCA_VERBS_CONTEXT_CREATE_FLAGS_NONE, context.out()),
+        "doca_verbs_bridge_verbs_context_import");
+    Resource<doca_verbs_device_attr> attributes{"doca_verbs_device_attr_free", doca_verbs_device_attr_free};
+    Resource<doca_verbs_device_advanced_transport_attr> advanced{"doca_verbs_device_advanced_transport_attr_destroy",
+                                                                 doca_verbs_device_advanced_transport_attr_destroy};
+    check(doca_verbs_query_device(context.get(), attributes.out()), "doca_verbs_query_device");
+    check(doca_verbs_device_advanced_transport_attr_create(advanced.out()), "advanced transport attributes");
+    check(doca_verbs_device_attr_extract_device_advanced_transport_attr(attributes.get(), advanced.get()),
+          "extract advanced transport attributes");
+    check(doca_verbs_device_advanced_transport_attr_get_is_rcx_supported(advanced.get(), 0), "RCX subtype 0 required");
+    advanced.close();
+    attributes.close();
+    check(doca_verbs_bridge_verbs_context_get_default_doca_dev(context.get(), device.out()), "get SDK device");
+    check(doca_verbs_bridge_verbs_pd_import(callerPd, pd.out()), "doca_verbs_bridge_verbs_pd_import");
+    int currentDevice = 0;
+    char pci[32]{};
+    checkCuda(cudaGetDevice(&currentDevice), "cudaGetDevice");
+    checkCuda(cudaDeviceGetPCIBusId(pci, sizeof(pci), currentDevice), "cudaDeviceGetPCIBusId");
+    check(doca_gpu_create(pci, gpu.out()), "doca_gpu_create");
+    check(doca_uar_create(device.get(), DOCA_UAR_ALLOCATION_TYPE_NONCACHE_DEDICATED, uar.out()), "doca_uar_create");
+    createCq(sendRing, sendCq);
+    createCq(recvRing, recvCq);
+    const size_t queueBytes = config.queueDepth * (sizeof(mlx5_wqe_data_seg) + sizeof(doca_gpu_dev_verbs_wqe));
+    qpRing.allocate(gpu.get(), device.get(), queueBytes);
+    qpDbr.allocate(gpu.get(), device.get(), 2 * sizeof(uint32_t));
+    Resource<doca_verbs_qp_init_attr> attr{"doca_verbs_qp_init_attr_destroy", doca_verbs_qp_init_attr_destroy};
+    check(doca_verbs_qp_init_attr_create(attr.out()), "doca_verbs_qp_init_attr_create");
+    check(doca_verbs_qp_init_attr_set_qp_type(attr.get(), DOCA_VERBS_QP_TYPE_RCX), "set RCX QP type");
+    check(doca_verbs_qp_init_attr_set_rcx_type(attr.get(), 0), "set RCX subtype");
+    check(doca_verbs_qp_init_attr_set_external_datapath_en(attr.get(), 1), "QP external datapath");
+    check(doca_verbs_qp_init_attr_set_external_umem(attr.get(), qpRing.umem.get(), 0), "QP UMEM");
+    check(doca_verbs_qp_init_attr_set_external_dbr_umem(attr.get(), qpDbr.umem.get(), 0), "QP DBR UMEM");
+    check(doca_verbs_qp_init_attr_set_external_uar(attr.get(), uar.get()), "QP UAR");
+    check(doca_verbs_qp_init_attr_set_pd(attr.get(), pd.get()), "QP PD");
+    check(doca_verbs_qp_init_attr_set_send_cq(attr.get(), sendCq.get()), "QP send CQ");
+    check(doca_verbs_qp_init_attr_set_receive_cq(attr.get(), recvCq.get()), "QP receive CQ");
+    check(doca_verbs_qp_init_attr_set_sq_wr(attr.get(), config.queueDepth), "QP SQ depth");
+    check(doca_verbs_qp_init_attr_set_rq_wr(attr.get(), config.queueDepth), "QP RQ depth");
+    check(doca_verbs_qp_init_attr_set_send_max_sges(attr.get(), 1), "QP send SGE count");
+    check(doca_verbs_qp_init_attr_set_receive_max_sges(attr.get(), 1), "QP receive SGE count");
+    check(doca_verbs_qp_create(context.get(), attr.get(), qp.out()), "doca_verbs_qp_create(RCX)");
+    attr.close();
+    local.qpn = doca_verbs_qp_get_qpn(qp.get());
+    check(doca_gpu_verbs_export_qp(gpu.get(), device.get(), qp.get(), DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB,
+                                   qpRing.memory.get(), sendCq.get(), recvCq.get(), exported.out()),
+          "doca_gpu_verbs_export_qp");
+    check(doca_gpu_verbs_get_qp_dev(exported.get(), &gpuQp), "doca_gpu_verbs_get_qp_dev");
+    if (!gpuQp) throw std::runtime_error("SDK exported a null GPU QP handle");
+  }
+
+  void close() {
+    closing = true;
+    exported.close();
+    gpuQp = nullptr;
+    qp.close();
+    qpDbr.close();
+    qpRing.close();
+    recvCq.close();
+    recvRing.close();
+    sendCq.close();
+    sendRing.close();
+    uar.close();
+    gpu.close();
+    pd.close();
+    device.close();
+    context.close();
+  }
+};
+
+DocaRcxQp::DocaRcxQp(ibv_pd* pd, const DocaRcxConfig& config) {
+  if (!pd || !pd->context) throw std::invalid_argument("RCX requires a caller-owned verbs PD/context");
+  if (config.port == 0 || config.queueDepth < 64 || config.queueDepth > 32768 ||
+      (config.queueDepth & (config.queueDepth - 1)) != 0) {
+    throw std::invalid_argument("RCX requires a nonzero port and a power-of-two queue depth in [64, 32768]");
+  }
+  impl_ = std::make_unique<Impl>();
+  impl_->initialize(pd, config);
+}
+
+DocaRcxQp::~DocaRcxQp() = default;
+
+DocaRcxAddress DocaRcxQp::address() const {
+  if (!impl_ || impl_->closing) throw std::logic_error("RCX QP is closing or closed");
+  return impl_->local;
+}
+
+doca_gpu_dev_verbs_qp* DocaRcxQp::gpuHandle() const {
+  if (!impl_ || impl_->closing) throw std::logic_error("RCX QP is closing or closed");
+  return impl_->gpuQp;
+}
+
+void DocaRcxQp::connect(const DocaRcxAddress& remote) {
+  if (!impl_ || impl_->closing || impl_->connectionAttempted) {
+    throw std::logic_error("RCX QP is closed or connection was already attempted");
+  }
+  if (remote.qpn == 0 || remote.qpn > 0xffffff || remote.linkLayer != impl_->local.linkLayer ||
+      std::all_of(remote.gid.begin(), remote.gid.end(), [](auto byte) { return byte == 0; })) {
+    throw std::invalid_argument("Invalid or incompatible RCX peer address");
+  }
+  const auto mtu = mtuFromBytes(remote.mtu);
+  const auto localMtu = mtuFromBytes(impl_->local.mtu);
+  Resource<doca_verbs_ah_attr> ah{"doca_verbs_ah_attr_destroy", doca_verbs_ah_attr_destroy};
+  check(doca_verbs_ah_attr_create(impl_->context.get(), ah.out()), "doca_verbs_ah_attr_create");
+  const auto addressType =
+      impl_->local.linkLayer == IBV_LINK_LAYER_INFINIBAND ? DOCA_VERBS_ADDR_TYPE_IB_GRH : DOCA_VERBS_ADDR_TYPE_IPv6;
+  check(doca_verbs_ah_attr_set_addr_type(ah.get(), addressType), "AH address type");
+  doca_verbs_gid gid{};
+  std::copy(remote.gid.begin(), remote.gid.end(), std::begin(gid.raw));
+  check(doca_verbs_ah_attr_set_gid(ah.get(), gid), "AH destination GID");
+  check(doca_verbs_ah_attr_set_sgid_index(ah.get(), impl_->config.gidIndex), "AH source GID index");
+  check(doca_verbs_ah_attr_set_hop_limit(ah.get(), 255), "AH hop limit");
+  check(doca_verbs_ah_attr_set_sl(ah.get(), 0), "AH service level");
+  if (impl_->local.linkLayer == IBV_LINK_LAYER_INFINIBAND) {
+    check(doca_verbs_ah_attr_set_dlid(ah.get(), remote.lid), "AH destination LID");
+  }
+  Resource<doca_verbs_qp_attr> attr{"doca_verbs_qp_attr_destroy", doca_verbs_qp_attr_destroy};
+  check(doca_verbs_qp_attr_create(attr.out()), "doca_verbs_qp_attr_create");
+  check(doca_verbs_qp_attr_set_next_state(attr.get(), DOCA_VERBS_QP_STATE_INIT), "QP INIT");
+  check(doca_verbs_qp_attr_set_port_num(attr.get(), impl_->config.port), "QP port");
+  check(doca_verbs_qp_attr_set_pkey_index(attr.get(), 0), "QP PKey index");
+  check(doca_verbs_qp_attr_set_allow_remote_write(attr.get(), 1), "QP enable write");
+  check(doca_verbs_qp_attr_set_allow_remote_read(attr.get(), 0), "QP disable read");
+  check(doca_verbs_qp_attr_set_atomic_mode(attr.get(), DOCA_VERBS_QP_ATOMIC_MODE_NONE), "QP disable atomics");
+  impl_->connectionAttempted = true;
+  check(doca_verbs_qp_modify(impl_->qp.get(), attr.get(),
+                             DOCA_VERBS_QP_ATTR_NEXT_STATE | DOCA_VERBS_QP_ATTR_PORT_NUM |
+                                 DOCA_VERBS_QP_ATTR_PKEY_INDEX | DOCA_VERBS_QP_ATTR_ALLOW_REMOTE_WRITE |
+                                 DOCA_VERBS_QP_ATTR_ALLOW_REMOTE_READ | DOCA_VERBS_QP_ATTR_ATOMIC_MODE),
+        "RCX RESET->INIT");
+  check(doca_verbs_qp_attr_set_next_state(attr.get(), DOCA_VERBS_QP_STATE_RTR), "QP RTR");
+  check(doca_verbs_qp_attr_set_dest_qp_num(attr.get(), remote.qpn), "QP destination");
+  check(doca_verbs_qp_attr_set_rq_psn(attr.get(), 0), "QP receive PSN");
+  check(doca_verbs_qp_attr_set_path_mtu(attr.get(), std::min(mtu, localMtu)), "QP path MTU");
+  check(doca_verbs_qp_attr_set_ah_attr(attr.get(), ah.get()), "QP address handle");
+  check(doca_verbs_qp_attr_set_min_rnr_timer(attr.get(), 1), "QP minimum RNR timer");
+  // SDK 3.2 rejects zero capacity; access remains disabled by the INIT permissions.
+  check(doca_verbs_qp_attr_set_max_dest_rd_atomic(attr.get(), 1), "QP destination read/atomic capacity");
+  check(
+      doca_verbs_qp_modify(impl_->qp.get(), attr.get(),
+                           DOCA_VERBS_QP_ATTR_NEXT_STATE | DOCA_VERBS_QP_ATTR_RQ_PSN | DOCA_VERBS_QP_ATTR_DEST_QP_NUM |
+                               DOCA_VERBS_QP_ATTR_PATH_MTU | DOCA_VERBS_QP_ATTR_AH_ATTR |
+                               DOCA_VERBS_QP_ATTR_MIN_RNR_TIMER | DOCA_VERBS_QP_ATTR_MAX_DEST_RD_ATOMIC),
+      "RCX INIT->RTR");
+  check(doca_verbs_qp_attr_set_next_state(attr.get(), DOCA_VERBS_QP_STATE_RTS), "QP RTS");
+  check(doca_verbs_qp_attr_set_sq_psn(attr.get(), 0), "QP send PSN");
+  check(doca_verbs_qp_attr_set_ack_timeout(attr.get(), 14), "QP ACK timeout");
+  check(doca_verbs_qp_attr_set_retry_cnt(attr.get(), 7), "QP retries");
+  check(doca_verbs_qp_attr_set_rnr_retry(attr.get(), 1), "QP RNR retries");
+  check(doca_verbs_qp_attr_set_max_rd_atomic(attr.get(), 1), "QP initiator read/atomic capacity");
+  check(doca_verbs_qp_modify(impl_->qp.get(), attr.get(),
+                             DOCA_VERBS_QP_ATTR_NEXT_STATE | DOCA_VERBS_QP_ATTR_SQ_PSN |
+                                 DOCA_VERBS_QP_ATTR_ACK_TIMEOUT | DOCA_VERBS_QP_ATTR_RETRY_CNT |
+                                 DOCA_VERBS_QP_ATTR_RNR_RETRY | DOCA_VERBS_QP_ATTR_MAX_QP_RD_ATOMIC),
+        "RCX RTR->RTS");
+  attr.close();
+  ah.close();
+  impl_->connected = true;
+  verifyReady();
+}
+
+void DocaRcxQp::verifyReady() const {
+  if (!impl_ || impl_->closing || !impl_->connected) throw std::logic_error("RCX QP is not connected");
+  Resource<doca_verbs_qp_attr> attr{"doca_verbs_qp_attr_destroy", doca_verbs_qp_attr_destroy};
+  Resource<doca_verbs_qp_init_attr> init{"doca_verbs_qp_init_attr_destroy", doca_verbs_qp_init_attr_destroy};
+  check(doca_verbs_qp_attr_create(attr.out()), "query QP attributes");
+  check(doca_verbs_qp_init_attr_create(init.out()), "query QP initial attributes");
+  int mask = 0;
+  check(doca_verbs_qp_query(impl_->qp.get(), attr.get(), init.get(), &mask), "doca_verbs_qp_query");
+  const int required = DOCA_VERBS_QP_ATTR_CURRENT_STATE | DOCA_VERBS_QP_ATTR_ALLOW_REMOTE_WRITE |
+                       DOCA_VERBS_QP_ATTR_ALLOW_REMOTE_READ | DOCA_VERBS_QP_ATTR_ATOMIC_MODE |
+                       DOCA_VERBS_QP_ATTR_MAX_DEST_RD_ATOMIC | DOCA_VERBS_QP_ATTR_MAX_QP_RD_ATOMIC;
+  if ((mask & required) != required || doca_verbs_qp_init_attr_get_qp_type(init.get()) != DOCA_VERBS_QP_TYPE_RCX ||
+      doca_verbs_qp_attr_get_current_state(attr.get()) != DOCA_VERBS_QP_STATE_RTS ||
+      !doca_verbs_qp_attr_get_allow_remote_write(attr.get()) || doca_verbs_qp_attr_get_allow_remote_read(attr.get()) ||
+      doca_verbs_qp_attr_get_atomic_mode(attr.get()) != DOCA_VERBS_QP_ATOMIC_MODE_NONE ||
+      doca_verbs_qp_attr_get_max_dest_rd_atomic(attr.get()) != 1 ||
+      doca_verbs_qp_attr_get_max_rd_atomic(attr.get()) != 1) {
+    throw std::runtime_error("SDK QP query did not confirm write-only RCX RTS state");
+  }
+  init.close();
+  attr.close();
+}
+
+void DocaRcxQp::close() {
+  if (impl_) {
+    impl_->close();
+    impl_.reset();
+  }
+}
+
+}  // namespace mscclpp::detail
