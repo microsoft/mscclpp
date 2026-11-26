@@ -1,8 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-if(NOT MSCCLPP_USE_CUDA OR NOT MSCCLPP_USE_IB OR MSCCLPP_USE_ROCM)
-    message(FATAL_ERROR "SDK RCX resources require CUDA and InfiniBand.")
+if(NOT MSCCLPP_USE_CUDA OR NOT MSCCLPP_USE_IB OR MSCCLPP_USE_ROCM OR NOT MLX5_FOUND)
+    message(FATAL_ERROR "SDK RCX resources require CUDA, InfiniBand and mlx5 Direct Verbs.")
 endif()
 if(MSCCLPP_USE_MRC)
     message(FATAL_ERROR "SDK RCX qualification does not use the legacy MRC shim.")
@@ -24,8 +24,8 @@ endforeach()
 add_library(mscclpp_doca_rcx STATIC doca_rcx.cc)
 target_include_directories(mscclpp_doca_rcx PUBLIC "${PROJECT_SOURCE_DIR}/src/include")
 target_include_directories(mscclpp_doca_rcx SYSTEM PRIVATE
-    "${DOCA_GPUNETIO_INCLUDE_DIR}" "${DOCA_VERBS_INCLUDE_DIR}" ${IBVERBS_INCLUDE_DIRS})
+    "${DOCA_GPUNETIO_INCLUDE_DIR}" "${DOCA_VERBS_INCLUDE_DIR}" ${IBVERBS_INCLUDE_DIRS} ${MLX5_INCLUDE_DIRS})
 target_compile_definitions(mscclpp_doca_rcx PRIVATE DOCA_ALLOW_EXPERIMENTAL_API)
 target_link_libraries(mscclpp_doca_rcx PRIVATE
     "${DOCA_GPUNETIO_LIBRARY}" "${DOCA_VERBS_LIBRARY}" "${DOCA_COMMON_LIBRARY}"
-    CUDA::cudart ${IBVERBS_LIBRARIES})
+    CUDA::cudart CUDA::cuda_driver ${IBVERBS_LIBRARIES} ${MLX5_LIBRARIES})

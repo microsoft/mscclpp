@@ -41,6 +41,16 @@ then verifies teardown preserves the caller-owned verbs context and PD. It posts
 The SDK requires a positive read/atomic capacity value (1 here); this does not enable access:
 remote-read permission is disabled and the atomic mode is explicitly `NONE`, both checked by QP query.
 
+`DocaRcxMemory` registers payloads on that same caller-owned verbs PD using PCIe DMA-BUF export
+and mlx5 Data Direct, as in the SDK's RCX sample. It has no ordinary-MR fallback. A retained CUDA
+allocation owner covers the registration lifetime; registration expands to system-page boundaries
+within that allocation, while exchanged views retain the requested logical address and bounds.
+Allocations that cannot contain the aligned range are rejected. The PD/context must outlive the memory.
+The hardware MR covers page padding too; logical bounds are enforced by views, not a separate hardware key.
+Callers must finish all GPU/NIC use before closing the registration.
+`DocaRcxTest.DataDirectLogicalSubranges` checks aligned, offset and cross-page registrations,
+logical bounds and allocation lifetime without posting transfers.
+
 ## Requirements
 
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR

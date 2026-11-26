@@ -3,6 +3,7 @@
 
 #include "doca_rcx.hpp"
 
+#include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <doca_dev.h>
 #include <doca_gpunetio.h>
@@ -16,6 +17,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -23,11 +25,16 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace mscclpp::detail {
 namespace {
+
+#if CUDA_VERSION < 12080 || !defined(MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT)
+#error "SDK RCX Data Direct requires CUDA >= 12.8 and Data Direct-capable mlx5 headers"
+#endif
 
 void check(doca_error_t status, const char* operation) {
   if (status != DOCA_SUCCESS) {
@@ -39,6 +46,19 @@ void checkCuda(cudaError_t status, const char* operation) {
   if (status != cudaSuccess) {
     throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
   }
+}
+
+void checkDriver(CUresult status, const char* operation) {
+  if (status != CUDA_SUCCESS) {
+    const char* description = nullptr;
+    const auto decoded = cuGetErrorString(status, &description);
+    throw std::runtime_error(std::string(operation) + ": CUDA status " + std::to_string(status) +
+                             (decoded == CUDA_SUCCESS && description ? std::string(" (") + description + ")" : ""));
+  }
+}
+
+void checkSystem(int error, const char* operation) {
+  if (error != 0) throw std::system_error(error, std::generic_category(), operation);
 }
 
 template <typename T>
@@ -118,6 +138,106 @@ struct GpuRegion {
 };
 
 }  // namespace
+
+struct DocaRcxMemory::Impl {
+  std::shared_ptr<void> owner;
+  uint64_t logicalAddress = 0;
+  size_t logicalBytes = 0;
+  int fd = -1;
+  ibv_mr* mr = nullptr;
+
+  ~Impl() {
+    if (mr) {
+      const int error = ibv_dereg_mr(mr);
+      if (error != 0) {
+        std::fprintf(stderr, "ibv_dereg_mr(Data Direct): %s; refusing to free allocation\n", std::strerror(error));
+        std::terminate();
+      }
+    }
+    if (fd >= 0 && ::close(fd) != 0) {
+      std::perror("close(Data Direct DMA-BUF)");
+      std::terminate();
+    }
+  }
+
+  void initialize(ibv_pd* pd, size_t offset, size_t bytes) {
+    char path[IBV_SYSFS_PATH_MAX + 1]{};
+    checkSystem(mlx5dv_get_data_direct_sysfs_path(pd->context, path, sizeof(path)), "Data Direct device required");
+    const auto ownerAddress = reinterpret_cast<CUdeviceptr>(owner.get());
+    CUdeviceptr allocationBase = 0;
+    size_t allocationBytes = 0;
+    checkDriver(cuMemGetAddressRange(&allocationBase, &allocationBytes, ownerAddress), "cuMemGetAddressRange");
+    if (ownerAddress < allocationBase || ownerAddress - allocationBase >= allocationBytes ||
+        offset > allocationBytes - (ownerAddress - allocationBase) ||
+        bytes > allocationBytes - (ownerAddress - allocationBase) - offset) {
+      throw std::out_of_range("Logical Data Direct region exceeds its CUDA allocation");
+    }
+    logicalAddress = ownerAddress + offset;
+    logicalBytes = bytes;
+    const size_t page = pageSize();
+    const auto registrationBase = logicalAddress - logicalAddress % page;
+    const size_t registrationOffset = logicalAddress - registrationBase;
+    if (registrationBase < allocationBase) {
+      throw std::out_of_range("CUDA allocation does not contain the page-aligned Data Direct base");
+    }
+    const size_t available = allocationBytes - (registrationBase - allocationBase);
+    if (registrationOffset > available || bytes > available - registrationOffset) {
+      throw std::out_of_range("CUDA allocation does not contain the Data Direct region");
+    }
+    const size_t unroundedBytes = registrationOffset + bytes;
+    const size_t padding = (page - unroundedBytes % page) % page;
+    if (padding > available - unroundedBytes) {
+      throw std::out_of_range("CUDA allocation does not contain the page-aligned Data Direct region");
+    }
+    const size_t registrationBytes = unroundedBytes + padding;
+    checkDriver(
+        cuMemGetHandleForAddressRange(&fd, registrationBase, registrationBytes, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
+                                      CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE),
+        "cuMemGetHandleForAddressRange(PCIe DMA-BUF)");
+    mr = mlx5dv_reg_dmabuf_mr(pd, 0, registrationBytes, registrationBase, fd,
+                              IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_RELAXED_ORDERING,
+                              MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT);
+    if (!mr) checkSystem(errno ? errno : EIO, "mlx5dv_reg_dmabuf_mr(Data Direct required)");
+  }
+
+  void close() {
+    if (mr) {
+      checkSystem(ibv_dereg_mr(mr), "ibv_dereg_mr(Data Direct)");
+      mr = nullptr;
+    }
+    if (fd >= 0) {
+      const int descriptor = std::exchange(fd, -1);
+      if (::close(descriptor) != 0) checkSystem(errno, "close(Data Direct DMA-BUF)");
+    }
+    owner.reset();
+  }
+};
+
+DocaRcxMemory::DocaRcxMemory(ibv_pd* pd, std::shared_ptr<void> allocationOwner, size_t offset, size_t bytes) {
+  if (!pd || !pd->context || !allocationOwner || bytes == 0) {
+    throw std::invalid_argument("Data Direct requires a caller-owned PD, CUDA allocation owner and nonempty region");
+  }
+  impl_ = std::make_unique<Impl>();
+  impl_->owner = std::move(allocationOwner);
+  impl_->initialize(pd, offset, bytes);
+}
+
+DocaRcxMemory::~DocaRcxMemory() = default;
+
+DocaRcxMemoryView DocaRcxMemory::view(size_t offset, size_t bytes) const {
+  if (!impl_ || !impl_->mr) throw std::logic_error("Data Direct registration is closed");
+  if (offset > impl_->logicalBytes || bytes > impl_->logicalBytes - offset) {
+    throw std::out_of_range("Data Direct view exceeds logical registration bounds");
+  }
+  return {impl_->logicalAddress + offset, bytes, impl_->mr->lkey, impl_->mr->rkey};
+}
+
+void DocaRcxMemory::close() {
+  if (impl_) {
+    impl_->close();
+    impl_.reset();
+  }
+}
 
 struct DocaRcxQp::Impl {
   DocaRcxConfig config;
