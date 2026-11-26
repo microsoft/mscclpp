@@ -13,6 +13,10 @@ namespace mscclpp::test {
 constexpr size_t kRcxSourceOffset = 13;
 constexpr size_t kRcxDestinationOffset = 17;
 constexpr uint64_t kRcxTimeoutNs = 5'000'000'000;
+constexpr size_t kRcxSlotBytes = 128;
+constexpr size_t kRcxWindowPayloadBytes = 64;
+constexpr size_t kRcxAckOffset = 64 * kRcxSlotBytes;
+constexpr size_t kRcxWindowRegionBytes = kRcxAckOffset + 64;
 
 #ifdef __CUDACC__
 __host__ __device__
@@ -30,6 +34,9 @@ cudaError_t sendRcxPayload(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMe
                            detail::DocaRcxMemoryView remote, size_t bytes, uint32_t token, int* result);
 cudaError_t receiveRcxPayload(detail::DocaRcxDeviceHandle handle, uint32_t token, int* result,
                               uint64_t timeoutNs = kRcxTimeoutNs);
+cudaError_t runRcxWindow(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemoryView localSource,
+                         detail::DocaRcxMemoryView localDestination, detail::DocaRcxMemoryView remoteSource,
+                         detail::DocaRcxMemoryView remoteDestination, uint32_t total, bool sender, int* result);
 
 }  // namespace mscclpp::test
 

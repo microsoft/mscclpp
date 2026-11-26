@@ -25,8 +25,7 @@ __device__ inline uint64_t timeNs() {
 }
 
 template <doca_gpu_dev_verbs_qp_type Type>
-__device__ inline int waitCompletion(doca_gpu_dev_verbs_cq* cq, uint64_t ticket, uint64_t timeoutNs) {
-  const uint64_t start = timeNs();
+__device__ inline int waitCompletion(doca_gpu_dev_verbs_cq* cq, uint64_t ticket, uint64_t start, uint64_t timeoutNs) {
   for (;;) {
     const int status =
         doca_gpu_dev_verbs_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE, Type>(cq, ticket);
@@ -55,6 +54,13 @@ __device__ inline uint32_t memoryKey(uint32_t hostKey) {
 #else
   return hostKey;
 #endif
+}
+
+__device__ inline void releaseReceive(doca_gpu_dev_verbs_qp* qp, doca_gpu_dev_verbs_cq* cq, uint64_t received) {
+  releaseCompletion(cq, received);
+  // RCX receive descriptors are immutable; only the producer DBR changes.
+  doca_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT,
+                                DOCA_GPUNETIO_VERBS_QP_RQ>(qp, static_cast<uint32_t>(received + qp->rq_wqe_num));
 }
 
 }  // namespace doca_rcx
@@ -88,8 +94,11 @@ __device__ inline int DocaRcxDeviceHandle::put(DocaRcxMemoryView local, size_t s
   }
   if (progress->error) return progress->error;
   if (bytes > DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE) return -EMSGSIZE;
-  // Stage 3 deliberately admits one operation until flush retires it.
-  if (progress->posted != progress->completed) return -EBUSY;
+  auto* cq = doca_gpu_dev_verbs_qp_get_cq_sq(qp);
+  if (!cq || !maxOutstanding || maxOutstanding > qp->sq_wqe_num || maxOutstanding > cq->cqe_num) return -EINVAL;
+  if (progress->completed > progress->posted) return progress->error = -EPROTO;
+  if (progress->posted - progress->completed >= maxOutstanding) return -EBUSY;
+  if (progress->posted == UINT64_MAX) return progress->error = -EOVERFLOW;
   const auto ticket = doca_gpu_dev_verbs_reserve_wq_slots<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE,
                                                           DOCA_GPUNETIO_VERBS_QP_SQ, false>(qp, 1);
   if (ticket != progress->posted) return progress->error = -EPROTO;
@@ -109,36 +118,57 @@ __device__ inline int DocaRcxDeviceHandle::put(DocaRcxMemoryView local, size_t s
 __device__ inline int DocaRcxDeviceHandle::flush(uint64_t timeoutNs) const {
   if (!qp || !progress || !timeoutNs) return -EINVAL;
   if (progress->error) return progress->error;
+  if (progress->completed > progress->posted || progress->posted - progress->completed > maxOutstanding) {
+    return progress->error = -EPROTO;
+  }
   if (progress->posted == progress->completed) return 0;
   auto* cq = doca_gpu_dev_verbs_qp_get_cq_sq(qp);
   if (!cq || !cq->dbrec) return progress->error = -EFAULT;
-  const int status = doca_rcx::waitCompletion<DOCA_GPUNETIO_VERBS_QP_SQ>(cq, progress->completed, timeoutNs);
-  if (status) return progress->error = status;
-  ++progress->completed;
+  const uint64_t start = doca_rcx::timeNs();
+  while (progress->completed < progress->posted) {
+    const int status = doca_rcx::waitCompletion<DOCA_GPUNETIO_VERBS_QP_SQ>(cq, progress->completed, start, timeoutNs);
+    if (status) {
+      doca_rcx::releaseCompletion(cq, progress->completed);
+      return progress->error = status;
+    }
+    ++progress->completed;
+  }
   doca_rcx::releaseCompletion(cq, progress->completed);
   return 0;
 }
 
 __device__ inline int DocaRcxDeviceHandle::receive(uint32_t immediate, uint64_t timeoutNs) const {
+  return receiveBatch(immediate, 1, timeoutNs);
+}
+
+__device__ inline int DocaRcxDeviceHandle::receiveBatch(uint32_t firstImmediate, uint32_t count,
+                                                        uint64_t timeoutNs) const {
   if (!qp || !progress || !timeoutNs || !progress->receiveInitialized) return -EINVAL;
   if (progress->error) return progress->error;
   auto* cq = doca_gpu_dev_verbs_qp_get_cq_rq(qp);
   if (!cq || !cq->dbrec) return progress->error = -EFAULT;
-  const auto ticket = progress->received;
-  const int status = doca_rcx::waitCompletion<DOCA_GPUNETIO_VERBS_QP_RQ>(cq, ticket, timeoutNs);
-  if (status) return progress->error = status;
-  auto* completion = reinterpret_cast<mlx5_cqe64*>(cq->cqe_daddr) + (ticket & cq->cqe_mask);
-  const auto opcode =
-      doca_gpu_dev_verbs_load_relaxed_sys_global(&completion->op_own) >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
-  const auto observed =
-      doca_gpu_dev_verbs_bswap32(doca_gpu_dev_verbs_load_relaxed_sys_global(&completion->imm_inval_pkey));
-  if (opcode != MLX5_CQE_RESP_WR_IMM || observed != immediate) return progress->error = -EPROTO;
-  ++progress->received;
-  doca_rcx::releaseCompletion(cq, progress->received);
-  // RCX receive descriptors are immutable; replenish credits without reconstructing WR IDs.
-  doca_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT,
-                                DOCA_GPUNETIO_VERBS_QP_RQ>(qp,
-                                                           static_cast<uint32_t>(progress->received + qp->rq_wqe_num));
+  if (!count || count > qp->rq_wqe_num || count > cq->cqe_num) return -EINVAL;
+  if (progress->received > UINT64_MAX - count - qp->rq_wqe_num) return progress->error = -EOVERFLOW;
+  const uint64_t start = doca_rcx::timeNs();
+  for (uint32_t index = 0; index < count; ++index) {
+    const auto ticket = progress->received;
+    const int status = doca_rcx::waitCompletion<DOCA_GPUNETIO_VERBS_QP_RQ>(cq, ticket, start, timeoutNs);
+    if (status) {
+      doca_rcx::releaseReceive(qp, cq, progress->received);
+      return progress->error = status;
+    }
+    auto* completion = reinterpret_cast<mlx5_cqe64*>(cq->cqe_daddr) + (ticket & cq->cqe_mask);
+    const auto opcode =
+        doca_gpu_dev_verbs_load_relaxed_sys_global(&completion->op_own) >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
+    const auto observed =
+        doca_gpu_dev_verbs_bswap32(doca_gpu_dev_verbs_load_relaxed_sys_global(&completion->imm_inval_pkey));
+    if (opcode != MLX5_CQE_RESP_WR_IMM || observed != firstImmediate + index) {
+      doca_rcx::releaseReceive(qp, cq, progress->received);
+      return progress->error = -EPROTO;
+    }
+    ++progress->received;
+  }
+  doca_rcx::releaseReceive(qp, cq, progress->received);
   return 0;
 }
 

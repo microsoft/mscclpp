@@ -398,6 +398,9 @@ DocaRcxQp::DocaRcxQp(ibv_pd* pd, const DocaRcxConfig& config) {
       (config.queueDepth & (config.queueDepth - 1)) != 0) {
     throw std::invalid_argument("RCX requires a nonzero port and a power-of-two queue depth in [64, 32768]");
   }
+  if (!config.maxOutstanding || config.maxOutstanding > config.queueDepth) {
+    throw std::invalid_argument("RCX outstanding window must be in [1, queueDepth]");
+  }
   impl_ = std::make_unique<Impl>();
   impl_->initialize(pd, config);
 }
@@ -416,7 +419,7 @@ doca_gpu_dev_verbs_qp* DocaRcxQp::gpuHandle() const {
 
 DocaRcxDeviceHandle DocaRcxQp::deviceHandle() const {
   verifyReady();
-  return {impl_->gpuQp, static_cast<DocaRcxProgress*>(impl_->progressMemory.get())};
+  return {impl_->gpuQp, static_cast<DocaRcxProgress*>(impl_->progressMemory.get()), impl_->config.maxOutstanding};
 }
 
 DocaRcxProgress DocaRcxQp::progress() const {

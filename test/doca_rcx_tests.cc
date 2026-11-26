@@ -80,6 +80,11 @@ void exerciseLifecycle(ibv_pd* pd) {
   DocaRcxConfig invalidDepth;
   invalidDepth.queueDepth = 65;
   requireThrows<std::invalid_argument>([&] { DocaRcxQp invalid(pd, invalidDepth); });
+  DocaRcxConfig invalidWindow;
+  invalidWindow.maxOutstanding = 0;
+  requireThrows<std::invalid_argument>([&] { DocaRcxQp invalid(pd, invalidWindow); });
+  invalidWindow.maxOutstanding = invalidWindow.queueDepth + 1;
+  requireThrows<std::invalid_argument>([&] { DocaRcxQp invalid(pd, invalidWindow); });
   const int rank = mscclpp::test::utils::getMPIRank();
   for (int iteration = 0; iteration < 3; ++iteration) {
     DocaRcxQp qp(pd, {});
@@ -319,6 +324,66 @@ void exerciseReceiveDeadline(ibv_pd* pd) {
   qp.close();
 }
 
+void exerciseGpuWindow(ibv_pd* pd) {
+  using namespace mscclpp::detail;
+  using namespace mscclpp::test;
+  const int rank = utils::getMPIRank();
+  for (const uint32_t window : {uint32_t{8}, uint32_t{64}}) {
+    DocaRcxConfig config;
+    config.queueDepth = 64;
+    config.maxOutstanding = window;
+    DocaRcxQp qp(pd, config);
+    const auto address = qp.address();
+    DocaRcxAddress peer{};
+    checkIb(MPI_Sendrecv(&address, sizeof(address), MPI_BYTE, 1 - rank, 300, &peer, sizeof(peer), MPI_BYTE, 1 - rank,
+                         300, MPI_COMM_WORLD, MPI_STATUS_IGNORE),
+            "MPI_Sendrecv(window QP)");
+    qp.connect(peer);
+    auto sourceOwner = allocateCuda(2 * 1024 * 1024);
+    auto destinationOwner = allocateCuda(2 * 1024 * 1024);
+    DocaRcxMemory source(pd, sourceOwner, 512, kRcxWindowRegionBytes);
+    DocaRcxMemory destination(pd, destinationOwner, 65504, kRcxWindowRegionBytes);
+    const DocaRcxMemoryView local[] = {source.view(0, kRcxWindowRegionBytes),
+                                       destination.view(0, kRcxWindowRegionBytes)};
+    DocaRcxMemoryView remote[2]{};
+    checkIb(MPI_Sendrecv(local, sizeof(local), MPI_BYTE, 1 - rank, 301, remote, sizeof(remote), MPI_BYTE, 1 - rank, 301,
+                         MPI_COMM_WORLD, MPI_STATUS_IGNORE),
+            "MPI_Sendrecv(window registrations)");
+    auto resultOwner = allocateCuda(sizeof(int));
+    auto* result = static_cast<int*>(resultOwner.get());
+    const auto handle = qp.deviceHandle();
+    checkGpuLaunch(initializeRcxReceive(handle, result));
+    ASSERT_EQ(kernelStatus(result), 0);
+    const uint32_t total = window == 8 ? 65541 : 197;
+    const uint64_t batches = (total + window - 1) / window;
+    for (int sender = 0; sender < 2; ++sender) {
+      CUDA_CHECK(cudaMemset(reinterpret_cast<void*>(local[0].address), 0xa5, local[0].bytes));
+      CUDA_CHECK(cudaMemset(reinterpret_cast<void*>(local[1].address), 0xd3, local[1].bytes));
+      checkIb(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(window ready)");
+      checkGpuLaunch(runRcxWindow(handle, local[0], local[1], remote[0], remote[1], total, rank == sender, result));
+      const int status = kernelStatus(result);
+      if (status) {
+        std::cerr << "GPU window failed: rank=" << rank << " window=" << window << " status=" << status << std::endl;
+        MPI_Abort(MPI_COMM_WORLD, 1);
+        std::terminate();
+      }
+      checkIb(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(window validated)");
+      std::cout << "SDK_GPU_WINDOW_VALIDATED rank=" << rank << " sender=" << sender << " window=" << window
+                << " queue_depth=64 payloads=" << total << " ack_batches=" << batches
+                << " gpu_payload_and_guards=1 source_reused_after_flush=1\n";
+    }
+    const auto progress = qp.progress();
+    const uint64_t expected = total + batches;
+    ASSERT_EQ(progress.posted, expected);
+    ASSERT_EQ(progress.completed, expected);
+    ASSERT_EQ(progress.received, expected);
+    ASSERT_EQ(progress.error, 0);
+    qp.close();
+    source.close();
+    destination.close();
+  }
+}
+
 }  // namespace
 
 TEST(DocaRcxTest, CreateConnectExportAndRelease) { runScoped(exerciseLifecycle); }
@@ -328,6 +393,7 @@ TEST(DocaRcxTest, DataDirectLogicalSubranges) { runScoped(exerciseRegistration);
 TEST(DocaRcxTest, GpuPutFlush) { runScoped(exerciseGpuPayload); }
 
 TEST(DocaRcxTest, GpuReceiveDeadline) { runScoped(exerciseReceiveDeadline); }
+TEST(DocaRcxTest, GpuWindowWrap) { runScoped(exerciseGpuWindow); }
 
 int main(int argc, char* argv[]) {
   const int result = RUN_ALL_TESTS();

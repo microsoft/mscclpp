@@ -52,11 +52,19 @@ Callers must finish all GPU/NIC use before closing the registration.
 logical bounds and allocation lifetime without posting transfers.
 
 The internal CUDA header `doca_rcx_device.cuh` provides a minimal SDK-only GPU path.
-One exclusive GPU thread owns each posting/receive path. `put` issues a Write-with-Immediate
-and admits one outstanding operation; `flush` waits for local completion before source reuse.
+One exclusive GPU thread owns a handle. `put` issues a Write-with-Immediate and admits up to
+`DocaRcxConfig::maxOutstanding` operations (default 1, bounded by queue depth).
+`flush` retires all admitted operations under one deadline before source reuse.
 Initialize immutable notification RQ descriptors once, then run `receive` progress on the peer.
 Successful receive CQ polling acquires payload visibility, publishes the CQ consumer DBR, and
 replenishes RQ credits. CQ overrun checking remains enabled.
+`receiveBatch` expects consecutive 32-bit immediate tokens (including modulo-32-bit wrap),
+uses one deadline for the entire batch, and publishes CQ/RQ doorbells once per batch.
+Callers must arrange receive progress and acknowledge remote-slot consumption before reusing
+the peer's unread destination storage; local flush alone permits only local source reuse.
+`DocaRcxTest.GpuWindowWrap` validates GPU-visible payloads and guards with windows 8 and 64,
+partial final batches, full-window backpressure, CQ/RQ ring reuse and 16-bit WQE counter wrap.
+Its acknowledgments are ordinary Write-with-Immediate operations, not remote atomics.
 
 All device methods return explicit status codes. Polling uses a finite nanosecond deadline;
 completion/protocol errors are sticky and require QP recreation, not retrying the failed operation.

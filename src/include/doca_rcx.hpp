@@ -16,6 +16,7 @@ namespace mscclpp::detail {
 
 struct DocaRcxConfig {
   uint32_t queueDepth = 256;
+  uint32_t maxOutstanding = 1;
   uint8_t port = 1;
   uint8_t gidIndex = 3;
 };
@@ -52,12 +53,14 @@ struct DocaRcxProgress {
 struct DocaRcxDeviceHandle {
   doca_gpu_dev_verbs_qp* qp = nullptr;
   DocaRcxProgress* progress = nullptr;
+  uint32_t maxOutstanding = 1;
 
   MSCCLPP_DOCA_DEVICE int initializeReceive() const;
   MSCCLPP_DOCA_DEVICE int put(DocaRcxMemoryView local, size_t sourceOffset, DocaRcxMemoryView remote,
                               size_t destinationOffset, size_t bytes, uint32_t immediate) const;
   MSCCLPP_DOCA_DEVICE int flush(uint64_t timeoutNs) const;
   MSCCLPP_DOCA_DEVICE int receive(uint32_t immediate, uint64_t timeoutNs) const;
+  MSCCLPP_DOCA_DEVICE int receiveBatch(uint32_t firstImmediate, uint32_t count, uint64_t timeoutNs) const;
 };
 #undef MSCCLPP_DOCA_DEVICE
 
