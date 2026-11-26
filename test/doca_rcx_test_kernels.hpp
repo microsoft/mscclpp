@@ -17,6 +17,9 @@ constexpr size_t kRcxSlotBytes = 128;
 constexpr size_t kRcxWindowPayloadBytes = 64;
 constexpr size_t kRcxAckOffset = 64 * kRcxSlotBytes;
 constexpr size_t kRcxWindowRegionBytes = kRcxAckOffset + 64;
+constexpr uint32_t kRcxAccumulationRounds = 64;
+constexpr uint64_t kRcxAccumulationDelta0 = 0xffffffff;
+constexpr uint64_t kRcxAccumulationDelta1 = (uint64_t{1} << 40) + 3;
 
 struct DocaRcxSignalTestResult {
   int owner = 0;
@@ -54,8 +57,12 @@ cudaError_t runRcxWindow(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemo
 cudaError_t runRcxSignal(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemoryView localSource,
                          detail::DocaRcxMemoryView localDestination, detail::DocaRcxMemoryView remoteDestination,
                          detail::DocaRcxSignalState* state, uint64_t wireValue, uint64_t expected, bool sender,
-                         bool mismatch, DocaRcxSignalTestResult* result);
+                         bool mismatch, DocaRcxSignalTestResult* result, bool accumulation = false);
 cudaError_t waitRcxSignal(detail::DocaRcxSignalState* state, uint64_t expected, uint64_t timeoutNs, int* result);
+cudaError_t runRcxConcurrentAccumulation(detail::DocaRcxDeviceHandle* handles, detail::DocaRcxMemoryView localSource,
+                                         detail::DocaRcxMemoryView localDestination,
+                                         detail::DocaRcxMemoryView remoteDestination, detail::DocaRcxSignalState* state,
+                                         bool sender, int* results);
 
 }  // namespace mscclpp::test
 

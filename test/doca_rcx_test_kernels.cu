@@ -104,7 +104,7 @@ __global__ void window(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemory
 __global__ void signal(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemoryView localSource,
                        detail::DocaRcxMemoryView localDestination, detail::DocaRcxMemoryView remoteDestination,
                        detail::DocaRcxSignalState* state, uint64_t wireValue, uint64_t expected, bool sender,
-                       bool mismatch, DocaRcxSignalTestResult* result) {
+                       bool mismatch, DocaRcxSignalTestResult* result, bool accumulation) {
   constexpr uint32_t payloadImmediate = 0x50555421;
   if (threadIdx.x == 0) {
     int status = 0;
@@ -112,13 +112,16 @@ __global__ void signal(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemory
       auto* source = reinterpret_cast<uint8_t*>(localSource.address);
       if (!mismatch) {
         for (size_t index = 0; index < kRcxWindowPayloadBytes; ++index) {
-          source[kRcxSourceOffset + index] = rcxSignalPayloadValue(index, wireValue);
+          source[kRcxSourceOffset + index] = rcxSignalPayloadValue(index, expected);
         }
         status = handle.put(localSource, kRcxSourceOffset, remoteDestination, kRcxDestinationOffset,
                             kRcxWindowPayloadBytes, payloadImmediate);
       }
       *reinterpret_cast<uint64_t*>(source + kRcxAckOffset) = wireValue;
-      if (!status) status = handle.signal(localSource, kRcxAckOffset, remoteDestination, kRcxAckOffset);
+      if (!status) {
+        status = accumulation ? handle.accumulate(localSource, kRcxAckOffset, remoteDestination, kRcxAckOffset)
+                              : handle.signal(localSource, kRcxAckOffset, remoteDestination, kRcxAckOffset);
+      }
       if (!status) status = handle.flush(kRcxTimeoutNs);
       if (!status) {
         for (size_t index = 0; index < kRcxWindowPayloadBytes; ++index) source[kRcxSourceOffset + index] = 0xee;
@@ -126,7 +129,10 @@ __global__ void signal(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemory
       }
     } else {
       if (!mismatch) status = handle.receive(payloadImmediate, kRcxTimeoutNs);
-      if (!status) status = handle.receiveSignal(localDestination, kRcxAckOffset, expected, state, kRcxTimeoutNs);
+      if (!status) {
+        status = accumulation ? handle.receiveAccumulation(localDestination, kRcxAckOffset, state, kRcxTimeoutNs)
+                              : handle.receiveSignal(localDestination, kRcxAckOffset, expected, state, kRcxTimeoutNs);
+      }
     }
     result->owner = status;
   } else if (threadIdx.x == 32 && !sender && !mismatch) {
@@ -147,6 +153,34 @@ __global__ void signal(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemory
 
 __global__ void waitSignal(detail::DocaRcxSignalState* state, uint64_t expected, uint64_t timeoutNs, int* result) {
   *result = detail::waitDocaRcxSignal(state, expected, timeoutNs);
+}
+
+__global__ void concurrentAccumulation(detail::DocaRcxDeviceHandle* handles, detail::DocaRcxMemoryView localSource,
+                                       detail::DocaRcxMemoryView localDestination,
+                                       detail::DocaRcxMemoryView remoteDestination, detail::DocaRcxSignalState* state,
+                                       bool sender, int* results) {
+  if (threadIdx.x == 0 || threadIdx.x == 32) {
+    const uint32_t index = threadIdx.x / 32;
+    const auto handle = handles[index];
+    const size_t offset = kRcxAckOffset + index * sizeof(uint64_t);
+    if (sender) {
+      *reinterpret_cast<uint64_t*>(localSource.address + offset) =
+          index == 0 ? kRcxAccumulationDelta0 : kRcxAccumulationDelta1;
+    }
+    int status = 0;
+    for (uint32_t iteration = 0; iteration < kRcxAccumulationRounds && !status; ++iteration) {
+      if (sender) {
+        status = handle.accumulate(localSource, offset, remoteDestination, offset);
+        if (!status) status = handle.flush(kRcxTimeoutNs);
+      } else {
+        status = handle.receiveAccumulation(localDestination, offset, state, kRcxTimeoutNs);
+      }
+    }
+    results[index] = status;
+  } else if (threadIdx.x == 64 && !sender) {
+    results[2] = detail::waitDocaRcxSignal(
+        state, kRcxAccumulationRounds * (kRcxAccumulationDelta0 + kRcxAccumulationDelta1), kRcxTimeoutNs);
+  }
 }
 
 }  // namespace
@@ -188,14 +222,22 @@ cudaError_t runRcxWindow(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemo
 cudaError_t runRcxSignal(detail::DocaRcxDeviceHandle handle, detail::DocaRcxMemoryView localSource,
                          detail::DocaRcxMemoryView localDestination, detail::DocaRcxMemoryView remoteDestination,
                          detail::DocaRcxSignalState* state, uint64_t wireValue, uint64_t expected, bool sender,
-                         bool mismatch, DocaRcxSignalTestResult* result) {
+                         bool mismatch, DocaRcxSignalTestResult* result, bool accumulation) {
   signal<<<1, 64>>>(handle, localSource, localDestination, remoteDestination, state, wireValue, expected, sender,
-                    mismatch, result);
+                    mismatch, result, accumulation);
   return cudaGetLastError();
 }
 
 cudaError_t waitRcxSignal(detail::DocaRcxSignalState* state, uint64_t expected, uint64_t timeoutNs, int* result) {
   waitSignal<<<1, 1>>>(state, expected, timeoutNs, result);
+  return cudaGetLastError();
+}
+
+cudaError_t runRcxConcurrentAccumulation(detail::DocaRcxDeviceHandle* handles, detail::DocaRcxMemoryView localSource,
+                                         detail::DocaRcxMemoryView localDestination,
+                                         detail::DocaRcxMemoryView remoteDestination, detail::DocaRcxSignalState* state,
+                                         bool sender, int* results) {
+  concurrentAccumulation<<<1, 96>>>(handles, localSource, localDestination, remoteDestination, state, sender, results);
   return cudaGetLastError();
 }
 

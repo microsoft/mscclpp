@@ -384,7 +384,7 @@ void exerciseGpuWindow(ibv_pd* pd) {
   }
 }
 
-void exerciseGpuSignal(ibv_pd* pd) {
+void exerciseGpuSoftwareCounter(ibv_pd* pd, bool accumulation) {
   using namespace mscclpp::detail;
   using namespace mscclpp::test;
   const int rank = utils::getMPIRank();
@@ -423,15 +423,16 @@ void exerciseGpuSignal(ibv_pd* pd) {
   ASSERT_EQ(kernelStatus(init), 0);
   const uint64_t tokens[] = {1, (uint64_t{1} << 32) | 1, (uint64_t{1} << 40) | 1, (uint64_t{1} << 40) | 0xffffffffU,
                              (uint64_t{1} << 40) + (uint64_t{1} << 32)};
-  auto phase = [&](uint64_t wireValue, uint64_t expected, int sender, bool mismatch) {
+  uint64_t lastValue = 0;
+  auto phase = [&](uint64_t wireValue, uint64_t expected, int sender, bool noPayload, int rejection = 0) {
     CUDA_CHECK(cudaMemset(result, 0, sizeof(*result)));
     checkIb(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(signal ready)");
     checkGpuLaunch(runRcxSignal(handle, localSource, localDestination, remote, state, wireValue, expected,
-                                rank == sender, mismatch, result));
+                                rank == sender, noPayload, result, accumulation));
     checkGpuLaunch(cudaDeviceSynchronize());
     DocaRcxSignalTestResult actual{};
     checkGpuLaunch(cudaMemcpy(&actual, result, sizeof(actual), cudaMemcpyDeviceToHost));
-    const int expectedOwner = mismatch && rank != sender ? -EPROTO : 0;
+    const int expectedOwner = rank != sender ? rejection : 0;
     if (actual.owner != expectedOwner || actual.observer) {
       std::cerr << "GPU signal failed: rank=" << rank << " owner=" << actual.owner << " observer=" << actual.observer
                 << std::endl;
@@ -441,23 +442,108 @@ void exerciseGpuSignal(ibv_pd* pd) {
     checkIb(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(signal consumed)");
     DocaRcxSignalState observed{};
     CUDA_CHECK(cudaMemcpy(&observed, state, sizeof(observed), cudaMemcpyDeviceToHost));
-    if (rank != sender) ASSERT_EQ(observed.value, mismatch ? tokens[4] : expected);
-    std::cout << "SDK_GPU_SIGNAL_VALIDATED rank=" << rank << " sender=" << sender << " token=" << expected
-              << " mismatch=" << mismatch << " observer_acquire_payload=" << !mismatch << "\n";
+    if (rank != sender) ASSERT_EQ(observed.value, rejection ? lastValue : expected);
+    std::cout << "SDK_GPU_COUNTER_VALIDATED rank=" << rank << " sender=" << sender << " value=" << expected
+              << " accumulation=" << accumulation << " rejection=" << rejection
+              << " observer_acquire_payload=" << !noPayload << "\n";
   };
-  for (const auto token : tokens) {
-    for (int sender = 0; sender < 2; ++sender) phase(token, token, sender, false);
+  if (accumulation) {
+    for (const uint64_t delta :
+         {uint64_t{0}, uint64_t{1}, uint64_t{0xffffffff}, uint64_t{1}, (uint64_t{1} << 40) + 3}) {
+      const uint64_t expected = lastValue + delta;
+      for (int sender = 0; sender < 2; ++sender) phase(delta, expected, sender, delta == 0);
+      lastValue = expected;
+    }
+    phase(UINT64_MAX, lastValue, 0, true, -EOVERFLOW);
+  } else {
+    for (const auto token : tokens) {
+      for (int sender = 0; sender < 2; ++sender) phase(token, token, sender, false);
+      lastValue = token;
+    }
+    // Same low 32 bits must not alias a different full-width token or publish a new value.
+    phase(tokens[4], tokens[4] + (uint64_t{1} << 40), 0, true, -EPROTO);
   }
-  // Same low 32 bits must not alias a different full-width token or publish a new value.
-  phase(tokens[4], tokens[4] + (uint64_t{1} << 40), 0, true);
   const auto progress = qp.progress();
-  ASSERT_EQ(progress.posted, uint64_t{10} + (rank == 0 ? 1 : 0));
+  const uint64_t messages = accumulation ? 9 : 10;
+  ASSERT_EQ(progress.posted, messages + (rank == 0 ? 1 : 0));
   ASSERT_EQ(progress.completed, progress.posted);
-  ASSERT_EQ(progress.received, uint64_t{10} + (rank == 1 ? 1 : 0));
-  ASSERT_EQ(progress.error, rank == 1 ? -EPROTO : 0);
+  ASSERT_EQ(progress.received, messages + (rank == 1 ? 1 : 0));
+  ASSERT_EQ(progress.error, rank == 1 ? (accumulation ? -EOVERFLOW : -EPROTO) : 0);
   qp.close();
   source.close();
   destination.close();
+}
+
+void exerciseConcurrentAccumulation(ibv_pd* pd) {
+  using namespace mscclpp::detail;
+  using namespace mscclpp::test;
+  const int rank = utils::getMPIRank();
+  std::array<std::unique_ptr<DocaRcxQp>, 2> qps;
+  DocaRcxDeviceHandle handles[2]{};
+  auto initOwner = allocateCuda(sizeof(int));
+  auto* init = static_cast<int*>(initOwner.get());
+  for (size_t index = 0; index < qps.size(); ++index) {
+    DocaRcxConfig config;
+    config.queueDepth = 64;
+    qps[index] = std::make_unique<DocaRcxQp>(pd, config);
+    const auto address = qps[index]->address();
+    DocaRcxAddress peer{};
+    checkIb(MPI_Sendrecv(&address, sizeof(address), MPI_BYTE, 1 - rank, 500, &peer, sizeof(peer), MPI_BYTE, 1 - rank,
+                         500, MPI_COMM_WORLD, MPI_STATUS_IGNORE),
+            "MPI_Sendrecv(accumulation QP)");
+    qps[index]->connect(peer);
+    handles[index] = qps[index]->deviceHandle();
+    checkGpuLaunch(initializeRcxReceive(handles[index], init));
+    ASSERT_EQ(kernelStatus(init), 0);
+  }
+  auto sourceOwner = allocateCuda(2 * 1024 * 1024);
+  auto destinationOwner = allocateCuda(2 * 1024 * 1024);
+  DocaRcxMemory source(pd, sourceOwner, 512, kRcxWindowRegionBytes);
+  DocaRcxMemory destination(pd, destinationOwner, 65504, kRcxWindowRegionBytes);
+  const auto localSource = source.view(0, kRcxWindowRegionBytes);
+  const auto localDestination = destination.view(0, kRcxWindowRegionBytes);
+  DocaRcxMemoryView remote{};
+  checkIb(MPI_Sendrecv(&localDestination, sizeof(localDestination), MPI_BYTE, 1 - rank, 501, &remote, sizeof(remote),
+                       MPI_BYTE, 1 - rank, 501, MPI_COMM_WORLD, MPI_STATUS_IGNORE),
+          "MPI_Sendrecv(accumulation memory)");
+  auto handlesOwner = allocateCuda(sizeof(handles));
+  auto* deviceHandles = static_cast<DocaRcxDeviceHandle*>(handlesOwner.get());
+  CUDA_CHECK(cudaMemcpy(deviceHandles, handles, sizeof(handles), cudaMemcpyHostToDevice));
+  auto stateOwner = allocateCuda(sizeof(DocaRcxSignalState));
+  auto* state = static_cast<DocaRcxSignalState*>(stateOwner.get());
+  CUDA_CHECK(cudaMemset(state, 0, sizeof(*state)));
+  auto resultsOwner = allocateCuda(3 * sizeof(int));
+  auto* results = static_cast<int*>(resultsOwner.get());
+  CUDA_CHECK(cudaMemset(results, 0, 3 * sizeof(int)));
+  checkIb(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(concurrent accumulation ready)");
+  checkGpuLaunch(
+      runRcxConcurrentAccumulation(deviceHandles, localSource, localDestination, remote, state, rank == 0, results));
+  checkGpuLaunch(cudaDeviceSynchronize());
+  int actual[3]{};
+  checkGpuLaunch(cudaMemcpy(actual, results, sizeof(actual), cudaMemcpyDeviceToHost));
+  if (std::any_of(std::begin(actual), std::end(actual), [](auto status) { return status != 0; })) {
+    std::cerr << "Concurrent GPU accumulation failed: " << actual[0] << "," << actual[1] << "," << actual[2]
+              << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+    std::terminate();
+  }
+  checkIb(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(concurrent accumulation consumed)");
+  DocaRcxSignalState observed{};
+  CUDA_CHECK(cudaMemcpy(&observed, state, sizeof(observed), cudaMemcpyDeviceToHost));
+  const uint64_t expected = rank == 0 ? 0 : kRcxAccumulationRounds * (kRcxAccumulationDelta0 + kRcxAccumulationDelta1);
+  ASSERT_EQ(observed.value, expected);
+  for (auto& qp : qps) {
+    const auto progress = qp->progress();
+    ASSERT_EQ(progress.posted, rank == 0 ? uint64_t{kRcxAccumulationRounds} : uint64_t{0});
+    ASSERT_EQ(progress.completed, progress.posted);
+    ASSERT_EQ(progress.received, rank == 1 ? uint64_t{kRcxAccumulationRounds} : uint64_t{0});
+    ASSERT_EQ(progress.error, 0);
+    qp->close();
+  }
+  source.close();
+  destination.close();
+  std::cout << "SDK_GPU_CONCURRENT_ACCUMULATION_VALIDATED rank=" << rank << " qps=2 rounds=" << kRcxAccumulationRounds
+            << " receiver_total=" << observed.value << "\n";
 }
 
 }  // namespace
@@ -470,7 +556,15 @@ TEST(DocaRcxTest, GpuPutFlush) { runScoped(exerciseGpuPayload); }
 
 TEST(DocaRcxTest, GpuReceiveDeadline) { runScoped(exerciseReceiveDeadline); }
 TEST(DocaRcxTest, GpuWindowWrap) { runScoped(exerciseGpuWindow); }
-TEST(DocaRcxTest, GpuFullWidthSignal) { runScoped(exerciseGpuSignal); }
+TEST(DocaRcxTest, GpuFullWidthSignal) {
+  runScoped([](ibv_pd* pd) { exerciseGpuSoftwareCounter(pd, false); });
+}
+TEST(DocaRcxTest, GpuFullWidthAccumulation) {
+  runScoped([](ibv_pd* pd) {
+    exerciseGpuSoftwareCounter(pd, true);
+    exerciseConcurrentAccumulation(pd);
+  });
+}
 
 int main(int argc, char* argv[]) {
   const int result = RUN_ALL_TESTS();

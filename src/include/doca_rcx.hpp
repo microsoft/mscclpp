@@ -69,6 +69,10 @@ struct DocaRcxDeviceHandle {
                                  size_t destinationOffset) const;
   MSCCLPP_DOCA_DEVICE int receiveSignal(DocaRcxMemoryView mailbox, size_t offset, uint64_t expected,
                                         DocaRcxSignalState* state, uint64_t timeoutNs) const;
+  MSCCLPP_DOCA_DEVICE int accumulate(DocaRcxMemoryView local, size_t sourceOffset, DocaRcxMemoryView remote,
+                                     size_t destinationOffset) const;
+  MSCCLPP_DOCA_DEVICE int receiveAccumulation(DocaRcxMemoryView mailbox, size_t offset, DocaRcxSignalState* accumulator,
+                                              uint64_t timeoutNs) const;
 };
 MSCCLPP_DOCA_DEVICE int waitDocaRcxSignal(DocaRcxSignalState* state, uint64_t expected, uint64_t timeoutNs);
 #undef MSCCLPP_DOCA_DEVICE

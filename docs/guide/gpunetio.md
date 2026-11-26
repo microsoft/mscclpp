@@ -69,12 +69,22 @@ Its acknowledgments are ordinary Write-with-Immediate operations, not remote ato
 `signal` sends an aligned, caller-prepared 64-bit staging word with a typed notification.
 Keep each staging word immutable until flush. `receiveSignal` acquires the CQ, validates the
 entire expected token (not only its low 32 bits), and release-publishes an absolute value to
-`DocaRcxSignalState`. Tokens must be monotonically ordered for each state, with one publishing
+`DocaRcxSignalState`. Use strictly increasing tokens for new payload visibility, with one publishing
 owner. `waitDocaRcxSignal` uses an acquire load and a bounded deadline for other GPU consumers.
 These state operations are local GPU/system-scope atomics, never NIC remote atomic operations.
 Mailbox storage must remain stable until receiver consumption is acknowledged.
 `GpuFullWidthSignal` checks another warp's payload visibility, same-low-32-bit token rejection,
 source reuse and a local wait deadline without posting network work.
+
+`accumulate` sends an aligned 64-bit delta with a separate typed notification.
+`receiveAccumulation` acquires that notification and applies the delta using a bounded,
+receiver-local system-scope CAS loop. Multiple QP owners may accumulate into the same state;
+do not mix absolute signal publishers with these writers. Overflow returns a sticky
+`-EOVERFLOW` without changing the target. A zero delta is a valid no-op, not a new visibility
+generation for counter waiters. Receipt/application is not established by the sender's local flush,
+and failed or uncertain operations must not be replayed automatically.
+`GpuFullWidthAccumulation` covers zero and large deltas, 32-bit carry, overflow without mutation,
+another warp's payload visibility, and concurrent updates from two QPs. No NIC atomics are posted.
 
 All device methods return explicit status codes. Polling uses a finite nanosecond deadline;
 completion/protocol errors are sticky and require QP recreation, not retrying the failed operation.

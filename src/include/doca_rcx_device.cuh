@@ -19,6 +19,7 @@ namespace mscclpp::detail {
 namespace doca_rcx {
 
 constexpr uint32_t signalImmediate = 0x5349474e;
+constexpr uint32_t accumulationImmediate = 0x41434355;
 
 __device__ inline uint64_t timeNs() {
   uint64_t value;
@@ -198,6 +199,35 @@ __device__ inline int DocaRcxDeviceHandle::receiveSignal(DocaRcxMemoryView mailb
   if (observed != expected || observed < value.load(cuda::memory_order_relaxed)) return progress->error = -EPROTO;
   value.store(observed, cuda::memory_order_release);
   return 0;
+}
+
+__device__ inline int DocaRcxDeviceHandle::accumulate(DocaRcxMemoryView local, size_t sourceOffset,
+                                                      DocaRcxMemoryView remote, size_t destinationOffset) const {
+  if (!doca_rcx::containsWord(local, sourceOffset) || !doca_rcx::containsWord(remote, destinationOffset))
+    return -EINVAL;
+  return put(local, sourceOffset, remote, destinationOffset, sizeof(uint64_t), doca_rcx::accumulationImmediate);
+}
+
+__device__ inline int DocaRcxDeviceHandle::receiveAccumulation(DocaRcxMemoryView mailbox, size_t offset,
+                                                               DocaRcxSignalState* accumulator,
+                                                               uint64_t timeoutNs) const {
+  if (!accumulator || reinterpret_cast<uintptr_t>(accumulator) % alignof(DocaRcxSignalState) != 0 ||
+      !doca_rcx::containsWord(mailbox, offset))
+    return -EINVAL;
+  const uint64_t start = doca_rcx::timeNs();
+  const int status = receive(doca_rcx::accumulationImmediate, timeoutNs);
+  if (status) return status;
+  const auto delta = doca_gpu_dev_verbs_load_relaxed_sys_global(reinterpret_cast<uint64_t*>(mailbox.address + offset));
+  cuda::atomic_ref<uint64_t, cuda::thread_scope_system> value(accumulator->value);
+  uint64_t current = value.load(cuda::memory_order_relaxed);
+  for (;;) {
+    if (delta > UINT64_MAX - current) return progress->error = -EOVERFLOW;
+    if (value.compare_exchange_weak(current, current + delta, cuda::memory_order_release, cuda::memory_order_relaxed)) {
+      return 0;
+    }
+    if (doca_rcx::timeNs() - start >= timeoutNs) return progress->error = -ETIMEDOUT;
+    __nanosleep(64);
+  }
 }
 
 __device__ inline int waitDocaRcxSignal(DocaRcxSignalState* state, uint64_t expected, uint64_t timeoutNs) {
