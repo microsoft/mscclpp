@@ -39,8 +39,14 @@ MSCCLPP_DEVICE_INLINE TokenTile resolveTokenTile(const KernelParams& params, int
   int shift = tokenTile.groupShift();
   if (shift > 0) {
     int inGroup = int(tokenTile.tileIdxInGroup) * nLayerTiles + mTileIdx;
-    tileIdx += (inGroup & ((1 << shift) - 1)) - int(tokenTile.tileIdxInGroup);
+    int newTileIdx = tileIdx + (inGroup & ((1 << shift) - 1)) - int(tokenTile.tileIdxInGroup);
     mTileIdx = inGroup >> shift;
+    if (newTileIdx != tileIdx) {
+      tileIdx = newTileIdx;
+      if constexpr (!SelectTokenTilePolicy<KernelParams>::HasUniformFullTiles) {
+        tokenTile = params.workspace.tokenTiles[tileIdx];
+      }
+    }
   }
   return tokenTile;
 }
@@ -125,10 +131,20 @@ template <class KernelParams>
 constexpr bool SupportsInterleavedSchedule =
     !KernelParams::LocalExpert && KernelParams::WeightMxfp4 && (KernelParams::Collective::DispatchWarps >= 4);
 
+// Interleaving thresholds expressed in token-row budgets so they scale uniformly across TileN:
+// 4096 prologue rows (32 tiles at N128, 22 at N192, 16 at N256) and 256 tile-slot rows per local expert.
+constexpr int InterleavePrologueRows = DefaultInterleaveTileLag * 128;
+constexpr int InterleaveMinRowsPerExpert = 2 * 128;
+
+template <class KernelParams>
+constexpr int InterleaveTileLag = (InterleavePrologueRows + KernelParams::Tiles::N - 1) / KernelParams::Tiles::N;
+
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE bool shouldInterleaveTasks(int nTokenTiles, int nLocalExperts) {
+  constexpr int TileN = KernelParams::Tiles::N;
+  constexpr int TileLag = InterleaveTileLag<KernelParams>;
   return SupportsInterleavedSchedule<KernelParams> &&
-         (nTokenTiles > max(2 * nLocalExperts, 2 * DefaultInterleaveTileLag));
+         (nTokenTiles * TileN > max(InterleaveMinRowsPerExpert * nLocalExperts, 2 * TileLag * TileN));
 }
 
 struct TaskScheduler {
@@ -141,8 +157,8 @@ struct TaskScheduler {
   MSCCLPP_DEVICE_INLINE Task taskAt(const KernelParams& params, int taskOrdinal, int nTokens = 0) const {
     if constexpr (SupportsInterleavedSchedule<KernelParams>) {
       if (isInterleaved) {
-        return resolveScheduledTask<LaggedInterleavedTaskSchedulePolicy<>>(params, taskOrdinal, nTokenTiles, nFc1Tiles,
-                                                                           nFc2Tiles, nTokens);
+        return resolveScheduledTask<LaggedInterleavedTaskSchedulePolicy<InterleaveTileLag<KernelParams>>>(
+            params, taskOrdinal, nTokenTiles, nFc1Tiles, nFc2Tiles, nTokens);
       }
     }
     return resolveScheduledTask<SequentialTaskSchedulePolicy>(params, taskOrdinal, nTokenTiles, nFc1Tiles, nFc2Tiles,

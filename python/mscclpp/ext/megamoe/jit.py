@@ -27,8 +27,9 @@ _BUILD_FORMAT_VERSION = 3
 class W4A8KernelConfig:
     """Compile-time W4A8 policy for one external native JIT module.
 
-    ``tile_n`` is fixed at 128. Activation loads and MMA rows shrink at runtime
-    for partial tiles; N32/N64 are not separate selectable JIT policies.
+    ``tile_n`` selects the N128 (default), N192, or N256 upper bound. Activation
+    loads and MMA rows shrink at runtime for partial tiles; N32/N64 are not
+    separate selectable JIT policies.
     ``fixed_token_count=True`` opts captured decode into equal input row counts
     on all ranks. Masked routes may still differ. False supports ragged prefill.
     ``expert_major_tasks`` orders output tiles across each expert's token blocks.
@@ -36,6 +37,13 @@ class W4A8KernelConfig:
     L2 priority. Alternatively, ``adaptive_cache_weights`` selects normal priority only
     when an expert's total routed rows exceed ``tile_n``. The two cache policies are
     mutually exclusive and independent of ``expert_major_tasks``; all default to false.
+    ``balanced_token_tiles`` evenly partitions multi-tile experts into 32-row-aligned
+    tiles while keeping the total block count unchanged.
+    ``offload_output_store`` offloads FC2 remote bulk stores onto four spare warps
+    (requires ``epilogue_warps=4``, ``epilogue_tokens=32``, ``dispatch_warps>=4``,
+    and at least four spare warps).
+    ``spread_cluster_scheduling`` requests ``cudaClusterSchedulingPolicySpread``
+    across GPCs at launch.
     ``cluster_size`` selects one or two cooperating CTAs. The output-feature
     tile is 128 elements per CTA (128 or 256 per cluster); ``tile_n`` is unchanged.
     """
@@ -58,18 +66,21 @@ class W4A8KernelConfig:
     cache_weights: bool = False
     cluster_size: int = 2
     adaptive_cache_weights: bool = False
+    balanced_token_tiles: bool = False
+    offload_output_store: bool = False
+    spread_cluster_scheduling: bool = False
 
     def __post_init__(self):
         allowed = (
             ("cluster_size", (1, 2)),
-            ("tile_n", (128,)),
+            ("tile_n", (128, 192, 256)),
             ("tile_k", (128, 256, 512)),
             ("num_warps", (12, 16)),
             ("transfer_registers", (32, 64, 96, 128)),
             ("load_warps", (1, 2)),
             ("epilogue_tokens", (16, 32)),
             ("epilogue_warps", (4, 8)),
-            ("dispatch_chunk", (512, 1024, 2048, 3072, 4096)),
+            ("dispatch_chunk", (512, 1024, 2048, 2560, 3072, 4096)),
             ("dispatch_warps", (2, 4, 8)),
             ("dispatch_stages", (1, 2)),
         )
@@ -87,7 +98,14 @@ class W4A8KernelConfig:
             raise ValueError("split_pipelines must be bool")
         if type(self.fixed_token_count) is not bool:
             raise ValueError("fixed_token_count must be bool")
-        for name in ("expert_major_tasks", "cache_weights", "adaptive_cache_weights"):
+        for name in (
+            "expert_major_tasks",
+            "cache_weights",
+            "adaptive_cache_weights",
+            "balanced_token_tiles",
+            "offload_output_store",
+            "spread_cluster_scheduling",
+        ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be bool")
         if self.cache_weights and self.adaptive_cache_weights:
@@ -100,6 +118,16 @@ class W4A8KernelConfig:
             raise ValueError("dispatch_chunk must be divisible by tile_k")
         if self.epilogue_warps + 4 + self.dispatch_warps > self.num_warps:
             raise ValueError("warp roles exceed num_warps")
+        if self.offload_output_store and not (
+            self.dispatch_warps >= 4
+            and self.epilogue_tokens == 32
+            and self.epilogue_warps == 4
+            and self.num_warps - (self.epilogue_warps + 4 + self.dispatch_warps) >= 4
+        ):
+            raise ValueError(
+                "offload_output_store requires epilogue_warps=4, epilogue_tokens=32, "
+                "dispatch_warps>=4, and at least 4 spare warps"
+            )
         threads = self.num_warps * 32
         epilogue_threads = self.epilogue_warps * 32
         low_register_threads = threads - epilogue_threads - 128
@@ -170,6 +198,9 @@ def _compile_definitions(config):
             "expert_major_tasks": "EXPERT_MAJOR_TASKS",
             "cache_weights": "CACHE_WEIGHTS",
             "adaptive_cache_weights": "ADAPTIVE_CACHE_WEIGHTS",
+            "balanced_token_tiles": "BALANCED_TOKEN_TILES",
+            "offload_output_store": "OFFLOAD_OUTPUT_STORE",
+            "spread_cluster_scheduling": "SPREAD_CLUSTER_SCHEDULING",
             "cluster_size": "CLUSTER_SIZE",
         }
         return [

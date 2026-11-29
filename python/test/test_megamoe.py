@@ -439,3 +439,141 @@ def test_native_compute_only_graph(weight_dtype):
     stream.synchronize()
     torch.testing.assert_close(output, expected, rtol=0.05, atol=0.02)
     del graph, context
+
+
+def test_native_w4a8_jit_tile_n192(tmp_path):
+    from mscclpp import Communicator, TcpBootstrap
+    from mscclpp.ext.megamoe import MegaMoE, W4A8KernelConfig, compile_kernel, is_available
+    from mscclpp.ext.megamoe.benchmark import _reference, _weights
+
+    torch = pytest.importorskip("torch")
+    if (
+        not is_available()
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))
+    ):
+        pytest.skip("requires native MegaMoE on an SM100-family GPU")
+    policy = W4A8KernelConfig(
+        tile_n=192,
+        load_stages=7,
+        dispatch_chunk=2560,
+        expert_major_tasks=True,
+        balanced_token_tiles=True,
+        offload_output_store=True,
+        spread_cluster_scheduling=True,
+    )
+    try:
+        kernel = compile_kernel(policy, cache_dir=tmp_path)
+    except FileNotFoundError as exc:
+        pytest.skip(f"requires JIT toolchain/headers: {exc}")
+    device = torch.device("cuda", torch.cuda.current_device())
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    # Exercises TileN=192, balanced 32-row tiling (400 -> 160 + 160 + 80), expert-major grouping, SFB sub-atom slicing,
+    # output store offload, and spread cluster scheduling.
+    config = _config(
+        world_size=1,
+        max_tokens=400,
+        hidden=5120,
+        intermediate=2688,
+        num_experts=8,
+        top_k=8,
+        sm_margin=sm_count - 8,
+    )
+    bootstrap = TcpBootstrap.create(0, 1)
+    bootstrap.initialize(TcpBootstrap.create_unique_id())
+    torch.manual_seed(7331)
+    weights = _weights(config, device)
+    context = MegaMoE(config, Communicator(bootstrap), *weights, kernel=kernel)
+    assert context.effective_kernel_config["tile_n"] == 192
+    assert context.effective_kernel_config["load_stages"] == 7
+    assert context.effective_kernel_config["dispatch_chunk"] == 2560
+    assert context.effective_kernel_config["expert_major_tasks"] is True
+    assert context.effective_kernel_config["balanced_token_tiles"] is True
+    assert context.effective_kernel_config["offload_output_store"] is True
+    assert context.effective_kernel_config["spread_cluster_scheduling"] is True
+    inputs = torch.randn((400, 5120), device=device, dtype=torch.bfloat16).mul_(0.125)
+    ids = torch.arange(8, device=device, dtype=torch.int32).unsqueeze(0).expand(400, 8).contiguous()
+    scores = torch.rand((400, 8), device=device, dtype=torch.float32)
+    scores /= scores.sum(dim=-1, keepdim=True)
+    output = torch.empty_like(inputs)
+    for tokens in (400, 193, 192, 65, 1, 0):
+        context(inputs[:tokens], ids[:tokens], scores[:tokens], output=output[:tokens])
+        torch.cuda.synchronize()
+        if tokens > 0:
+            expected = _reference(config, inputs[:tokens], ids[:tokens], scores[:tokens], weights)
+            torch.testing.assert_close(output[:tokens], expected, rtol=0.05, atol=0.02)
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.graph(graph, stream=stream):
+        context(inputs, ids, scores, output=output, stream=stream)
+    with torch.cuda.stream(stream):
+        output.zero_()
+        for _ in range(3):
+            graph.replay()
+    stream.synchronize()
+    expected_full = _reference(config, inputs, ids, scores, weights)
+    torch.testing.assert_close(output, expected_full, rtol=0.05, atol=0.02)
+    del graph, context
+
+
+@pytest.mark.parametrize("weight_dtype", ["mxfp4", "mxfp8"])
+def test_native_update_weights_preserves_cuda_graph(weight_dtype):
+    from mscclpp import Communicator, TcpBootstrap
+    from mscclpp.ext.megamoe import MegaMoE, is_available
+    from mscclpp.ext.megamoe.benchmark import _reference, _weights
+
+    torch = pytest.importorskip("torch")
+    if (
+        not is_available()
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))
+    ):
+        pytest.skip("requires native MegaMoE on an SM100-family GPU")
+    device = torch.device("cuda", torch.cuda.current_device())
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    config = _config(
+        world_size=1,
+        max_tokens=32,
+        hidden=4096,
+        intermediate=4608,
+        num_experts=4,
+        top_k=2,
+        sm_margin=sm_count - 8,
+        weight_dtype=weight_dtype,
+    )
+    bootstrap = TcpBootstrap.create(0, 1)
+    bootstrap.initialize(TcpBootstrap.create_unique_id())
+    torch.manual_seed(8101)
+    weights_a = _weights(config, device)
+    torch.manual_seed(8202)
+    weights_b = _weights(config, device)
+    context = MegaMoE(config, Communicator(bootstrap), *weights_a)
+    inputs = torch.randn((32, 4096), device=device, dtype=torch.bfloat16).mul_(0.125)
+    ids = torch.arange(32, device=device, dtype=torch.int32).remainder(4)
+    ids = torch.stack((ids, (ids + 1).remainder(4)), dim=1).contiguous()
+    scores = torch.rand((32, 2), device=device, dtype=torch.float32)
+    scores /= scores.sum(dim=-1, keepdim=True)
+    output = torch.empty_like(inputs)
+
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.graph(graph, stream=stream):
+        context(inputs, ids, scores, output=output, stream=stream)
+
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
+    expected_a = _reference(config, inputs, ids, scores, weights_a)
+    torch.testing.assert_close(output, expected_a, rtol=0.05, atol=0.02)
+
+    # Update weights in-place and replay the same graph without recapturing.
+    context.update_weights(*weights_b, stream=stream)
+    with torch.cuda.stream(stream):
+        output.zero_()
+        graph.replay()
+    stream.synchronize()
+    expected_b = _reference(config, inputs, ids, scores, weights_b)
+    torch.testing.assert_close(output, expected_b, rtol=0.05, atol=0.02)
+    del graph, context

@@ -37,12 +37,13 @@
 
 namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
 
-// Extends CUTLASS's SM100 block-scaled CollectiveMma (`Base`) with sub-tile activation TMA descriptors (N=64, N=32),
-// split weight/activation load warps (`Operands`), and static-FP8 scale bypass.
-template <class Base, int TileN, int TileK, int LoadStages, bool SplitPipelines, int ClusterSize>
+// Extends CUTLASS's SM100 block-scaled CollectiveMma (`Base`) with a reusable sub-tile activation TMA selector,
+// general SFB TMEM sub-atom slicing, split weight/activation load warps (`Operands`), and static-FP8 scale bypass.
+template <class Base, int TileN, int TileK, int LoadStages, bool SplitPipelines, int ClusterSize,
+          bool BalancedTokenTiles = false>
 struct W4A8Mainloop : Base {
   static_assert(ClusterSize == 1 || ClusterSize == 2);
-  static_assert(TileN == 128);
+  static_assert(TileN == 128 || TileN == 192 || TileN == 256);
 
   using ClusterShape = cute::Shape<cute::Int<ClusterSize>, cute::_1, cute::_1>;
   using CacheHint = cute::conditional_t<ClusterSize == 1, cute::TMA::CacheHintSm90, cute::TMA::CacheHintSm100>;
@@ -102,9 +103,44 @@ struct W4A8Mainloop : Base {
     }
   };
 
+  template <int... SubTileNs>
+  struct SubtileActivationTmaSet {
+    static constexpr int Count = int(sizeof...(SubTileNs));
+    cute::TmaDescriptor descriptors[Count];
+
+    static SubtileActivationTmaSet make(const ProblemShape& shape, const Arguments& args) {
+      return SubtileActivationTmaSet{{SubtileActivationTma<SubTileNs>::makeDescriptor(shape, args)...}};
+    }
+
+    MSCCLPP_DEVICE_INLINE void prefetch() const {
+#pragma unroll
+      for (int i = 0; i < Count; ++i) {
+        cute::prefetch_tma_descriptor(&descriptors[i]);
+      }
+    }
+
+    template <size_t I = 0>
+    MSCCLPP_DEVICE_INLINE void select(int validRows, const cute::TmaDescriptor*& desc, uint32_t& txBytes) const {
+      if constexpr (I < Count) {
+        constexpr int SubN = cute::get<I>(cute::make_tuple(SubTileNs...));
+        if (validRows <= SubN) {
+          desc = &descriptors[I];
+          txBytes = SubtileActivationTma<SubN>::TransactionBytes;
+          return;
+        }
+        select<I + 1>(validRows, desc, txBytes);
+      }
+    }
+  };
+
+  using SubtileTmaB = cute::conditional_t<
+      TileN == 256, SubtileActivationTmaSet<32, 64, 96, 128, 160, 192>,
+      cute::conditional_t<TileN == 192, SubtileActivationTmaSet<32, 64, 96, 128, 160>,
+                          cute::conditional_t<BalancedTokenTiles, SubtileActivationTmaSet<32, 64, 96>,
+                                              SubtileActivationTmaSet<32, 64>>>>;
+
   struct Params : Base::Params {
-    cute::TmaDescriptor tma_desc_b_64;
-    cute::TmaDescriptor tma_desc_b_32;
+    SubtileTmaB subtile_tma_b;
   };
 
   const Params& params_;
@@ -114,17 +150,27 @@ struct W4A8Mainloop : Base {
 
   __host__ __device__ static constexpr int mmaRows(int validRows) { return (validRows + 15) / 16 * 16; }
 
+  // Aligns the TMEM SFB base column to tile `tileBlock`'s starting row within its first 128-row scale-factor atom.
+  template <class SfbTensor>
+  MSCCLPP_DEVICE_INLINE static auto sliceScaleFactorB(SfbTensor sfb, int tileBlock) {
+    constexpr int ScaleAtomRows = cute::size(typename Base::Sm1xxBlkScaledConfig::Blk_MN{});
+    constexpr int ScaleAtomTmemCols = 4;
+    constexpr int RowsPerScaleCol = ScaleAtomRows / ScaleAtomTmemCols;
+    if constexpr (TileN % ScaleAtomRows != 0) {
+      const int rowOffsetInAtom = (tileBlock * TileN) % ScaleAtomRows;
+      sfb.data() = sfb.data().get() + (rowOffsetInAtom / RowsPerScaleCol);
+    }
+    return sfb;
+  }
+
   static Params to_underlying_arguments(const ProblemShape& shape, const Arguments& args, void* workspace) {
-    return Params{Base::to_underlying_arguments(shape, args, workspace),
-                  SubtileActivationTma<64>::makeDescriptor(shape, args),
-                  SubtileActivationTma<32>::makeDescriptor(shape, args)};
+    return Params{Base::to_underlying_arguments(shape, args, workspace), SubtileTmaB::make(shape, args)};
   }
 
   MSCCLPP_DEVICE_INLINE auto load_init(const ProblemShape& shape, TensorStorage& sharedTensors) {
     if (cute::elect_one_sync()) {
       this->prefetch_tma_descriptors();
-      cute::prefetch_tma_descriptor(&params_.tma_desc_b_64);
-      cute::prefetch_tma_descriptor(&params_.tma_desc_b_32);
+      params_.subtile_tma_b.prefetch();
     }
     return Base::load_init(shape, sharedTensors);
   }
@@ -150,13 +196,7 @@ struct W4A8Mainloop : Base {
     const auto weightHint = weightEvictNormal ? CacheHint::EVICT_NORMAL : CacheHint::EVICT_FIRST;
     const cute::TmaDescriptor* bDesc = this->observed_tma_load_b_->get_tma_descriptor();
     uint32_t actTxBytes = ActivationTransactionBytes;
-    if (validRows <= 32) {
-      bDesc = &params_.tma_desc_b_32;
-      actTxBytes = SubtileActivationTma<32>::TransactionBytes;
-    } else if (validRows <= 64) {
-      bDesc = &params_.tma_desc_b_64;
-      actTxBytes = SubtileActivationTma<64>::TransactionBytes;
-    }
+    params_.subtile_tma_b.select(validRows, bDesc, actTxBytes);
     if constexpr (ActDtype == ActivationDtype::Fp8Static) actTxBytes -= SfbTransactionBytes;
     const uint32_t txBytes =
         Operands == 1 ? WeightTransactionBytes : (Operands == 2 ? actTxBytes : WeightTransactionBytes + actTxBytes);

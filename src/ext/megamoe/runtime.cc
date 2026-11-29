@@ -91,12 +91,12 @@ MegaMoeJitWeightsV1 jitWeights(const PackedWeights& weights) {
 }
 
 bool validW4Metadata(const MegaMoeJitApiV1& api) {
-  const bool tileN = api.tileN == 128;
+  const bool tileN = api.tileN == 128 || api.tileN == 192 || api.tileN == 256;
   const bool tileK = api.tileK == 128 || api.tileK == 256 || api.tileK == 512;
   const bool transfer = api.transferRegisters == 32 || api.transferRegisters == 64 || api.transferRegisters == 96 ||
                         api.transferRegisters == 128;
   const bool dispatchChunk = api.dispatchChunk == 512 || api.dispatchChunk == 1024 || api.dispatchChunk == 2048 ||
-                             api.dispatchChunk == 3072 || api.dispatchChunk == 4096;
+                             api.dispatchChunk == 2560 || api.dispatchChunk == 3072 || api.dispatchChunk == 4096;
   const int64_t threads = int64_t(api.numWarps) * WARP_SIZE;
   const int64_t epilogueThreads = int64_t(api.epilogueWarps) * WARP_SIZE;
   const int64_t lowRegisterThreads = threads - epilogueThreads - 128;
@@ -164,12 +164,21 @@ struct JitModule {
     if (optimizationError || !optimizations)
       throw std::invalid_argument("MegaMoE W4A8 JIT module is missing optimization policy metadata; recompile it");
     optimizationFlags = optimizations();
-    if (optimizationFlags & ~(MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS | MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS |
-                              MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS))
+    constexpr uint32_t SupportedOptimizationFlags =
+        MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS | MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS |
+        MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS | MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_TILES |
+        MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE | MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING;
+    if (optimizationFlags & ~SupportedOptimizationFlags)
       throw std::invalid_argument("MegaMoE W4A8 JIT module declares unsupported optimization flags");
     if ((optimizationFlags & MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS) &&
         (optimizationFlags & MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS))
       throw std::invalid_argument("MegaMoE W4A8 static and adaptive weight caching are mutually exclusive");
+    if ((optimizationFlags & MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE) &&
+        !(api->dispatchWarps >= 4 && api->epilogueTokens == 32 && api->epilogueWarps == 4 &&
+          api->numWarps - (api->epilogueWarps + 4 + api->dispatchWarps) >= 4))
+      throw std::invalid_argument(
+          "MegaMoE W4A8 output store offload requires 4 epilogue warps, 32 epilogue tokens, "
+          ">=4 dispatch warps, and 4 spare warps");
     (void)dlerror();
     launchDirect =
         reinterpret_cast<MegaMoeJitLaunchDirectV1>(dlsym(handle, MSCCLPP_MEGAMOE_JIT_LAUNCH_DIRECT_ENTRYPOINT));
@@ -205,7 +214,7 @@ size_t product(std::initializer_list<size_t> factors) {
 struct RankInfo {
   std::array<int, 11> config;
   int tag = 0;
-  std::array<int, 19> specialization;
+  std::array<int, 22> specialization;
   char kernelId[MSCCLPP_MEGAMOE_JIT_ID_CAPACITY]{};
   size_t symmetricBytes = 0;
   size_t privateBytes = 0;
@@ -429,6 +438,9 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeC
                            int(kernelExpertMajorTasks()),
                            int(kernelCacheWeights()),
                            int(kernelAdaptiveCacheWeights()),
+                           int(kernelBalancedTokenTiles()),
+                           int(kernelOffloadOutputStore()),
+                           int(kernelSpreadClusterScheduling()),
                            kernelClusterSize()};
     std::memcpy(info.kernelId, p.kernelId.c_str(), p.kernelId.size() + 1);
     info.symmetricBytes = p.layout.bytes;
@@ -454,16 +466,7 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeC
     for (size_t i = 0; i < sizes.size(); ++i) p.weightBuffers[i] = mscclpp::detail::gpuCallocShared<uint8_t>(sizes[i]);
     packed = PackedWeights{p.weightBuffers[0].get(), p.weightBuffers[1].get(), p.weightBuffers[2].get(),
                            p.weightBuffers[3].get()};
-    if (p.module) {
-      const auto config = jitConfig(c);
-      const auto source = jitWeights(weights);
-      const auto destination = jitWeights(packed);
-      char error[ErrorCapacity]{};
-      checkJit(p.module->api->packWeights(&config, &source, &destination, stream, error, sizeof(error)), error,
-               "weight packing");
-    } else {
-      packNativeWeights(c, weights, packed, stream);
-    }
+    packIntoWeightBuffers(weights, stream);
     MSCCLPP_CUDATHROW(cudaStreamSynchronize(stream));
   });
   std::vector<std::shared_future<RegisteredMemory>> memoryFutures;
@@ -604,6 +607,18 @@ bool MegaMoeContext::kernelAdaptiveCacheWeights() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS) != 0;
   return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4AdaptiveCacheWeights : false;
 }
+bool MegaMoeContext::kernelBalancedTokenTiles() const {
+  if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_TILES) != 0;
+  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4BalancedTokenTiles : false;
+}
+bool MegaMoeContext::kernelOffloadOutputStore() const {
+  if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE) != 0;
+  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4OffloadOutputStore : false;
+}
+bool MegaMoeContext::kernelSpreadClusterScheduling() const {
+  if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING) != 0;
+  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4SpreadClusterScheduling : false;
+}
 
 size_t MegaMoeContext::validateForward(const void* x, void* output, int tokens) const {
   int device;
@@ -692,6 +707,30 @@ void MegaMoeContext::forwardShared(const void* x, void* output, int tokens, cuda
   stage(input(), x, inputBytes, stream);
   impl_->startRecorded = false;
   launchNativeSharedExpert(impl_->plan, tokens, output, stream);
+}
+
+void MegaMoeContext::packIntoWeightBuffers(const PackedWeights& weights, cudaStream_t stream) {
+  PackedWeights packed{impl_->weightBuffers[0].get(), impl_->weightBuffers[1].get(), impl_->weightBuffers[2].get(),
+                       impl_->weightBuffers[3].get()};
+  if (impl_->module) {
+    const auto config = jitConfig(impl_->config);
+    const auto source = jitWeights(weights);
+    const auto destination = jitWeights(packed);
+    char error[ErrorCapacity]{};
+    checkJit(impl_->module->api->packWeights(&config, &source, &destination, stream, error, sizeof(error)), error,
+             "weight packing");
+  } else {
+    packNativeWeights(impl_->config, weights, packed, stream);
+  }
+}
+
+void MegaMoeContext::updateWeights(const PackedWeights& weights, cudaStream_t stream) {
+  int device;
+  MSCCLPP_CUDATHROW(cudaGetDevice(&device));
+  if (device != impl_->device) throw std::invalid_argument("MegaMoE updateWeights must use the context's CUDA device");
+  if (!weights.fc1 || !weights.fc1Scale || !weights.fc2 || !weights.fc2Scale)
+    throw std::invalid_argument("MegaMoE weight buffers must be non-null");
+  packIntoWeightBuffers(weights, stream);
 }
 
 void MegaMoeContext::waitUntilStarted(cudaStream_t stream) {

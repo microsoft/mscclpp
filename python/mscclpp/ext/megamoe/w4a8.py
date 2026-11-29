@@ -67,6 +67,9 @@ def _validate_gpu_profile(value):
             "cache_weights",
             "cluster_size",
             "adaptive_cache_weights",
+            "balanced_token_tiles",
+            "offload_output_store",
+            "spread_cluster_scheduling",
         )
         required_config = tuple(name for name in _CONFIG_FIELDS if name not in optional_config)
         _fields(entry["config"], _CONFIG_FIELDS, required_config, "W4A8 kernel config")

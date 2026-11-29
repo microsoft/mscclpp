@@ -55,6 +55,15 @@
 #ifndef MSCCLPP_MEGAMOE_W4_ADAPTIVE_CACHE_WEIGHTS
 #define MSCCLPP_MEGAMOE_W4_ADAPTIVE_CACHE_WEIGHTS 0
 #endif
+#ifndef MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES
+#define MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES 0
+#endif
+#ifndef MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE
+#define MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE 0
+#endif
+#ifndef MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING
+#define MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING 0
+#endif
 #ifndef MSCCLPP_MEGAMOE_W4_CLUSTER_SIZE
 #define MSCCLPP_MEGAMOE_W4_CLUSTER_SIZE 2
 #endif
@@ -108,10 +117,14 @@ constexpr bool W4FixedTokenCount = MSCCLPP_MEGAMOE_W4_FIXED_TOKEN_COUNT != 0;
 constexpr bool W4ExpertMajorTasks = MSCCLPP_MEGAMOE_W4_EXPERT_MAJOR_TASKS != 0;
 constexpr bool W4CacheWeights = MSCCLPP_MEGAMOE_W4_CACHE_WEIGHTS != 0;
 constexpr bool W4AdaptiveCacheWeights = MSCCLPP_MEGAMOE_W4_ADAPTIVE_CACHE_WEIGHTS != 0;
+constexpr bool W4BalancedTokenTiles = MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES != 0;
+constexpr bool W4OffloadOutputStore = MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE != 0;
+constexpr bool W4SpreadClusterScheduling = MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING != 0;
 constexpr int W4TokenStride = W4TileN < 64 ? 64 : W4TileN;
 
 static_assert(W4ClusterSize == 1 || W4ClusterSize == 2);
-static_assert(W4TileN == 128, "MegaMoE uses a fixed N128 upper bound with runtime row sizing");
+static_assert(W4TileN == 128 || W4TileN == 192 || W4TileN == 256,
+              "MegaMoE W4A8 supports N128, N192, and N256 upper bounds with runtime row sizing");
 static_assert(W4TileK == 128 || W4TileK == 256 || W4TileK == 512);
 static_assert(W4LoadStages >= 2 && W4LoadStages <= 10);
 static_assert(W4NumWarps == 12 || W4NumWarps == 16);
@@ -122,8 +135,8 @@ static_assert(!W4SplitPipelines || W4LoadWarps == 2);
 static_assert(W4EpilogueTokens == 16 || W4EpilogueTokens == 32);
 static_assert(W4EpilogueWarps == 4 || W4EpilogueWarps == 8);
 static_assert(W4EpilogueRegisters >= 128 && W4EpilogueRegisters <= 224 && W4EpilogueRegisters % 8 == 0);
-static_assert(W4DispatchChunk == 512 || W4DispatchChunk == 1024 || W4DispatchChunk == 2048 || W4DispatchChunk == 3072 ||
-              W4DispatchChunk == 4096);
+static_assert(W4DispatchChunk == 512 || W4DispatchChunk == 1024 || W4DispatchChunk == 2048 || W4DispatchChunk == 2560 ||
+              W4DispatchChunk == 3072 || W4DispatchChunk == 4096);
 static_assert(W4DispatchChunk % W4TileK == 0);
 static_assert(W4DispatchWarps == 2 || W4DispatchWarps == 4 || W4DispatchWarps == 8);
 static_assert(W4DispatchStages == 1 || W4DispatchStages == 2);
@@ -132,7 +145,14 @@ static_assert(MSCCLPP_MEGAMOE_W4_FIXED_TOKEN_COUNT == 0 || MSCCLPP_MEGAMOE_W4_FI
 static_assert(MSCCLPP_MEGAMOE_W4_EXPERT_MAJOR_TASKS == 0 || MSCCLPP_MEGAMOE_W4_EXPERT_MAJOR_TASKS == 1);
 static_assert(MSCCLPP_MEGAMOE_W4_CACHE_WEIGHTS == 0 || MSCCLPP_MEGAMOE_W4_CACHE_WEIGHTS == 1);
 static_assert(MSCCLPP_MEGAMOE_W4_ADAPTIVE_CACHE_WEIGHTS == 0 || MSCCLPP_MEGAMOE_W4_ADAPTIVE_CACHE_WEIGHTS == 1);
+static_assert(MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES == 0 || MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES == 1);
+static_assert(MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE == 0 || MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE == 1);
+static_assert(MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING == 0 || MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING == 1);
 static_assert(!(W4CacheWeights && W4AdaptiveCacheWeights), "Static and adaptive weight caching are mutually exclusive");
+static_assert(!W4OffloadOutputStore || (W4DispatchWarps >= 4 && W4EpilogueTokens == 32 && W4EpilogueWarps == 4 &&
+                                        W4NumWarps - (W4EpilogueWarps + 4 + W4DispatchWarps) >= 4),
+              "W4OffloadOutputStore requires 4 epilogue warps, 32 epilogue tokens, >=4 dispatch warps, and 4 spare "
+              "warps");
 
 template <int TileN_ = W4TileN, int TileK_ = W4TileK>
 struct TilePolicy {

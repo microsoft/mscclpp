@@ -82,11 +82,13 @@ kernel = compile_kernel(policy)
 moe = MegaMoE(config, communicator, fc1, fc1_scale, fc2, fc2_scale, kernel=kernel)
 ```
 
-The compile-time token tile is fixed at N128. `tile_n` remains configuration
-metadata but accepts only `128`; N32/N64 policies are no longer selectable.
-Dynamic N is internal to the N128 kernel: activation TMA descriptors select
-N32/N64 loads for smaller blocks, and MMA rows round up to a multiple of 16.
-Other policy knobs, including load stages, remain configurable.
+`tile_n` defaults to `128` and also accepts `192` and `256` for large-batch JIT
+tuning; N32/N64 policies remain removed. Dynamic N is internal to every kernel:
+activation TMA descriptors select tighter sub-tile loads for smaller blocks, and
+MMA rows round up to a multiple of 16. Other orthogonal policy knobs—including
+`load_stages`, `dispatch_chunk` (including `2560`), `balanced_token_tiles`,
+`offload_output_store`, and `spread_cluster_scheduling`—remain independently
+configurable across all supported `tile_n` values.
 
 Set `MSCCLPP_MEGAMOE_CUTLASS_ROOT` to the compatible CUTLASS checkout.
 `MSCCLPP_MEGAMOE_CACHE_DIR` optionally changes the content-addressed cache.

@@ -121,6 +121,19 @@ void register_megamoe(nb::module_& m) {
       .def_prop_ro("kernel_expert_major_tasks", &MegaMoeContext::kernelExpertMajorTasks)
       .def_prop_ro("kernel_cache_weights", &MegaMoeContext::kernelCacheWeights)
       .def_prop_ro("kernel_adaptive_cache_weights", &MegaMoeContext::kernelAdaptiveCacheWeights)
+      .def_prop_ro("kernel_balanced_token_tiles", &MegaMoeContext::kernelBalancedTokenTiles)
+      .def_prop_ro("kernel_offload_output_store", &MegaMoeContext::kernelOffloadOutputStore)
+      .def_prop_ro("kernel_spread_cluster_scheduling", &MegaMoeContext::kernelSpreadClusterScheduling)
+      .def(
+          "update_weights",
+          [](MegaMoeContext& self, uintptr_t fc1, uintptr_t fc1Scale, uintptr_t fc2, uintptr_t fc2Scale,
+             uintptr_t stream) {
+            PackedWeights weights{reinterpret_cast<uint8_t*>(fc1), reinterpret_cast<uint8_t*>(fc1Scale),
+                                  reinterpret_cast<uint8_t*>(fc2), reinterpret_cast<uint8_t*>(fc2Scale)};
+            self.updateWeights(weights, reinterpret_cast<cudaStream_t>(stream));
+          },
+          nb::arg("fc1"), nb::arg("fc1_scale"), nb::arg("fc2"), nb::arg("fc2_scale"), nb::arg("stream"),
+          nb::call_guard<nb::gil_scoped_release>())
       .def(
           "forward_shared",
           [](MegaMoeContext& self, uintptr_t input, uintptr_t output, int tokens, uintptr_t stream) {

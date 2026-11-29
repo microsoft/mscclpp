@@ -70,6 +70,8 @@ struct RoutingScratch {
   int* nRoutesByOwner;      // routes of the current source chunk per owner rank
   int* nRoutes;             // cached routes; beyond `capacity`, the fill rescans
   int* routeOffsets;        // this CTA's first row per expert, once the counts are reserved
+  int* expertFirstBlock;    // first token-tile index per local expert
+  int* expertTileRows;      // nominal rows per non-final tile for each local expert
   int* nChunksBySource;     // live chunks per source rank, for dynamic token counts
   int* nFirstChunkEntries;  // this rank's entries in each source's chunk 0, for dynamic token counts
   int* segmentEnds;         // inclusive entry prefix over the current segment batch
@@ -91,7 +93,9 @@ MSCCLPP_DEVICE_INLINE RoutingScratch makeRoutingScratch(SharedStorage& sharedSto
   scratch.nRoutesByOwner = scratch.nRoutesByExpert + nLocalExperts;
   scratch.nRoutes = scratch.nRoutesByOwner + worldSize;
   scratch.routeOffsets = scratch.nRoutes + 1;
-  scratch.nChunksBySource = scratch.routeOffsets + nLocalExperts;
+  scratch.expertFirstBlock = scratch.routeOffsets + nLocalExperts;
+  scratch.expertTileRows = scratch.expertFirstBlock + nLocalExperts;
+  scratch.nChunksBySource = scratch.expertTileRows + nLocalExperts;
   scratch.nFirstChunkEntries = scratch.nChunksBySource + worldSize;
   scratch.segmentEnds = scratch.nFirstChunkEntries + worldSize;
   scratch.segmentFirsts = reinterpret_cast<uint32_t*>(scratch.segmentEnds + RouteSegmentBatch);
@@ -284,12 +288,17 @@ __device__ void processReceivedRouteChunks(const KernelParams& params, int nToke
 }
 
 // Warp 0 of every CTA computes the expert prefixes; token-tile construction is distributed across CTAs.
-// A CTA's per-expert route offsets, when given, become absolute route positions. The caller publishes plan completion.
+// Under greedy tiling, a CTA's per-expert route offsets become absolute positions; under balanced tiling, they remain
+// expert-local and each expert's first tile and nominal tile width are recorded in `scratch`.
 template <class KernelParams>
-__device__ int buildTokenTileMetadata(const KernelParams& params, int* routeOffsets = nullptr) {
-  constexpr int RoutingTileN = KernelParams::Tiles::N;
-  constexpr int MaxGroupBlocks = 512 / RoutingTileN > 1 ? 512 / RoutingTileN : 1;
-  constexpr int MaxGroupShift = MaxGroupBlocks == 16 ? 4 : (MaxGroupBlocks == 8 ? 3 : (MaxGroupBlocks == 4 ? 2 : 0));
+__device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingScratch* scratch = nullptr) {
+  using PartitionPolicy = SelectTokenTilePolicy<KernelParams>;
+  constexpr int RoutingTileN = PartitionPolicy::TileN;
+  constexpr bool ExpertMajor = KernelParams::Collective::ExpertMajorTasks;
+  constexpr int DefaultMaxGroupBlocks = 512 / RoutingTileN > 1 ? 512 / RoutingTileN : 1;
+  constexpr int MaxGroupBlocks = ExpertMajor && DefaultMaxGroupBlocks < 4 ? 4 : DefaultMaxGroupBlocks;
+  constexpr int MaxGroupShift =
+      MaxGroupBlocks == 16 ? 4 : (MaxGroupBlocks == 8 ? 3 : (MaxGroupBlocks == 4 ? 2 : (MaxGroupBlocks == 2 ? 1 : 0)));
   const auto& workspace = params.workspace;
   int laneIdx = threadIdx.x % WARP_SIZE;
   int nLocalExperts = params.config.numExperts / params.config.worldSize;
@@ -297,8 +306,9 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, int* routeOffs
   for (int base = 0; base < nLocalExperts; base += WARP_SIZE) {
     int expertIdx = base + laneIdx;
     int nExpertRows = expertIdx < nLocalExperts ? workspace.counts[expertIdx] : 0;
-    int nExpertBlocks = (nExpertRows + RoutingTileN - 1) / RoutingTileN;
+    int nExpertBlocks = PartitionPolicy::numBlocks(nExpertRows);
     int nFullBlocks = nExpertRows / RoutingTileN;
+    int tileRows = PartitionPolicy::nominalTileRows(nExpertRows);
     int scan = nExpertBlocks;
 #pragma unroll
     for (int distance = 1; distance < WARP_SIZE; distance *= 2) {
@@ -313,19 +323,26 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, int* routeOffs
       // Downstream cache policies read each expert's total routed rows.
       workspace.cursors[expertIdx] = nExpertRows;
     }
-    if (expertIdx < nLocalExperts && routeOffsets) routeOffsets[expertIdx] += firstBlock * RoutingTileN;
+    if (expertIdx < nLocalExperts && scratch) {
+      if constexpr (PartitionPolicy::HasUniformFullTiles) {
+        scratch->routeOffsets[expertIdx] += firstBlock * RoutingTileN;
+      } else {
+        scratch->expertFirstBlock[expertIdx] = firstBlock;
+        scratch->expertTileRows[expertIdx] = tileRows;
+      }
+    }
     const bool weightEvictNormal = nExpertRows > RoutingTileN;
     for (int block = blockIdx.x; block < nExpertBlocks; block += gridDim.x) {
       int groupShift = 0;
       int tileIdxInGroup = 0;
-      if (warpBlocks < 2 * warpExperts) {
+      if (ExpertMajor || warpBlocks < 2 * warpExperts) {
         int xorBits = nFullBlocks ^ block;
         groupShift = block < nFullBlocks ? (xorBits >= MaxGroupBlocks ? MaxGroupShift : (31 - __clz(xorBits))) : 0;
         tileIdxInGroup = block & ((1 << groupShift) - 1);
       }
+      int blockRows = PartitionPolicy::blockRows(nExpertRows, block, tileRows);
       workspace.tokenTiles[firstBlock + block] =
-          TokenTile::make(expertIdx, min(int(RoutingTileN), nExpertRows - block * RoutingTileN), tileIdxInGroup,
-                          groupShift, weightEvictNormal);
+          TokenTile::make(expertIdx, blockRows, tileIdxInGroup, groupShift, weightEvictNormal);
     }
     nPrecedingBlocks += warpBlocks;
   }
@@ -410,7 +427,7 @@ MSCCLPP_DEVICE_INLINE void buildRoutingTilePlan(const KernelParams& params, cons
   }
   syncResidentGrid(&workspace.control->residentGridSyncState, gridDim.x);
   if (threadIdx.x < WARP_SIZE) {
-    int nTokenTiles = buildTokenTileMetadata(params, scratch.routeOffsets);
+    int nTokenTiles = buildTokenTileMetadata(params, &scratch);
     if (threadIdx.x == 0) {
       *scratch.nTokenTiles = nTokenTiles;
       if (blockIdx.x == 0) workspace.control->nTokenTiles = nTokenTiles;
@@ -421,13 +438,22 @@ MSCCLPP_DEVICE_INLINE void buildRoutingTilePlan(const KernelParams& params, cons
 }
 
 template <class KernelParams>
+MSCCLPP_DEVICE_INLINE int routeWriteSlot(const RoutingScratch& scratch, int expertIdx, int position) {
+  using PartitionPolicy = SelectTokenTilePolicy<KernelParams>;
+  if constexpr (PartitionPolicy::HasUniformFullTiles) {
+    return position;
+  }
+  return PartitionPolicy::routeSlot(scratch.expertFirstBlock[expertIdx], scratch.expertTileRows[expertIdx], position);
+}
+
+template <class KernelParams>
 MSCCLPP_DEVICE_INLINE void writeCachedRoutes(const KernelParams& params, const RoutingScratch& scratch,
                                              int nCachedRoutes, int nTokens = 0) {
 #pragma unroll 1
   for (int slot = threadIdx.x; slot < nCachedRoutes; slot += KernelParams::ThreadCount) {
     CachedRoute entry = scratch.cachedRoutes[slot];
-    params.workspace.routes[scratch.routeOffsets[entry.expert] + entry.position] =
-        makeRoute(params, entry.route, nTokens);
+    int dst = routeWriteSlot<KernelParams>(scratch, entry.expert, scratch.routeOffsets[entry.expert] + entry.position);
+    params.workspace.routes[dst] = makeRoute(params, entry.route, nTokens);
   }
 }
 
@@ -485,7 +511,10 @@ MSCCLPP_DEVICE_INLINE void materializeLocalGatherRoutes(const KernelParams& para
   }
   scanLocalGatherRoutes(params, nRoutes, ids, firstChunkExpertId, [&](int expertIdx, uint32_t route, int laneIdx) {
     int position = reserveRouteGroup(scratch.routeOffsets, expertIdx, laneIdx);
-    if (position >= 0) params.workspace.routes[position] = makeRoute(params, route, nTokens);
+    if (position >= 0) {
+      params.workspace.routes[routeWriteSlot<KernelParams>(scratch, expertIdx, position)] =
+          makeRoute(params, route, nTokens);
+    }
   });
 }
 
@@ -517,10 +546,12 @@ MSCCLPP_DEVICE_INLINE void materializeDistributedRoutes(const KernelParams& para
     writeCachedRoutes(params, scratch, nCachedRoutes);
     return;
   }
-  // Rescan this CTA's routes and take positions directly from its absolute expert offsets.
+  // Rescan this CTA's routes and take positions directly from its expert offsets.
   auto placeOwnedRoute = [&](int expertIdx, uint32_t route, int laneIdx) {
     int position = reserveRouteGroup(scratch.routeOffsets, expertIdx, laneIdx);
-    if (position >= 0) params.workspace.routes[position] = makeRoute(params, route);
+    if (position >= 0) {
+      params.workspace.routes[routeWriteSlot<KernelParams>(scratch, expertIdx, position)] = makeRoute(params, route);
+    }
   };
   processSourceRouteChunks<false>(params, nTokens, ids, scores, epoch, scratch.nRoutesByOwner, firstChunkExpertId,
                                   placeOwnedRoute);

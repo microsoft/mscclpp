@@ -96,6 +96,12 @@ class MegaMoeContext {
   /// Return whether W4A8 weights and their scales use normal L2 priority only for experts spanning multiple token
   /// tiles.
   bool kernelAdaptiveCacheWeights() const;
+  /// Return whether multi-tile W4A8 experts are partitioned into evenly balanced 32-row-aligned token tiles.
+  bool kernelBalancedTokenTiles() const;
+  /// Return whether W4A8 FC2 remote bulk stores are explicitly offloaded to dedicated warps.
+  bool kernelOffloadOutputStore() const;
+  /// Return whether W4A8 launches request spread cluster scheduling across GPCs.
+  bool kernelSpreadClusterScheduling() const;
 
   /// Stage inputs and enqueue routed SwiGLU expert computation and combination.
   ///
@@ -125,8 +131,18 @@ class MegaMoeContext {
   /// are BF16 [numTokens, hidden]. Shares the context's nonconcurrent workspace lifetime.
   void forwardShared(const void* input, void* output, int numTokens, cudaStream_t stream);
 
+  /// Repack canonical local weights in-place into this context's packed weight buffers.
+  ///
+  /// Preserves buffer addresses, peer mappings, and captured CUDA Graphs without
+  /// reallocation or collective setup. Must be ordered on a single stream with
+  /// respect to forwards and graph replays; source buffers must not alias this
+  /// context's internal packed weight buffers and must remain valid until the
+  /// stream finishes.
+  void updateWeights(const PackedWeights& weights, cudaStream_t stream);
+
  private:
   size_t validateForward(const void* input, void* output, int numTokens) const;
+  void packIntoWeightBuffers(const PackedWeights& weights, cudaStream_t stream);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

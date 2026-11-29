@@ -192,14 +192,7 @@ class MegaMoE:
         with torch.cuda.stream(stream):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Construct MegaMoE before CUDA Graph capture")
-        e, h, i = config.local_experts, config.hidden, config.intermediate
-        fc1_shape = (e, 2 * i, h if config.is_w8a16 else h // 2)
-        fc2_shape = (e, h, i if config.is_w8a16 else i // 2)
-        weight_dtype = torch.float8_e4m3fn if config.is_w8a16 else torch.uint8
-        _tensor(fc1, "fc1", fc1_shape, weight_dtype, self.device)
-        _tensor(fc1_scale, "fc1_scale", (e, 2 * i, h // 32), torch.uint8, self.device)
-        _tensor(fc2, "fc2", fc2_shape, weight_dtype, self.device)
-        _tensor(fc2_scale, "fc2_scale", (e, h, i // 32), torch.uint8, self.device)
+        self._validate_weights(fc1, fc1_scale, fc2, fc2_scale)
         if kernel is None:
             kernel = load_cached_kernel("builtin")
         if not isinstance(kernel, (W4A8KernelConfig, CompiledKernel)):
@@ -281,6 +274,9 @@ class MegaMoE:
             "expert_major_tasks": self._native.kernel_expert_major_tasks,
             "cache_weights": self._native.kernel_cache_weights,
             "adaptive_cache_weights": self._native.kernel_adaptive_cache_weights,
+            "balanced_token_tiles": self._native.kernel_balanced_token_tiles,
+            "offload_output_store": self._native.kernel_offload_output_store,
+            "spread_cluster_scheduling": self._native.kernel_spread_cluster_scheduling,
             "cluster_size": self._native.kernel_cluster_size,
         }
         if self.config.is_w8a16:
@@ -296,6 +292,34 @@ class MegaMoE:
     def shared_bytes(self):
         """Dynamic shared-memory bytes per CTA for the selected native kernel."""
         return self._native.shared_bytes
+
+    def _validate_weights(self, fc1, fc1_scale, fc2, fc2_scale):
+        import torch
+
+        e, h, i = self.config.local_experts, self.config.hidden, self.config.intermediate
+        fc1_shape = (e, 2 * i, h if self.config.is_w8a16 else h // 2)
+        fc2_shape = (e, h, i if self.config.is_w8a16 else i // 2)
+        weight_dtype = torch.float8_e4m3fn if self.config.is_w8a16 else torch.uint8
+        _tensor(fc1, "fc1", fc1_shape, weight_dtype, self.device)
+        _tensor(fc1_scale, "fc1_scale", (e, 2 * i, h // 32), torch.uint8, self.device)
+        _tensor(fc2, "fc2", fc2_shape, weight_dtype, self.device)
+        _tensor(fc2_scale, "fc2_scale", (e, h, i // 32), torch.uint8, self.device)
+
+    def update_weights(self, fc1, fc1_scale, fc2, fc2_scale, *, stream=None):
+        """Repack canonical local weights in-place without rebuilding IPC mappings or CUDA Graphs.
+
+        Enqueues weight packing asynchronously on ``stream``. Caller-owned weight tensors
+        must remain valid until ``stream`` completes.
+        """
+        stream = self._stream(stream)
+        self._validate_weights(fc1, fc1_scale, fc2, fc2_scale)
+        self._native.update_weights(
+            fc1.data_ptr(),
+            fc1_scale.data_ptr(),
+            fc2.data_ptr(),
+            fc2_scale.data_ptr(),
+            stream.cuda_stream,
+        )
 
     def _stream(self, stream):
         import torch

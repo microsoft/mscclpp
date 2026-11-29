@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <mscclpp/gpu_utils.hpp>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -44,13 +45,14 @@ size_t blockScaleBytes(size_t rows, int width) {
 Workspace localWorkspaceLayout(const NativeConfig& c, void* base, size_t& bytes) {
   Workspace w{};
   bytes = 0;
-  const size_t rows = aligned(c.maxTokens, W4TileN);
+  constexpr size_t LocalTileN = 128;
+  const size_t rows = aligned(c.maxTokens, LocalTileN);
   if (rows > size_t(std::numeric_limits<int>::max()) ||
-      (rows + W4TileN - 1) / W4TileN *
+      (rows + LocalTileN - 1) / LocalTileN *
               ((2 * size_t(c.intermediate) + W4TileM - 1) / W4TileM + (size_t(c.hidden) + W4TileM - 1) / W4TileM) >
           size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument("MegaMoE local workspace exceeds 32-bit tile indexing");
-  w.hiddenReady = at<int>(base, appendRegion(bytes, rows / W4TileN * W4ReadyCounterStride * sizeof(int)));
+  w.hiddenReady = at<int>(base, appendRegion(bytes, rows / LocalTileN * W4ReadyCounterStride * sizeof(int)));
   w.quantizedHidden = at<uint8_t>(base, appendRegion(bytes, rows * c.intermediate * sizeof(__bfloat16)));
   w.poolRows = int(rows);
   bytes = aligned(bytes);
@@ -61,17 +63,21 @@ Workspace routedWorkspaceLayout(const NativeConfig& c, void* base, size_t& bytes
   Workspace w{};
   bytes = 0;
   const bool isW4 = c.weightDtype == WeightDtype::Mxfp4;
+  const size_t tileN = isW4 ? W4TileN : 128;
+  const size_t tokenStride = isW4 ? W4TokenStride : 128;
+  constexpr size_t ScaleAtomRows = 128;
+  const size_t rowsAlign = isW4 ? std::lcm(tileN, ScaleAtomRows) : tileN;
   const size_t elemBytes = isW4 ? sizeof(uint8_t) : sizeof(__bfloat16);
   const size_t experts = c.numExperts / c.worldSize;
   const size_t routes = size_t(c.worldSize) * c.maxTokens * c.topK;
   const int inputChunks =
       isW4 ? w4InputChunks<W4A8CollectiveTypes>(c.hidden) : w4InputChunks<W8A16CollectiveTypesT<false>>(c.hidden);
-  const size_t rows = aligned(routes + experts * (W4TileN - 1), W4TileN);
-  const size_t activationRows = rows / W4TileN * W4TokenStride;
+  const size_t rows = aligned(routes + experts * (tileN - 1), rowsAlign);
+  const size_t activationRows = rows / tileN * tokenStride;
   if (activationRows > size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument("MegaMoE activation workspace exceeds 32-bit row indexing");
   if (rows > size_t(std::numeric_limits<int>::max()) ||
-      (rows + W4TileN - 1) / W4TileN *
+      (rows + tileN - 1) / tileN *
               ((2 * size_t(c.intermediate) + W4TileM - 1) / W4TileM + (size_t(c.hidden) + W4TileM - 1) / W4TileM) >
           size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument("MegaMoE routing workspace exceeds 32-bit tile indexing");
@@ -80,13 +86,13 @@ Workspace routedWorkspaceLayout(const NativeConfig& c, void* base, size_t& bytes
   w.counts = at<int>(base, appendRegion(bytes, experts * sizeof(int)));
   w.starts = at<int>(base, appendRegion(bytes, experts * sizeof(int)));
   w.cursors = at<int>(base, appendRegion(bytes, experts * sizeof(int)));
-  w.inputReady = at<int>(base, appendRegion(bytes, rows / W4TileN * W4ReadyCounterStride * sizeof(int)));
-  w.hiddenReady = at<int>(base, appendRegion(bytes, rows / W4TileN * W4ReadyCounterStride * sizeof(int)));
+  w.inputReady = at<int>(base, appendRegion(bytes, rows / tileN * W4ReadyCounterStride * sizeof(int)));
+  w.hiddenReady = at<int>(base, appendRegion(bytes, rows / tileN * W4ReadyCounterStride * sizeof(int)));
   if (inputChunks > 1)
     w.inputChunkReady =
-        at<int>(base, appendRegion(bytes, rows / W4TileN * (inputChunks - 1) * W4ReadyCounterStride * sizeof(int)));
+        at<int>(base, appendRegion(bytes, rows / tileN * (inputChunks - 1) * W4ReadyCounterStride * sizeof(int)));
   w.routes = at<Route>(base, appendRegion(bytes, rows * sizeof(Route)));
-  w.tokenTiles = at<TokenTile>(base, appendRegion(bytes, rows / W4TileN * sizeof(TokenTile)));
+  w.tokenTiles = at<TokenTile>(base, appendRegion(bytes, rows / tileN * sizeof(TokenTile)));
   w.quantizedInput = at<uint8_t>(base, appendRegion(bytes, activationRows * c.hidden * elemBytes));
   if (isW4) w.inputScale = at<uint8_t>(base, appendRegion(bytes, blockScaleBytes(activationRows, c.hidden)));
   w.quantizedHidden = at<uint8_t>(base, appendRegion(bytes, activationRows * c.intermediate * elemBytes));
@@ -786,20 +792,31 @@ void launchNativeW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input
                                            tokens, params.config.hidden));
     }
   }
-  std::array<cudaLaunchAttribute, 3> launchAttributes{};
-  launchAttributes[0].id = cudaLaunchAttributeClusterDimension;
-  launchAttributes[0].val.clusterDim = {static_cast<unsigned int>(detail::W4ClusterSize), 1, 1};
-  launchAttributes[1].id = cudaLaunchAttributeCooperative;
-  launchAttributes[1].val.cooperative = 1;
-  launchAttributes[2].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  launchAttributes[2].val.programmaticStreamSerializationAllowed = 1;
+  std::array<cudaLaunchAttribute, 4> launchAttributes{};
+  int numAttrs = 0;
+  launchAttributes[numAttrs].id = cudaLaunchAttributeClusterDimension;
+  launchAttributes[numAttrs].val.clusterDim = {static_cast<unsigned int>(detail::W4ClusterSize), 1, 1};
+  ++numAttrs;
+  launchAttributes[numAttrs].id = cudaLaunchAttributeCooperative;
+  launchAttributes[numAttrs].val.cooperative = 1;
+  ++numAttrs;
+  if constexpr (detail::W4SpreadClusterScheduling) {
+    launchAttributes[numAttrs].id = cudaLaunchAttributeClusterSchedulingPolicyPreference;
+    launchAttributes[numAttrs].val.clusterSchedulingPolicyPreference = cudaClusterSchedulingPolicySpread;
+    ++numAttrs;
+  }
+  if (tokens > 0 && !params.config.computeOnly) {
+    launchAttributes[numAttrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    launchAttributes[numAttrs].val.programmaticStreamSerializationAllowed = 1;
+    ++numAttrs;
+  }
   cudaLaunchConfig_t launch{};
   launch.gridDim = dim3(plan->ctas);
   launch.blockDim = dim3(detail::W4A8Parameters::ThreadCount);
   launch.dynamicSmemBytes = plan->sharedBytes;
   launch.stream = stream;
   launch.attrs = launchAttributes.data();
-  launch.numAttrs = (tokens > 0 && !params.config.computeOnly) ? 3 : 2;
+  launch.numAttrs = numAttrs;
   MSCCLPP_CUDATHROW(cudaLaunchKernelEx(
       &launch, detail::w4a8KernelEntry(params.config, capture == cudaStreamCaptureStatusActive), params, tokens,
       static_cast<__bfloat16*>(output), kernelEntrySignal, directInput, directInputScales, ids, scores));
@@ -824,7 +841,7 @@ void launchW8A16Mode(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids
     throw std::invalid_argument("MegaMoE token count or output pointer is invalid");
   if constexpr (LocalMode != 0) {
     if (tokens) {
-      const size_t nTokenTiles = (tokens + detail::W4TileN - 1) / detail::W4TileN;
+      const size_t nTokenTiles = (tokens + Parameters::Tiles::N - 1) / Parameters::Tiles::N;
       MSCCLPP_CUDATHROW(cudaMemsetAsync(params.workspace.hiddenReady, 0,
                                         nTokenTiles * detail::W4ReadyCounterStride * sizeof(int), stream));
     }

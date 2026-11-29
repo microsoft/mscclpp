@@ -365,6 +365,9 @@ def main():
         help="activation and combine mode (mxfp8, fp8_static, or bf16 for W8A16)",
     )
     parser.add_argument("--activation-scale", type=float, default=None, help="static FP8 activation scale")
+    parser.add_argument(
+        "--tile-n", type=int, choices=(128, 192, 256), default=None, help="override W4A8KernelConfig.tile_n"
+    )
     parser.add_argument("--tile-k", type=int, default=None, help="override W4A8KernelConfig.tile_k")
     parser.add_argument("--load-stages", type=int, default=None, help="override W4A8KernelConfig.load_stages")
     parser.add_argument("--num-warps", type=int, default=None, help="override W4A8KernelConfig.num_warps")
@@ -409,6 +412,24 @@ def main():
         action=argparse.BooleanOptionalAction,
         default=None,
         help="override W4A8KernelConfig.adaptive_cache_weights",
+    )
+    parser.add_argument(
+        "--balanced-token-tiles",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override W4A8KernelConfig.balanced_token_tiles",
+    )
+    parser.add_argument(
+        "--offload-output-store",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override W4A8KernelConfig.offload_output_store",
+    )
+    parser.add_argument(
+        "--spread-cluster-scheduling",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override W4A8KernelConfig.spread_cluster_scheduling",
     )
     parser.add_argument("--cluster-size", type=int, default=None, help="override W4A8KernelConfig.cluster_size")
     parser.add_argument("--check", action="store_true", help="compare against an independent Torch reference")
@@ -488,6 +509,7 @@ def main():
     policy_overrides = {
         name: getattr(args, name)
         for name in (
+            "tile_n",
             "tile_k",
             "load_stages",
             "num_warps",
@@ -504,6 +526,9 @@ def main():
             "expert_major_tasks",
             "cache_weights",
             "adaptive_cache_weights",
+            "balanced_token_tiles",
+            "offload_output_store",
+            "spread_cluster_scheduling",
             "cluster_size",
         )
         if getattr(args, name) is not None

@@ -42,6 +42,10 @@ struct W8A16CollectiveTypesT {
   static constexpr int DispatchChunk = W4DispatchChunk;
   static constexpr int DispatchWarps = 4;
   static constexpr int DispatchStages = W8DispatchStages;
+  static constexpr bool ExpertMajorTasks = false;
+  static constexpr bool BalancedTokenTiles = false;
+  static constexpr bool OffloadOutputStore = false;
+  static constexpr bool SpreadClusterScheduling = false;
   static constexpr bool WeightMxfp4 = false;
   static constexpr bool LocalExpert = Local;
   using ClusterShape = cute::Shape<cute::_2, cute::_1, cute::_1>;
@@ -73,9 +77,20 @@ struct W8A16CollectiveTypesT {
   using Accumulate = typename Mainloop::Mma2AccumPipeline;
 };
 
+// SM100 provides 512 TMEM columns per SM; reserve 64 columns for block-scaled SFA/SFB staging so accumulator stages
+// scale uniformly across TileN in {128, 192, 256} (3 stages for N128, 2 for N192, 1 for N256).
+constexpr int w4AccumStages(int tileN) {
+  constexpr int TmemColumns = 512;
+  constexpr int ScaleFactorReserveCols = 64;
+  const int stages = (TmemColumns - ScaleFactorReserveCols) / tileN;
+  return stages < 1 ? 1 : (stages > 3 ? 3 : stages);
+}
+
 template <int TileN_, int TileK_, int LoadStages_, int NumWarps_, int TransferRegisters_, int LoadWarps_,
           bool SplitPipelines_, int EpilogueTokens_, int EpilogueWarps_, int EpilogueRegisters_, int DispatchChunk_,
-          int DispatchWarps_, int DispatchStages_>
+          int DispatchWarps_, int DispatchStages_, bool ExpertMajorTasks_ = W4ExpertMajorTasks,
+          bool BalancedTokenTiles_ = W4BalancedTokenTiles, bool OffloadOutputStore_ = W4OffloadOutputStore,
+          bool SpreadClusterScheduling_ = W4SpreadClusterScheduling>
 struct W4A8CollectiveTypesT {
   static constexpr int NumWarps = NumWarps_;
   static constexpr int EpilogueWarps = EpilogueWarps_;
@@ -87,8 +102,14 @@ struct W4A8CollectiveTypesT {
   static constexpr int DispatchChunk = DispatchChunk_;
   static constexpr int DispatchWarps = DispatchWarps_;
   static constexpr int DispatchStages = DispatchStages_;
+  static constexpr bool ExpertMajorTasks = ExpertMajorTasks_;
+  static constexpr bool BalancedTokenTiles = BalancedTokenTiles_;
+  static constexpr bool OffloadOutputStore = OffloadOutputStore_;
+  static constexpr bool SpreadClusterScheduling = SpreadClusterScheduling_;
   static constexpr bool WeightMxfp4 = true;
   static constexpr bool LocalExpert = false;
+  static constexpr int ClusterSize = W4ClusterSize;
+  static constexpr int AccumStages = w4AccumStages(TileN_);
   using ClusterShape = cute::Shape<cute::Int<W4ClusterSize>, cute::_1, cute::_1>;
   using WarpSchedule = W4A8WarpScheduleT<NumWarps, EpilogueWarps, DispatchWarps>;
   using Tiles = TilePolicy<TileN_, TileK_>;
@@ -103,17 +124,18 @@ struct W4A8CollectiveTypesT {
       cutlass::arch::Sm100, cutlass::arch::OpClassBlockScaledTensorOp, Weight, cutlass::layout::RowMajor, 128,
       Activation, cutlass::layout::ColumnMajor, 16, float, W4TileShape, ClusterShape,
       cutlass::gemm::collective::StageCount<LoadStages_>, KernelSchedule>::CollectiveOp;
-  using Policy = cutlass::gemm::MainloopSm100TmaUmmaWarpSpecializedBlockScaled<LoadStages_, 2, 3, ClusterShape,
-                                                                               cutlass::arch::Sm100>;
+  using Policy = cutlass::gemm::MainloopSm100TmaUmmaWarpSpecializedBlockScaled<LoadStages_, 2, AccumStages,
+                                                                               ClusterShape, cutlass::arch::Sm100>;
   using CollectiveBase = cutlass::gemm::collective::CollectiveMma<
       Policy, W4TileShape, typename Builder::ElementPairA, typename Builder::StridePairA,
       typename Builder::ElementPairB, typename Builder::StridePairB, typename Builder::TiledMma,
       typename Builder::GmemTiledCopyPairA, typename Builder::SmemLayoutAtomPairA, typename Builder::SmemCopyAtomA,
       typename Builder::TransformA, typename Builder::GmemTiledCopyPairB, typename Builder::SmemLayoutAtomPairB,
       typename Builder::SmemCopyAtomB, typename Builder::TransformB>;
-  using Mainloop = W4A8Mainloop<CollectiveBase, TileN_, TileK_, LoadStages_, SplitPipelines, W4ClusterSize>;
+  using Mainloop =
+      W4A8Mainloop<CollectiveBase, TileN_, TileK_, LoadStages_, SplitPipelines, W4ClusterSize, BalancedTokenTiles>;
   using Load = typename Mainloop::MainloopPipeline;
-  using Accumulate = cutlass::PipelineUmmaAsync<3, typename Mainloop::AtomThrShapeMNK>;
+  using Accumulate = cutlass::PipelineUmmaAsync<AccumStages, typename Mainloop::AtomThrShapeMNK>;
   using ScaleConfig = typename Mainloop::Sm1xxBlkScaledConfig;
   static_assert(NumWarps == 12 || NumWarps == 16);
   static_assert(LoadWarps == 1 || LoadWarps == 2);

@@ -41,6 +41,12 @@ from mscclpp.ext.megamoe import jit
         {"adaptive_cache_weights": 1},
         {"adaptive_cache_weights": "true"},
         {"adaptive_cache_weights": True, "cache_weights": True},
+        {"balanced_token_tiles": 1},
+        {"offload_output_store": 1},
+        {"offload_output_store": True, "dispatch_warps": 2},
+        {"offload_output_store": True, "num_warps": 12},
+        {"offload_output_store": True, "epilogue_warps": 8, "transfer_registers": 64, "epilogue_registers": 208},
+        {"spread_cluster_scheduling": 1},
         {"cluster_size": 0},
         {"cluster_size": 3},
         {"cluster_size": True},
@@ -63,17 +69,29 @@ def test_default_and_tuned_policies_validate():
         dispatch_chunk=4096,
     )
     assert tuned.epilogue_warps == 8 and tuned.dispatch_chunk == 4096
+    large = jit.W4A8KernelConfig(
+        tile_n=192,
+        load_stages=7,
+        dispatch_chunk=2560,
+        balanced_token_tiles=True,
+        offload_output_store=True,
+        spread_cluster_scheduling=True,
+    )
+    assert large.tile_n == 192 and large.load_stages == 7 and large.dispatch_chunk == 2560
+    assert large.balanced_token_tiles and large.offload_output_store and large.spread_cluster_scheduling
+    wide = jit.W4A8KernelConfig(tile_n=256, load_stages=5)
+    assert wide.tile_n == 256 and wide.load_stages == 5
 
 
-def test_benchmark_rejects_removed_tile_n_option():
+def test_benchmark_accepts_tile_n_and_rejects_invalid():
     result = subprocess.run(
-        [sys.executable, "-m", "mscclpp.ext.megamoe.benchmark", "--tile-n", "128"],
+        [sys.executable, "-m", "mscclpp.ext.megamoe.benchmark", "--tile-n", "64"],
         capture_output=True,
         text=True,
         check=False,
     )
     assert result.returncode == 2
-    assert "unrecognized arguments: --tile-n 128" in result.stderr
+    assert "invalid choice: 64" in result.stderr
 
 
 def test_builtin_requires_neither_compiler_nor_gpu(monkeypatch):
@@ -163,6 +181,9 @@ def test_compile_is_cached_and_uses_every_policy_flag(compiler_fixture):
         "-DMSCCLPP_MEGAMOE_W4_EXPERT_MAJOR_TASKS=1",
         "-DMSCCLPP_MEGAMOE_W4_CACHE_WEIGHTS=1",
         "-DMSCCLPP_MEGAMOE_W4_ADAPTIVE_CACHE_WEIGHTS=0",
+        "-DMSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES=0",
+        "-DMSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE=0",
+        "-DMSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING=0",
         "-DMSCCLPP_MEGAMOE_W4_CLUSTER_SIZE=2",
     }
     for command in commands[:-1]:
@@ -177,6 +198,31 @@ def test_compile_is_cached_and_uses_every_policy_flag(compiler_fixture):
     assert loaded.config == config and loaded.cache_hit
     assert jit.compile_kernel(config, cache_dir=cache).cache_hit
     assert len(commands) == 4
+
+
+def test_tile_n192_jit_compile_definitions(compiler_fixture):
+    cache, commands, _ = compiler_fixture
+    config = jit.W4A8KernelConfig(
+        tile_n=192,
+        load_stages=7,
+        dispatch_chunk=2560,
+        balanced_token_tiles=True,
+        offload_output_store=True,
+        spread_cluster_scheduling=True,
+    )
+    compiled = jit.compile_kernel(config, cache_dir=cache)
+    assert compiled.key != "builtin" and not compiled.cache_hit
+    expected = {
+        "-DMSCCLPP_MEGAMOE_W4_TILE_N=192",
+        "-DMSCCLPP_MEGAMOE_W4_LOAD_STAGES=7",
+        "-DMSCCLPP_MEGAMOE_W4_DISPATCH_CHUNK=2560",
+        "-DMSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES=1",
+        "-DMSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE=1",
+        "-DMSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING=1",
+    }
+    for command in commands[:-1]:
+        assert expected <= set(command)
+    assert jit.load_cached_kernel(compiled.key, cache_dir=cache).config == config
 
 
 def test_fixed_and_cluster_options_have_distinct_cache_keys(compiler_fixture):

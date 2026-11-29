@@ -97,23 +97,22 @@ MSCCLPP_DEVICE_INLINE void resolveDispatchRouteSource(const KernelParams& params
 // A warp's window of up to WARP_SIZE consecutive local experts. Lane i describes expert firstExpert + i. A group is
 // DispatchWarps consecutive rows of a tile, and only groups with live rows are counted.
 struct ExpertWindow {
-  int firstExpert;       // first local expert of the window
-  int endGroup;          // first group after the window
-  int expertFirstGroup;  // first group of this lane's expert
-  int expertFirstTile;   // first tile of this lane's expert
+  int firstExpert;          // first local expert of the window
+  int endGroup;             // first group after the window
+  int expertFirstGroup;     // first group of this lane's expert
+  int expertFirstTile;      // first tile of this lane's expert
+  int expertGroupsPerTile;  // dispatch groups per non-final tile of this lane's expert
 };
 
 // Load the window of experts starting at firstExpert, whose groups start at firstGroup. All lanes of the warp must call
 // this.
-template <int TileN, int DispatchWarps>
+template <class PartitionPolicy, int DispatchWarps>
 MSCCLPP_DEVICE_INLINE ExpertWindow loadExpertWindow(const Workspace& workspace, int nLocalExperts, int firstExpert,
                                                     int firstGroup, int laneIdx) {
-  constexpr int nDispatchGroupsPerTile = (TileN + DispatchWarps - 1) / DispatchWarps;
   const int expertIdx = firstExpert + laneIdx;
   const int nExpertRows = expertIdx < nLocalExperts ? workspace.cursors[expertIdx] : 0;
-  const int nFullTiles = nExpertRows / TileN;
-  const int nTailRows = nExpertRows - nFullTiles * TileN;
-  const int nExpertGroups = nFullTiles * nDispatchGroupsPerTile + (nTailRows + DispatchWarps - 1) / DispatchWarps;
+  const int expertGroupsPerTile = PartitionPolicy::template dispatchGroupsPerTile<DispatchWarps>(nExpertRows);
+  const int nExpertGroups = PartitionPolicy::template numDispatchGroups<DispatchWarps>(nExpertRows);
   int scan = nExpertGroups;
 #pragma unroll
   for (int distance = 1; distance < WARP_SIZE; distance *= 2) {
@@ -124,28 +123,33 @@ MSCCLPP_DEVICE_INLINE ExpertWindow loadExpertWindow(const Workspace& workspace, 
   window.firstExpert = firstExpert;
   window.endGroup = firstGroup + __shfl_sync(0xffffffff, scan, WARP_SIZE - 1);
   window.expertFirstGroup = firstGroup + scan - nExpertGroups;
-  window.expertFirstTile = expertIdx < nLocalExperts ? workspace.starts[expertIdx] / TileN : 0;
+  window.expertFirstTile = expertIdx < nLocalExperts ? workspace.starts[expertIdx] / PartitionPolicy::TileN : 0;
+  window.expertGroupsPerTile = expertGroupsPerTile;
   return window;
 }
 
 // Map a live group to its tile and its group within the tile. Groups must arrive in increasing order, so the window
 // only moves forward. Returns false past the last live group. All lanes of the warp must call this.
-template <int TileN, int DispatchWarps>
+template <class PartitionPolicy, int DispatchWarps>
 MSCCLPP_DEVICE_INLINE bool mapGroupToTile(const Workspace& workspace, int nLocalExperts, ExpertWindow& window,
                                           int dispatchGroupIdx, int laneIdx, int& tileIdx, int& groupIdxInTile) {
-  constexpr int nDispatchGroupsPerTile = (TileN + DispatchWarps - 1) / DispatchWarps;
+  constexpr int nDispatchGroupsPerTile = (PartitionPolicy::TileN + DispatchWarps - 1) / DispatchWarps;
   while (dispatchGroupIdx >= window.endGroup) {
     const int nextExpert = window.firstExpert + WARP_SIZE;
     if (nextExpert >= nLocalExperts) return false;
-    window = loadExpertWindow<TileN, DispatchWarps>(workspace, nLocalExperts, nextExpert, window.endGroup, laneIdx);
+    window = loadExpertWindow<PartitionPolicy, DispatchWarps>(workspace, nLocalExperts, nextExpert, window.endGroup,
+                                                              laneIdx);
   }
   // The group belongs to the last expert whose first group does not follow it, which skips experts without rows.
   const unsigned int startedExperts = __ballot_sync(
       0xffffffff, window.firstExpert + laneIdx < nLocalExperts && dispatchGroupIdx >= window.expertFirstGroup);
   const int expertLane = (WARP_SIZE - 1) - __clz(startedExperts);
   const int expertGroup = dispatchGroupIdx - __shfl_sync(0xffffffff, window.expertFirstGroup, expertLane);
-  tileIdx = __shfl_sync(0xffffffff, window.expertFirstTile, expertLane) + expertGroup / nDispatchGroupsPerTile;
-  groupIdxInTile = expertGroup % nDispatchGroupsPerTile;
+  const int groupsPerTile = PartitionPolicy::HasUniformFullTiles
+                                ? nDispatchGroupsPerTile
+                                : __shfl_sync(0xffffffff, window.expertGroupsPerTile, expertLane);
+  tileIdx = __shfl_sync(0xffffffff, window.expertFirstTile, expertLane) + expertGroup / groupsPerTile;
+  groupIdxInTile = expertGroup % groupsPerTile;
   return true;
 }
 
@@ -384,16 +388,20 @@ MSCCLPP_DEVICE_INLINE void stageExpertTokensWithPolicy(const KernelParams& param
   uint32_t publicationPhase = 0;
   uint32_t loadPhaseBits = 0;
 
+  using PartitionPolicy = SelectTokenTilePolicy<KernelParams>;
+  constexpr bool PowerOfTwoGroups = (nDispatchGroupsPerTile & (nDispatchGroupsPerTile - 1)) == 0;
   for (int dispatchGroupIdx = blockIdx.x;; dispatchGroupIdx += gridDim.x) {
     int tileIdx = 0;
     int groupIdxInTile = 0;
-    if (!mapGroupToTile<TileN, Types::DispatchWarps>(workspace, nLocalExperts, window, dispatchGroupIdx, laneIdx,
-                                                     tileIdx, groupIdxInTile)) {
+    if (!mapGroupToTile<PartitionPolicy, Types::DispatchWarps>(workspace, nLocalExperts, window, dispatchGroupIdx,
+                                                               laneIdx, tileIdx, groupIdxInTile)) {
       break;
     }
     const int nTileRows = workspace.tokenTiles[tileIdx].nTokens;
-    // Only full tiles are swizzled, so a tail tile's live groups stay first.
-    if (nTileRows == TileN) groupIdxInTile ^= tileIdx & (nDispatchGroupsPerTile - 1);
+    // Only full power-of-two tiles are swizzled, so a tail tile's live groups stay first.
+    if constexpr (PowerOfTwoGroups) {
+      if (nTileRows == TileN) groupIdxInTile ^= tileIdx & (nDispatchGroupsPerTile - 1);
+    }
     const int firstRowInGroup = groupIdxInTile * Types::DispatchWarps;
     // A group covers one row per dispatch warp. Skip groups fully past the live rows; under coalesced publication,
     // padded tail warps in a partially live group still arrive with hasRow=false.
@@ -452,17 +460,14 @@ MSCCLPP_DEVICE_INLINE void stageExpertTokens(const KernelParams& params, Storage
   static_assert(DispatchBytes == sizeof(sharedStorage.dispatch.tiles[0][0]));
   static_assert(alignedMxfpScaleBytes(DispatchBytes) <= sizeof(sharedStorage.dispatch.scales[0][0]));
   constexpr int ElemBytes = KernelParams::Activation == ActivationDtype::Bf16 ? sizeof(__bfloat16) : sizeof(uint8_t);
-  constexpr int TileN = KernelParams::Tiles::N;
-  constexpr int nDispatchGroupsPerTile = (TileN + Types::DispatchWarps - 1) / Types::DispatchWarps;
-  static_assert((nDispatchGroupsPerTile & (nDispatchGroupsPerTile - 1)) == 0,
-                "XOR group swizzling needs a power-of-two group count");
+  using PartitionPolicy = SelectTokenTilePolicy<KernelParams>;
   const int laneIdx = threadIdx.x % WARP_SIZE;
   const int hidden = Hidden > 0 ? Hidden : params.config.hidden;
   const int rowBytes = hidden * ElemBytes;
   const int nChunks = (rowBytes + DispatchBytes - 1) / DispatchBytes;
   const int nLocalExperts = params.config.numExperts / params.config.worldSize;
   const ExpertWindow window =
-      loadExpertWindow<TileN, Types::DispatchWarps>(params.workspace, nLocalExperts, 0, 0, laneIdx);
+      loadExpertWindow<PartitionPolicy, Types::DispatchWarps>(params.workspace, nLocalExperts, 0, 0, laneIdx);
   stageExpertTokensWithPolicy<PublishPolicy, LocalGather, DispatchBytes>(
       params, sharedStorage, localWarp, laneIdx, hidden, rowBytes, nChunks, nLocalExperts, window, nRuntimeTokens,
       directInput, directInputScale, directScores);

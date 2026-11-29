@@ -122,14 +122,15 @@ MSCCLPP_DEVICE_INLINE auto mmaW8A16Tiles(
   return make_tuple(currentLoad, currentTransform, accumulateState);
 }
 
-template <int ClusterSize, bool SplitPipelines, ActivationDtype ActDtype, class LoadPipeline, class LoadState,
-          class AccumulatePipeline, class AccumulateState, class Accumulators, class MmaInputs>
+template <class Mainloop, int ClusterSize, bool SplitPipelines, ActivationDtype ActDtype, class LoadPipeline,
+          class LoadState, class AccumulatePipeline, class AccumulateState, class Accumulators, class MmaInputs>
 MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadPipeline& activationPipe, LoadState loadState,
                                              AccumulatePipeline& accPipe, AccumulateState accState,
                                              Accumulators accumulators, const MmaInputs& inputs, int kTiles,
-                                             int validRows) {
+                                             int validRows, int tileBlock) {
   using namespace cute;
   auto [tiled, a, b, sfa, sfb, copyA, sourceA, targetA, copyB, sourceB, targetB] = inputs;
+  auto tileSfb = Mainloop::sliceScaleFactorB(sfb, tileBlock);
   tiled.idesc_.n_dim_ = ((validRows + 15) / 16 * 16) >> 3;
   traceKernel(KernelTracePhase::AccumulatorFree, true, accState.index());
   accPipe.producer_acquire(accState);
@@ -170,7 +171,7 @@ MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadPipelin
 #pragma unroll
       for (int k = 0; k < size<2>(a); ++k) {
         uint32_t scaleA = raw_pointer_cast(sfa(_, _, k).data());
-        uint32_t scaleB = raw_pointer_cast(sfb(_, _, k).data());
+        uint32_t scaleB = raw_pointer_cast(tileSfb(_, _, k).data());
         uint32_t instruction =
             uint32_t(UMMA::make_runtime_instr_desc_block_scaled<>(tiled.idesc_, scaleA, scaleB) >> 32);
         issueW4A8BlockScaledMma<ClusterSize>(destination, a(_, _, k, stage)(0), b(_, _, k, stage)(0), instruction,
@@ -267,9 +268,10 @@ MSCCLPP_DEVICE_INLINE void runMmaRole(const KernelParams& params, Storage& share
         auto accumulator = Mainloop::slice_accumulator(tmemStorage, accumulateState.index());
         auto phase = task.fc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
         traceKernel(phase, true, i);
-        loadState = mmaW4A8Tiles<KernelParams::Tiles::ClusterSize, Types::SplitPipelines, KernelParams::Activation>(
-            loadPipeline, activationPipeline, loadState, accumulatePipeline, accumulateState, accumulator, mmaInputs,
-            kTiles, task.tokens.nTokens);
+        loadState =
+            mmaW4A8Tiles<Mainloop, KernelParams::Tiles::ClusterSize, Types::SplitPipelines, KernelParams::Activation>(
+                loadPipeline, activationPipeline, loadState, accumulatePipeline, accumulateState, accumulator,
+                mmaInputs, kTiles, task.tokens.nTokens, task.block);
         if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters);
         traceKernel(phase, false, i);
         accumulatePipeline.producer_commit(accumulateState);

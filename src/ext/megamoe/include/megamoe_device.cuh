@@ -98,6 +98,89 @@ struct alignas(8) TokenTile {
 
 static_assert(sizeof(TokenTile) == sizeof(uint2));
 
+// Partitions an expert's routed rows into greedy full TileN blocks followed by one tail block.
+template <int TileN_>
+struct GreedyTokenTilePolicy {
+  static constexpr int TileN = TileN_;
+  static constexpr bool HasUniformFullTiles = true;
+
+  __host__ __device__ static constexpr int numBlocks(int nExpertRows) { return (nExpertRows + TileN - 1) / TileN; }
+
+  __host__ __device__ static constexpr int nominalTileRows(int) { return TileN; }
+
+  __host__ __device__ static constexpr int blockRows(int nExpertRows, int blockIdxInExpert, int) {
+    const int remaining = nExpertRows - blockIdxInExpert * TileN;
+    return remaining < TileN ? remaining : TileN;
+  }
+
+  __host__ __device__ static constexpr int routeSlot(int firstBlock, int, int localRow) {
+    return firstBlock * TileN + localRow;
+  }
+
+  template <int DispatchWarps>
+  __host__ __device__ static constexpr int dispatchGroupsPerTile(int) {
+    return (TileN + DispatchWarps - 1) / DispatchWarps;
+  }
+
+  template <int DispatchWarps>
+  __host__ __device__ static constexpr int numDispatchGroups(int nExpertRows) {
+    constexpr int groupsPerTile = (TileN + DispatchWarps - 1) / DispatchWarps;
+    const int nFullTiles = nExpertRows / TileN;
+    const int nTailRows = nExpertRows - nFullTiles * TileN;
+    return nFullTiles * groupsPerTile + (nTailRows + DispatchWarps - 1) / DispatchWarps;
+  }
+};
+
+// Evenly partitions multi-tile experts into RowAlignment-aligned tiles while keeping the total block count unchanged.
+template <int TileN_, int RowAlignment = 32>
+struct BalancedTokenTilePolicy {
+  static constexpr int TileN = TileN_;
+  static constexpr bool HasUniformFullTiles = false;
+  static_assert(TileN % RowAlignment == 0);
+
+  __host__ __device__ static constexpr int numBlocks(int nExpertRows) { return (nExpertRows + TileN - 1) / TileN; }
+
+  __host__ __device__ static constexpr int nominalTileRows(int nExpertRows) {
+    const int blocks = numBlocks(nExpertRows);
+    if (blocks <= 1) return TileN;
+    const int perBlock = (nExpertRows + blocks - 1) / blocks;
+    const int aligned = (perBlock + RowAlignment - 1) & ~(RowAlignment - 1);
+    return aligned < TileN ? aligned : TileN;
+  }
+
+  __host__ __device__ static constexpr int blockRows(int nExpertRows, int blockIdxInExpert, int tileRows) {
+    const int remaining = nExpertRows - blockIdxInExpert * tileRows;
+    return remaining < tileRows ? remaining : tileRows;
+  }
+
+  __host__ __device__ static constexpr int routeSlot(int firstBlock, int tileRows, int localRow) {
+    if (tileRows == TileN) return firstBlock * TileN + localRow;
+    const int blockInExpert = localRow / tileRows;
+    const int rowInBlock = localRow - blockInExpert * tileRows;
+    return (firstBlock + blockInExpert) * TileN + rowInBlock;
+  }
+
+  template <int DispatchWarps>
+  __host__ __device__ static constexpr int dispatchGroupsPerTile(int nExpertRows) {
+    static_assert(RowAlignment % DispatchWarps == 0);
+    return nominalTileRows(nExpertRows) / DispatchWarps;
+  }
+
+  template <int DispatchWarps>
+  __host__ __device__ static constexpr int numDispatchGroups(int nExpertRows) {
+    const int blocks = numBlocks(nExpertRows);
+    if (blocks == 0) return 0;
+    const int tileRows = nominalTileRows(nExpertRows);
+    const int lastRows = nExpertRows - (blocks - 1) * tileRows;
+    return (blocks - 1) * (tileRows / DispatchWarps) + (lastRows + DispatchWarps - 1) / DispatchWarps;
+  }
+};
+
+template <class KernelParams>
+using SelectTokenTilePolicy =
+    std::conditional_t<KernelParams::Collective::BalancedTokenTiles, BalancedTokenTilePolicy<KernelParams::Tiles::N>,
+                       GreedyTokenTilePolicy<KernelParams::Tiles::N>>;
+
 struct Task {
   bool fc1;
   int block;
@@ -349,13 +432,13 @@ using W8A16KernelEntry = void (*)(std::conditional_t<LocalMode != 0, W8A16LocalP
 template <int LocalMode = 0>
 W8A16KernelEntry<LocalMode> w8a16KernelEntry(const NativeConfig& config);
 
-// Routing scratch words ahead of the cached routes: two per-expert arrays, three per-rank arrays, a batch of
+// Routing scratch words ahead of the cached routes: four per-expert arrays, three per-rank arrays, a batch of
 // RouteSegmentBatch segment bounds and bases, and three CTA words, rounded up to an even count so the 8-byte cached
 // routes stay aligned.
 constexpr int RouteSegmentBatch = WARP_SIZE;
 
 __host__ __device__ constexpr size_t routingScratchHeaderInts(int localExperts, int worldSize) {
-  return (2 * size_t(localExperts) + 3 * size_t(worldSize) + 2 * RouteSegmentBatch + 3 + 1) / 2 * 2;
+  return (4 * size_t(localExperts) + 3 * size_t(worldSize) + 2 * RouteSegmentBatch + 3 + 1) / 2 * 2;
 }
 
 template <class T>
