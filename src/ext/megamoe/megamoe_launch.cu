@@ -225,145 +225,64 @@ __global__ void quantizeInputStaticKernel(const __bfloat16* input, uint8_t* quan
   }
 }
 
-template <int Hidden, int Slots, int Threads = 1024, bool TriggerNext = false>
-__global__ __launch_bounds__(Threads,
-                             1024 / Threads) void combineSlotsStandaloneKernel(const uint4* __restrict__ partial,
-                                                                               const int32_t* __restrict__ routeIds,
-                                                                               __bfloat16* __restrict__ output,
-                                                                               int tokens, int hidden) {
+template <int Threads, bool CombineRouteWeights, bool TriggerNext = false>
+__global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKernel(
+    const uint4* __restrict__ partial, const int32_t* __restrict__ routeIds, const float* __restrict__ routeWeights,
+    __bfloat16* __restrict__ output, int tokens, int vectors, cutlass::FastDivmod tokenTasks, int topK) {
   constexpr int Elements = mscclpp::bf16x8::Size;
   constexpr int WarpsPerCta = Threads / WARP_SIZE;
-  static_assert((Threads == 512 || Threads == 1024) && Slots == 14 && (Hidden == 0 || Hidden % Elements == 0));
-  const int vectors = (Hidden > 0 ? Hidden : hidden) / Elements;
-  const int tokenTasks = (vectors + WARP_SIZE - 1) / WARP_SIZE;
-  const int tasks = tokens * tokenTasks;
-  const int lane = threadIdx.x % WARP_SIZE;
-  const int warps = int(gridDim.x) * WarpsPerCta;
-  int task = (int(threadIdx.x) / WARP_SIZE) * int(gridDim.x) + int(blockIdx.x);
-  auto loadMask = [&](int t) -> uint32_t {
-    int id = (t < tasks && lane < Slots) ? routeIds[(t / tokenTasks) * Slots + lane] : -1;
-    return __ballot_sync(0xffffffff, id >= 0);
-  };
-  uint32_t nextMask = (task < tasks) ? loadMask(task) : 0u;
-  cudaGridDependencySynchronize();
-  if constexpr (TriggerNext) {
-    if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
-  }
-  if (task >= tasks) return;
-  const bool aligned = (reinterpret_cast<uintptr_t>(output) & 15) == 0;
-  for (; task < tasks; task += warps) {
-    const int token = task / tokenTasks;
-    const int first = (task % tokenTasks) * WARP_SIZE + lane;
-    const uint32_t routedMask = nextMask;
-    nextMask = loadMask(task + warps);
-    const bool validVec = (Hidden > 0 && (Hidden / Elements) % WARP_SIZE == 0) || first < vectors;
-    const uint4* source = partial + size_t(token * Slots) * vectors + first;
-    mscclpp::f32x8 sum;
-#pragma unroll
-    for (int element = 0; element < Elements; ++element) sum.data[element] = 0.0f;
-    if constexpr (Hidden > 0) {
-      mscclpp::bf16x8 values[Slots];
-#pragma unroll
-      for (int slot = 0; slot < Slots; ++slot) {
-        values[slot].storage = make_uint4(0, 0, 0, 0);
-        if (((routedMask & (1u << slot)) != 0) && validVec) values[slot].storage = __ldcg(source + slot * vectors);
-      }
-#pragma unroll
-      for (int slot = 0; slot < Slots; ++slot) {
-        auto partialValues = mscclpp::to<mscclpp::f32x8>(values[slot]);
-#pragma unroll
-        for (int element = 0; element < Elements; ++element) sum.data[element] += partialValues.data[element];
-      }
-    } else {
-      constexpr int HalfSlots = Slots / 2;
-      for (int base = 0; base < Slots; base += HalfSlots) {
-        mscclpp::bf16x8 values[HalfSlots];
-#pragma unroll
-        for (int slot = 0; slot < HalfSlots; ++slot) {
-          values[slot].storage = make_uint4(0, 0, 0, 0);
-          if (((routedMask & (1u << (base + slot))) != 0) && validVec)
-            values[slot].storage = __ldcg(source + size_t(base + slot) * vectors);
-        }
-#pragma unroll
-        for (int slot = 0; slot < HalfSlots; ++slot) {
-          auto partialValues = mscclpp::to<mscclpp::f32x8>(values[slot]);
-#pragma unroll
-          for (int element = 0; element < Elements; ++element) sum.data[element] += partialValues.data[element];
-        }
-      }
-    }
-    if (validVec) {
-      auto outValues = mscclpp::to<mscclpp::bf16x8>(sum);
-      __bfloat16* dst = output + (size_t(token) * vectors + first) * Elements;
-      if (aligned) {
-        *reinterpret_cast<uint4*>(dst) = outValues.storage;
-      } else {
-#pragma unroll
-        for (int element = 0; element < Elements; ++element) dst[element] = outValues.data[element];
-      }
-    }
-  }
-}
+  constexpr int SlotBatch = 4;
+  static_assert(Threads == 512 || Threads == 1024);
 
-template <bool CombineRouteWeights, bool TriggerNext = false>
-__global__ __launch_bounds__(512, 2) void combineGeneralStandaloneKernel(const uint4* __restrict__ partial,
-                                                                         const int32_t* __restrict__ routeIds,
-                                                                         const float* __restrict__ routeWeights,
-                                                                         __bfloat16* __restrict__ output, int tokens,
-                                                                         int hidden, int topK) {
-  constexpr int Elements = mscclpp::bf16x8::Size;
-  constexpr int WarpsPerCta = 512 / WARP_SIZE;
-  constexpr int CombineSlots = 8;
-  const int vectors = hidden / Elements;
-  const int tokenTasks = (vectors + WARP_SIZE - 1) / WARP_SIZE;
-  const int tasks = tokens * tokenTasks;
+  const int tasks = tokens * tokenTasks.divisor;
   const int lane = threadIdx.x % WARP_SIZE;
   const int warps = int(gridDim.x) * WarpsPerCta;
   int task = (int(threadIdx.x) / WARP_SIZE) * int(gridDim.x) + int(blockIdx.x);
-  auto loadMask = [&](int t, int base) -> uint32_t {
-    int id = (t < tasks && lane < CombineSlots && base + lane < topK)
-                 ? routeIds[size_t(t / tokenTasks) * topK + base + lane]
-                 : -1;
+
+  // `topK <= 32` fits in one warp, so each lane prefetches one slot's route ID for the next task.
+  auto loadRouteMask = [&](int t) -> uint32_t {
+    const int token = (t < tasks) ? tokenTasks.div(t) : 0;
+    const int id = (t < tasks && lane < topK) ? routeIds[size_t(token) * topK + lane] : -1;
     return __ballot_sync(0xffffffff, id >= 0);
   };
-  uint32_t nextMask = (task < tasks) ? loadMask(task, 0) : 0u;
+
+  uint32_t nextMask = (task < tasks) ? loadRouteMask(task) : 0u;
   cudaGridDependencySynchronize();
   if constexpr (TriggerNext) {
     if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
   }
   if (task >= tasks) return;
+
   const bool aligned = (reinterpret_cast<uintptr_t>(output) & 15) == 0;
   for (; task < tasks; task += warps) {
-    const int token = task / tokenTasks;
-    const int first = (task % tokenTasks) * WARP_SIZE + lane;
-    const uint32_t firstBatchMask = nextMask;
-    nextMask = loadMask(task + warps, 0);
+    int token = 0;
+    int taskInToken = 0;
+    tokenTasks(token, taskInToken, task);
+    const int first = taskInToken * WARP_SIZE + lane;
+    const uint32_t routedMask = nextMask;
+    nextMask = loadRouteMask(task + warps);
     const bool validVec = first < vectors;
+
     mscclpp::f32x8 sum;
-#pragma unroll
-    for (int element = 0; element < Elements; ++element) sum.data[element] = 0.0f;
-    for (int base = 0; base < topK; base += CombineSlots) {
-      const uint32_t routedMask = (base == 0) ? firstBatchMask : loadMask(task, base);
+    zeroFloat8(sum);
+    for (int base = 0; base < topK; base += SlotBatch) {
+      const uint32_t batchMask = (routedMask >> base) & ((1u << SlotBatch) - 1u);
+      if (batchMask == 0u) continue;
       const uint4* source = partial + size_t(token * topK + base) * vectors + first;
-      mscclpp::bf16x8 values[CombineSlots];
+      mscclpp::bf16x8 values[SlotBatch];
 #pragma unroll
-      for (int slot = 0; slot < CombineSlots; ++slot) {
+      for (int slot = 0; slot < SlotBatch; ++slot) {
         values[slot].storage = make_uint4(0, 0, 0, 0);
-        if (((routedMask & (1u << slot)) != 0) && validVec)
+        if (((batchMask & (1u << slot)) != 0) && validVec)
           values[slot].storage = __ldcg(source + size_t(slot) * vectors);
       }
 #pragma unroll
-      for (int slot = 0; slot < CombineSlots; ++slot) {
-        const bool routed = (routedMask & (1u << slot)) != 0;
+      for (int slot = 0; slot < SlotBatch; ++slot) {
+        const bool routed = (batchMask & (1u << slot)) != 0;
         const float slotWeight =
             (CombineRouteWeights && routed) ? routeWeights[size_t(token) * topK + base + slot] : 1.0f;
         auto partialValues = mscclpp::to<mscclpp::f32x8>(values[slot]);
-#pragma unroll
-        for (int element = 0; element < Elements; ++element) {
-          sum.data[element] = CombineRouteWeights
-                                  ? __fmaf_rn(partialValues.data[element], slotWeight, sum.data[element])
-                                  : (sum.data[element] + partialValues.data[element]);
-        }
+        accumulateWeightedFloat8<CombineRouteWeights>(sum, partialValues, slotWeight);
       }
     }
     if (validVec) {
@@ -668,84 +587,43 @@ void launchStandaloneCombine(const NativeConfig& config, void* local, const Symm
   const int tokenTasks = (vectors + WARP_SIZE - 1) / WARP_SIZE;
   const auto* partial = reinterpret_cast<const uint4*>(detail::at<__bfloat16>(local, symmetric.partialOutput));
   const int32_t* routeIds = ids ? ids : detail::at<int32_t>(local, symmetric.topkIds);
+  const float* routeWeights = scores ? scores : detail::at<float>(local, symmetric.topkWeights);
   auto* outBf16 = static_cast<__bfloat16*>(output);
   cudaLaunchAttribute combineAttr[1]{};
   combineAttr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   combineAttr[0].val.programmaticStreamSerializationAllowed = 1;
-  if (!config.combineRouteWeights && config.topK == 14) {
-    auto launchSlots14 = [&]<int Threads, bool TriggerNext>() {
-      constexpr int WarpsPerCta = Threads / WARP_SIZE;
-      const int combineCtas = std::min(planCtas, std::max(1, (tokens * tokenTasks + WarpsPerCta - 1) / WarpsPerCta));
-      cudaLaunchConfig_t combineLaunch{};
-      combineLaunch.gridDim = dim3(combineCtas);
-      combineLaunch.blockDim = dim3(Threads);
-      combineLaunch.stream = stream;
-      combineLaunch.attrs = combineAttr;
-      combineLaunch.numAttrs = 1;
-      switch (config.hidden) {
-        case 4096:
-          MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&combineLaunch,
-                                               detail::combineSlotsStandaloneKernel<4096, 14, Threads, TriggerNext>,
-                                               partial, routeIds, outBf16, tokens, config.hidden));
-          break;
-        case 5120:
-          MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&combineLaunch,
-                                               detail::combineSlotsStandaloneKernel<5120, 14, Threads, TriggerNext>,
-                                               partial, routeIds, outBf16, tokens, config.hidden));
-          break;
-        case 8192:
-          MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&combineLaunch,
-                                               detail::combineSlotsStandaloneKernel<8192, 14, Threads, TriggerNext>,
-                                               partial, routeIds, outBf16, tokens, config.hidden));
-          break;
-        case 9216:
-          MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&combineLaunch,
-                                               detail::combineSlotsStandaloneKernel<9216, 14, Threads, TriggerNext>,
-                                               partial, routeIds, outBf16, tokens, config.hidden));
-          break;
-        default:
-          MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&combineLaunch,
-                                               detail::combineSlotsStandaloneKernel<0, 14, Threads, TriggerNext>,
-                                               partial, routeIds, outBf16, tokens, config.hidden));
-          break;
-      }
-    };
-    if (tokens < 128) {
-      if (triggerNext)
-        launchSlots14.template operator()<512, true>();
-      else
-        launchSlots14.template operator()<512, false>();
-    } else {
-      if (triggerNext)
-        launchSlots14.template operator()<1024, true>();
-      else
-        launchSlots14.template operator()<1024, false>();
-    }
-  } else {
-    const int combineCtas = std::min(planCtas, std::max(1, (tokens * tokenTasks + 15) / 16));
-    const float* routeWeights = scores ? scores : detail::at<float>(local, symmetric.topkWeights);
+  const cutlass::FastDivmod tokenTaskDivisor(tokenTasks);
+  auto launch = [&]<int Threads, bool CombineRouteWeights, bool TriggerNext>() {
+    constexpr int WarpsPerCta = Threads / WARP_SIZE;
+    const int combineCtas = std::min(planCtas, std::max(1, (tokens * tokenTasks + WarpsPerCta - 1) / WarpsPerCta));
     cudaLaunchConfig_t combineLaunch{};
     combineLaunch.gridDim = dim3(combineCtas);
-    combineLaunch.blockDim = dim3(512);
+    combineLaunch.blockDim = dim3(Threads);
     combineLaunch.stream = stream;
     combineLaunch.attrs = combineAttr;
     combineLaunch.numAttrs = 1;
-    auto launchGeneral = [&]<bool CombineRouteWeights, bool TriggerNext>() {
-      MSCCLPP_CUDATHROW(
-          cudaLaunchKernelEx(&combineLaunch, detail::combineGeneralStandaloneKernel<CombineRouteWeights, TriggerNext>,
-                             partial, routeIds, routeWeights, outBf16, tokens, config.hidden, config.topK));
-    };
-    if (config.combineRouteWeights) {
-      if (triggerNext)
-        launchGeneral.template operator()<true, true>();
-      else
-        launchGeneral.template operator()<true, false>();
-    } else {
-      if (triggerNext)
-        launchGeneral.template operator()<false, true>();
-      else
-        launchGeneral.template operator()<false, false>();
-    }
+    MSCCLPP_CUDATHROW(
+        cudaLaunchKernelEx(&combineLaunch, detail::combineStandaloneKernel<Threads, CombineRouteWeights, TriggerNext>,
+                           partial, routeIds, routeWeights, outBf16, tokens, vectors, tokenTaskDivisor, config.topK));
+  };
+
+  auto launchForWeightMode = [&]<int Threads, bool CombineRouteWeights>() {
+    if (triggerNext)
+      launch.template operator()<Threads, CombineRouteWeights, true>();
+    else
+      launch.template operator()<Threads, CombineRouteWeights, false>();
+  };
+
+  if (tokens < 128) {
+    if (config.combineRouteWeights)
+      launchForWeightMode.template operator()<512, true>();
+    else
+      launchForWeightMode.template operator()<512, false>();
+  } else {
+    if (config.combineRouteWeights)
+      launchForWeightMode.template operator()<1024, true>();
+    else
+      launchForWeightMode.template operator()<1024, false>();
   }
 }
 

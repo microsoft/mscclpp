@@ -335,8 +335,17 @@ def test_native_w8a16_routed_and_graph():
     del context_combine
 
 
-@pytest.mark.parametrize("activation_dtype,activation_scale", [("mxfp8", None), ("fp8_static", 0.25)])
-def test_native_w4a8_combine_route_weights(activation_dtype, activation_scale):
+@pytest.mark.parametrize(
+    "activation_dtype,activation_scale,hidden,intermediate,num_experts,top_k,tokens",
+    [
+        ("mxfp8", None, 4096, 5120, 4, 2, 33),
+        ("mxfp8", None, 5120, 2688, 16, 14, 130),
+        ("fp8_static", 0.25, 4096, 5120, 4, 2, 33),
+    ],
+)
+def test_native_w4a8_combine_route_weights(
+    activation_dtype, activation_scale, hidden, intermediate, num_experts, top_k, tokens
+):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.ext.megamoe import MegaMoE, is_available
     from mscclpp.ext.megamoe.benchmark import _reference, _weights
@@ -352,11 +361,11 @@ def test_native_w4a8_combine_route_weights(activation_dtype, activation_scale):
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     config = _config(
         world_size=1,
-        max_tokens=33,
-        hidden=4096,
-        intermediate=5120,
-        num_experts=4,
-        top_k=2,
+        max_tokens=tokens,
+        hidden=hidden,
+        intermediate=intermediate,
+        num_experts=num_experts,
+        top_k=top_k,
         sm_margin=sm_count - 8,
         activation_dtype=activation_dtype,
         activation_scale=activation_scale,
@@ -367,11 +376,12 @@ def test_native_w4a8_combine_route_weights(activation_dtype, activation_scale):
     torch.manual_seed(5179)
     weights = _weights(config, device)
     context = MegaMoE(config, Communicator(bootstrap), *weights)
-    inputs = torch.randn((33, 4096), device=device, dtype=torch.bfloat16).mul_(0.125)
-    ids = torch.arange(33, device=device, dtype=torch.int32).remainder(4)
-    ids = torch.stack((ids, (ids + 1).remainder(4)), dim=1).contiguous()
-    ids[::7, 1] = -1
-    scores = torch.rand((33, 2), device=device, dtype=torch.float32)
+    inputs = torch.randn((tokens, hidden), device=device, dtype=torch.bfloat16).mul_(0.125)
+    base_ids = torch.arange(tokens, device=device, dtype=torch.int32).unsqueeze(1)
+    ids = (base_ids + torch.arange(top_k, device=device, dtype=torch.int32).unsqueeze(0)).remainder(num_experts)
+    ids = ids.contiguous()
+    ids[::7, -1] = -1
+    scores = torch.rand((tokens, top_k), device=device, dtype=torch.float32)
     scores[ids == -1] = float("nan")
     output = context(inputs, ids, scores, validate_routing=False)
     torch.cuda.synchronize()
