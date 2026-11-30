@@ -3,6 +3,10 @@
 
 #include "doca_rcx.hpp"
 
+#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+#include "doca_mrc_qp.hpp"
+#endif
+
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <doca_dev.h>
@@ -19,6 +23,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -31,6 +36,17 @@
 
 namespace mscclpp::detail {
 namespace {
+
+bool useNativeMrcQps() {
+  const char* factory = std::getenv("MSCCLPP_DOCA_RCX_QP_FACTORY");
+  if (!factory || std::strcmp(factory, "doca") == 0) return false;
+  if (std::strcmp(factory, "mrc") != 0) throw std::invalid_argument("MSCCLPP_DOCA_RCX_QP_FACTORY must be doca or mrc");
+#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+  return true;
+#else
+  throw std::runtime_error("Native-MRC QP export was not built; enable MSCCLPP_DOCA_RCX_MRC_EXPORT");
+#endif
+}
 
 #if CUDA_VERSION < 12080 || !defined(MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT)
 #error "SDK RCX Data Direct requires CUDA >= 12.8 and Data Direct-capable mlx5 headers"
@@ -267,6 +283,10 @@ struct DocaRcxQp::Impl {
   bool connected = false;
   bool connectionAttempted = false;
   bool closing = false;
+  const bool nativeFactory = useNativeMrcQps();
+#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+  std::unique_ptr<DocaMrcQp> nativeQp;
+#endif
   Resource<doca_verbs_context> context{"doca_verbs_context_destroy", doca_verbs_context_destroy};
   Resource<doca_dev> device{"doca_dev_close", doca_dev_close};
   Resource<doca_verbs_pd> pd{"doca_verbs_pd_destroy", doca_verbs_pd_destroy};
@@ -285,6 +305,29 @@ struct DocaRcxQp::Impl {
   doca_gpu_dev_verbs_qp* gpuQp = nullptr;
   Resource<void> progressMemory{"doca_gpu_mem_free(progress)",
                                 [this](void* ptr) { return doca_gpu_mem_free(gpu.get(), ptr); }};
+
+  doca_verbs_qp* qpHandle() const {
+#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+    if (nativeQp) return nativeQp->captured().qp;
+#endif
+    return qp.get();
+  }
+
+  void initializeGpu() {
+    int currentDevice = 0;
+    char pci[32]{};
+    checkCuda(cudaGetDevice(&currentDevice), "cudaGetDevice");
+    checkCuda(cudaDeviceGetPCIBusId(pci, sizeof(pci), currentDevice), "cudaDeviceGetPCIBusId");
+    check(doca_gpu_create(pci, gpu.out()), "doca_gpu_create");
+  }
+
+  void initializeProgress() {
+    check(doca_gpu_verbs_get_qp_dev(exported.get(), &gpuQp), "doca_gpu_verbs_get_qp_dev");
+    if (!gpuQp) throw std::runtime_error("SDK exported a null GPU QP handle");
+    check(doca_gpu_mem_alloc(gpu.get(), pageSize(), pageSize(), DOCA_GPU_MEM_TYPE_GPU, progressMemory.out(), nullptr),
+          "doca_gpu_mem_alloc(progress)");
+    checkCuda(cudaMemset(progressMemory.get(), 0, sizeof(DocaRcxProgress)), "cudaMemset(progress)");
+  }
 
   void createCq(GpuRegion& ring, Resource<doca_verbs_cq>& cq) {
     const size_t ringBytes = config.queueDepth * sizeof(mlx5_cqe64);
@@ -340,6 +383,21 @@ struct DocaRcxQp::Impl {
       default:
         throw std::runtime_error("Unsupported RCX active MTU");
     }
+#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+    if (nativeFactory) {
+      nativeQp = std::make_unique<DocaMrcQp>(callerPd, config);
+      const auto& captured = nativeQp->captured();
+      local.qpn = captured.qpn;
+      check(doca_verbs_bridge_verbs_context_get_default_doca_dev(captured.context, device.out()),
+            "get native SDK device");
+      initializeGpu();
+      check(doca_gpu_verbs_export_qp(gpu.get(), device.get(), captured.qp, DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB,
+                                     nullptr, captured.sendCq, captured.recvCq, exported.out()),
+            "doca_gpu_verbs_export_qp(native MRC)");
+      initializeProgress();
+      return;
+    }
+#endif
     check(
         doca_verbs_bridge_verbs_context_import(callerPd->context, DOCA_VERBS_CONTEXT_CREATE_FLAGS_NONE, context.out()),
         "doca_verbs_bridge_verbs_context_import");
@@ -355,11 +413,7 @@ struct DocaRcxQp::Impl {
     attributes.close();
     check(doca_verbs_bridge_verbs_context_get_default_doca_dev(context.get(), device.out()), "get SDK device");
     check(doca_verbs_bridge_verbs_pd_import(callerPd, pd.out()), "doca_verbs_bridge_verbs_pd_import");
-    int currentDevice = 0;
-    char pci[32]{};
-    checkCuda(cudaGetDevice(&currentDevice), "cudaGetDevice");
-    checkCuda(cudaDeviceGetPCIBusId(pci, sizeof(pci), currentDevice), "cudaDeviceGetPCIBusId");
-    check(doca_gpu_create(pci, gpu.out()), "doca_gpu_create");
+    initializeGpu();
     check(doca_uar_create(device.get(), DOCA_UAR_ALLOCATION_TYPE_NONCACHE_DEDICATED, uar.out()), "doca_uar_create");
     createCq(sendRing, sendCq);
     createCq(recvRing, recvCq);
@@ -387,11 +441,7 @@ struct DocaRcxQp::Impl {
     check(doca_gpu_verbs_export_qp(gpu.get(), device.get(), qp.get(), DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB,
                                    qpRing.memory.get(), sendCq.get(), recvCq.get(), exported.out()),
           "doca_gpu_verbs_export_qp");
-    check(doca_gpu_verbs_get_qp_dev(exported.get(), &gpuQp), "doca_gpu_verbs_get_qp_dev");
-    if (!gpuQp) throw std::runtime_error("SDK exported a null GPU QP handle");
-    check(doca_gpu_mem_alloc(gpu.get(), pageSize(), pageSize(), DOCA_GPU_MEM_TYPE_GPU, progressMemory.out(), nullptr),
-          "doca_gpu_mem_alloc(progress)");
-    checkCuda(cudaMemset(progressMemory.get(), 0, sizeof(DocaRcxProgress)), "cudaMemset(progress)");
+    initializeProgress();
   }
 
   void close() {
@@ -411,6 +461,9 @@ struct DocaRcxQp::Impl {
     pd.close();
     device.close();
     context.close();
+#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+    nativeQp.reset();
+#endif
   }
 };
 
@@ -462,6 +515,15 @@ void DocaRcxQp::connect(const DocaRcxAddress& remote) {
   }
   const auto mtu = mtuFromBytes(remote.mtu);
   const auto localMtu = mtuFromBytes(impl_->local.mtu);
+#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+  if (impl_->nativeQp) {
+    impl_->connectionAttempted = true;
+    impl_->nativeQp->connect(impl_->local, remote);
+    impl_->connected = true;
+    verifyReady();
+    return;
+  }
+#endif
   Resource<doca_verbs_ah_attr> ah{"doca_verbs_ah_attr_destroy", doca_verbs_ah_attr_destroy};
   check(doca_verbs_ah_attr_create(impl_->context.get(), ah.out()), "doca_verbs_ah_attr_create");
   const auto addressType =
@@ -528,7 +590,7 @@ void DocaRcxQp::verifyReady() const {
   check(doca_verbs_qp_attr_create(attr.out()), "query QP attributes");
   check(doca_verbs_qp_init_attr_create(init.out()), "query QP initial attributes");
   int mask = 0;
-  check(doca_verbs_qp_query(impl_->qp.get(), attr.get(), init.get(), &mask), "doca_verbs_qp_query");
+  check(doca_verbs_qp_query(impl_->qpHandle(), attr.get(), init.get(), &mask), "doca_verbs_qp_query");
   const int required = DOCA_VERBS_QP_ATTR_CURRENT_STATE | DOCA_VERBS_QP_ATTR_ALLOW_REMOTE_WRITE |
                        DOCA_VERBS_QP_ATTR_ALLOW_REMOTE_READ | DOCA_VERBS_QP_ATTR_ATOMIC_MODE |
                        DOCA_VERBS_QP_ATTR_MAX_DEST_RD_ATOMIC | DOCA_VERBS_QP_ATTR_MAX_QP_RD_ATOMIC;
@@ -536,8 +598,8 @@ void DocaRcxQp::verifyReady() const {
       doca_verbs_qp_attr_get_current_state(attr.get()) != DOCA_VERBS_QP_STATE_RTS ||
       !doca_verbs_qp_attr_get_allow_remote_write(attr.get()) || doca_verbs_qp_attr_get_allow_remote_read(attr.get()) ||
       doca_verbs_qp_attr_get_atomic_mode(attr.get()) != DOCA_VERBS_QP_ATOMIC_MODE_NONE ||
-      doca_verbs_qp_attr_get_max_dest_rd_atomic(attr.get()) != 1 ||
-      doca_verbs_qp_attr_get_max_rd_atomic(attr.get()) != 1) {
+      (!impl_->nativeFactory && (doca_verbs_qp_attr_get_max_dest_rd_atomic(attr.get()) != 1 ||
+                                 doca_verbs_qp_attr_get_max_rd_atomic(attr.get()) != 1))) {
     throw std::runtime_error("SDK QP query did not confirm write-only RCX RTS state");
   }
   init.close();

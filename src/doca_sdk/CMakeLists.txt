@@ -32,6 +32,33 @@ target_include_directories(mscclpp_doca_rcx PUBLIC
 target_include_directories(mscclpp_doca_rcx SYSTEM PRIVATE
     "${DOCA_GPUNETIO_INCLUDE_DIR}" "${DOCA_VERBS_INCLUDE_DIR}" ${IBVERBS_INCLUDE_DIRS} ${MLX5_INCLUDE_DIRS})
 target_compile_definitions(mscclpp_doca_rcx PRIVATE DOCA_ALLOW_EXPERIMENTAL_API)
+if(MSCCLPP_DOCA_RCX_MRC_EXPORT)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "Native-MRC QP capture requires Linux ELF symbol interposition.")
+    endif()
+    find_path(DOCA_NATIVE_MRC_INCLUDE_DIR mrc.h
+        HINTS "${MSCCLPP_DOCA_ROOT}/include" /opt/mellanox/doca/include REQUIRED)
+    find_library(DOCA_NATIVE_MRC_LIBRARY NAMES nv_mrc
+        HINTS "${MSCCLPP_DOCA_ROOT}/lib/${CMAKE_LIBRARY_ARCHITECTURE}"
+              "${MSCCLPP_DOCA_ROOT}/lib64"
+              "/opt/mellanox/doca/lib/${CMAKE_LIBRARY_ARCHITECTURE}" REQUIRED)
+    add_library(mscclpp_doca_mrc_capture SHARED doca_mrc_capture.cc)
+    target_include_directories(mscclpp_doca_mrc_capture PRIVATE "${PROJECT_SOURCE_DIR}/src/include")
+    target_include_directories(mscclpp_doca_mrc_capture SYSTEM PRIVATE "${DOCA_VERBS_INCLUDE_DIR}")
+    target_compile_definitions(mscclpp_doca_mrc_capture PRIVATE DOCA_ALLOW_EXPERIMENTAL_API)
+    target_link_libraries(mscclpp_doca_mrc_capture PRIVATE "${DOCA_VERBS_LIBRARY}" ${CMAKE_DL_LIBS})
+    target_link_options(mscclpp_doca_mrc_capture PRIVATE
+        "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/doca_mrc_capture.map")
+    set_target_properties(mscclpp_doca_mrc_capture PROPERTIES
+        VERSION ${MSCCLPP_VERSION} SOVERSION ${MSCCLPP_SOVERSION}
+        LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/doca_mrc_capture.map")
+    install(TARGETS mscclpp_doca_mrc_capture LIBRARY DESTINATION ${INSTALL_PREFIX}/lib)
+    target_sources(mscclpp_doca_rcx PRIVATE doca_mrc_qp.cc)
+    target_include_directories(mscclpp_doca_rcx SYSTEM PRIVATE "${DOCA_NATIVE_MRC_INCLUDE_DIR}")
+    target_compile_definitions(mscclpp_doca_rcx PRIVATE MSCCLPP_DOCA_RCX_MRC_EXPORT)
+    # Capture must precede SDK verbs in ELF lookup order; never use the legacy MRC shim.
+    target_link_libraries(mscclpp_doca_rcx PRIVATE mscclpp_doca_mrc_capture "${DOCA_NATIVE_MRC_LIBRARY}")
+endif()
 target_link_libraries(mscclpp_doca_rcx PRIVATE
     "${DOCA_GPUNETIO_LIBRARY}" "${DOCA_VERBS_LIBRARY}" "${DOCA_COMMON_LIBRARY}"
     CUDA::cudart CUDA::cuda_driver ${IBVERBS_LIBRARIES} ${MLX5_LIBRARIES})

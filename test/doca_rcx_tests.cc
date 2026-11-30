@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "doca_rcx.hpp"
@@ -104,7 +105,7 @@ void exerciseLifecycle(ibv_pd* pd) {
     ASSERT_EQ(attributes.device, 0);
     std::cout << "SDK_RCX_READY rank=" << rank << " iteration=" << iteration
               << " hca=" << std::getenv("MSCCLPP_DOCA_HCA") << " qpn=" << local.qpn << " remote_qpn=" << remote.qpn
-              << " remote_read=0 remote_atomic=0 read_atomic_capacity=1\n";
+              << " remote_read=0 remote_atomic=0 write_only_rts_verified=1\n";
     checkIb(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(before close)");
     // Cover both checked release and the RAII path.
     if (iteration != 1) {
@@ -114,6 +115,39 @@ void exerciseLifecycle(ibv_pd* pd) {
       requireThrows<std::logic_error>([&] { qp.connect(remote); });
     }
   }
+}
+
+void exerciseFactorySelection(ibv_pd* pd) {
+  using namespace mscclpp::detail;
+  constexpr auto name = "MSCCLPP_DOCA_RCX_QP_FACTORY";
+  struct RestoreEnvironment {
+    const char* name;
+    bool present;
+    std::string value;
+    ~RestoreEnvironment() {
+      const int status = present ? setenv(name, value.c_str(), 1) : unsetenv(name);
+      if (status != 0) {
+        std::perror("restore QP factory environment");
+        std::terminate();
+      }
+    }
+  };
+  const char* previous = std::getenv(name);
+  RestoreEnvironment restore{name, previous != nullptr, previous ? previous : ""};
+  for (const char* invalid : {"", "unknown"}) {
+    checkIb(setenv(name, invalid, 1), "set invalid QP factory");
+    requireThrows<std::invalid_argument>([&] { DocaRcxQp qp(pd, {}); });
+  }
+#ifndef MSCCLPP_DOCA_RCX_MRC_EXPORT
+  checkIb(setenv(name, "mrc", 1), "select unavailable MRC factory");
+  requireThrows<std::runtime_error>([&] { DocaRcxQp qp(pd, {}); });
+#endif
+  checkIb(setenv(name, "doca", 1), "select DOCA factory");
+  DocaRcxQp explicitDoca(pd, {});
+  explicitDoca.close();
+  checkIb(unsetenv(name), "select default QP factory");
+  DocaRcxQp defaultDoca(pd, {});
+  defaultDoca.close();
 }
 
 void freeAllocation(void* ptr) {
@@ -549,6 +583,8 @@ void exerciseConcurrentAccumulation(ibv_pd* pd) {
 }  // namespace
 
 TEST(DocaRcxTest, CreateConnectExportAndRelease) { runScoped(exerciseLifecycle); }
+
+TEST(DocaRcxTest, QpFactorySelection) { runScoped(exerciseFactorySelection); }
 
 TEST(DocaRcxTest, DataDirectLogicalSubranges) { runScoped(exerciseRegistration); }
 

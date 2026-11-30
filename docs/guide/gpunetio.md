@@ -203,6 +203,52 @@ validation of both buffer halves run outside bandwidth timing. These measurement
 SDK receive-consistency and software-command costs and are not directly equivalent to native
 local-only flush or an unconstrained streaming bandwidth test.
 
+### Selecting the SDK RCX QP creation API
+
+The SDK RCX backend creates QPs directly with `doca_verbs_qp_create()` by default.
+To additionally build the experimental native-MRC creation/export path:
+
+```bash
+cmake -S . -B build-sdk \
+  -DMSCCLPP_USE_CUDA=ON \
+  -DMSCCLPP_USE_DOCA_RCX=ON \
+  -DMSCCLPP_DOCA_RCX_MRC_EXPORT=ON \
+  -DMSCCLPP_USE_MRC=OFF \
+  -DMSCCLPP_DOCA_ROOT=/path/to/doca-sdk
+cmake --build build-sdk -j
+```
+
+This requires the matching native `mrc.h` headers and `libnv_mrc`, in addition to the SDK components.
+With that option enabled, select either factory in the same binary:
+
+```bash
+export MSCCLPP_DOCA_RCX_QP_FACTORY=doca  # Direct DOCA creation; also the default when unset.
+export MSCCLPP_DOCA_RCX_QP_FACTORY=mrc   # Native mrc_create_qp(), then SDK GPUNetIO export.
+```
+
+Set the variable before creating QPs/endpoints and propagate it to every MPI rank.
+It selects both the network QP and the local DUMP consistency QP. Both factories use the
+same SDK GPU posting/receive path, aligned Data Direct registration, exclusive GPU owner,
+and PortChannel command/acknowledgment protocol; neither uses a host proxy.
+Changing the variable does not convert an existing QP. Empty/unknown values fail explicitly,
+and selecting `mrc` without the build option fails rather than falling back.
+
+Native MRC creates and connects its own QPs/CQs. A bundled, thread-local, passive capture helper
+observes the internal `doca_verbs_qp_create@EXPERIMENTAL` call without changing its arguments.
+The backend requires exactly one captured external RCX QP with the same QPN as `mrc_get_qpn()`,
+exports its send and receive queues/CQs through `doca_gpu_verbs_export_qp()`, and verifies write-only RTS state.
+Native MRC retains ownership of its resources; the GPU export is released before native teardown.
+CPU posting/polling must not be mixed with GPU ownership of those queues.
+
+This is experimental: the installed native MRC API has no public underlying-DOCA-QP getter.
+It depends on same-thread native creation through an interposable SDK symbol and compatible
+native/SDK versions; capture/export failures are reported, never retried with another factory.
+CMake links `libmscclpp_doca_mrc_capture` before SDK verbs and installs it beside `libmscclpp`.
+Keep that helper and `libnv_mrc` available at runtime, even when selecting `doca` in an
+MRC-export-enabled build. No `LD_PRELOAD` or legacy MRC/OSS shim is needed.
+Leave `MSCCLPP_DOCA_RCX_MRC_EXPORT=OFF` (the default) to avoid the native library/capture dependency entirely.
+The option also works with isolated `MSCCLPP_BUILD_DOCA_RCX` resource tests.
+
 ## Native OSS backend requirements
 
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR

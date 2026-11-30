@@ -1,0 +1,10 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+EXPERIMENTAL {
+  global:
+    doca_verbs_qp_create;
+    mscclpp_doca_mrc_capture_begin;
+    mscclpp_doca_mrc_capture_end;
+  local: *;
+};

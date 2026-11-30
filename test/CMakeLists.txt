@@ -75,6 +75,9 @@ if(MSCCLPP_BUILD_DOCA_RCX OR MSCCLPP_USE_DOCA_RCX)
         "${DOCA_GPUNETIO_INCLUDE_DIR}" "${DOCA_VERBS_INCLUDE_DIR}")
     target_link_libraries(doca_rcx_tests PRIVATE mscclpp_doca_rcx test_framework
         ${GPU_LIBRARIES} ${IBVERBS_LIBRARIES} MPI::MPI_CXX)
+    if(MSCCLPP_DOCA_RCX_MRC_EXPORT)
+        target_compile_definitions(doca_rcx_tests PRIVATE MSCCLPP_DOCA_RCX_MRC_EXPORT)
+    endif()
 endif()
 
 # mscclpp-test
