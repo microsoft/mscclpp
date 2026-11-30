@@ -11,8 +11,8 @@
 
 namespace mscclpp::megamoe {
 
-// Widest slot batch. Only it loops over batches for larger topK, carrying FP32 sums between them.
-constexpr int CombineSlots = 8;
+// Maximum slots combined per batch. Larger topK loops across batches while carrying FP32 sums between them.
+constexpr int MaxCombineSlots = 8;
 
 // 16-byte vectors processed per thread per combine task; 8-slot batches use 1 vector to fit in 128 registers.
 __host__ __device__ constexpr int combineItems(int slots) { return slots <= 2 ? 8 : (slots <= 4 ? 4 : 1); }
@@ -29,9 +29,7 @@ struct PartialOutput {
   }
 
   MSCCLPP_DEVICE_INLINE static mscclpp::f32x8 decodeToFloat8(const PackedType& rawValue) {
-    mscclpp::bf16x8 packed;
-    packed.storage = rawValue;
-    return mscclpp::to<mscclpp::f32x8>(packed);
+    return mscclpp::to<mscclpp::f32x8>(mscclpp::bit_cast<mscclpp::bf16x8>(rawValue));
   }
 
   template <class KernelParams>
@@ -70,26 +68,26 @@ MSCCLPP_DEVICE_INLINE void storeCombined(__bfloat16* destination, const mscclpp:
 }
 
 template <int Hidden, int Elements, int TaskVectors>
-MSCCLPP_DEVICE_INLINE bool isValidCombineVector(int firstVec, int itemIdx, int nVectors) {
-  return (Hidden > 0 && (Hidden / Elements) % TaskVectors == 0) || (firstVec + itemIdx * WARP_SIZE < nVectors);
+MSCCLPP_DEVICE_INLINE bool isValidCombineVector(int itemIdx, int remainingVectors) {
+  return (Hidden > 0 && (Hidden / Elements) % TaskVectors == 0) || (itemIdx * WARP_SIZE < remainingVectors);
 }
 
 // Prefetches the route IDs of the first slot batch one task ahead so partial loads never wait on route metadata.
 template <int Slots>
-MSCCLPP_DEVICE_INLINE void prefetchFirstBatchRouteIds(const int* routeIds, int taskIdx, int nTasks, int nTokenTasks,
-                                                      int topK, int (&slotIds)[Slots]) {
+MSCCLPP_DEVICE_INLINE void prefetchRouteIds(const int* routeIds, int taskIdx, int nTasks, int nTokenTasks, int topK,
+                                            int (&slotIds)[Slots]) {
 #pragma unroll
   for (int slot = 0; slot < Slots; ++slot) {
     slotIds[slot] = (taskIdx < nTasks && slot < topK) ? routeIds[(taskIdx / nTokenTasks) * topK + slot] : -1;
   }
 }
 
-template <int Slots, bool ProcessMultipleSlotBatches>
+template <int Slots, bool MultiPass>
 MSCCLPP_DEVICE_INLINE void selectRoutedSlots(const int* routeIds, int tokenIdx, int topK, int baseSlot,
                                              const int (&firstBatchIds)[Slots], bool (&routed)[Slots]) {
 #pragma unroll
   for (int slot = 0; slot < Slots; ++slot) {
-    routed[slot] = (!ProcessMultipleSlotBatches || baseSlot == 0)
+    routed[slot] = (!MultiPass || baseSlot == 0)
                        ? (firstBatchIds[slot] >= 0)
                        : (baseSlot + slot < topK && routeIds[tokenIdx * topK + baseSlot + slot] >= 0);
   }
@@ -98,14 +96,14 @@ MSCCLPP_DEVICE_INLINE void selectRoutedSlots(const int* routeIds, int tokenIdx, 
 // Issues all Slots * Items L2-only loads up front before FP32 decoding/accumulation.
 template <class Partial, int Hidden, int Slots, int Items, int Elements, int TaskVectors>
 MSCCLPP_DEVICE_INLINE void loadRoutedPartialBatch(const typename Partial::PackedType* sourceBase, int nVectors,
-                                                  int firstVec, const bool (&routed)[Slots],
+                                                  int remainingVectors, const bool (&routed)[Slots],
                                                   typename Partial::PackedType (&rawPartials)[Slots][Items]) {
 #pragma unroll
   for (int slot = 0; slot < Slots; ++slot) {
 #pragma unroll
     for (int item = 0; item < Items; ++item) {
       rawPartials[slot][item] = Partial::zero();
-      if (routed[slot] && isValidCombineVector<Hidden, Elements, TaskVectors>(firstVec, item, nVectors)) {
+      if (routed[slot] && isValidCombineVector<Hidden, Elements, TaskVectors>(item, remainingVectors)) {
         rawPartials[slot][item] = __ldcg(sourceBase + slot * nVectors + item * WARP_SIZE);
       }
     }
@@ -128,30 +126,28 @@ MSCCLPP_DEVICE_INLINE void accumulatePartialBatch(const typename Partial::Packed
 }
 
 template <class Partial, int Hidden, int Items, int Elements, int TaskVectors, class KernelParams>
-MSCCLPP_DEVICE_INLINE void storeCombinedTaskItems(const KernelParams& params, __bfloat16* output, int tokenIdx,
-                                                  int nVectors, int firstVec, bool aligned,
-                                                  mscclpp::f32x8 (&sums)[Items]) {
+MSCCLPP_DEVICE_INLINE void storeCombinedTaskItems(const KernelParams& params, __bfloat16* dstBase, int remainingVectors,
+                                                  bool aligned, mscclpp::f32x8 (&sums)[Items]) {
 #pragma unroll
   for (int item = 0; item < Items; ++item) {
     Partial::scaleOutputSum(sums[item], params);
-    if (isValidCombineVector<Hidden, Elements, TaskVectors>(firstVec, item, nVectors)) {
-      storeCombined(output + (size_t(tokenIdx) * nVectors + firstVec + item * WARP_SIZE) * Elements, sums[item],
-                    aligned);
+    if (isValidCombineVector<Hidden, Elements, TaskVectors>(item, remainingVectors)) {
+      storeCombined(dstBase + item * WARP_SIZE * Elements, sums[item], aligned);
     }
   }
 }
 
 // Sums the routed partial rows of every token in FP32 slot order and rounds once to BF16. A warp task covers Items
 // consecutive warp-wide vectors of one token row; each lane issues all Slots * Items loads before accumulating.
-template <int Hidden, int Slots, bool ProcessMultipleSlotBatches = false, bool CombineRouteWeights = false,
-          class KernelParams>
+// MultiPass=false processes all topK slots in one batch; MultiPass=true loops across topK in chunks of Slots.
+template <int Hidden, int Slots, bool MultiPass = false, bool CombineRouteWeights = false, class KernelParams>
 MSCCLPP_DEVICE_INLINE void combineSlots(const KernelParams& params, int nTokens, __bfloat16* output) {
   using Partial = PartialOutput<KernelParams::Activation>;
   using PackedPartial = typename Partial::PackedType;
   constexpr int Elements = mscclpp::bf16x8::Size;
   constexpr int Items = combineItems(Slots);
   constexpr int TaskVectors = Items * WARP_SIZE;
-  static_assert((Hidden == 0 || Hidden % Elements == 0) && Slots <= CombineSlots);
+  static_assert((Hidden == 0 || Hidden % Elements == 0) && Slots <= MaxCombineSlots);
 
   const int nVectors = (Hidden > 0 ? Hidden : params.config.hidden) / Elements;
   const int nTokenTasks = (nVectors + TaskVectors - 1) / TaskVectors;
@@ -166,34 +162,36 @@ MSCCLPP_DEVICE_INLINE void combineSlots(const KernelParams& params, int nTokens,
 
   int taskIdx = (threadIdx.x / WARP_SIZE) * int(gridDim.x) + int(blockIdx.x);
   int nextBatchIds[Slots];
-  prefetchFirstBatchRouteIds<Slots>(routeIds, taskIdx, nTasks, nTokenTasks, topK, nextBatchIds);
+  prefetchRouteIds<Slots>(routeIds, taskIdx, nTasks, nTokenTasks, topK, nextBatchIds);
 
   for (; taskIdx < nTasks; taskIdx += nWarps) {
     const int tokenIdx = taskIdx / nTokenTasks;
-    const int firstVec = (taskIdx % nTokenTasks) * TaskVectors + laneIdx;
+    const int vecIdx = (taskIdx % nTokenTasks) * TaskVectors + laneIdx;
+    const int remainingVectors = nVectors - vecIdx;
     int firstBatchIds[Slots];
 #pragma unroll
     for (int slot = 0; slot < Slots; ++slot) firstBatchIds[slot] = nextBatchIds[slot];
-    prefetchFirstBatchRouteIds<Slots>(routeIds, taskIdx + nWarps, nTasks, nTokenTasks, topK, nextBatchIds);
+    prefetchRouteIds<Slots>(routeIds, taskIdx + nWarps, nTasks, nTokenTasks, topK, nextBatchIds);
 
     mscclpp::f32x8 sums[Items];
 #pragma unroll
     for (int item = 0; item < Items; ++item) hal::zeroFloat8(sums[item]);
 
-    for (int baseSlot = 0; baseSlot < (ProcessMultipleSlotBatches ? topK : 1); baseSlot += Slots) {
+    for (int baseSlot = 0; baseSlot < (MultiPass ? topK : 1); baseSlot += Slots) {
       bool routed[Slots];
-      selectRoutedSlots<Slots, ProcessMultipleSlotBatches>(routeIds, tokenIdx, topK, baseSlot, firstBatchIds, routed);
+      selectRoutedSlots<Slots, MultiPass>(routeIds, tokenIdx, topK, baseSlot, firstBatchIds, routed);
 
-      const PackedPartial* sourceBase = partialBase + size_t(tokenIdx * topK + baseSlot) * nVectors + firstVec;
+      const PackedPartial* sourceBase = partialBase + size_t(tokenIdx * topK + baseSlot) * nVectors + vecIdx;
       PackedPartial rawPartials[Slots][Items];
-      loadRoutedPartialBatch<Partial, Hidden, Slots, Items, Elements, TaskVectors>(sourceBase, nVectors, firstVec,
-                                                                                   routed, rawPartials);
+      loadRoutedPartialBatch<Partial, Hidden, Slots, Items, Elements, TaskVectors>(
+          sourceBase, nVectors, remainingVectors, routed, rawPartials);
       accumulatePartialBatch<Partial, CombineRouteWeights, Slots, Items>(
           rawPartials, routed, routeWeights + tokenIdx * topK + baseSlot, sums);
     }
 
-    storeCombinedTaskItems<Partial, Hidden, Items, Elements, TaskVectors>(params, output, tokenIdx, nVectors, firstVec,
-                                                                          aligned, sums);
+    __bfloat16* dstBase = output + (size_t(tokenIdx) * nVectors + vecIdx) * Elements;
+    storeCombinedTaskItems<Partial, Hidden, Items, Elements, TaskVectors>(params, dstBase, remainingVectors, aligned,
+                                                                          sums);
   }
 }
 
@@ -201,7 +199,7 @@ template <int Hidden = 0, class KernelParams>
 MSCCLPP_DEVICE_INLINE bool hasCombineWork(const KernelParams& params, int nTokens) {
   const int vectors = (Hidden > 0 ? Hidden : params.config.hidden) / mscclpp::bf16x8::Size;
   const int topK = params.config.topK;
-  const int slots = topK == 1 ? 1 : (topK == 2 ? 2 : (topK <= 4 ? 4 : CombineSlots));
+  const int slots = topK == 1 ? 1 : (topK == 2 ? 2 : (topK <= 4 ? 4 : MaxCombineSlots));
   const int items = combineItems(slots);
   const int tokenTasks = (vectors + items * WARP_SIZE - 1) / (items * WARP_SIZE);
   return int(blockIdx.x) < nTokens * tokenTasks;
@@ -216,10 +214,10 @@ MSCCLPP_DEVICE_INLINE void combineResultsMode(const KernelParams& params, int nT
     combineSlots<Hidden, 2, false, CombineRouteWeights>(params, nTokens, output);
   else if (topK <= 4)
     combineSlots<Hidden, 4, false, CombineRouteWeights>(params, nTokens, output);
-  else if (topK <= CombineSlots)
-    combineSlots<Hidden, CombineSlots, false, CombineRouteWeights>(params, nTokens, output);
+  else if (topK <= MaxCombineSlots)
+    combineSlots<Hidden, MaxCombineSlots, false, CombineRouteWeights>(params, nTokens, output);
   else
-    combineSlots<Hidden, CombineSlots, true, CombineRouteWeights>(params, nTokens, output);
+    combineSlots<Hidden, MaxCombineSlots, true, CombineRouteWeights>(params, nTokens, output);
 }
 
 template <int Hidden = 0, class KernelParams>

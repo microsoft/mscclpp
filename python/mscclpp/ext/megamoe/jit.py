@@ -515,7 +515,14 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, cutlass_root=None, time
                 f'-DMSCCLPP_MEGAMOE_JIT_ID="{key}"',
                 *definitions,
             ]
-            for include in (*extra_includes, checkout_include, include_root, source_root, source_root / "include", cutlass):
+            for include in (
+                *extra_includes,
+                checkout_include,
+                include_root,
+                source_root,
+                source_root / "include",
+                cutlass,
+            ):
                 command.extend(["-I", str(include)])
             commands = [
                 [*command, "-c", str(source), "-o", str(obj)] for source, obj in zip(sources, objects, strict=True)
