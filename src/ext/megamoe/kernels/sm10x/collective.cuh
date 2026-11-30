@@ -13,17 +13,18 @@
 #include <mscclpp/device.hpp>
 
 #include "hal/arch.cuh"
+#include "megamoe_device.cuh"
 #include "megamoe_kernel.hpp"
 #include "megamoe_specialization.hpp"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 using ProblemShape = cute::Shape<int, int, int, int>;
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #include "kernels/sm10x/w4a8_mainloop.cuh"
 #include "kernels/sm10x/w8a16_mainloop.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 using W8ScaleConfig = cutlass::detail::Sm100MixedInputBlockwiseScaleConfig<1, 32>;
 
@@ -157,6 +158,22 @@ using W4A8CollectiveTypes =
 
 static_assert(W4A8CollectiveTypes::Load::Stages == W4LoadStages);
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+using W4A8SharedStorage = W4A8SharedStorageT<W4A8CollectiveTypes>;
+using W4A8Parameters = KernelParameters<W4A8CollectiveTypes>;
+using W8A16Parameters = KernelParameters<W8A16CollectiveTypesT<false>, false, ActivationDtype::Bf16>;
+using W8A16LocalParameters = KernelParameters<W8A16CollectiveTypesT<true>, false, ActivationDtype::Bf16>;
+
+using W4A8KernelEntry = void (*)(W4A8Parameters, int, __bfloat16*, uint32_t*, const void*, const uint8_t*,
+                                 const int32_t*, const float*);
+W4A8KernelEntry w4a8KernelEntry(const NativeConfig& config, bool capturing = false);
+
+template <int LocalMode = 0>
+using W8A16KernelEntry = void (*)(std::conditional_t<LocalMode != 0, W8A16LocalParameters, W8A16Parameters>, int,
+                                  __bfloat16*, uint32_t*, const void*, const int32_t*, const float*);
+
+template <int LocalMode = 0>
+W8A16KernelEntry<LocalMode> w8a16KernelEntry(const NativeConfig& config);
+
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_COLLECTIVE_CUH_

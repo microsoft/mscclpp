@@ -5,11 +5,10 @@
 #define MSCCLPP_EXT_MEGAMOE_MMA_CUH_
 
 #include "hal/tcgen05.cuh"
-#include "megamoe_backend.cuh"
 #include "megamoe_tasks.cuh"
 #include "megamoe_trace.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 template <class Pipeline, class Schedule, class ClusterShape = cute::Shape<cute::_2, cute::_1, cute::_1>>
 MSCCLPP_DEVICE_INLINE Pipeline makeAccumulatorPipeline(typename Pipeline::SharedStorage& storage, int warp) {
@@ -25,18 +24,17 @@ MSCCLPP_DEVICE_INLINE Pipeline makeAccumulatorPipeline(typename Pipeline::Shared
   return Pipeline(storage, params, ClusterShape{}, cute::true_type{}, cute::false_type{});
 }
 
-template <bool Local = false, class FrgEngine, class FrgLayout, class TensorA, class TensorB>
-MSCCLPP_DEVICE_INLINE auto mmaW8A16Tiles(
-    typename W8A16CollectiveTypesT<Local>::LoadB loadPipeline,
-    typename W8A16CollectiveTypesT<Local>::LoadB::PipelineState loadState,
-    typename W8A16CollectiveTypesT<Local>::Transform transformPipeline,
-    typename W8A16CollectiveTypesT<Local>::Transform::PipelineState transformState,
-    typename W8A16CollectiveTypesT<Local>::Accumulate accumulatePipeline,
-    typename W8A16CollectiveTypesT<Local>::Accumulate::PipelineState accumulateState,
-    const cute::Tensor<FrgEngine, FrgLayout>& accumulators, const cute::tuple<TensorA, TensorB>& operands, int kTiles,
-    int validRows) {
+template <class Types, class FrgEngine, class FrgLayout, class TensorA, class TensorB>
+MSCCLPP_DEVICE_INLINE auto mmaW8A16Tiles(typename Types::LoadB loadPipeline,
+                                         typename Types::LoadB::PipelineState loadState,
+                                         typename Types::Transform transformPipeline,
+                                         typename Types::Transform::PipelineState transformState,
+                                         typename Types::Accumulate accumulatePipeline,
+                                         typename Types::Accumulate::PipelineState accumulateState,
+                                         const cute::Tensor<FrgEngine, FrgLayout>& accumulators,
+                                         const cute::tuple<TensorA, TensorB>& operands, int kTiles, int validRows) {
   using namespace cute;
-  using TiledMma = typename W8A16CollectiveTypesT<Local>::Mainloop::TiledMma;
+  using TiledMma = typename Types::Mainloop::TiledMma;
   TiledMma tiledMma;
   hal::setMmaRuntimeN(tiledMma, validRows);
   auto currentLoad = loadState;
@@ -186,8 +184,9 @@ MSCCLPP_DEVICE_INLINE void runW8A16MmaRole(const KernelParams& params, int nToke
         const bool hasNext = (i + numClusters) < nTasks;
         auto phase = task.fc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
         traceKernel(phase, true, i);
-        auto result = mmaW8A16Tiles<Local>(bPipeline, bState, tPipeline, tState, cPipeline, cState, accumulators,
-                                           inputs, taskKTiles(params, task, hidden, intermediate), task.tokens.nTokens);
+        auto result = mmaW8A16Tiles<typename KernelParams::Collective>(
+            bPipeline, bState, tPipeline, tState, cPipeline, cState, accumulators, inputs,
+            taskKTiles(params, task, hidden, intermediate), task.tokens.nTokens);
         if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters, nTokens);
         traceKernel(phase, false, i);
         bState = cute::get<0>(result);
@@ -248,6 +247,6 @@ MSCCLPP_DEVICE_INLINE void runMmaRole(const KernelParams& params, Storage& share
   }
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_MMA_CUH_

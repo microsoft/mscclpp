@@ -18,7 +18,7 @@
 namespace {
 
 using namespace mscclpp::megamoe;
-using JitPlan = std::shared_ptr<jit::KernelPlan>;
+using JitPlan = std::shared_ptr<KernelPlan>;
 
 constexpr char JitId[] = MSCCLPP_MEGAMOE_JIT_ID;
 static_assert(sizeof(JitId) == MSCCLPP_MEGAMOE_JIT_ID_CAPACITY, "MegaMoE JIT ID must be a 64-character hex digest");
@@ -85,9 +85,9 @@ int jitPreflight(const MegaMoeJitConfigV1* config, MegaMoeJitLayoutV1* output, c
   return jitCall(error, capacity, [&] {
     if (!output) throw std::invalid_argument("Null MegaMoE JIT layout descriptor");
     auto c = nativeConfig(config);
-    auto layout = jit::getSymmetricLayout(c);
-    const size_t workspaceBytes = jit::getPrivateWorkspaceBytes(c);
-    auto resources = jit::preflightKernel(c);
+    auto layout = getSymmetricLayout(c);
+    const size_t workspaceBytes = getPrivateWorkspaceBytes(c);
+    auto resources = preflightKernel(c);
     *output = MegaMoeJitLayoutV1{layout.bytes,
                                  layout.input,
                                  layout.topkIds,
@@ -107,8 +107,8 @@ int jitPreflight(const MegaMoeJitConfigV1* config, MegaMoeJitLayoutV1* output, c
 int jitPack(const MegaMoeJitConfigV1* config, const MegaMoeJitWeightsV1* source, const MegaMoeJitWeightsV1* destination,
             void* stream, char* error, size_t capacity) noexcept {
   return jitCall(error, capacity, [&] {
-    jit::packNativeWeights(nativeConfig(config), nativeWeights(source), nativeWeights(destination),
-                           reinterpret_cast<cudaStream_t>(stream));
+    packNativeWeights(nativeConfig(config), nativeWeights(source), nativeWeights(destination),
+                      reinterpret_cast<cudaStream_t>(stream));
   });
 }
 
@@ -118,7 +118,7 @@ int jitCreate(const MegaMoeJitConfigV1* config, void* symmetric, const uint64_t*
   return jitCall(error, capacity, [&] {
     if (!plan) throw std::invalid_argument("Null MegaMoE JIT plan output");
     auto result = std::make_unique<JitPlan>(
-        jit::createKernelPlan(nativeConfig(config), symmetric, peers, workspace, nativeWeights(weights)));
+        createKernelPlan(nativeConfig(config), symmetric, peers, workspace, nativeWeights(weights)));
     *plan = result.release();
   });
 }
@@ -130,8 +130,8 @@ int jitLaunchDirect(void* plan, const void* input, const uint8_t* inputScales, c
                     size_t capacity) noexcept {
   return jitCall(error, capacity, [&] {
     if (!plan) throw std::invalid_argument("Invalid MegaMoE JIT launch");
-    jit::launchNativeW4A8(*static_cast<JitPlan*>(plan), input, ids, scores, tokens, output,
-                          reinterpret_cast<cudaStream_t>(stream), kernelEntrySignal, inputScales);
+    launchNativeW4A8(*static_cast<JitPlan*>(plan), input, ids, scores, tokens, output,
+                     reinterpret_cast<cudaStream_t>(stream), kernelEntrySignal, inputScales);
   });
 }
 
@@ -148,23 +148,23 @@ const MegaMoeJitApiV1 JitApi = [] {
   api.configBytes = sizeof(MegaMoeJitConfigV1);
   api.weightsBytes = sizeof(MegaMoeJitWeightsV1);
   api.layoutBytes = sizeof(MegaMoeJitLayoutV1);
-  api.tileM = jit::detail::W4TileM;
-  api.tileN = jit::detail::W4TileN;
-  api.tileK = jit::detail::W4TileK;
-  api.loadStages = jit::detail::W4LoadStages;
-  api.clusterSize = jit::detail::W4ClusterSize;
+  api.tileM = W4TileM;
+  api.tileN = W4TileN;
+  api.tileK = W4TileK;
+  api.loadStages = W4LoadStages;
+  api.clusterSize = W4ClusterSize;
   api.accumulatorStages = 2;
   api.architecture = 1000;
-  api.numWarps = jit::detail::W4NumWarps;
-  api.transferRegisters = jit::detail::W4TransferRegisters;
-  api.loadWarps = jit::detail::W4LoadWarps;
-  api.splitPipelines = int(jit::detail::W4SplitPipelines);
-  api.epilogueTokens = jit::detail::W4EpilogueTokens;
-  api.epilogueWarps = jit::detail::W4EpilogueWarps;
-  api.epilogueRegisters = jit::detail::W4EpilogueRegisters;
-  api.dispatchChunk = jit::detail::W4DispatchChunk;
-  api.dispatchWarps = jit::detail::W4DispatchWarps;
-  api.dispatchStages = jit::detail::W4DispatchStages;
+  api.numWarps = W4NumWarps;
+  api.transferRegisters = W4TransferRegisters;
+  api.loadWarps = W4LoadWarps;
+  api.splitPipelines = int(W4SplitPipelines);
+  api.epilogueTokens = W4EpilogueTokens;
+  api.epilogueWarps = W4EpilogueWarps;
+  api.epilogueRegisters = W4EpilogueRegisters;
+  api.dispatchChunk = W4DispatchChunk;
+  api.dispatchWarps = W4DispatchWarps;
+  api.dispatchStages = W4DispatchStages;
   std::memcpy(api.kernelId, JitId, sizeof(JitId));
   api.preflight = jitPreflight;
   api.packWeights = jitPack;
@@ -181,17 +181,16 @@ extern "C" __attribute__((visibility("default"))) const MegaMoeJitApiV1* mscclpp
 }
 
 extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_fixed_token_count_v1() {
-  return int(mscclpp::megamoe::jit::detail::W4FixedTokenCount);
+  return int(mscclpp::megamoe::W4FixedTokenCount);
 }
 
 extern "C" __attribute__((visibility("default"))) uint32_t mscclpp_megamoe_jit_optimization_flags_v1() {
-  return (mscclpp::megamoe::jit::detail::W4ExpertMajorTasks ? MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS : 0u) |
-         (mscclpp::megamoe::jit::detail::W4CacheWeights ? MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS : 0u) |
-         (mscclpp::megamoe::jit::detail::W4AdaptiveCacheWeights ? MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS : 0u) |
-         (mscclpp::megamoe::jit::detail::W4BalancedTokenTiles ? MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_TILES : 0u) |
-         (mscclpp::megamoe::jit::detail::W4OffloadOutputStore ? MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE : 0u) |
-         (mscclpp::megamoe::jit::detail::W4SpreadClusterScheduling ? MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING
-                                                                   : 0u);
+  return (mscclpp::megamoe::W4ExpertMajorTasks ? MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS : 0u) |
+         (mscclpp::megamoe::W4CacheWeights ? MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS : 0u) |
+         (mscclpp::megamoe::W4AdaptiveCacheWeights ? MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS : 0u) |
+         (mscclpp::megamoe::W4BalancedTokenTiles ? MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_TILES : 0u) |
+         (mscclpp::megamoe::W4OffloadOutputStore ? MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE : 0u) |
+         (mscclpp::megamoe::W4SpreadClusterScheduling ? MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING : 0u);
 }
 
 extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_launch_direct_v1(

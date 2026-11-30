@@ -74,10 +74,6 @@ struct KernelResources {
   size_t sharedBytes = 0;
 };
 
-}  // namespace mscclpp::megamoe
-
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE {
-
 // MXFP4 weights are packed uint8 [E_local, 2I, H/2] / [E_local, H, I/2],
 // with the lower nibble holding the even K element. Scales use canonical
 // row-major E8M0 [E_local, M, K/32].
@@ -106,6 +102,6 @@ void launchNativeW8A16(const std::shared_ptr<KernelPlan>& plan, const int32_t* i
 void launchNativeSharedExpert(const std::shared_ptr<KernelPlan>& plan, int numTokens, void* output,
                               cudaStream_t stream);
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_KERNEL_HPP_

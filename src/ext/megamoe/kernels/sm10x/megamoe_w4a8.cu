@@ -11,7 +11,7 @@
 #include "megamoe_routing.cuh"
 #include "megamoe_tasks.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 #if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
 #if MSCCLPP_MEGAMOE_TRACE
@@ -99,4 +99,4 @@ W4A8KernelEntry w4a8KernelEntry(const NativeConfig& config, bool capturing) {
   throw std::invalid_argument("MegaMoE W4A8 H/I has no compiled specialization");
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe

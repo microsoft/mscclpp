@@ -7,7 +7,7 @@
 #include "kernels/sm10x/w8a16_roles.cuh"
 #include "megamoe_routing.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 #if (!defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE) && MSCCLPP_MEGAMOE_TRACE
 extern "C" int mscclpp_megamoe_w8_trace_reset() { return int(resetKernelTrace()); }
@@ -106,4 +106,4 @@ template W8A16KernelEntry<0> w8a16KernelEntry<0>(const NativeConfig&);
 template W8A16KernelEntry<1> w8a16KernelEntry<1>(const NativeConfig&);
 template W8A16KernelEntry<2> w8a16KernelEntry<2>(const NativeConfig&);
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe

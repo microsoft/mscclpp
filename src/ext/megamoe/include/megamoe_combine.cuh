@@ -9,7 +9,7 @@
 #include "megamoe_device.cuh"
 #include "megamoe_trace.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 // Widest slot batch. Only it loops over batches for larger topK, carrying FP32 sums between them.
 constexpr int CombineSlots = 8;
@@ -257,6 +257,6 @@ __device__ void joinAndCombineOutputs(const KernelParams& params, int nTokens, _
   traceKernel(KernelTracePhase::Combine, false);
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_COMBINE_CUH_

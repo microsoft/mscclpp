@@ -6,7 +6,7 @@
 
 #include "megamoe_device.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 // Routing exchange. Each rank splits its own routes into chunks of RouteChunk consecutive routes, and one CTA pass
 // handles a chunk with one route per thread. A route whose expert lives on another rank goes only to that owner: the
@@ -594,6 +594,6 @@ __device__ void prepareRoutes(const KernelParams& params, int nTokens, const int
   finalizeRoutingStage(params);
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_ROUTING_CUH_

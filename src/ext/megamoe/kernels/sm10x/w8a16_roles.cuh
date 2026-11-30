@@ -6,7 +6,7 @@
 
 #include "hal/quantization.cuh"
 #include "hal/tcgen05.cuh"
-#include "megamoe_backend.cuh"
+#include "kernels/sm10x/collective.cuh"
 #include "megamoe_combine.cuh"
 #include "megamoe_dispatch.cuh"
 #include "megamoe_epilogue.cuh"
@@ -14,7 +14,7 @@
 #include "megamoe_routing.cuh"
 #include "megamoe_tasks.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 template <bool Local>
 struct W8A16Pipelines {
@@ -446,6 +446,6 @@ MSCCLPP_DEVICE_INLINE void finishW8A16KernelStage(const KernelParams& params, St
   }
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W8A16_ROLES_CUH_

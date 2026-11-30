@@ -77,7 +77,6 @@ install(FILES
     kernels/sm10x/w8a16_roles.cuh
     DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/kernels/sm10x")
 install(FILES
-    include/megamoe_backend.cuh
     include/megamoe_combine.cuh
     include/megamoe_device.cuh
     include/megamoe_dispatch.cuh

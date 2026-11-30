@@ -6,7 +6,7 @@
 
 #include "megamoe_device.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE int fc1TaskTiles(int intermediate) {
@@ -194,6 +194,6 @@ MSCCLPP_DEVICE_INLINE auto taskCoord(const KernelParams&, const Task& task, int 
                           task.tokens.expertIdx);
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_TASKS_CUH_

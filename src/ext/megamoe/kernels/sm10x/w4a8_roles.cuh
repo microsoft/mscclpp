@@ -5,6 +5,7 @@
 #define MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_ROLES_CUH_
 
 #include "hal/tcgen05.cuh"
+#include "kernels/sm10x/collective.cuh"
 #include "megamoe_combine.cuh"
 #include "megamoe_dispatch.cuh"
 #include "megamoe_epilogue.cuh"
@@ -13,7 +14,7 @@
 #include "megamoe_tasks.cuh"
 #include "megamoe_trace.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 template <bool Activation, class Types, class Storage>
 MSCCLPP_DEVICE_INLINE auto makeW4A8LoadPipeline(Storage& storage, int warpIdx, int laneIdx, int ctaIdx) {
@@ -352,6 +353,6 @@ MSCCLPP_DEVICE_INLINE void finishW4A8KernelStage(const KernelParams& params, Sto
   joinAndCombineOutputs<Hidden>(params, nTokens, output);
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_ROLES_CUH_

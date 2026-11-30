@@ -17,10 +17,10 @@
 
 #include "hal/primitives.cuh"
 #include "hal/tcgen05.cuh"
-#include "megamoe_backend.cuh"
 #include "megamoe_kernel.hpp"
+#include "megamoe_trace.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 constexpr int W4Threads = W4NumWarps * WARP_SIZE;
 constexpr int W4TmemColumns = hal::ActiveArch::TmemColumns;
@@ -334,8 +334,6 @@ struct alignas(1024) W4A8SharedStorageT {
   OutputOffloadTask outputOffloadTask;
 };
 
-using W4A8SharedStorage = W4A8SharedStorageT<W4A8CollectiveTypes>;
-
 template <class Types, bool Borrowed = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8>
 struct KernelParameters {
   template <class T>
@@ -357,10 +355,6 @@ struct KernelParameters {
   Resource<typename Types::Mainloop::Params> fc1;
   Resource<typename Types::Mainloop::Params> fc2;
 };
-
-using W4A8Parameters = KernelParameters<W4A8CollectiveTypes>;
-using W8A16Parameters = KernelParameters<W8A16CollectiveTypesT<false>, false, ActivationDtype::Bf16>;
-using W8A16LocalParameters = KernelParameters<W8A16CollectiveTypesT<true>, false, ActivationDtype::Bf16>;
 
 template <ActivationDtype ActDtype = ActivationDtype::Mxfp8, class KernelParams>
 MSCCLPP_DEVICE_INLINE auto w4a8ParameterView(const KernelParams& params, NativeConfig config) {
@@ -410,17 +404,6 @@ MSCCLPP_DEVICE_INLINE auto makeW8A16KernelView(const KernelParams& parameters) {
   configuration.intermediate = Intermediate;
   return w8a16ParameterView(parameters, configuration);
 }
-
-using W4A8KernelEntry = void (*)(W4A8Parameters, int, __bfloat16*, uint32_t*, const void*, const uint8_t*,
-                                 const int32_t*, const float*);
-W4A8KernelEntry w4a8KernelEntry(const NativeConfig& config, bool capturing = false);
-
-template <int LocalMode = 0>
-using W8A16KernelEntry = void (*)(std::conditional_t<LocalMode != 0, W8A16LocalParameters, W8A16Parameters>, int,
-                                  __bfloat16*, uint32_t*, const void*, const int32_t*, const float*);
-
-template <int LocalMode = 0>
-W8A16KernelEntry<LocalMode> w8a16KernelEntry(const NativeConfig& config);
 
 // Routing scratch words ahead of the cached routes: four per-expert arrays, three per-rank arrays, a batch of
 // RouteSegmentBatch segment bounds and bases, and three CTA words, rounded up to an even count so the 8-byte cached
@@ -475,6 +458,6 @@ MSCCLPP_DEVICE_INLINE bool syncPeerPartialOutputs(const KernelParams& params, bo
   return true;
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_DEVICE_CUH_

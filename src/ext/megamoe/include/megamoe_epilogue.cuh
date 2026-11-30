@@ -10,7 +10,7 @@
 #include "megamoe_tasks.cuh"
 #include "megamoe_trace.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 #if MSCCLPP_BULK_AVAILABLE
 
@@ -600,6 +600,6 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
 #endif
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_EPILOGUE_CUH_

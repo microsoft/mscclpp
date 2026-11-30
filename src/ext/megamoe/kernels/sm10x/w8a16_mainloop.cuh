@@ -35,7 +35,7 @@
 
 #include "hal/tcgen05.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 // Extends CUTLASS's SM100-family mixed-input CollectiveMma (`Base`) with sub-tile activation TMA descriptors
 // (N=64, N=32), 2-CTA runtime row shifting, and adaptive L2 cache hints for weights and activations.
@@ -199,6 +199,6 @@ struct W8A16Mainloop : Base {
   }
 };
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W8A16_MAINLOOP_CUH_

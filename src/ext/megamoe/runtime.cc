@@ -538,94 +538,94 @@ size_t MegaMoeContext::privateBytes() const { return impl_->workspaceBytes; }
 const std::string& MegaMoeContext::kernelId() const { return impl_->kernelId; }
 int MegaMoeContext::kernelTileM() const {
   if (impl_->module) return impl_->module->api->tileM;
-  return detail::W4TileM;
+  return W4TileM;
 }
 int MegaMoeContext::kernelClusterSize() const {
   if (impl_->module) return impl_->module->api->clusterSize;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4ClusterSize : 2;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4ClusterSize : 2;
 }
 int MegaMoeContext::kernelTileN() const {
   if (impl_->module) return impl_->module->api->tileN;
-  return detail::W4TileN;
+  return W4TileN;
 }
 int MegaMoeContext::kernelTileK() const {
   if (impl_->module) return impl_->module->api->tileK;
-  return detail::W4TileK;
+  return W4TileK;
 }
 int MegaMoeContext::kernelLoadStages() const {
   if (impl_->module) return impl_->module->api->loadStages;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4LoadStages : detail::W8LoadStages;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4LoadStages : W8LoadStages;
 }
 int MegaMoeContext::kernelTransformStages() const {
-  return config().weightDtype == WeightDtype::Mxfp4 ? 0 : detail::W8TransformStages;
+  return config().weightDtype == WeightDtype::Mxfp4 ? 0 : W8TransformStages;
 }
 int MegaMoeContext::kernelNumWarps() const {
   if (impl_->module) return impl_->module->api->numWarps;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4NumWarps : detail::W8A16WarpSchedule<false>::NumWarps;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4NumWarps : W8A16WarpSchedule<false>::NumWarps;
 }
 int MegaMoeContext::kernelTransferRegisters() const {
   if (impl_->module) return impl_->module->api->transferRegisters;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4TransferRegisters : 32;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4TransferRegisters : 32;
 }
 int MegaMoeContext::kernelLoadWarps() const {
   if (impl_->module) return impl_->module->api->loadWarps;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4LoadWarps : 2;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4LoadWarps : 2;
 }
 bool MegaMoeContext::kernelSplitPipelines() const {
   if (impl_->module) return bool(impl_->module->api->splitPipelines);
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4SplitPipelines : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4SplitPipelines : false;
 }
 int MegaMoeContext::kernelEpilogueTokens() const {
   if (impl_->module) return impl_->module->api->epilogueTokens;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4EpilogueTokens : 32;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4EpilogueTokens : 32;
 }
 int MegaMoeContext::kernelEpilogueWarps() const {
   if (impl_->module) return impl_->module->api->epilogueWarps;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4EpilogueWarps : 4;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4EpilogueWarps : 4;
 }
 int MegaMoeContext::kernelEpilogueRegisters() const {
   if (impl_->module) return impl_->module->api->epilogueRegisters;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4EpilogueRegisters : 224;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4EpilogueRegisters : 224;
 }
 int MegaMoeContext::kernelDispatchChunk() const {
   if (impl_->module) return impl_->module->api->dispatchChunk;
-  return detail::W4DispatchChunk;
+  return W4DispatchChunk;
 }
 int MegaMoeContext::kernelDispatchWarps() const {
   if (impl_->module) return impl_->module->api->dispatchWarps;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4DispatchWarps : 4;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4DispatchWarps : 4;
 }
 int MegaMoeContext::kernelDispatchStages() const {
   if (impl_->module) return impl_->module->api->dispatchStages;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4DispatchStages : detail::W8DispatchStages;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4DispatchStages : W8DispatchStages;
 }
 bool MegaMoeContext::kernelFixedTokenCount() const {
   if (impl_->module) return impl_->module->fixedTokenCount;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4FixedTokenCount : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4FixedTokenCount : false;
 }
 bool MegaMoeContext::kernelExpertMajorTasks() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS) != 0;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4ExpertMajorTasks : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4ExpertMajorTasks : false;
 }
 bool MegaMoeContext::kernelCacheWeights() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS) != 0;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4CacheWeights : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4CacheWeights : false;
 }
 bool MegaMoeContext::kernelAdaptiveCacheWeights() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS) != 0;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4AdaptiveCacheWeights : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4AdaptiveCacheWeights : false;
 }
 bool MegaMoeContext::kernelBalancedTokenTiles() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_TILES) != 0;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4BalancedTokenTiles : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4BalancedTokenTiles : false;
 }
 bool MegaMoeContext::kernelOffloadOutputStore() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE) != 0;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4OffloadOutputStore : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4OffloadOutputStore : false;
 }
 bool MegaMoeContext::kernelSpreadClusterScheduling() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING) != 0;
-  return config().weightDtype == WeightDtype::Mxfp4 ? detail::W4SpreadClusterScheduling : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4SpreadClusterScheduling : false;
 }
 
 size_t MegaMoeContext::validateForward(const void* x, void* output, int tokens) const {

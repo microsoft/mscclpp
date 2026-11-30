@@ -79,13 +79,8 @@
 #ifndef MSCCLPP_MEGAMOE_W8_DISPATCH_STAGES
 #define MSCCLPP_MEGAMOE_W8_DISPATCH_STAGES 2
 #endif
-#if defined(MSCCLPP_MEGAMOE_JIT_MODULE) && MSCCLPP_MEGAMOE_JIT_MODULE
-#define MSCCLPP_MEGAMOE_KERNEL_NAMESPACE mscclpp::megamoe::jit
-#else
-#define MSCCLPP_MEGAMOE_KERNEL_NAMESPACE mscclpp::megamoe
-#endif
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 constexpr int W8LoadStages = MSCCLPP_MEGAMOE_W8_LOAD_STAGES;
 constexpr int W8TransformStages = MSCCLPP_MEGAMOE_W8_TRANSFORM_STAGES;
@@ -205,6 +200,6 @@ struct W4A8WarpScheduleT {
 
 using W4A8WarpSchedule = W4A8WarpScheduleT<W4NumWarps, W4EpilogueWarps, W4DispatchWarps>;
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_SPECIALIZATION_HPP_

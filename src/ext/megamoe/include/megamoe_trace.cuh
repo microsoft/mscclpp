@@ -23,7 +23,7 @@
 #include <cuda_runtime.h>
 #endif
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 enum class KernelTracePhase : uint32_t {
   Routing,
@@ -143,6 +143,6 @@ MSCCLPP_DEVICE_INLINE void traceKernelCount(KernelTracePhase phase, uint32_t rea
 #endif
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_TRACE_CUH_

@@ -36,7 +36,7 @@
 #include "hal/tcgen05.cuh"
 #include "megamoe_trace.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 // Extends CUTLASS's SM100-family block-scaled CollectiveMma (`Base`) with a reusable sub-tile activation TMA selector,
 // general SFB TMEM sub-atom slicing, split weight/activation load warps (`Operands`), and static-FP8 scale bypass.
@@ -237,6 +237,6 @@ struct W4A8Mainloop : Base {
   }
 };
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_MAINLOOP_CUH_

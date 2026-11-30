@@ -7,7 +7,7 @@
 #include "megamoe_routing.cuh"
 #include "megamoe_trace.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace mscclpp::megamoe {
 
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE float loadRouteWeight(const KernelParams& params, const Route& route) {
@@ -505,6 +505,6 @@ MSCCLPP_DEVICE_INLINE void runDispatchRole(const KernelParams& params, Storage& 
   }
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_DISPATCH_CUH_

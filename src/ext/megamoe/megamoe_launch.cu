@@ -15,11 +15,11 @@
 #include "hal/math.cuh"
 #include "hal/primitives.cuh"
 #include "hal/quantization.cuh"
+#include "kernels/sm10x/collective.cuh"
 #include "megamoe_device.cuh"
 #include "megamoe_kernel.hpp"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE {
-namespace detail {
+namespace mscclpp::megamoe {
 
 constexpr bool isLocalExpert(const NativeConfig& c) {
   return !c.combineRouteWeights && c.weightDtype == WeightDtype::Mxfp8 && c.worldSize == 1 && c.numExperts == 1 &&
@@ -388,10 +388,8 @@ cudaLaunchConfig_t makeLaunchConfig(int ctas, int threads, size_t sharedBytes, c
   return launch;
 }
 
-}  // namespace detail
-
 struct KernelPlan {
-  std::variant<detail::W4A8Parameters, detail::W8A16Parameters, detail::W8A16LocalParameters> params;
+  std::variant<W4A8Parameters, W8A16Parameters, W8A16LocalParameters> params;
   int ctas;
   int device;
   size_t sharedBytes = 0;
@@ -425,18 +423,18 @@ void validateNativeConfig(const NativeConfig& c) {
   }
   if (size_t(c.worldSize) * c.maxTokens * c.topK > size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument("MegaMoE routing capacity exceeds 32-bit indexing");
-  if (!detail::isLocalExpert(c)) {
+  if (!isLocalExpert(c)) {
     const size_t maxScratchInts = c.weightDtype == WeightDtype::Mxfp4
-                                      ? sizeof(detail::W4A8SharedStorage::routing) / sizeof(int)
-                                      : sizeof(detail::W8A16Parameters::SharedStorage::routing) / sizeof(int);
-    if (detail::routingScratchHeaderInts(c.numExperts / c.worldSize, c.worldSize) > maxScratchInts)
+                                      ? sizeof(W4A8SharedStorage::routing) / sizeof(int)
+                                      : sizeof(W8A16Parameters::SharedStorage::routing) / sizeof(int);
+    if (routingScratchHeaderInts(c.numExperts / c.worldSize, c.worldSize) > maxScratchInts)
       throw std::invalid_argument("MegaMoE local experts exceed the specialization's routing scratch");
   }
   if (c.weightDtype == WeightDtype::Mxfp4) {
-    (void)detail::w4a8KernelEntry(c);
+    (void)w4a8KernelEntry(c);
   } else {
 #if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
-    (void)detail::w8a16KernelEntry<0>(c);
+    (void)w8a16KernelEntry<0>(c);
 #endif
   }
 }
@@ -445,38 +443,36 @@ SymmetricLayout getSymmetricLayout(const NativeConfig& c) {
   validateNativeConfig(c);
   SymmetricLayout layout{};
   const size_t rankMultiplier = c.computeOnly ? size_t(c.worldSize) : 1;
-  const size_t inputTokens =
-      detail::isLocalExpert(c) ? detail::aligned(c.maxTokens, detail::LocalTokenAlignment) : size_t(c.maxTokens);
-  layout.input = detail::appendRegion(layout.bytes, rankMultiplier * inputTokens * c.hidden * sizeof(__bfloat16));
-  layout.topkIds = detail::appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * c.topK * sizeof(int));
-  layout.topkWeights =
-      detail::appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * c.topK * sizeof(float));
+  const size_t inputTokens = isLocalExpert(c) ? aligned(c.maxTokens, LocalTokenAlignment) : size_t(c.maxTokens);
+  layout.input = appendRegion(layout.bytes, rankMultiplier * inputTokens * c.hidden * sizeof(__bfloat16));
+  layout.topkIds = appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * c.topK * sizeof(int));
+  layout.topkWeights = appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * c.topK * sizeof(float));
   const size_t partialElemBytes =
       c.activationDtype == ActivationDtype::Fp8Static ? sizeof(uint8_t) : sizeof(__bfloat16);
-  layout.partialOutput = detail::appendRegion(layout.bytes, size_t(c.maxTokens) * c.topK * c.hidden * partialElemBytes);
-  layout.epoch = detail::appendRegion(layout.bytes, sizeof(uint64_t));
-  layout.peerSignals = detail::appendRegion(layout.bytes, size_t(c.worldSize) * sizeof(uint64_t));
-  layout.expectedPeerSignals = detail::appendRegion(layout.bytes, size_t(c.worldSize) * sizeof(uint64_t));
-  layout.tokenCount = detail::appendRegion(layout.bytes, size_t(c.worldSize) * sizeof(mscclpp::LL8Packet));
-  if (!detail::isLocalExpert(c)) {
-    layout.routingHeaders = detail::appendRegion(
-        layout.bytes, size_t(c.worldSize) * detail::routeChunks(c.maxTokens * c.topK) * sizeof(mscclpp::LL8Packet));
+  layout.partialOutput = appendRegion(layout.bytes, size_t(c.maxTokens) * c.topK * c.hidden * partialElemBytes);
+  layout.epoch = appendRegion(layout.bytes, sizeof(uint64_t));
+  layout.peerSignals = appendRegion(layout.bytes, size_t(c.worldSize) * sizeof(uint64_t));
+  layout.expectedPeerSignals = appendRegion(layout.bytes, size_t(c.worldSize) * sizeof(uint64_t));
+  layout.tokenCount = appendRegion(layout.bytes, size_t(c.worldSize) * sizeof(mscclpp::LL8Packet));
+  if (!isLocalExpert(c)) {
+    layout.routingHeaders = appendRegion(
+        layout.bytes, size_t(c.worldSize) * routeChunks(c.maxTokens * c.topK) * sizeof(mscclpp::LL8Packet));
     layout.routingPackets =
-        detail::appendRegion(layout.bytes, size_t(c.worldSize) * c.maxTokens * c.topK * sizeof(mscclpp::LL8Packet));
+        appendRegion(layout.bytes, size_t(c.worldSize) * c.maxTokens * c.topK * sizeof(mscclpp::LL8Packet));
   }
   if (c.weightDtype == WeightDtype::Mxfp4) {
-    layout.quantizedInput = detail::appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * c.hidden);
-    layout.quantizedInputScale = detail::appendRegion(
-        layout.bytes, rankMultiplier * size_t(c.maxTokens) * detail::w4SourceScaleStride(c.hidden));
+    layout.quantizedInput = appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * c.hidden);
+    layout.quantizedInputScale =
+        appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * w4SourceScaleStride(c.hidden));
   }
-  layout.bytes = detail::aligned(layout.bytes);
+  layout.bytes = aligned(layout.bytes);
   return layout;
 }
 
 size_t getPrivateWorkspaceBytes(const NativeConfig& c) {
   validateNativeConfig(c);
   size_t bytes;
-  detail::workspaceLayout(c, nullptr, bytes);
+  workspaceLayout(c, nullptr, bytes);
   return bytes;
 }
 
@@ -487,19 +483,17 @@ void packNativeWeights(const NativeConfig& c, const Weights& source, const Weigh
     throw std::invalid_argument("MegaMoE weight buffers must be non-null");
   if (c.weightDtype == WeightDtype::Mxfp4) {
     int experts = c.numExperts / c.worldSize;
-    auto fc1ScaleLayout =
-        detail::makeW4ScaleLayout<detail::W4A8CollectiveTypes>(2 * c.intermediate, 1, c.hidden, experts, false);
-    auto fc2ScaleLayout =
-        detail::makeW4ScaleLayout<detail::W4A8CollectiveTypes>(c.hidden, 1, c.intermediate, experts, false);
+    auto fc1ScaleLayout = makeW4ScaleLayout<W4A8CollectiveTypes>(2 * c.intermediate, 1, c.hidden, experts, false);
+    auto fc2ScaleLayout = makeW4ScaleLayout<W4A8CollectiveTypes>(c.hidden, 1, c.intermediate, experts, false);
     if (size_t(cute::cosize(fc1ScaleLayout)) != size_t(experts) * 2 * c.intermediate * (c.hidden / 32) ||
         size_t(cute::cosize(fc2ScaleLayout)) != size_t(experts) * c.hidden * (c.intermediate / 32))
       throw std::invalid_argument("MegaMoE W4A8 weight-scale layout size is unsupported");
-    detail::packW4A8WeightsKernel<detail::W4A8CollectiveTypes>
+    packW4A8WeightsKernel<W4A8CollectiveTypes>
         <<<256, 256, 0, stream>>>(c, source, destination, fc1ScaleLayout, fc2ScaleLayout);
     MSCCLPP_CUDATHROW(cudaGetLastError());
     return;
   }
-  detail::packWeightsKernel<<<256, 256, 0, stream>>>(c, source, destination);
+  packWeightsKernel<<<256, 256, 0, stream>>>(c, source, destination);
   MSCCLPP_CUDATHROW(cudaGetLastError());
 }
 
@@ -511,7 +505,7 @@ KernelResources preflightKernel(const NativeConfig& c) {
   MSCCLPP_CUDATHROW(cudaGetDeviceProperties(&properties, resources.device));
   if (!hal::isSupportedDeviceArch(properties))
     throw std::invalid_argument("Native MegaMoE currently requires an SM100-family GPU");
-  const int clusterSize = c.weightDtype == WeightDtype::Mxfp4 ? detail::W4ClusterSize : 2;
+  const int clusterSize = c.weightDtype == WeightDtype::Mxfp4 ? W4ClusterSize : 2;
   if (c.smMargin > properties.multiProcessorCount - clusterSize)
     throw std::invalid_argument("MegaMoE smMargin must leave enough SMs for the selected cluster");
   resources.ctas = (properties.multiProcessorCount - c.smMargin) / clusterSize * clusterSize;
@@ -527,29 +521,27 @@ KernelResources preflightKernel(const NativeConfig& c) {
     MSCCLPP_CUDATHROW(
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(resources.sharedBytes)));
     std::array<cudaLaunchAttribute, 2> launchAttributes{};
-    auto launch = detail::makeLaunchConfig(resources.ctas, threads, resources.sharedBytes, nullptr, launchAttributes,
-                                           clusterSize);
+    auto launch =
+        makeLaunchConfig(resources.ctas, threads, resources.sharedBytes, nullptr, launchAttributes, clusterSize);
     int clusters = 0;
     MSCCLPP_CUDATHROW(cudaOccupancyMaxActiveClusters(&clusters, kernel, &launch));
     resources.ctas = std::min(resources.ctas, clusters * clusterSize);
     if (resources.ctas < clusterSize) throw std::runtime_error(name + " cannot keep the selected cluster resident");
   };
   if (c.weightDtype == WeightDtype::Mxfp4) {
-    configure(detail::w4a8KernelEntry(c), detail::W4A8Parameters::ThreadCount, detail::EntryRegisters,
-              sizeof(detail::W4A8SharedStorage));
-    configure(detail::w4a8KernelEntry(c, true), detail::W4A8Parameters::ThreadCount, detail::EntryRegisters,
-              sizeof(detail::W4A8SharedStorage));
+    configure(w4a8KernelEntry(c), W4A8Parameters::ThreadCount, EntryRegisters, sizeof(W4A8SharedStorage));
+    configure(w4a8KernelEntry(c, true), W4A8Parameters::ThreadCount, EntryRegisters, sizeof(W4A8SharedStorage));
     return resources;
   }
 #if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
-  if (detail::isLocalExpert(c)) {
-    configure(detail::w8a16KernelEntry<1>(c), detail::W8A16LocalParameters::ThreadCount, detail::LocalEntryRegisters,
-              sizeof(detail::W8A16LocalParameters::SharedStorage));
-    configure(detail::w8a16KernelEntry<2>(c), detail::W8A16LocalParameters::ThreadCount, detail::LocalEntryRegisters,
-              sizeof(detail::W8A16LocalParameters::SharedStorage));
+  if (isLocalExpert(c)) {
+    configure(w8a16KernelEntry<1>(c), W8A16LocalParameters::ThreadCount, LocalEntryRegisters,
+              sizeof(W8A16LocalParameters::SharedStorage));
+    configure(w8a16KernelEntry<2>(c), W8A16LocalParameters::ThreadCount, LocalEntryRegisters,
+              sizeof(W8A16LocalParameters::SharedStorage));
   } else {
-    configure(detail::w8a16KernelEntry<0>(c), detail::W8A16Parameters::ThreadCount, detail::EntryRegisters,
-              sizeof(detail::W8A16Parameters::SharedStorage));
+    configure(w8a16KernelEntry<0>(c), W8A16Parameters::ThreadCount, EntryRegisters,
+              sizeof(W8A16Parameters::SharedStorage));
   }
 #endif
   return resources;
@@ -564,13 +556,13 @@ std::shared_ptr<KernelPlan> createKernelPlan(const NativeConfig& c, void* symmet
   plan->device = resources.device;
   plan->ctas = resources.ctas;
   plan->sharedBytes = resources.sharedBytes;
-  plan->localExpert = detail::isLocalExpert(c);
+  plan->localExpert = isLocalExpert(c);
   if (c.weightDtype == WeightDtype::Mxfp4) {
-    plan->params = detail::makeParameters<detail::W4A8Parameters>(c, symmetric, peers, workspace, weights);
+    plan->params = makeParameters<W4A8Parameters>(c, symmetric, peers, workspace, weights);
   } else if (plan->localExpert) {
-    plan->params = detail::makeParameters<detail::W8A16LocalParameters>(c, symmetric, peers, workspace, weights);
+    plan->params = makeParameters<W8A16LocalParameters>(c, symmetric, peers, workspace, weights);
   } else {
-    plan->params = detail::makeParameters<detail::W8A16Parameters>(c, symmetric, peers, workspace, weights);
+    plan->params = makeParameters<W8A16Parameters>(c, symmetric, peers, workspace, weights);
   }
   return plan;
 }
@@ -586,9 +578,9 @@ void launchStandaloneCombine(const NativeConfig& config, void* local, const Symm
   }
   const int vectors = config.hidden / mscclpp::bf16x8::Size;
   const int tokenTasks = (vectors + WARP_SIZE - 1) / WARP_SIZE;
-  const auto* partial = reinterpret_cast<const uint4*>(detail::at<__bfloat16>(local, symmetric.partialOutput));
-  const int32_t* routeIds = ids ? ids : detail::at<int32_t>(local, symmetric.topkIds);
-  const float* routeWeights = scores ? scores : detail::at<float>(local, symmetric.topkWeights);
+  const auto* partial = reinterpret_cast<const uint4*>(at<__bfloat16>(local, symmetric.partialOutput));
+  const int32_t* routeIds = ids ? ids : at<int32_t>(local, symmetric.topkIds);
+  const float* routeWeights = scores ? scores : at<float>(local, symmetric.topkWeights);
   auto* outBf16 = static_cast<__bfloat16*>(output);
   cudaLaunchAttribute combineAttr[1]{};
   combineAttr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -604,8 +596,8 @@ void launchStandaloneCombine(const NativeConfig& config, void* local, const Symm
     combineLaunch.attrs = combineAttr;
     combineLaunch.numAttrs = 1;
     MSCCLPP_CUDATHROW(
-        cudaLaunchKernelEx(&combineLaunch, detail::combineStandaloneKernel<Threads, CombineRouteWeights, TriggerNext>,
-                           partial, routeIds, routeWeights, outBf16, tokens, vectors, tokenTaskDivisor, config.topK));
+        cudaLaunchKernelEx(&combineLaunch, combineStandaloneKernel<Threads, CombineRouteWeights, TriggerNext>, partial,
+                           routeIds, routeWeights, outBf16, tokens, vectors, tokenTaskDivisor, config.topK));
   };
 
   auto launchForWeightMode = [&]<int Threads, bool CombineRouteWeights>() {
@@ -635,7 +627,7 @@ void launchNativeW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input
   int device;
   MSCCLPP_CUDATHROW(cudaGetDevice(&device));
   if (device != plan->device) throw std::invalid_argument("MegaMoE must launch on the device owning its workspace");
-  auto& params = std::get<detail::W4A8Parameters>(plan->params);
+  auto& params = std::get<W4A8Parameters>(plan->params);
   if (tokens < 0 || tokens > params.config.maxTokens || (tokens && !output))
     throw std::invalid_argument("MegaMoE token count or output pointer is invalid");
   cudaStreamCaptureStatus capture;
@@ -643,7 +635,7 @@ void launchNativeW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input
   const void* directInput = params.config.computeOnly ? input : nullptr;
   const uint8_t* directInputScales = params.config.computeOnly ? inputScales : nullptr;
   const auto* source =
-      input ? static_cast<const __bfloat16*>(input) : detail::at<__bfloat16>(params.local, params.symmetric.input);
+      input ? static_cast<const __bfloat16*>(input) : at<__bfloat16>(params.local, params.symmetric.input);
   const size_t inputBytes = size_t(tokens) * params.config.hidden * sizeof(__bfloat16);
   const bool disjointIo =
       (tokens > 0) && (reinterpret_cast<uintptr_t>(source) <= reinterpret_cast<uintptr_t>(output)
@@ -661,25 +653,24 @@ void launchNativeW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input
     quantizeLaunch.attrs = quantizeAttr;
     quantizeLaunch.numAttrs = triggerNextQuantize ? 1 : 0;
     if (params.config.activationDtype == ActivationDtype::Fp8Static) {
-      MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&quantizeLaunch, detail::quantizeInputStaticKernel, source,
-                                           detail::at<uint8_t>(params.local, params.symmetric.quantizedInput),
+      MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&quantizeLaunch, quantizeInputStaticKernel, source,
+                                           at<uint8_t>(params.local, params.symmetric.quantizedInput),
                                            params.config.activationScale, tokens, params.config.hidden));
     } else {
-      MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&quantizeLaunch, detail::quantizeInputKernel, source,
-                                           detail::at<uint8_t>(params.local, params.symmetric.quantizedInput),
-                                           detail::at<uint8_t>(params.local, params.symmetric.quantizedInputScale),
-                                           tokens, params.config.hidden));
+      MSCCLPP_CUDATHROW(cudaLaunchKernelEx(
+          &quantizeLaunch, quantizeInputKernel, source, at<uint8_t>(params.local, params.symmetric.quantizedInput),
+          at<uint8_t>(params.local, params.symmetric.quantizedInputScale), tokens, params.config.hidden));
     }
   }
   std::array<cudaLaunchAttribute, 4> launchAttributes{};
   int numAttrs = 0;
   launchAttributes[numAttrs].id = cudaLaunchAttributeClusterDimension;
-  launchAttributes[numAttrs].val.clusterDim = {static_cast<unsigned int>(detail::W4ClusterSize), 1, 1};
+  launchAttributes[numAttrs].val.clusterDim = {static_cast<unsigned int>(W4ClusterSize), 1, 1};
   ++numAttrs;
   launchAttributes[numAttrs].id = cudaLaunchAttributeCooperative;
   launchAttributes[numAttrs].val.cooperative = 1;
   ++numAttrs;
-  if constexpr (detail::W4SpreadClusterScheduling) {
+  if constexpr (W4SpreadClusterScheduling) {
     launchAttributes[numAttrs].id = cudaLaunchAttributeClusterSchedulingPolicyPreference;
     launchAttributes[numAttrs].val.clusterSchedulingPolicyPreference = cudaClusterSchedulingPolicySpread;
     ++numAttrs;
@@ -691,13 +682,13 @@ void launchNativeW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input
   }
   cudaLaunchConfig_t launch{};
   launch.gridDim = dim3(plan->ctas);
-  launch.blockDim = dim3(detail::W4A8Parameters::ThreadCount);
+  launch.blockDim = dim3(W4A8Parameters::ThreadCount);
   launch.dynamicSmemBytes = plan->sharedBytes;
   launch.stream = stream;
   launch.attrs = launchAttributes.data();
   launch.numAttrs = numAttrs;
   MSCCLPP_CUDATHROW(cudaLaunchKernelEx(
-      &launch, detail::w4a8KernelEntry(params.config, capture == cudaStreamCaptureStatusActive), params, tokens,
+      &launch, w4a8KernelEntry(params.config, capture == cudaStreamCaptureStatusActive), params, tokens,
       static_cast<__bfloat16*>(output), kernelEntrySignal, directInput, directInputScales, ids, scores));
   if (params.config.weightDtype == WeightDtype::Mxfp4 && params.config.activationDtype == ActivationDtype::Mxfp8) {
     launchStandaloneCombine(params.config, params.local, params.symmetric, plan->ctas, ids, scores, tokens, output,
@@ -714,20 +705,20 @@ void launchW8A16Mode(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids
   int device;
   MSCCLPP_CUDATHROW(cudaGetDevice(&device));
   if (device != plan->device) throw std::invalid_argument("MegaMoE must launch on the device owning its workspace");
-  using Parameters = std::conditional_t<LocalMode != 0, detail::W8A16LocalParameters, detail::W8A16Parameters>;
+  using Parameters = std::conditional_t<LocalMode != 0, W8A16LocalParameters, W8A16Parameters>;
   auto& params = std::get<Parameters>(plan->params);
   if (tokens < 0 || tokens > params.config.maxTokens || (tokens && !output))
     throw std::invalid_argument("MegaMoE token count or output pointer is invalid");
   if constexpr (LocalMode != 0) {
     if (tokens) {
       const size_t nTokenTiles = (tokens + Parameters::Tiles::N - 1) / Parameters::Tiles::N;
-      MSCCLPP_CUDATHROW(cudaMemsetAsync(params.workspace.hiddenReady, 0,
-                                        nTokenTiles * detail::W4ReadyCounterStride * sizeof(int), stream));
+      MSCCLPP_CUDATHROW(
+          cudaMemsetAsync(params.workspace.hiddenReady, 0, nTokenTiles * W4ReadyCounterStride * sizeof(int), stream));
     }
     std::array<cudaLaunchAttribute, 2> launchAttributes{};
-    auto launch = detail::makeLaunchConfig(plan->ctas, Parameters::ThreadCount, plan->sharedBytes, stream,
-                                           launchAttributes, Parameters::Tiles::ClusterSize);
-    MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&launch, detail::w8a16KernelEntry<LocalMode>(params.config), params, tokens,
+    auto launch = makeLaunchConfig(plan->ctas, Parameters::ThreadCount, plan->sharedBytes, stream, launchAttributes,
+                                   Parameters::Tiles::ClusterSize);
+    MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&launch, w8a16KernelEntry<LocalMode>(params.config), params, tokens,
                                          static_cast<__bfloat16*>(output), kernelEntrySignal, input, ids, scores));
   } else {
     const bool useStandaloneCombine =
@@ -747,7 +738,7 @@ void launchW8A16Mode(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids
     launch.stream = stream;
     launch.attrs = launchAttributes.data();
     launch.numAttrs = useStandaloneCombine ? 3 : 2;
-    MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&launch, detail::w8a16KernelEntry<0>(params.config), params, tokens,
+    MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&launch, w8a16KernelEntry<0>(params.config), params, tokens,
                                          static_cast<__bfloat16*>(output), kernelEntrySignal, input, ids, scores));
     if (useStandaloneCombine) {
       const size_t outputBytes = size_t(tokens) * params.config.hidden * sizeof(__bfloat16);
@@ -781,4 +772,4 @@ void launchNativeSharedExpert(const std::shared_ptr<KernelPlan>& plan, int token
 }
 #endif
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE
+}  // namespace mscclpp::megamoe
