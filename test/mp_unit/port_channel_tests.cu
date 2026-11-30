@@ -117,7 +117,22 @@ void PortChannelOneToOneTest::SetUp() {
   proxyService = std::make_shared<mscclpp::ProxyService>();
 }
 
-void PortChannelOneToOneTest::TearDown() { CommunicatorTestBase::TearDown(); }
+void PortChannelOneToOneTest::TearDown() {
+  CommunicatorTestBase::TearDown();
+  rcxBuffers.clear();
+}
+
+inline bool usesDevicePortChannel(IbMode mode) { return mode == IbMode::Device || mode == IbMode::DocaRcx; }
+
+std::shared_ptr<int> PortChannelOneToOneTest::allocatePortBuffer(size_t elems, IbMode ibMode) {
+  if (ibMode == IbMode::DocaRcx) {
+    // Data Direct requires a CUDA allocation, not the NVLS virtual-memory allocation used by GpuBuffer.
+    auto buffer = mscclpp::detail::gpuCallocShared<int>(elems);
+    rcxBuffers.push_back(buffer);
+    return buffer;
+  }
+  return mscclpp::GpuBuffer<int>(elems).memory();
+}
 
 void PortChannelOneToOneTest::setupMeshConnections(std::vector<TestPortChannel>& portChannels, bool useIPC, bool useIb,
                                                    bool useEthernet, void* sendBuff, size_t sendBuffBytes,
@@ -154,6 +169,7 @@ void PortChannelOneToOneTest::setupMeshConnections(std::vector<TestPortChannel>&
       cfg.transport = ibTransport;
       cfg.ib.gidIndex = std::stoi(gEnv->args["ib_gid_index"]);
       cfg.ib.mode = ibMode;
+      if (ibMode == IbMode::DocaRcx) cfg.device = {mscclpp::DeviceType::GPU, -1};
     } else if (useEthernet) {
       cfg.transport = mscclpp::Transport::Ethernet;
     }
@@ -172,7 +188,7 @@ void PortChannelOneToOneTest::setupMeshConnections(std::vector<TestPortChannel>&
       continue;
     }
     auto sema = communicator->buildSemaphore(connectionFutures[r].get(), r).get();
-    if (ibMode == IbMode::Device) {
+    if (usesDevicePortChannel(ibMode)) {
       portChannels.emplace_back(mscclpp::PortChannel(std::make_shared<mscclpp::PortDevice2DeviceSemaphore>(sema),
                                                      remoteMemFutures[r].get(), sendBufRegMem));
     } else {
@@ -231,7 +247,7 @@ __device__ TestPortChannelHandle<Backend, Mode> getPortChannel(const ConstPortCh
 template <typename Kernel>
 Kernel selectKernel(IbMode ibMode, Concurrency concurrency, Kernel host, Kernel exclusive, Kernel block,
                     Kernel device) {
-  if (ibMode != IbMode::Device) return host;
+  if (!usesDevicePortChannel(ibMode)) return host;
   if (concurrency == Concurrency::Block) return block;
   if (concurrency == Concurrency::Device) return device;
   return exclusive;
@@ -369,18 +385,19 @@ void PortChannelOneToOneTest::testPingPong(PingPongTestParams params) {
 
 void PortChannelOneToOneTest::testPingPongPerf(PingPongTestParams params) {
   if (gEnv->rank >= numRanksToUse) return;
+  ASSERT_TRUE(params.ibMode != IbMode::DocaRcx || params.concurrency == Concurrency::Exclusive);
 
   const int nElem = 4 * 1024 * 1024;
 
   std::vector<TestPortChannel> portChannels;
-  std::shared_ptr<int> buff = mscclpp::GpuBuffer<int>(nElem).memory();
+  std::shared_ptr<int> buff = allocatePortBuffer(nElem, params.ibMode);
   setupMeshConnections(portChannels, params.useIPC, params.useIB, params.useEthernet, buff.get(), nElem * sizeof(int),
                        nullptr, 0, params.ibMode);
 
   ASSERT_EQ(portChannels.size(), 1);
   copyChannelToSymbol(portChannels[0], params.ibMode);
 
-  proxyService->startProxy();
+  if (params.ibMode != IbMode::DocaRcx) proxyService->startProxy();
 
   std::shared_ptr<int> ret = mscclpp::detail::gpuCallocHostShared<int>();
 
@@ -391,26 +408,30 @@ void PortChannelOneToOneTest::testPingPongPerf(PingPongTestParams params) {
                              kernelProxyPingPong<kDeviceBackend, Concurrency::Block>,
                              kernelProxyPingPong<kDeviceBackend, Concurrency::Device>);
 
+  const int nThreads = params.ibMode == IbMode::DocaRcx ? 256 : 1024;
   // Warm-up
-  kernel<<<1, 1024>>>(buff.get(), gEnv->rank, 1, params.waitWithPoll, nTries, ret.get());
+  kernel<<<1, nThreads>>>(buff.get(), gEnv->rank, 1, params.waitWithPoll, nTries, ret.get());
   MSCCLPP_CUDATHROW(cudaGetLastError());
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  EXPECT_EQ(*ret, 0);
 
   communicator->bootstrap()->barrier();
 
   // Measure latency
   mscclpp::Timer timer;
-  kernel<<<1, 1024>>>(buff.get(), gEnv->rank, 1, params.waitWithPoll, nTries, ret.get());
+  kernel<<<1, nThreads>>>(buff.get(), gEnv->rank, 1, params.waitWithPoll, nTries, ret.get());
   MSCCLPP_CUDATHROW(cudaGetLastError());
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
 
   communicator->bootstrap()->barrier();
+  const double elapsedUs = timer.elapsed();
+  EXPECT_EQ(*ret, 0);
 
   if (gEnv->rank == 0) {
-    ::mscclpp::test::reportPerfResult("latency", (float)timer.elapsed() / (float)nTries, "us/iter");
+    ::mscclpp::test::reportPerfResult("latency", (float)elapsedUs / (float)nTries, "us/iter");
   }
 
-  proxyService->stopProxy();
+  if (params.ibMode != IbMode::DocaRcx) proxyService->stopProxy();
 }
 
 TEST(PortChannelOneToOneTest, PingPong) {
@@ -527,6 +548,14 @@ PERF_TEST(PortChannelOneToOneTest, PingPongPerfEthernet) {
   testPingPongPerf(PingPongTestParams{
       .useIPC = false, .useIB = false, .useEthernet = true, .waitWithPoll = false, .ibMode = IbMode::Default});
 }
+
+#ifdef MSCCLPP_USE_DOCA_RCX
+PERF_TEST(PortChannelOneToOneTest, PingPongPerfIbDocaRcxMode) {
+  REQUIRE_IBVERBS;
+  testPingPongPerf(PingPongTestParams{
+      .useIPC = false, .useIB = true, .useEthernet = false, .waitWithPoll = false, .ibMode = IbMode::DocaRcx});
+}
+#endif
 
 __device__ mscclpp::DeviceSyncer gChannelOneToOneTestPortChansSyncer;
 
@@ -744,6 +773,22 @@ __global__ void kernelBandwidthBidir(int* buff, int nElem, int nIters, int rank)
     portChan.putWithSignal(dstOffset, srcOffset, nElem * sizeof(int));
     portChan.wait();
   }
+#ifdef MSCCLPP_USE_DOCA_RCX
+  if constexpr (Backend == mscclpp::PortChannelBackend::Device) portChan.flush();
+#endif
+}
+
+__global__ void initializePortBandwidth(int* buff, int nElem, int rank) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < 2 * nElem; i += gridDim.x * blockDim.x)
+    buff[i] = rank * nElem + i;
+}
+
+__global__ void validatePortBandwidth(const int* buff, int nElem, int rank, int* result) {
+  const int peer = 1 - rank;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nElem; i += gridDim.x * blockDim.x) {
+    if (buff[peer * nElem + i] != 2 * peer * nElem + i || buff[rank * nElem + i] != 2 * rank * nElem + i)
+      atomicExch(result, 1);
+  }
 }
 
 void PortChannelOneToOneTest::testBandwidth(PingPongTestParams params) {
@@ -753,32 +798,49 @@ void PortChannelOneToOneTest::testBandwidth(PingPongTestParams params) {
   const int bufElem = maxElem * 2;       // 2x for bidirectional
 
   std::vector<TestPortChannel> portChannels;
-  std::shared_ptr<int> buff = mscclpp::GpuBuffer<int>(bufElem).memory();
+  std::shared_ptr<int> buff = allocatePortBuffer(bufElem, params.ibMode);
   setupMeshConnections(portChannels, params.useIPC, params.useIB, params.useEthernet, buff.get(), bufElem * sizeof(int),
                        nullptr, 0, params.ibMode);
 
   ASSERT_EQ(portChannels.size(), 1);
   copyChannelToSymbol(portChannels[0], params.ibMode);
 
-  proxyService->startProxy();
+  if (params.ibMode != IbMode::DocaRcx) proxyService->startProxy();
+  auto result = mscclpp::detail::gpuCallocHostShared<int>();
 
   const std::string testName = ::mscclpp::test::currentTestName();
   const int nIters = 1000;
-  auto kernel = (params.ibMode == IbMode::Device) ? kernelBandwidthBidir<mscclpp::PortChannelBackend::Device>
-                                                  : kernelBandwidthBidir<>;
+  const int nThreads = params.ibMode == IbMode::DocaRcx ? 256 : 1024;
+  auto kernel = usesDevicePortChannel(params.ibMode) ? kernelBandwidthBidir<mscclpp::PortChannelBackend::Device>
+                                                     : kernelBandwidthBidir<>;
 
   for (int nElem : {256, 16 * 1024, 256 * 1024, 1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024}) {
+    if (params.ibMode == IbMode::DocaRcx) {
+      initializePortBandwidth<<<32, 256>>>(buff.get(), nElem, gEnv->rank);
+      MSCCLPP_CUDATHROW(cudaGetLastError());
+      MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+      communicator->bootstrap()->barrier();
+    }
     // Warm-up
-    kernel<<<1, 1024>>>(buff.get(), nElem, 10, gEnv->rank);
+    kernel<<<1, nThreads>>>(buff.get(), nElem, 10, gEnv->rank);
+    MSCCLPP_CUDATHROW(cudaGetLastError());
     MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
     communicator->bootstrap()->barrier();
 
     // Measure
     mscclpp::Timer timer;
-    kernel<<<1, 1024>>>(buff.get(), nElem, nIters, gEnv->rank);
+    kernel<<<1, nThreads>>>(buff.get(), nElem, nIters, gEnv->rank);
+    MSCCLPP_CUDATHROW(cudaGetLastError());
     MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
     double elapsedUs = timer.elapsed();
     communicator->bootstrap()->barrier();
+    if (params.ibMode == IbMode::DocaRcx) {
+      validatePortBandwidth<<<32, 256>>>(buff.get(), nElem, gEnv->rank, result.get());
+      MSCCLPP_CUDATHROW(cudaGetLastError());
+      MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+      EXPECT_EQ(*result, 0);
+      communicator->bootstrap()->barrier();
+    }
 
     if (gEnv->rank == 0) {
       double copyBytes = (double)nElem * sizeof(int);
@@ -791,8 +853,16 @@ void PortChannelOneToOneTest::testBandwidth(PingPongTestParams params) {
     }
   }
 
-  proxyService->stopProxy();
+  if (params.ibMode != IbMode::DocaRcx) proxyService->stopProxy();
 }
+
+#ifdef MSCCLPP_USE_DOCA_RCX
+PERF_TEST(PortChannelOneToOneTest, BandwidthIbDocaRcxMode) {
+  REQUIRE_IBVERBS;
+  testBandwidth(PingPongTestParams{
+      .useIPC = false, .useIB = true, .useEthernet = false, .waitWithPoll = false, .ibMode = IbMode::DocaRcx});
+}
+#endif
 
 PERF_TEST(PortChannelOneToOneTest, Bandwidth) {
   REQUIRE_CUDA_IPC_AVAILABLE;

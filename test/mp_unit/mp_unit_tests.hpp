@@ -179,6 +179,7 @@ class PortChannelOneToOneTest : public CommunicatorTestBase {
   void setupMeshConnections(std::vector<TestPortChannel>& portChannels, bool useIPC, bool useIb, bool useEthernet,
                             void* sendBuff, size_t sendBuffBytes, void* recvBuff = nullptr, size_t recvBuffBytes = 0,
                             IbMode ibMode = IbMode::Default);
+  std::shared_ptr<int> allocatePortBuffer(size_t elems, IbMode ibMode);
   void testPingPong(PingPongTestParams params);
   void testPingPongPerf(PingPongTestParams params);
   void testPacketPingPong(bool useIbOnly, IbMode ibMode = IbMode::Default,
@@ -202,6 +203,7 @@ class PortChannelOneToOneTest : public CommunicatorTestBase {
   void testSameChanConcurrentFlush(IbMode ibMode, Concurrency concurrency = Concurrency::Device);
 
   std::shared_ptr<mscclpp::ProxyService> proxyService;
+  std::vector<std::shared_ptr<int>> rcxBuffers;
 };
 
 class MemoryChannelOneToOneTest : public CommunicatorTestBase {

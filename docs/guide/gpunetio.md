@@ -182,6 +182,27 @@ guard and immediate source-reuse checks in both directions. These are correctnes
 performance-regression claims. Select only these exact tests on explicitly reserved, qualified
 participants; do not run the existing native Device/atomic tests as MRC assertions.
 
+The existing two-rank `mp_unit_tests` performance framework also has SDK-only
+`PortChannelOneToOneTest.PingPongPerfIbDocaRcxMode` and
+`PortChannelOneToOneTest.BandwidthIbDocaRcxMode` cases. Run each with `--exact-filter=<full-name>`,
+`--only-perf-tests` and `--ib_gid_index=3` on qualified participants. Both use a single network
+QP and one exclusive GPU owner per rank; its separate local DUMP QP carries no network traffic.
+The fixture uses retained CUDA allocations rather than NVLS virtual-memory buffers and publishes
+handles only after registrations and semaphore construction. No host proxy is started for these cases.
+The SDK cases launch 256 threads per block to fit register usage; existing native cases retain 1,024.
+Use `MSCCLPP_HCA_DEVICES` to select the same exact HCA as `MSCCLPP_DOCA_HCA`.
+
+Ping-pong reuses the existing checked 4-byte kernel with 1,000 warmup and 1,000 measured iterations.
+Its `us/iter` is the existing host-timed ping-pong metric, including launch, synchronization and the
+final bootstrap barrier, not a pure one-way NIC latency. Bandwidth reuses the existing bidirectional
+`signal/wait/putWithSignal/wait` loop: 10 warmup and 1,000 measured iterations for payloads from
+1 KiB through 128 MiB. Its decimal `GB/s` numerator counts bytes in **one direction**, not the sum
+of both directions. The SDK path additionally drains final local work and command acknowledgments
+before kernel exit; this is included in timing. Rank/index-specific payload initialization and final
+validation of both buffer halves run outside bandwidth timing. These measurements include the
+SDK receive-consistency and software-command costs and are not directly equivalent to native
+local-only flush or an unconstrained streaming bandwidth test.
+
 ## Native OSS backend requirements
 
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR
