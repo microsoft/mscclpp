@@ -52,9 +52,18 @@ TransportFlags getRdmaTransports();
 bool areRdmaTransportsCompatible(Transport local, Transport remote);
 
 std::shared_ptr<RdmaProvider> createRdmaProvider(Transport transport);
-std::shared_ptr<RdmaEndpoint> deserializeRdmaEndpoint(const EndpointConfig& config,
-                                                      std::vector<char>::const_iterator& it);
-std::shared_ptr<RdmaMemory> deserializeRdmaMemory(Transport transport, std::vector<char>::const_iterator& it);
+
+namespace detail {
+
+void serialize(std::vector<char>& buffer, const RdmaEndpoint& endpoint);
+void serialize(std::vector<char>& buffer, const RdmaMemory& memory);
+
+std::vector<char>::const_iterator deserialize(const std::vector<char>::const_iterator& pos,
+                                              const EndpointConfig& config, std::shared_ptr<RdmaEndpoint>& endpoint);
+std::vector<char>::const_iterator deserialize(const std::vector<char>::const_iterator& pos, Transport transport,
+                                              std::shared_ptr<RdmaMemory>& memory);
+
+}  // namespace detail
 
 }  // namespace mscclpp
 

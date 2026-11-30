@@ -957,18 +957,22 @@ const IbMemory& getIbMemory(const TransportInfo& info) {
   return static_cast<const IbMemory&>(*info.rdmaMemory);
 }
 
-std::shared_ptr<RdmaEndpoint> deserializeIbEndpoint(std::vector<char>::const_iterator& it) {
+std::vector<char>::const_iterator deserializeIbEndpoint(const std::vector<char>::const_iterator& pos,
+                                                        std::shared_ptr<RdmaEndpoint>& endpoint) {
   IbQpInfo info;
   bool noAtomic;
-  it = detail::deserialize(it, info);
+  auto it = detail::deserialize(pos, info);
   it = detail::deserialize(it, noAtomic);
-  return std::make_shared<IbEndpoint>(info, noAtomic);
+  endpoint = std::make_shared<IbEndpoint>(info, noAtomic);
+  return it;
 }
 
-std::shared_ptr<RdmaMemory> deserializeIbMemory(std::vector<char>::const_iterator& it) {
+std::vector<char>::const_iterator deserializeIbMemory(const std::vector<char>::const_iterator& pos,
+                                                      std::shared_ptr<RdmaMemory>& memory) {
   IbMrInfo info;
-  it = detail::deserialize(it, info);
-  return std::make_shared<IbMemory>(info);
+  auto it = detail::deserialize(pos, info);
+  memory = std::make_shared<IbMemory>(info);
+  return it;
 }
 
 // IBConnection

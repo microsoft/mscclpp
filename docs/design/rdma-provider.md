@@ -42,9 +42,12 @@ separately, without adding another eight transport values per provider.
 
 Registered-memory records contain a transport tag, IPC metadata and an owning
 `RdmaMemory` pointer, with no IB fields or header dependency. Generic serialization
-delegates to the resource's virtual `serialize()` method; the IB implementation
-uses `detail::serialize` on its concrete wire values. The raw-byte helper cannot
-serialize a polymorphic resource or its owning pointer as metadata.
+uses `detail::serialize` overloads that dispatch to the resource's virtual
+`serialize()` method; the IB implementation uses the same helpers on its
+concrete wire values. `detail::deserialize` overloads select the provider and
+return the advanced iterator. Raw-byte templates require trivially copyable
+types, preventing accidental serialization of polymorphic resources or owning
+pointers.
 
 Per-record ownership preserves imported duplicate transports and their order.
 IB imports preserve metadata bytes, including padding, and work in IB-disabled

@@ -243,8 +243,11 @@ class IbProvider final : public RdmaProvider {
 
 const IbEndpoint& getIbEndpoint(const RdmaEndpoint& endpoint);
 const IbMemory& getIbMemory(const TransportInfo& info);
-std::shared_ptr<RdmaEndpoint> deserializeIbEndpoint(std::vector<char>::const_iterator& it);
-std::shared_ptr<RdmaMemory> deserializeIbMemory(std::vector<char>::const_iterator& it);
+
+std::vector<char>::const_iterator deserializeIbEndpoint(const std::vector<char>::const_iterator& pos,
+                                                        std::shared_ptr<RdmaEndpoint>& endpoint);
+std::vector<char>::const_iterator deserializeIbMemory(const std::vector<char>::const_iterator& pos,
+                                                      std::shared_ptr<RdmaMemory>& memory);
 
 }  // namespace mscclpp
 

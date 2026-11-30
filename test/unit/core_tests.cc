@@ -31,6 +31,16 @@ class OpaqueRdmaMemory : public mscclpp::RdmaMemory {
   char metadata_;
 };
 
+class OpaqueRdmaEndpoint : public mscclpp::RdmaEndpoint {
+ public:
+  bool isLocal() const override { return true; }
+  void serialize(std::vector<char>& data) const override { data.push_back('e'); }
+  std::shared_ptr<mscclpp::BaseConnection> createConnection(std::shared_ptr<mscclpp::Context>, const mscclpp::Endpoint&,
+                                                            const mscclpp::Endpoint&) const override {
+    return {};
+  }
+};
+
 class OpaqueRdmaProvider : public mscclpp::RdmaProvider {
  public:
   OpaqueRdmaProvider(mscclpp::Transport transport, std::vector<mscclpp::Transport>& calls, void* data, size_t size)
@@ -151,6 +161,35 @@ TEST(RdmaProviderTest, ImportedEndpointPreservesWireBytes) {
     EXPECT_TRUE(endpoint.serialize() == bytes);
     EXPECT_FALSE(RdmaTestAccess::getImpl(endpoint).rdmaEndpoint_->isLocal());
   }
+}
+
+TEST(RdmaProviderTest, SerializationOverloadDispatchesToOpaqueEndpoint) {
+  using namespace mscclpp;
+  std::shared_ptr<RdmaEndpoint> endpoint = std::make_shared<OpaqueRdmaEndpoint>();
+  std::vector<char> bytes{'p'};
+  detail::serialize(bytes, *endpoint);
+  EXPECT_TRUE(bytes == (std::vector<char>{'p', 'e'}));
+}
+
+TEST(RdmaProviderTest, DeserializationOverloadsReturnNextIterator) {
+  using namespace mscclpp;
+  std::vector<char> bytes{'p'};
+  detail::serialize(bytes, IbQpInfo{});
+  detail::serialize(bytes, false);
+  detail::serialize(bytes, IbMrInfo{});
+  bytes.push_back('s');
+
+  const auto endpointPos = bytes.cbegin() + 1;
+  std::shared_ptr<RdmaEndpoint> endpoint;
+  const auto memoryPos = detail::deserialize(endpointPos, EndpointConfig(Transport::RDMA7, DeviceType::CPU), endpoint);
+  EXPECT_TRUE(endpointPos == bytes.cbegin() + 1);
+  ASSERT_TRUE(memoryPos == endpointPos + sizeof(IbQpInfo) + sizeof(bool));
+
+  std::shared_ptr<RdmaMemory> memory;
+  const auto next = detail::deserialize(memoryPos, Transport::RDMA0, memory);
+  EXPECT_TRUE(memoryPos == endpointPos + sizeof(IbQpInfo) + sizeof(bool));
+  ASSERT_TRUE(next == bytes.cend() - 1);
+  EXPECT_EQ(*next, 's');
 }
 
 TEST(RdmaProviderTest, ImportedMemoryPreservesRecordOrderAndBytes) {

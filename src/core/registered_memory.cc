@@ -91,7 +91,7 @@ MSCCLPP_API_CPP std::vector<char> RegisteredMemory::serialize() const {
       }
       detail::serialize(result, entry.gpuIpcMemHandle);
     } else if (getRdmaTransports().has(entry.transport)) {
-      entry.rdmaMemory->serialize(result);
+      detail::serialize(result, *entry.rdmaMemory);
     } else {
       THROW(GPU, Error, ErrorCode::InternalError, "Unknown transport");
     }
@@ -119,7 +119,7 @@ RegisteredMemory::Impl::Impl(const std::vector<char>::const_iterator& begin,
     if (transportInfo.transport == Transport::CudaIpc) {
       it = detail::deserialize(it, transportInfo.gpuIpcMemHandle);
     } else if (getRdmaTransports().has(transportInfo.transport)) {
-      transportInfo.rdmaMemory = deserializeRdmaMemory(transportInfo.transport, it);
+      it = detail::deserialize(it, transportInfo.transport, transportInfo.rdmaMemory);
     } else {
       throw Error("Unknown transport", ErrorCode::InternalError);
     }

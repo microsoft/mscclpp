@@ -26,19 +26,28 @@ std::shared_ptr<RdmaProvider> createRdmaProvider(Transport transport) {
   THROW(NET, Error, ErrorCode::InvalidUsage, "Unsupported RDMA transport: ", transport);
 }
 
-std::shared_ptr<RdmaEndpoint> deserializeRdmaEndpoint(const EndpointConfig& config,
-                                                      std::vector<char>::const_iterator& it) {
+namespace detail {
+
+void serialize(std::vector<char>& buffer, const RdmaEndpoint& endpoint) { endpoint.serialize(buffer); }
+
+void serialize(std::vector<char>& buffer, const RdmaMemory& memory) { memory.serialize(buffer); }
+
+std::vector<char>::const_iterator deserialize(const std::vector<char>::const_iterator& pos,
+                                              const EndpointConfig& config, std::shared_ptr<RdmaEndpoint>& endpoint) {
   if (AllRDMATransports.has(config.transport)) {
-    return deserializeIbEndpoint(it);
+    return deserializeIbEndpoint(pos, endpoint);
   }
   THROW(NET, Error, ErrorCode::InvalidUsage, "Unsupported RDMA transport: ", config.transport);
 }
 
-std::shared_ptr<RdmaMemory> deserializeRdmaMemory(Transport transport, std::vector<char>::const_iterator& it) {
+std::vector<char>::const_iterator deserialize(const std::vector<char>::const_iterator& pos, Transport transport,
+                                              std::shared_ptr<RdmaMemory>& memory) {
   if (AllRDMATransports.has(transport)) {
-    return deserializeIbMemory(it);
+    return deserializeIbMemory(pos, memory);
   }
   THROW(NET, Error, ErrorCode::InvalidUsage, "Unsupported RDMA transport: ", transport);
 }
+
+}  // namespace detail
 
 }  // namespace mscclpp

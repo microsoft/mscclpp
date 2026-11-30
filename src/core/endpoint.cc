@@ -38,7 +38,7 @@ Endpoint::Impl::Impl(const std::vector<char>& serialization) {
   it = detail::deserialize(it, hostHash_);
   it = detail::deserialize(it, pidHash_);
   if (getRdmaTransports().has(config_.transport)) {
-    rdmaEndpoint_ = deserializeRdmaEndpoint(config_, it);
+    it = detail::deserialize(it, config_, rdmaEndpoint_);
   } else if (config_.transport == Transport::Ethernet) {
     it = detail::deserialize(it, socketAddress_);
   }
@@ -67,7 +67,7 @@ MSCCLPP_API_CPP std::vector<char> Endpoint::serialize() const {
   detail::serialize(data, pimpl_->hostHash_);
   detail::serialize(data, pimpl_->pidHash_);
   if (getRdmaTransports().has(pimpl_->config_.transport)) {
-    pimpl_->rdmaEndpoint_->serialize(data);
+    detail::serialize(data, *pimpl_->rdmaEndpoint_);
   } else if (pimpl_->config_.transport == Transport::Ethernet) {
     detail::serialize(data, pimpl_->socketAddress_);
   }
