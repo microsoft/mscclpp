@@ -11,15 +11,15 @@ namespace mscclpp::megamoe {
 
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE float loadRouteWeight(const KernelParams& params, const Route& route) {
-  const size_t index = size_t(route.token) * params.config.topK + route.slot;
+  const size_t index = size_t(route.tokenIdx) * params.config.topK + route.slotIdx;
   uint32_t bits;
-  if (route.rank == params.config.rank) {
+  if (route.srcRank == params.config.rank) {
     auto* address = at<float>(params.local, params.symmetric.topkWeights) + index;
     bits = hal::loadVolatileU32(address);
   } else {
     // Each remote score has its own epoch, so it does not rely on the ID packet to publish side data.
-    auto* packets = peerAt<mscclpp::LL8Packet>(params, route.rank, params.symmetric.routingPackets);
-    const size_t packetIndex = size_t(route.rank) * params.config.maxTokens * params.config.topK + index;
+    auto* packets = peerAt<mscclpp::LL8Packet>(params, route.srcRank, params.symmetric.routingPackets);
+    const size_t packetIndex = size_t(route.srcRank) * params.config.maxTokens * params.config.topK + index;
     bits = packets[packetIndex].read(uint32_t(params.workspace.control->epoch), SpinLimit);
   }
   return mscclpp::bit_cast<float>(bits);
@@ -29,7 +29,7 @@ template <class KernelParams>
 MSCCLPP_DEVICE_INLINE float loadLocalRouteWeight(const KernelParams& params, const Route& route,
                                                  const float* directScores, int nRuntimeTokens) {
   const float* scores = directScores ? directScores : at<float>(params.local, params.symmetric.topkWeights);
-  const size_t index = (size_t(route.rank) * nRuntimeTokens + route.token) * params.config.topK + route.slot;
+  const size_t index = (size_t(route.srcRank) * nRuntimeTokens + route.tokenIdx) * params.config.topK + route.slotIdx;
   return scores[index];
 }
 
@@ -54,11 +54,11 @@ concept RequiresLoadScale = requiresLoadScale(KernelParams::Activation);
 template <bool IsBf16, class KernelParams>
 MSCCLPP_DEVICE_INLINE void resolvePeerRouteSource(const KernelParams& params, const Route& route, int hidden,
                                                   int rowBytes, const uint8_t*& source, const uint8_t*& sourceScale) {
-  source = peerAt<uint8_t>(params, route.rank, IsBf16 ? params.symmetric.input : params.symmetric.quantizedInput) +
-           size_t(route.token) * rowBytes;
+  source = peerAt<uint8_t>(params, route.srcRank, IsBf16 ? params.symmetric.input : params.symmetric.quantizedInput) +
+           size_t(route.tokenIdx) * rowBytes;
   if constexpr (RequiresLoadScale<KernelParams>) {
-    sourceScale = peerAt<uint8_t>(params, route.rank, params.symmetric.quantizedInputScale) +
-                  size_t(route.token) * w4SourceScaleStride(hidden);
+    sourceScale = peerAt<uint8_t>(params, route.srcRank, params.symmetric.quantizedInputScale) +
+                  size_t(route.tokenIdx) * sourceScaleStride(hidden);
   }
 }
 
@@ -67,13 +67,13 @@ MSCCLPP_DEVICE_INLINE void resolveLocalGatherSource(const KernelParams& params, 
                                                     int rowBytes, const uint8_t* directInput,
                                                     const uint8_t* directInputScale, int nRuntimeTokens,
                                                     const uint8_t*& source, const uint8_t*& sourceScale) {
-  const size_t sourceRow = size_t(route.rank) * nRuntimeTokens + route.token;
+  const size_t sourceRow = size_t(route.srcRank) * nRuntimeTokens + route.tokenIdx;
   const uint8_t* inputBase =
       directInput ? directInput
                   : at<uint8_t>(params.local, IsBf16 ? params.symmetric.input : params.symmetric.quantizedInput);
   source = inputBase + sourceRow * rowBytes;
   if constexpr (RequiresLoadScale<KernelParams>) {
-    const int scaleStride = directInputScale ? (hidden / MxfpScaleBlockSize) : w4SourceScaleStride(hidden);
+    const int scaleStride = directInputScale ? (hidden / MxfpScaleBlockSize) : sourceScaleStride(hidden);
     const uint8_t* scaleBase =
         directInputScale ? directInputScale : at<uint8_t>(params.local, params.symmetric.quantizedInputScale);
     sourceScale = scaleBase + sourceRow * scaleStride;
@@ -243,7 +243,7 @@ MSCCLPP_DEVICE_INLINE bool prefetchDispatchRow(const KernelParams& params, Stora
   bool hasRow = true;
   if (laneIdx == 0) {
     const Route route = workspace.routes[rowIdx];
-    if (route.rank < 0) {
+    if (route.srcRank < 0) {
       hasRow = false;
     } else {
       bulkFence();
@@ -279,19 +279,19 @@ MSCCLPP_DEVICE_INLINE void transferDispatchRowChunk(const KernelParams& params, 
   const int stage = NumStages == 2 ? (chunkIdx & 1) : 0;
   const int byteOffset = chunkIdx * DispatchBytes;
   const int bytes = min(DispatchBytes, rowBytes - byteOffset);
-  const int storageRow = w4StorageRow<typename KernelParams::Tiles>(rowIdx);
+  const int dstRow = storageRow<typename KernelParams::Tiles>(rowIdx);
 
   if (laneIdx == 0) {
     uint32_t phase = (loadPhaseBits >> stage) & 1u;
     dispatch.barriers[localWarp][stage].wait(phase, SpinLimit);
     loadPhaseBits ^= (1u << stage);
-    bulkStore(workspace.quantizedInput + size_t(storageRow) * rowBytes + byteOffset, dispatch.tiles[localWarp][stage],
+    bulkStore(workspace.quantizedInput + size_t(dstRow) * rowBytes + byteOffset, dispatch.tiles[localWarp][stage],
               bytes);
     bulkStoreCommit();
     bulkFence();
   }
 
-  storeDispatchChunkScales(params, dispatch, localWarp, stage, laneIdx, storageRow, byteOffset, bytes);
+  storeDispatchChunkScales(params, dispatch, localWarp, stage, laneIdx, dstRow, byteOffset, bytes);
 
   if (laneIdx == 0) {
     if (chunkIdx + NumStages < nChunks) {
@@ -429,8 +429,8 @@ MSCCLPP_DEVICE_INLINE void stageExpertTokensWithPolicy(const KernelParams& param
             nRuntimeTokens, directInput, directInputScale);
       }
       if (laneIdx == 0) {
-        int* counter = w4InputChunkCounter<Types>(workspace, hidden, tileIdx, chunkIdx);
-        PublishPolicy::template publishChunk<Types>(sharedStorage.dispatch, localWarp, counter, hasRow,
+        int* readyFlag = inputChunkReadyFlag<Types>(workspace, hidden, tileIdx, chunkIdx);
+        PublishPolicy::template publishChunk<Types>(sharedStorage.dispatch, localWarp, readyFlag, hasRow,
                                                     publicationPhase);
       }
       __syncwarp();

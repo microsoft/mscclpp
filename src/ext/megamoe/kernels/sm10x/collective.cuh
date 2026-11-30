@@ -158,7 +158,6 @@ using W4A8CollectiveTypes =
 
 static_assert(W4A8CollectiveTypes::Load::Stages == W4LoadStages);
 
-using W4A8SharedStorage = W4A8SharedStorageT<W4A8CollectiveTypes>;
 using W4A8Parameters = KernelParameters<W4A8CollectiveTypes>;
 using W8A16Parameters = KernelParameters<W8A16CollectiveTypesT<false>, false, ActivationDtype::Bf16>;
 using W8A16LocalParameters = KernelParameters<W8A16CollectiveTypesT<true>, false, ActivationDtype::Bf16>;

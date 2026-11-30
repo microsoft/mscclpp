@@ -24,18 +24,20 @@ extern "C" int mscclpp_megamoe_w4_trace_copy(void* events, size_t bytes, uint32_
 #endif
 
 template <int Hidden, int Intermediate, bool FixedTokenCount = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8>
-__global__ __launch_bounds__(W4Threads,
+__global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
                              1) void megaMoeW4A8(__grid_constant__ const W4A8Parameters parameters, int nTokens,
                                                  __bfloat16* output, uint32_t* kernelEntrySignal, const void* input,
                                                  const uint8_t* inputScales, const int32_t* ids, const float* scores) {
   using Parameters = W4A8Parameters;
   using Types = typename Parameters::Collective;
   using Schedule = typename Types::WarpSchedule;
-  static_assert(validW4RegisterBudget(Types::EpilogueWarps, Types::EpilogueRegisters, Types::TransferRegisters));
+  using LaunchConfig = KernelLaunchConfig<WeightDtype::Mxfp4>;
+  static_assert(
+      LaunchConfig::validRegisterBudget(Types::EpilogueWarps, Types::EpilogueRegisters, Types::TransferRegisters));
 
   extern __shared__ __align__(1024) char rawSharedStorage[];
-  auto& sharedStorage = *reinterpret_cast<W4A8SharedStorageT<Types>*>(rawSharedStorage);
-  auto params = makeW4A8KernelView<Hidden, Intermediate, ActDtype>(parameters);
+  auto& sharedStorage = *reinterpret_cast<typename Parameters::SharedStorage*>(rawSharedStorage);
+  auto params = makeKernelView<Hidden, Intermediate, ActDtype>(parameters);
   const KernelThreadLocation threadLoc = makeKernelThreadLocation<Parameters::Tiles::ClusterSize>();
 
   // 1. Signal kernel entry and initialize pipelines, TMEM, and dispatch barriers.

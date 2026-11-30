@@ -36,11 +36,11 @@ MSCCLPP_DEVICE_INLINE TokenTile resolveTokenTile(const KernelParams& params, int
     return TokenTile::make(0, min(int(KernelParams::Tiles::N), nTokens - tileIdx * KernelParams::Tiles::N));
   }
   TokenTile tokenTile = params.workspace.tokenTiles[tileIdx];
-  int shift = tokenTile.groupShift();
-  if (shift > 0) {
+  int groupSizeLog2 = tokenTile.tileGroupSizeLog2();
+  if (groupSizeLog2 > 0) {
     int inGroup = int(tokenTile.tileIdxInGroup) * nLayerTiles + mTileIdx;
-    int newTileIdx = tileIdx + (inGroup & ((1 << shift) - 1)) - int(tokenTile.tileIdxInGroup);
-    mTileIdx = inGroup >> shift;
+    int newTileIdx = tileIdx + (inGroup & ((1 << groupSizeLog2) - 1)) - int(tokenTile.tileIdxInGroup);
+    mTileIdx = inGroup >> groupSizeLog2;
     if (newTileIdx != tileIdx) {
       tileIdx = newTileIdx;
       if constexpr (!SelectTokenTilePolicy<KernelParams>::HasUniformFullTiles) {
@@ -184,14 +184,14 @@ __device__ Task taskAt(const KernelParams& params, int taskOrdinal, int hidden, 
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE int taskKTiles(const KernelParams&, const Task& task, int hidden, int intermediate) {
   constexpr int KernelTileK = KernelParams::Tiles::K;
-  return ((task.fc1 ? hidden : intermediate) + KernelTileK - 1) / KernelTileK;
+  return ((task.isFc1 ? hidden : intermediate) + KernelTileK - 1) / KernelTileK;
 }
 
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE auto taskCoord(const KernelParams&, const Task& task, int ctaIdx) {
   constexpr int BlockStride = KernelParams::Tiles::TokenStride / KernelParams::Tiles::N;
-  return cute::make_coord(task.m * KernelParams::Tiles::ClusterSize + ctaIdx, task.block * BlockStride, 0,
-                          task.tokens.expertIdx);
+  return cute::make_coord(task.mTileIdx * KernelParams::Tiles::ClusterSize + ctaIdx, task.tileIdx * BlockStride, 0,
+                          task.tokenTile.expertIdx);
 }
 
 }  // namespace mscclpp::megamoe

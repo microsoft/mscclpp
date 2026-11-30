@@ -195,7 +195,7 @@ MSCCLPP_DEVICE_INLINE void runW8A16TransformRole(const KernelParams& params, int
     for (int i = clusterIdx; i < nTasks; i += numClusters) {
       Task task = nextTask;
       const bool hasNext = (i + numClusters) < nTasks;
-      auto phase = task.fc1 ? KernelTracePhase::TransformFc1 : KernelTracePhase::TransformFc2;
+      auto phase = task.isFc1 ? KernelTracePhase::TransformFc1 : KernelTracePhase::TransformFc2;
       traceKernel(phase, true, i);
       transformWeights<Local>(loadPipeline, loadState, transformPipeline, transformState, inputs,
                               taskKTiles(params, task, hidden, intermediate));
@@ -211,26 +211,26 @@ MSCCLPP_DEVICE_INLINE void loadW8A16ActivationTiles(const KernelParams& params, 
                                                     int intermediate, int kTiles, LoadTiles&& loadTiles) {
   using Types = typename KernelParams::Collective;
   if constexpr (Local) {
-    if (!task.fc1)
-      hal::waitAtLeast(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
+    if (!task.isFc1)
+      hal::waitAtLeast(params.workspace.hiddenReady + size_t(task.tileIdx) * ReadyFlagStride,
                        fc1CompletionCount<KernelParams>(intermediate));
     loadTiles(0, kTiles);
     return;
   }
-  if (task.fc1) {
+  if (task.isFc1) {
     constexpr int TilesPerChunk = Types::DispatchChunk / (KernelParams::Tiles::K * sizeof(__bfloat16));
     for (int first = 0; first < kTiles; first += TilesPerChunk) {
       traceKernel(KernelTracePhase::TokenReady, true, first / TilesPerChunk);
-      hal::waitAtLeast(w4InputChunkCounter<Types>(params.workspace, hidden, task.block, first / TilesPerChunk),
-                       task.tokens.nTokens);
+      hal::waitAtLeast(inputChunkReadyFlag<Types>(params.workspace, hidden, task.tileIdx, first / TilesPerChunk),
+                       task.tokenTile.nTokens);
       traceKernel(KernelTracePhase::TokenReady, false, first / TilesPerChunk);
       loadTiles(first, min(TilesPerChunk, kTiles - first));
     }
   } else {
-    traceKernel(KernelTracePhase::TokenReady, true, int(task.fc1));
-    hal::waitAtLeast(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
+    traceKernel(KernelTracePhase::TokenReady, true, int(task.isFc1));
+    hal::waitAtLeast(params.workspace.hiddenReady + size_t(task.tileIdx) * ReadyFlagStride,
                      fc1CompletionCount<KernelParams>(intermediate));
-    traceKernel(KernelTracePhase::TokenReady, false, int(task.fc1));
+    traceKernel(KernelTracePhase::TokenReady, false, int(task.isFc1));
     loadTiles(0, kTiles);
   }
 }
@@ -301,12 +301,12 @@ MSCCLPP_DEVICE_INLINE void runW8A16LoadAStage(const KernelParams& params, Storag
       auto coord = taskCoord(params, task, threadLoc.ctaIdx);
       int kTiles = taskKTiles(params, task, hidden, intermediate);
       const bool weightEvictNormal =
-          KernelParams::LocalExpert ? (nTokens > KernelParams::Tiles::N) : task.tokens.weightEvictNormal();
+          KernelParams::LocalExpert ? (nTokens > KernelParams::Tiles::N) : task.tokenTile.weightEvictNormal();
       auto iterator = cute::make_coord_iterator(0, kTiles);
-      auto phase = task.fc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
+      auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
       traceKernel(phase, true, i);
       auto result =
-          task.fc1
+          task.isFc1
               ? computeCtx.fc1.load_A(params.fc1, aPipeline, state, load1, coord, iterator, kTiles, weightEvictNormal)
               : computeCtx.fc2.load_A(params.fc2, aPipeline, state, load2, coord, iterator, kTiles, weightEvictNormal);
       if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters, nTokens);
@@ -338,14 +338,14 @@ MSCCLPP_DEVICE_INLINE void runW8A16LoadBStage(const KernelParams& params, Storag
       const bool hasNext = (i + numClusters) < computeCtx.nTasks;
       auto coord = taskCoord(params, task, threadLoc.ctaIdx);
       int kTiles = taskKTiles(params, task, hidden, intermediate);
-      auto phase = task.fc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
+      auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
       traceKernel(phase, true, i);
       loadW8A16ActivationTiles<Local>(params, task, hidden, intermediate, kTiles, [&](int first, int count) {
         auto iterator = cute::make_coord_iterator(first, kTiles);
-        auto result = task.fc1 ? computeCtx.fc1.load_B(params.fc1, bPipeline, state, load1, coord, iterator, count,
-                                                       task.tokens.nTokens)
-                               : computeCtx.fc2.load_B(params.fc2, bPipeline, state, load2, coord, iterator, count,
-                                                       task.tokens.nTokens);
+        auto result = task.isFc1 ? computeCtx.fc1.load_B(params.fc1, bPipeline, state, load1, coord, iterator, count,
+                                                         task.tokenTile.nTokens)
+                                 : computeCtx.fc2.load_B(params.fc2, bPipeline, state, load2, coord, iterator, count,
+                                                         task.tokenTile.nTokens);
         state = get<0>(result);
       });
       if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters, nTokens);
@@ -388,10 +388,11 @@ MSCCLPP_DEVICE_INLINE void runW8A16EpilogueStage(const KernelParams& params, Sto
 template <bool Local, class Schedule, class RoleFn>
 MSCCLPP_DEVICE_INLINE void dispatchW8A16WarpRole(int warpIdx, RoleFn&& runRole) {
   using Types = W8A16CollectiveTypesT<Local>;
+  using LaunchConfig = KernelLaunchConfig<WeightDtype::Mxfp8, Local>;
   if constexpr (!Local) {
     static_assert(4 * Types::EpilogueRegisters + 4 * Types::TransformRegisters + 4 * Types::DispatchRegisters +
-                      4 * TransferRegisters <=
-                  Types::NumWarps * EntryRegisters);
+                      4 * MinTransferRegisters <=
+                  Types::NumWarps * LaunchConfig::EntryRegisters);
   }
   if (warpIdx >= Schedule::EpilogueBegin && warpIdx < Schedule::EpilogueEnd) {
     runRole.template operator()<WarpRole::Epilogue>();
@@ -403,7 +404,7 @@ MSCCLPP_DEVICE_INLINE void dispatchW8A16WarpRole(int warpIdx, RoleFn&& runRole) 
       runRole.template operator()<WarpRole::Dispatch>();
       return;
     }
-    hal::regDealloc<TransferRegisters>();
+    hal::regDealloc<MinTransferRegisters>();
     if (warpIdx == Schedule::LoadAWarp) {
       runRole.template operator()<WarpRole::LoadA>();
     } else if (warpIdx == Schedule::LoadBWarp) {
@@ -412,7 +413,7 @@ MSCCLPP_DEVICE_INLINE void dispatchW8A16WarpRole(int warpIdx, RoleFn&& runRole) 
       runRole.template operator()<WarpRole::Mma>();
     }
   } else {
-    hal::regDealloc<TransferRegisters>();
+    hal::regDealloc<MinTransferRegisters>();
     if (warpIdx == Schedule::LoadAWarp) {
       runRole.template operator()<WarpRole::LoadA>();
     } else if (warpIdx == Schedule::LoadBWarp) {
@@ -428,7 +429,8 @@ MSCCLPP_DEVICE_INLINE void finishW8A16KernelStage(const KernelParams& params, St
                                                   Allocator& allocator, int warpIdx, int nTokens, __bfloat16* output) {
   (void)output;
   using Schedule = typename W8A16CollectiveTypesT<Local>::WarpSchedule;
-  constexpr int RestoreRegisters = Local ? LocalEntryRegisters : EntryRegisters;
+  using LaunchConfig = KernelLaunchConfig<WeightDtype::Mxfp8, Local>;
+  constexpr int RestoreRegisters = LaunchConfig::EntryRegisters;
   __syncthreads();
   if ((warpIdx >= Schedule::EpilogueBegin && warpIdx < Schedule::EpilogueEnd) ||
       (warpIdx >= Schedule::TransformBegin && warpIdx < Schedule::TransformEnd)) {
@@ -439,7 +441,7 @@ MSCCLPP_DEVICE_INLINE void finishW8A16KernelStage(const KernelParams& params, St
   hal::clusterSync();
   if (warpIdx == Schedule::MmaWarp) {
     allocator.release_allocation_lock();
-    allocator.free(sharedStorage.tmem, hal::ActiveArch::TmemColumns);
+    allocator.free(sharedStorage.tmem, LaunchConfig::TmemColumns);
   }
   if constexpr (!Local) {
     if (!params.config.computeOnly) completeStandaloneCombineEpoch(params, nTokens);

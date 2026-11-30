@@ -76,9 +76,9 @@ MSCCLPP_DEVICE_INLINE mscclpp::VectorType<float, Features> loadFc1ScratchVector(
 
 template <class Tiles>
 MSCCLPP_DEVICE_INLINE void computeFc1HiddenCoord(const Task& task, int tokenOffset, int tokenInChunk, int featureOffset,
-                                                 int& storageRow, int& column) {
-  storageRow = w4StorageRow<Tiles>(task.block * Tiles::N + tokenOffset + tokenInChunk);
-  column = task.m * Tiles::Fc1M + (blockIdx.x % Tiles::ClusterSize) * Tiles::CtaFc1M + featureOffset;
+                                                 int& dstRow, int& column) {
+  dstRow = storageRow<Tiles>(task.tileIdx * Tiles::N + tokenOffset + tokenInChunk);
+  column = task.mTileIdx * Tiles::Fc1M + (blockIdx.x % Tiles::ClusterSize) * Tiles::CtaFc1M + featureOffset;
 }
 
 template <int EpilogueThreads>
@@ -237,7 +237,7 @@ template <int LocalMode, class KernelParams>
 MSCCLPP_DEVICE_INLINE float2 fc2RouteWeights(const KernelParams& params, const Task& task, int tokenOffset,
                                              int validRows, int firstToken, int token) {
   constexpr int KernelTileN = KernelParams::Tiles::N;
-  int row = task.block * KernelTileN + tokenOffset + firstToken + token;
+  int row = task.tileIdx * KernelTileN + tokenOffset + firstToken + token;
   if constexpr (LocalMode == 1) {
     const int* ids = at<int>(params.local, params.symmetric.topkIds);
     return make_float2(firstToken + token < validRows && ids[row] == 0 ? 1.0f : 0.0f,
@@ -325,12 +325,12 @@ MSCCLPP_DEVICE_INLINE void storeLocalOutputChunk(const Task& task, Storage& shar
   constexpr int KernelTileN = Tiles::N;
   constexpr int CtaTileM = Tiles::CtaM;
   constexpr int WarpTokens = (KernelParams::Collective::EpilogueTokens + EpilogueWarps - 1) / EpilogueWarps;
-  int feature = task.m * CtaTileM * Tiles::ClusterSize + (blockIdx.x % Tiles::ClusterSize) * CtaTileM;
+  int feature = task.mTileIdx * CtaTileM * Tiles::ClusterSize + (blockIdx.x % Tiles::ClusterSize) * CtaTileM;
   if (feature >= hidden) return;
   if ((reinterpret_cast<uintptr_t>(finalOutput) & 15) != 0) {
     constexpr int EpilogueThreads = EpilogueWarps * WARP_SIZE;
     for (int tokenIdx = 0; tokenIdx < validRows; ++tokenIdx) {
-      size_t offset = size_t(task.block * KernelTileN + tokenOffset + tokenIdx) * hidden + feature;
+      size_t offset = size_t(task.tileIdx * KernelTileN + tokenOffset + tokenIdx) * hidden + feature;
       mscclpp::detail::copy<__bfloat16>(finalOutput + offset,
                                         sharedStorage.epilogue.packed + tokenIdx * PackedRowStride, CtaTileM,
                                         threadIdx.x, EpilogueThreads);
@@ -339,7 +339,7 @@ MSCCLPP_DEVICE_INLINE void storeLocalOutputChunk(const Task& task, Storage& shar
   }
   int tokenIdx = warpIdx + laneIdx * EpilogueWarps;
   if (laneIdx < WarpTokens && tokenIdx < validRows) {
-    size_t offset = size_t(task.block * KernelTileN + tokenOffset + tokenIdx) * hidden + feature;
+    size_t offset = size_t(task.tileIdx * KernelTileN + tokenOffset + tokenIdx) * hidden + feature;
     bulkStore(finalOutput + offset, sharedStorage.epilogue.packed + tokenIdx * PackedRowStride,
               CtaTileM * sizeof(__bfloat16));
     bulkStoreCommit();
@@ -360,24 +360,25 @@ MSCCLPP_DEVICE_INLINE void storeOutputChunk(const KernelParams& params, const Ta
   constexpr int CtaTileM = Tiles::CtaM;
   constexpr int WarpTokens = (KernelParams::Collective::EpilogueTokens + EpilogueWarps - 1) / EpilogueWarps;
   static_assert(WarpTokens <= WARP_SIZE);
-  int feature = task.m * CtaTileM * Tiles::ClusterSize + (blockIdx.x % Tiles::ClusterSize) * CtaTileM;
+  int feature = task.mTileIdx * CtaTileM * Tiles::ClusterSize + (blockIdx.x % Tiles::ClusterSize) * CtaTileM;
   if (feature >= hidden) return;
   // Lane l of warp w stores token w + l * EpilogueWarps with its own bulk copy, so route and peer lookups run in
   // parallel; each issuing lane owns its bulk group and drains the shared-memory reads before the next chunk.
   int tokenIdx = warpIdx + laneIdx * EpilogueWarps;
   if (laneIdx < WarpTokens && tokenIdx < validRows) {
-    Route route = params.workspace.routes[task.block * KernelTileN + tokenOffset + tokenIdx];
+    Route route = params.workspace.routes[task.tileIdx * KernelTileN + tokenOffset + tokenIdx];
     if (params.config.computeOnly) {
       size_t offset =
-          ((size_t(route.rank) * runtimeTokens + route.token) * params.config.topK + route.slot) * hidden + feature;
+          ((size_t(route.srcRank) * runtimeTokens + route.tokenIdx) * params.config.topK + route.slotIdx) * hidden +
+          feature;
       bulkStore(finalOutput + offset, sharedStorage.epilogue.packed + tokenIdx * PackedRowStride,
                 CtaTileM * sizeof(__bfloat16));
       bulkStoreCommit();
       return;
     }
     if constexpr (KernelParams::Activation == ActivationDtype::Fp8Static) {
-      auto* output = peerAt<uint8_t>(params, route.rank, params.symmetric.partialOutput);
-      size_t offset = (size_t(route.token) * params.config.topK + route.slot) * params.config.hidden + feature;
+      auto* output = peerAt<uint8_t>(params, route.srcRank, params.symmetric.partialOutput);
+      size_t offset = (size_t(route.tokenIdx) * params.config.topK + route.slotIdx) * params.config.hidden + feature;
       bulkStore(output + offset, sharedStorage.epilogue.packedFp8 + tokenIdx * PackedFp8RowStride,
                 CtaTileM * sizeof(uint8_t));
       bulkStoreCommit();
@@ -390,10 +391,10 @@ MSCCLPP_DEVICE_INLINE void storeOutputChunk(const KernelParams& params, const Ta
       // Delivered also finalizes a unique local contribution by TMA store; BF16 TMA reduction is only needed
       // when another contribution targets the same token.
       output = finalOutput;
-      offset = size_t(route.token) * hidden + feature;
+      offset = size_t(route.tokenIdx) * hidden + feature;
     } else {
-      output = peerAt<__bfloat16>(params, route.rank, params.symmetric.partialOutput);
-      offset = (size_t(route.token) * params.config.topK + route.slot) * params.config.hidden + feature;
+      output = peerAt<__bfloat16>(params, route.srcRank, params.symmetric.partialOutput);
+      offset = (size_t(route.tokenIdx) * params.config.topK + route.slotIdx) * params.config.hidden + feature;
     }
     bulkStore(output + offset, sharedStorage.epilogue.packed + tokenIdx * PackedRowStride,
               CtaTileM * sizeof(__bfloat16));
@@ -440,14 +441,16 @@ MSCCLPP_DEVICE_INLINE void runOutputStoreOffloadRole(const KernelParams& params,
           traceKernel(KernelTracePhase::Fc2Store, true, baseRow);
           if (params.config.computeOnly) {
             size_t offset =
-                ((size_t(route.rank) * runtimeTokens + route.token) * params.config.topK + route.slot) * hidden +
+                ((size_t(route.srcRank) * runtimeTokens + route.tokenIdx) * params.config.topK + route.slotIdx) *
+                    hidden +
                 feature;
             bulkStore(finalOutput + offset, sharedStorage.epilogue.packed + tokenIdx * PackedRowStride,
                       CtaTileM * sizeof(__bfloat16));
             bulkStoreCommit();
           } else if constexpr (KernelParams::Activation == ActivationDtype::Fp8Static) {
-            auto* out = peerAt<uint8_t>(params, route.rank, params.symmetric.partialOutput);
-            size_t offset = (size_t(route.token) * params.config.topK + route.slot) * params.config.hidden + feature;
+            auto* out = peerAt<uint8_t>(params, route.srcRank, params.symmetric.partialOutput);
+            size_t offset =
+                (size_t(route.tokenIdx) * params.config.topK + route.slotIdx) * params.config.hidden + feature;
             bulkStore(out + offset, sharedStorage.epilogue.packedFp8 + tokenIdx * PackedFp8RowStride,
                       CtaTileM * sizeof(uint8_t));
             bulkStoreCommit();
@@ -456,10 +459,10 @@ MSCCLPP_DEVICE_INLINE void runOutputStoreOffloadRole(const KernelParams& params,
             size_t offset;
             if (!params.config.combineRouteWeights && params.config.worldSize == 1 && params.config.topK == 1) {
               out = finalOutput;
-              offset = size_t(route.token) * hidden + feature;
+              offset = size_t(route.tokenIdx) * hidden + feature;
             } else {
-              out = peerAt<__bfloat16>(params, route.rank, params.symmetric.partialOutput);
-              offset = (size_t(route.token) * params.config.topK + route.slot) * params.config.hidden + feature;
+              out = peerAt<__bfloat16>(params, route.srcRank, params.symmetric.partialOutput);
+              offset = (size_t(route.tokenIdx) * params.config.topK + route.slotIdx) * params.config.hidden + feature;
             }
             bulkStore(out + offset, sharedStorage.epilogue.packed + tokenIdx * PackedRowStride,
                       CtaTileM * sizeof(__bfloat16));
@@ -497,14 +500,14 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
   auto matrix = accumulators(make_coord(_, _), _0{}, _0{}, state.index());
   CUTE_STATIC_ASSERT_V(size<0>(matrix) == Int<CtaTileM>{});
   CUTE_STATIC_ASSERT_V(size<1>(matrix) == Int<KernelTileN>{});
-  traceKernel(KernelTracePhase::EpilogueReady, true, int(task.fc1));
+  traceKernel(KernelTracePhase::EpilogueReady, true, int(task.isFc1));
   pipeline.consumer_wait(state);
-  traceKernel(KernelTracePhase::EpilogueReady, false, int(task.fc1));
-  for (int tokenOffset = 0; tokenOffset < task.tokens.nTokens; tokenOffset += ChunkTokens) {
-    int validRows = min(int(ChunkTokens), task.tokens.nTokens - tokenOffset);
-    bool lastChunk = tokenOffset + ChunkTokens >= task.tokens.nTokens;
+  traceKernel(KernelTracePhase::EpilogueReady, false, int(task.isFc1));
+  for (int tokenOffset = 0; tokenOffset < task.tokenTile.nTokens; tokenOffset += ChunkTokens) {
+    int validRows = min(int(ChunkTokens), task.tokenTile.nTokens - tokenOffset);
+    bool lastChunk = tokenOffset + ChunkTokens >= task.tokenTile.nTokens;
     int readerGroup = threadIdx.x / CtaTileM;
-    if (task.fc1) {
+    if (task.isFc1) {
       int readerThread = threadIdx.x % CtaTileM;
       auto values = hal::loadFc1Accumulators<CtaTileM, ChunkTokens, ReadTokens>(matrix, tokenOffset, readerGroup,
                                                                                 readerThread, validRows);
@@ -534,7 +537,7 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
                                             readerGroup);
       if (threadIdx.x == 0)
         sharedStorage.outputOffloadTask =
-            OutputOffloadTask::makeStore(task.block * KernelTileN + tokenOffset, validRows, task.m);
+            OutputOffloadTask::makeStore(task.tileIdx * KernelTileN + tokenOffset, validRows, task.mTileIdx);
       bulkFence();
       hal::namedBarrierArrive(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
     } else {
@@ -552,8 +555,8 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
     }
   }
   ++state;
-  if (task.fc1 && threadIdx.x == 0) {
-    hal::atomicAddGlobalRelease(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride);
+  if (task.isFc1 && threadIdx.x == 0) {
+    hal::atomicAddGlobalRelease(params.workspace.hiddenReady + size_t(task.tileIdx) * ReadyFlagStride);
   }
 #endif
 }
@@ -577,7 +580,7 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
       Task task = nextTask;
       if (i + nClusters < nTasks) nextTask = scheduler.taskAt(params, i + nClusters, nTokens);
       if constexpr (OffloadOutput) {
-        if (task.fc1 && interleaved && prevWasFc2) {
+        if (task.isFc1 && interleaved && prevWasFc2) {
           hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
           if (threadIdx.x == 0) sharedStorage.outputOffloadTask = OutputOffloadTask::makeNoop();
           hal::namedBarrierArrive(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
@@ -585,7 +588,7 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
       }
       epilogue<Schedule, LocalMode>(params, task, sharedStorage, pipeline, state, accumulators, hidden, intermediate,
                                     finalOutput, nTokens, interleaved);
-      prevWasFc2 = !task.fc1;
+      prevWasFc2 = !task.isFc1;
     }
   }
 #if MSCCLPP_BULK_AVAILABLE

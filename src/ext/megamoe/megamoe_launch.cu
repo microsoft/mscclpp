@@ -54,7 +54,7 @@ Workspace localWorkspaceLayout(const NativeConfig& c, void* base, size_t& bytes)
               ((2 * size_t(c.intermediate) + W4TileM - 1) / W4TileM + (size_t(c.hidden) + W4TileM - 1) / W4TileM) >
           size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument("MegaMoE local workspace exceeds 32-bit tile indexing");
-  w.hiddenReady = at<int>(base, appendRegion(bytes, rows / LocalTileN * W4ReadyCounterStride * sizeof(int)));
+  w.hiddenReady = at<int>(base, appendRegion(bytes, rows / LocalTileN * ReadyFlagStride * sizeof(int)));
   w.quantizedHidden = at<uint8_t>(base, appendRegion(bytes, rows * c.intermediate * sizeof(__bfloat16)));
   w.poolRows = int(rows);
   bytes = aligned(bytes);
@@ -73,7 +73,7 @@ Workspace routedWorkspaceLayout(const NativeConfig& c, void* base, size_t& bytes
   const size_t experts = c.numExperts / c.worldSize;
   const size_t routes = size_t(c.worldSize) * c.maxTokens * c.topK;
   const int inputChunks =
-      isW4 ? w4InputChunks<W4A8CollectiveTypes>(c.hidden) : w4InputChunks<W8A16CollectiveTypesT<false>>(c.hidden);
+      isW4 ? inputChunkCount<W4A8CollectiveTypes>(c.hidden) : inputChunkCount<W8A16CollectiveTypesT<false>>(c.hidden);
   const size_t rows = aligned(routes + experts * (tileN - 1), rowsAlign);
   const size_t activationRows = rows / tileN * tokenStride;
   if (activationRows > size_t(std::numeric_limits<int>::max()))
@@ -88,11 +88,11 @@ Workspace routedWorkspaceLayout(const NativeConfig& c, void* base, size_t& bytes
   w.counts = at<int>(base, appendRegion(bytes, experts * sizeof(int)));
   w.starts = at<int>(base, appendRegion(bytes, experts * sizeof(int)));
   w.cursors = at<int>(base, appendRegion(bytes, experts * sizeof(int)));
-  w.inputReady = at<int>(base, appendRegion(bytes, rows / tileN * W4ReadyCounterStride * sizeof(int)));
-  w.hiddenReady = at<int>(base, appendRegion(bytes, rows / tileN * W4ReadyCounterStride * sizeof(int)));
+  w.inputReady = at<int>(base, appendRegion(bytes, rows / tileN * ReadyFlagStride * sizeof(int)));
+  w.hiddenReady = at<int>(base, appendRegion(bytes, rows / tileN * ReadyFlagStride * sizeof(int)));
   if (inputChunks > 1)
     w.inputChunkReady =
-        at<int>(base, appendRegion(bytes, rows / tileN * (inputChunks - 1) * W4ReadyCounterStride * sizeof(int)));
+        at<int>(base, appendRegion(bytes, rows / tileN * (inputChunks - 1) * ReadyFlagStride * sizeof(int)));
   w.routes = at<Route>(base, appendRegion(bytes, rows * sizeof(Route)));
   w.tokenTiles = at<TokenTile>(base, appendRegion(bytes, rows / tileN * sizeof(TokenTile)));
   w.quantizedInput = at<uint8_t>(base, appendRegion(bytes, activationRows * c.hidden * elemBytes));
@@ -194,7 +194,7 @@ __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedI
   int block = blockIdx.x * BlockScalesPerCta + group;
   int blocks = hidden / 32;
   if (block >= blocks) return;
-  const size_t scaleStride = w4SourceScaleStride(hidden);
+  const size_t scaleStride = sourceScaleStride(hidden);
   for (int token = blockIdx.y; token < tokens; token += gridDim.y) {
     auto values = input + size_t(token) * hidden + block * 32 + lane * ValuesPerThread;
     int4 packed = *reinterpret_cast<const int4*>(values);
@@ -356,7 +356,7 @@ P makeParameters(const NativeConfig& c, void* symmetric, const uint64_t* peers, 
     return Mainloop::to_underlying_arguments(shape, args, nullptr);
   };
   if constexpr (P::WeightMxfp4) {
-    const int activationRows = w4StorageRow<typename P::Tiles>(p.workspace.poolRows);
+    const int activationRows = storageRow<typename P::Tiles>(p.workspace.poolRows);
     p.fc1 = make(2 * c.intermediate, c.hidden, activationRows, weights.fc1, weights.fc1Scale,
                  p.workspace.quantizedInput, p.workspace.inputScale);
     p.fc2 = make(c.hidden, c.intermediate, activationRows, weights.fc2, weights.fc2Scale, p.workspace.quantizedHidden,
@@ -425,7 +425,7 @@ void validateNativeConfig(const NativeConfig& c) {
     throw std::invalid_argument("MegaMoE routing capacity exceeds 32-bit indexing");
   if (!isLocalExpert(c)) {
     const size_t maxScratchInts = c.weightDtype == WeightDtype::Mxfp4
-                                      ? sizeof(W4A8SharedStorage::routing) / sizeof(int)
+                                      ? sizeof(W4A8Parameters::SharedStorage::routing) / sizeof(int)
                                       : sizeof(W8A16Parameters::SharedStorage::routing) / sizeof(int);
     if (routingScratchHeaderInts(c.numExperts / c.worldSize, c.worldSize) > maxScratchInts)
       throw std::invalid_argument("MegaMoE local experts exceed the specialization's routing scratch");
@@ -463,7 +463,7 @@ SymmetricLayout getSymmetricLayout(const NativeConfig& c) {
   if (c.weightDtype == WeightDtype::Mxfp4) {
     layout.quantizedInput = appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * c.hidden);
     layout.quantizedInputScale =
-        appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * w4SourceScaleStride(c.hidden));
+        appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * sourceScaleStride(c.hidden));
   }
   layout.bytes = aligned(layout.bytes);
   return layout;
@@ -529,19 +529,22 @@ KernelResources preflightKernel(const NativeConfig& c) {
     if (resources.ctas < clusterSize) throw std::runtime_error(name + " cannot keep the selected cluster resident");
   };
   if (c.weightDtype == WeightDtype::Mxfp4) {
-    configure(w4a8KernelEntry(c), W4A8Parameters::ThreadCount, EntryRegisters, sizeof(W4A8SharedStorage));
-    configure(w4a8KernelEntry(c, true), W4A8Parameters::ThreadCount, EntryRegisters, sizeof(W4A8SharedStorage));
+    constexpr int W4EntryRegisters = KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
+    configure(w4a8KernelEntry(c), W4A8Parameters::ThreadCount, W4EntryRegisters, sizeof(W4A8Parameters::SharedStorage));
+    configure(w4a8KernelEntry(c, true), W4A8Parameters::ThreadCount, W4EntryRegisters,
+              sizeof(W4A8Parameters::SharedStorage));
     return resources;
   }
 #if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
   if (isLocalExpert(c)) {
-    configure(w8a16KernelEntry<1>(c), W8A16LocalParameters::ThreadCount, LocalEntryRegisters,
+    constexpr int W8LocalEntryRegisters = KernelLaunchConfig<WeightDtype::Mxfp8, true>::EntryRegisters;
+    configure(w8a16KernelEntry<1>(c), W8A16LocalParameters::ThreadCount, W8LocalEntryRegisters,
               sizeof(W8A16LocalParameters::SharedStorage));
-    configure(w8a16KernelEntry<2>(c), W8A16LocalParameters::ThreadCount, LocalEntryRegisters,
+    configure(w8a16KernelEntry<2>(c), W8A16LocalParameters::ThreadCount, W8LocalEntryRegisters,
               sizeof(W8A16LocalParameters::SharedStorage));
   } else {
-    configure(w8a16KernelEntry<0>(c), W8A16Parameters::ThreadCount, EntryRegisters,
-              sizeof(W8A16Parameters::SharedStorage));
+    configure(w8a16KernelEntry<0>(c), W8A16Parameters::ThreadCount,
+              KernelLaunchConfig<WeightDtype::Mxfp8, false>::EntryRegisters, sizeof(W8A16Parameters::SharedStorage));
   }
 #endif
   return resources;
@@ -713,7 +716,7 @@ void launchW8A16Mode(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids
     if (tokens) {
       const size_t nTokenTiles = (tokens + Parameters::Tiles::N - 1) / Parameters::Tiles::N;
       MSCCLPP_CUDATHROW(
-          cudaMemsetAsync(params.workspace.hiddenReady, 0, nTokenTiles * W4ReadyCounterStride * sizeof(int), stream));
+          cudaMemsetAsync(params.workspace.hiddenReady, 0, nTokenTiles * ReadyFlagStride * sizeof(int), stream));
     }
     std::array<cudaLaunchAttribute, 2> launchAttributes{};
     auto launch = makeLaunchConfig(plan->ctas, Parameters::ThreadCount, plan->sharedBytes, stream, launchAttributes,

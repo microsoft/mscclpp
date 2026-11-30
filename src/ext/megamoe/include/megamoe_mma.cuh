@@ -182,11 +182,11 @@ MSCCLPP_DEVICE_INLINE void runW8A16MmaRole(const KernelParams& params, int nToke
       for (int i = clusterIdx; i < nTasks; i += numClusters) {
         Task task = nextTask;
         const bool hasNext = (i + numClusters) < nTasks;
-        auto phase = task.fc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
+        auto phase = task.isFc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
         traceKernel(phase, true, i);
         auto result = mmaW8A16Tiles<typename KernelParams::Collective>(
             bPipeline, bState, tPipeline, tState, cPipeline, cState, accumulators, inputs,
-            taskKTiles(params, task, hidden, intermediate), task.tokens.nTokens);
+            taskKTiles(params, task, hidden, intermediate), task.tokenTile.nTokens);
         if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters, nTokens);
         traceKernel(phase, false, i);
         bState = cute::get<0>(result);
@@ -231,12 +231,12 @@ MSCCLPP_DEVICE_INLINE void runMmaRole(const KernelParams& params, Storage& share
         const bool hasNext = (i + numClusters) < nTasks;
         int kTiles = taskKTiles(params, task, hidden, intermediate);
         auto accumulator = Mainloop::slice_accumulator(tmemStorage, accumulateState.index());
-        auto phase = task.fc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
+        auto phase = task.isFc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
         traceKernel(phase, true, i);
         loadState =
             mmaW4A8Tiles<Mainloop, KernelParams::Tiles::ClusterSize, Types::SplitPipelines, KernelParams::Activation>(
                 loadPipeline, activationPipeline, loadState, accumulatePipeline, accumulateState, accumulator,
-                mmaInputs, kTiles, task.tokens.nTokens, task.block);
+                mmaInputs, kTiles, task.tokenTile.nTokens, task.tileIdx);
         if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters);
         traceKernel(phase, false, i);
         accumulatePipeline.producer_commit(accumulateState);

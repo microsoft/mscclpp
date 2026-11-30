@@ -78,18 +78,18 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
       Task task = nextTask;
       const bool hasNext = (i + numClusters) < nTasks;
       const bool weightEvictNormal =
-          (Types::LoadWarps == 1 || warpIdx == Schedule::LoadWarp) && task.tokens.weightEvictNormal();
-      if (!task.fc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
-        traceKernel(KernelTracePhase::TokenReady, true, int(task.fc1));
+          (Types::LoadWarps == 1 || warpIdx == Schedule::LoadWarp) && task.tokenTile.weightEvictNormal();
+      if (!task.isFc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
+        traceKernel(KernelTracePhase::TokenReady, true, int(task.isFc1));
         if (laneIdx == 0)
-          hal::waitAtLeast(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
+          hal::waitAtLeast(params.workspace.hiddenReady + size_t(task.tileIdx) * ReadyFlagStride,
                            fc1CompletionCount<KernelParams>(intermediate));
         __syncwarp();
-        traceKernel(KernelTracePhase::TokenReady, false, int(task.fc1));
+        traceKernel(KernelTracePhase::TokenReady, false, int(task.isFc1));
       }
       auto coord = taskCoord(params, task, ctaIdx);
       int kTiles = taskKTiles(params, task, hidden, intermediate);
-      auto phase = task.fc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
+      auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
       traceKernel(phase, true, i);
       auto loadTiles = [&](int first, int count) {
         auto iterator = cute::make_coord_iterator(first, kTiles);
@@ -97,31 +97,33 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
         auto result = [&](auto& firstMainloop, auto& secondMainloop) {
           if constexpr (Types::LoadWarps == 2) {
             if (warpIdx == Schedule::LoadWarp)
-              return task.fc1
+              return task.isFc1
                          ? firstMainloop.template load<1, ActDtype>(producerPipeline, state, load1, coord, iterator,
-                                                                    count, task.tokens.nTokens, weightEvictNormal)
+                                                                    count, task.tokenTile.nTokens, weightEvictNormal)
                          : secondMainloop.template load<1, ActDtype>(producerPipeline, state, load2, coord, iterator,
-                                                                     count, task.tokens.nTokens, weightEvictNormal);
-            return task.fc1 ? firstMainloop.template load<2, ActDtype>(producerPipeline, state, load1, coord, iterator,
-                                                                       count, task.tokens.nTokens, weightEvictNormal)
-                            : secondMainloop.template load<2, ActDtype>(producerPipeline, state, load2, coord, iterator,
-                                                                        count, task.tokens.nTokens, weightEvictNormal);
+                                                                     count, task.tokenTile.nTokens, weightEvictNormal);
+            return task.isFc1
+                       ? firstMainloop.template load<2, ActDtype>(producerPipeline, state, load1, coord, iterator,
+                                                                  count, task.tokenTile.nTokens, weightEvictNormal)
+                       : secondMainloop.template load<2, ActDtype>(producerPipeline, state, load2, coord, iterator,
+                                                                   count, task.tokenTile.nTokens, weightEvictNormal);
           } else {
-            return task.fc1 ? firstMainloop.template load<0, ActDtype>(loadPipeline, state, load1, coord, iterator,
-                                                                       count, task.tokens.nTokens, weightEvictNormal)
-                            : secondMainloop.template load<0, ActDtype>(loadPipeline, state, load2, coord, iterator,
-                                                                        count, task.tokens.nTokens, weightEvictNormal);
+            return task.isFc1
+                       ? firstMainloop.template load<0, ActDtype>(loadPipeline, state, load1, coord, iterator, count,
+                                                                  task.tokenTile.nTokens, weightEvictNormal)
+                       : secondMainloop.template load<0, ActDtype>(loadPipeline, state, load2, coord, iterator, count,
+                                                                   task.tokenTile.nTokens, weightEvictNormal);
           }
         }(fc1, fc2);
         state = get<0>(result);
       };
-      if (task.fc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
+      if (task.isFc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
         constexpr int TilesPerChunk = Types::DispatchChunk / KernelParams::Tiles::K;
         for (int first = 0; first < kTiles; first += TilesPerChunk) {
           traceKernel(KernelTracePhase::TokenReady, true, first / TilesPerChunk);
           if (laneIdx == 0)
-            hal::waitAtLeast(w4InputChunkCounter<Types>(params.workspace, hidden, task.block, first / TilesPerChunk),
-                             task.tokens.nTokens);
+            hal::waitAtLeast(inputChunkReadyFlag<Types>(params.workspace, hidden, task.tileIdx, first / TilesPerChunk),
+                             task.tokenTile.nTokens);
           __syncwarp();
           traceKernel(KernelTracePhase::TokenReady, false, first / TilesPerChunk);
           int count = min(TilesPerChunk, kTiles - first);
@@ -192,7 +194,8 @@ MSCCLPP_DEVICE_INLINE W4A8Pipelines<Types> initW4A8PipelinesAndStorage(Storage& 
     loadPipeline.init_masks(ClusterShape{}, hal::blockIdInCluster());
     if constexpr (Types::SplitPipelines) activationPipeline.init_masks(ClusterShape{}, hal::blockIdInCluster());
     accumulatePipeline.init_masks(ClusterShape{});
-    if (threadLoc.warpIdx == Schedule::MmaWarp) allocator.allocate(W4TmemColumns, &sharedStorage.tmem);
+    if (threadLoc.warpIdx == Schedule::MmaWarp)
+      allocator.allocate(KernelLaunchConfig<WeightDtype::Mxfp4>::TmemColumns, &sharedStorage.tmem);
   } else {
     initDispatchStorage<Types::DispatchStages, Schedule>(sharedStorage, threadLoc.warpIdx, threadLoc.laneIdx);
   }
@@ -218,7 +221,8 @@ MSCCLPP_DEVICE_INLINE void initW4A8StaticScaleStage(Storage& sharedStorage) {
   if constexpr (ActDtype == ActivationDtype::Fp8Static) {
     constexpr int SfbWordsPerStage = sizeof(sharedStorage.tensors.smem_SFB) / (Types::Load::Stages * sizeof(uint32_t));
     auto* sfbStage0 = reinterpret_cast<uint32_t*>(sharedStorage.tensors.smem_SFB.begin());
-    for (int i = threadIdx.x; i < SfbWordsPerStage; i += W4Threads) sfbStage0[i] = 0x7f7f7f7fU;
+    for (int i = threadIdx.x; i < SfbWordsPerStage; i += KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads)
+      sfbStage0[i] = 0x7f7f7f7fU;
     if constexpr (Types::Tiles::ClusterSize > 1) {
       hal::clusterSync();
     } else {
@@ -249,7 +253,7 @@ MSCCLPP_DEVICE_INLINE W4A8ComputeContext<KernelParams> makeW4A8ComputeContext(co
   const int nTokenTiles = params.workspace.control->nTokenTiles;
   const int nTasks = nTokenTiles * (fc1TaskTiles<KernelParams>(intermediate) + fc2TaskTiles<KernelParams>(hidden));
   const int nLocalExperts = params.config.numExperts / params.config.worldSize;
-  const int storageRows = w4StorageRow<typename KernelParams::Tiles>(params.workspace.poolRows);
+  const int storageRows = storageRow<typename KernelParams::Tiles>(params.workspace.poolRows);
   return W4A8ComputeContext<KernelParams>{Mainloop(params.fc1, ClusterShape{}, ctaIdx),
                                           Mainloop(params.fc2, ClusterShape{}, ctaIdx),
                                           ProblemShape{2 * intermediate, storageRows, hidden, nLocalExperts},
@@ -313,15 +317,17 @@ MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, RoleFn&& runRole) {
   } else {
     // Donate only the registers needed to fund epilogue growth; retain the remaining CTA budget on dispatch/offload
     // warps.
-    constexpr int DispatchThreads = W4Threads - Types::EpilogueWarps * WARP_SIZE - 128;
+    using LaunchConfig = KernelLaunchConfig<WeightDtype::Mxfp4>;
+    constexpr int DispatchThreads = LaunchConfig::NumThreads - Types::EpilogueWarps * WARP_SIZE - 128;
     constexpr int AvailDispatchRegs =
-        ((W4Threads * EntryRegisters - Types::EpilogueWarps * WARP_SIZE * Types::EpilogueRegisters -
-          128 * Types::TransferRegisters) /
+        ((LaunchConfig::NumThreads * LaunchConfig::EntryRegisters -
+          Types::EpilogueWarps * WARP_SIZE * Types::EpilogueRegisters - 128 * Types::TransferRegisters) /
          DispatchThreads) &
         ~7;
-    constexpr int DispatchRoleRegisters =
-        AvailDispatchRegs < TransferRegisters ? TransferRegisters : (AvailDispatchRegs > 80 ? 80 : AvailDispatchRegs);
-    if constexpr (DispatchRoleRegisters < EntryRegisters) hal::regDealloc<DispatchRoleRegisters>();
+    constexpr int DispatchRoleRegisters = AvailDispatchRegs < MinTransferRegisters
+                                              ? MinTransferRegisters
+                                              : (AvailDispatchRegs > 80 ? 80 : AvailDispatchRegs);
+    if constexpr (DispatchRoleRegisters < LaunchConfig::EntryRegisters) hal::regDealloc<DispatchRoleRegisters>();
     if (warpIdx < Schedule::DispatchEnd) {
       runRole.template operator()<WarpRole::Dispatch>();
     } else {
@@ -334,16 +340,17 @@ template <int Hidden, class Types, class KernelParams, class Storage, class Allo
 MSCCLPP_DEVICE_INLINE void finishW4A8KernelStage(const KernelParams& params, Storage& sharedStorage,
                                                  Allocator& allocator, int warpIdx, int nTokens, __bfloat16* output) {
   using Schedule = typename Types::WarpSchedule;
+  using LaunchConfig = KernelLaunchConfig<WeightDtype::Mxfp4>;
   // Join even idle roles before the next register reconfiguration.
   __syncthreads();
   if (warpIdx >= Schedule::EpilogueBegin && warpIdx < Schedule::EpilogueEnd)
-    hal::regDealloc<EntryRegisters>();
+    hal::regDealloc<LaunchConfig::EntryRegisters>();
   else
-    hal::regAlloc<EntryRegisters>();
+    hal::regAlloc<LaunchConfig::EntryRegisters>();
   hal::clusterSync();
   if (warpIdx == Schedule::MmaWarp) {
     allocator.release_allocation_lock();
-    allocator.free(sharedStorage.tmem, W4TmemColumns);
+    allocator.free(sharedStorage.tmem, LaunchConfig::TmemColumns);
   }
   if (params.config.computeOnly) return;
   if constexpr (KernelParams::WeightMxfp4 && KernelParams::Activation == ActivationDtype::Mxfp8) {

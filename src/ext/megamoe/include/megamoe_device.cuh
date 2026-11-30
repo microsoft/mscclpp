@@ -22,28 +22,41 @@
 
 namespace mscclpp::megamoe {
 
-constexpr int W4Threads = W4NumWarps * WARP_SIZE;
-constexpr int W4TmemColumns = hal::ActiveArch::TmemColumns;
-constexpr int EntryRegisters = 128;
-constexpr int TransferRegisters = 32;
-constexpr int LocalThreads = W8A16WarpSchedule<true>::NumWarps * WARP_SIZE;
-constexpr int LocalEntryRegisters = 168;
-constexpr int LocalComputeRegisters = 232;
-static_assert(256 * LocalComputeRegisters + (LocalThreads - 256) * TransferRegisters <=
-              LocalThreads * LocalEntryRegisters);
+constexpr int MinTransferRegisters = 32;
 constexpr int LocalTokenAlignment = 64;
 using hal::SpinLimit;
 
-constexpr bool validW4RegisterBudget(int epilogueWarps, int epilogueRegisters, int transferRegisters) {
-  int epilogueThreads = epilogueWarps * WARP_SIZE;
-  constexpr int NonEpilogueComputeThreads = 128;
-  int dispatchThreads = W4Threads - epilogueThreads - NonEpilogueComputeThreads;
-  return dispatchThreads >= 0 && epilogueThreads * epilogueRegisters + NonEpilogueComputeThreads * transferRegisters +
-                                         dispatchThreads * TransferRegisters <=
-                                     W4Threads * EntryRegisters;
-}
+template <WeightDtype WeightType, bool Local = false>
+struct KernelLaunchConfig;
 
-static_assert(validW4RegisterBudget(W4EpilogueWarps, W4EpilogueRegisters, W4TransferRegisters));
+template <>
+struct KernelLaunchConfig<WeightDtype::Mxfp4, false> {
+  static constexpr int NumThreads = W4NumWarps * WARP_SIZE;
+  static constexpr int TmemColumns = hal::ActiveArch::TmemColumns;
+  static constexpr int EntryRegisters = 128;
+
+  static constexpr bool validRegisterBudget(int epilogueWarps, int epilogueRegisters, int transferRegisters) {
+    const int epilogueThreads = epilogueWarps * WARP_SIZE;
+    constexpr int NonEpilogueComputeThreads = 128;
+    const int dispatchThreads = NumThreads - epilogueThreads - NonEpilogueComputeThreads;
+    return dispatchThreads >= 0 && epilogueThreads * epilogueRegisters + NonEpilogueComputeThreads * transferRegisters +
+                                           dispatchThreads * MinTransferRegisters <=
+                                       NumThreads * EntryRegisters;
+  }
+};
+
+static_assert(KernelLaunchConfig<WeightDtype::Mxfp4>::validRegisterBudget(W4EpilogueWarps, W4EpilogueRegisters,
+                                                                          W4TransferRegisters));
+
+template <bool Local>
+struct KernelLaunchConfig<WeightDtype::Mxfp8, Local> {
+  static constexpr int NumThreads = W8A16WarpSchedule<Local>::NumWarps * WARP_SIZE;
+  static constexpr int TmemColumns = hal::ActiveArch::TmemColumns;
+  static constexpr int EntryRegisters = Local ? 168 : 128;
+  static constexpr int ComputeRegisters = Local ? 232 : 224;
+  static_assert(!Local ||
+                256 * ComputeRegisters + (NumThreads - 256) * MinTransferRegisters <= NumThreads * EntryRegisters);
+};
 
 struct Control {
   uint64_t epoch;
@@ -52,16 +65,16 @@ struct Control {
 };
 
 // Routing exchanges a rank's routes in chunks of one route per kernel thread; even an empty batch has one chunk.
-constexpr int RouteChunk = W4Threads;
+constexpr int RouteChunk = KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads;
 
 __host__ __device__ constexpr int routeChunks(int routes) {
   return routes > RouteChunk ? routes / RouteChunk + (routes % RouteChunk != 0) : 1;
 }
 
 struct alignas(16) Route {
-  int rank;
-  int token;
-  int slot;
+  int srcRank;
+  int tokenIdx;
+  int slotIdx;
   float weight;
 };
 
@@ -69,19 +82,19 @@ struct alignas(8) TokenTile {
   int16_t expertIdx;
   int16_t nTokens;
   int16_t tileIdxInGroup;
-  // Packs the tile-group shift in the low bits and the W4A8 weight L2 eviction flag in bit 8.
+  // Packs log2(tile-group size) in the low bits and the weight L2 eviction flag in bit 8.
   int16_t packedFlags;
 
-  static constexpr int GroupShiftFieldMask = 0x7f;
+  static constexpr int TileGroupSizeLog2Mask = 0x7f;
   static constexpr int16_t WeightEvictNormalFlag = int16_t(1 << 8);
 
   __host__ __device__ static constexpr TokenTile make(int expertIdx, int nTokens, int tileIdxInGroup = 0,
-                                                      int groupShift = 0, bool weightEvictNormal = false) {
+                                                      int tileGroupSizeLog2 = 0, bool weightEvictNormal = false) {
     return TokenTile{int16_t(expertIdx), int16_t(nTokens), int16_t(tileIdxInGroup),
-                     int16_t(groupShift | (weightEvictNormal ? WeightEvictNormalFlag : 0))};
+                     int16_t(tileGroupSizeLog2 | (weightEvictNormal ? WeightEvictNormalFlag : 0))};
   }
 
-  __host__ __device__ constexpr int groupShift() const { return int(packedFlags) & GroupShiftFieldMask; }
+  __host__ __device__ constexpr int tileGroupSizeLog2() const { return int(packedFlags) & TileGroupSizeLog2Mask; }
 
   __host__ __device__ constexpr bool weightEvictNormal() const { return (packedFlags & WeightEvictNormalFlag) != 0; }
 };
@@ -172,10 +185,10 @@ using SelectTokenTilePolicy =
                        GreedyTokenTilePolicy<KernelParams::Tiles::N>>;
 
 struct Task {
-  bool fc1;
-  int block;
-  int m;
-  TokenTile tokens;
+  bool isFc1;
+  int tileIdx;
+  int mTileIdx;
+  TokenTile tokenTile;
 };
 
 struct Workspace {
@@ -196,7 +209,7 @@ struct Workspace {
 };
 
 template <class Tiles>
-__host__ __device__ constexpr int w4StorageRow(int row) {
+__host__ __device__ constexpr int storageRow(int row) {
   // Block-scaled MMA requires an even TMEM scale-column address. N32 tiles
   // therefore occupy alternating halves of a 64-row activation/scale pitch.
   return row / Tiles::N * Tiles::TokenStride + row % Tiles::N;
@@ -209,27 +222,27 @@ __host__ __device__ constexpr int alignedMxfpScaleBytes(int elemBytes) {
   return (elemBytes / MxfpScaleBlockSize + BulkCopyAlignment - 1) / BulkCopyAlignment * BulkCopyAlignment;
 }
 
-__host__ __device__ constexpr int w4SourceScaleStride(int hidden) { return alignedMxfpScaleBytes(hidden); }
+__host__ __device__ constexpr int sourceScaleStride(int hidden) { return alignedMxfpScaleBytes(hidden); }
 
 template <class Types>
-__host__ __device__ constexpr int w4InputChunks(int hidden) {
+__host__ __device__ constexpr int inputChunkCount(int hidden) {
   constexpr int ElemBytes = Types::WeightMxfp4 ? sizeof(uint8_t) : sizeof(__bfloat16);
   return (hidden * ElemBytes + Types::DispatchChunk - 1) / Types::DispatchChunk;
 }
 
-constexpr int W4ReadyCounterStride = 32;
+constexpr int ReadyFlagStride = 32;
 
 template <class Types>
-MSCCLPP_DEVICE_INLINE int* w4InputChunkCounter(const Workspace& workspace, int hidden, int block, int chunk) {
-  int chunks = w4InputChunks<Types>(hidden);
+MSCCLPP_DEVICE_INLINE int* inputChunkReadyFlag(const Workspace& workspace, int hidden, int tileIdx, int chunkIdx) {
+  int chunks = inputChunkCount<Types>(hidden);
   // The last chunk also publishes full-row readiness.
-  return chunk == chunks - 1
-             ? workspace.inputReady + size_t(block) * W4ReadyCounterStride
-             : workspace.inputChunkReady + (size_t(block) * (chunks - 1) + chunk) * W4ReadyCounterStride;
+  return chunkIdx == chunks - 1
+             ? workspace.inputReady + size_t(tileIdx) * ReadyFlagStride
+             : workspace.inputChunkReady + (size_t(tileIdx) * (chunks - 1) + chunkIdx) * ReadyFlagStride;
 }
 
 template <class Types>
-struct W4DispatchStorageT {
+struct DispatchStorage {
   static constexpr int NumStages =
       (Types::WeightMxfp4 && Types::DispatchStages == 1 && Types::DispatchWarps == 2 && Types::DispatchChunk >= 4096)
           ? 2
@@ -256,22 +269,6 @@ struct alignas(128) EpilogueStorage {
     __bfloat16 packed[Tokens * PackedRowStride];
     uint8_t packedFp8[Tokens * PackedFp8RowStride];
   };
-};
-
-template <class Types>
-struct alignas(1024) W8A16SharedStorageT {
-  union {
-    typename Types::Mainloop::TensorStorage tensors;
-    int routing[sizeof(typename Types::Mainloop::TensorStorage) / sizeof(int)];
-  };
-  typename Types::LoadA::SharedStorage mainloopA;
-  typename Types::LoadB::SharedStorage mainloopB;
-  typename Types::Transform::SharedStorage transformed;
-  typename Types::Accumulate::SharedStorage accumulated;
-  uint32_t tmem;
-  hal::ClusterBarrier tmemReady;
-  EpilogueStorage<Types::EpilogueTokens> epilogue;
-  std::conditional_t<Types::LocalExpert, EmptyStorage, W4DispatchStorageT<Types>> dispatch;
 };
 
 enum class OutputOffloadOp : uint32_t {
@@ -317,8 +314,11 @@ struct alignas(8) OutputOffloadTask {
 
 static_assert(sizeof(OutputOffloadTask) == sizeof(uint64_t));
 
+template <WeightDtype WeightType, class Types>
+struct KernelSharedStorage;
+
 template <class Types>
-struct alignas(1024) W4A8SharedStorageT {
+struct alignas(1024) KernelSharedStorage<WeightDtype::Mxfp4, Types> {
   // Routing finishes before GEMM uses these buffers; pipeline state and dispatch flags remain separate.
   union {
     typename Types::Mainloop::TensorStorage tensors;
@@ -330,8 +330,24 @@ struct alignas(1024) W4A8SharedStorageT {
   uint32_t tmem;
   hal::ClusterBarrier tmemReady;
   EpilogueStorage<Types::EpilogueTokens> epilogue;
-  W4DispatchStorageT<Types> dispatch;
+  DispatchStorage<Types> dispatch;
   OutputOffloadTask outputOffloadTask;
+};
+
+template <class Types>
+struct alignas(1024) KernelSharedStorage<WeightDtype::Mxfp8, Types> {
+  union {
+    typename Types::Mainloop::TensorStorage tensors;
+    int routing[sizeof(typename Types::Mainloop::TensorStorage) / sizeof(int)];
+  };
+  typename Types::LoadA::SharedStorage mainloopA;
+  typename Types::LoadB::SharedStorage mainloopB;
+  typename Types::Transform::SharedStorage transformed;
+  typename Types::Accumulate::SharedStorage accumulated;
+  uint32_t tmem;
+  hal::ClusterBarrier tmemReady;
+  EpilogueStorage<Types::EpilogueTokens> epilogue;
+  std::conditional_t<Types::LocalExpert, EmptyStorage, DispatchStorage<Types>> dispatch;
 };
 
 template <class Types, bool Borrowed = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8>
@@ -340,7 +356,8 @@ struct KernelParameters {
   using Resource = std::conditional_t<Borrowed, const T&, T>;
   using Collective = Types;
   using Tiles = typename Types::Tiles;
-  using SharedStorage = std::conditional_t<Types::WeightMxfp4, W4A8SharedStorageT<Types>, W8A16SharedStorageT<Types>>;
+  static constexpr WeightDtype WeightType = Types::WeightMxfp4 ? WeightDtype::Mxfp4 : WeightDtype::Mxfp8;
+  using SharedStorage = KernelSharedStorage<WeightType, Types>;
   static constexpr int ThreadCount = Types::NumWarps * WARP_SIZE;
   static constexpr bool WeightMxfp4 = Types::WeightMxfp4;
   static constexpr bool LocalExpert = Types::LocalExpert;
@@ -355,19 +372,6 @@ struct KernelParameters {
   Resource<typename Types::Mainloop::Params> fc1;
   Resource<typename Types::Mainloop::Params> fc2;
 };
-
-template <ActivationDtype ActDtype = ActivationDtype::Mxfp8, class KernelParams>
-MSCCLPP_DEVICE_INLINE auto w4a8ParameterView(const KernelParams& params, NativeConfig config) {
-  using View = KernelParameters<typename KernelParams::Collective, true, ActDtype>;
-  return View{config,       params.symmetric,      params.workspace,      params.local,
-              params.peers, params.fc1TaskDivisor, params.fc2TaskDivisor, params.fc1,
-              params.fc2};
-}
-
-template <class KernelParams>
-MSCCLPP_DEVICE_INLINE auto w8a16ParameterView(const KernelParams& params, NativeConfig config) {
-  return w4a8ParameterView<ActivationDtype::Bf16>(params, config);
-}
 
 struct KernelThreadLocation {
   int warpIdx;
@@ -389,20 +393,15 @@ MSCCLPP_DEVICE_INLINE void signalKernelEntry(uint32_t* kernelEntrySignal) {
   }
 }
 
-template <int Hidden, int Intermediate, ActivationDtype ActDtype, class KernelParams>
-MSCCLPP_DEVICE_INLINE auto makeW4A8KernelView(const KernelParams& parameters) {
+template <int Hidden, int Intermediate, ActivationDtype ActDtype = ActivationDtype::Bf16, class KernelParams>
+MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
   NativeConfig configuration = parameters.config;
   configuration.hidden = Hidden;
   configuration.intermediate = Intermediate;
-  return w4a8ParameterView<ActDtype>(parameters, configuration);
-}
-
-template <int Hidden, int Intermediate, class KernelParams>
-MSCCLPP_DEVICE_INLINE auto makeW8A16KernelView(const KernelParams& parameters) {
-  NativeConfig configuration = parameters.config;
-  configuration.hidden = Hidden;
-  configuration.intermediate = Intermediate;
-  return w8a16ParameterView(parameters, configuration);
+  using View = KernelParameters<typename KernelParams::Collective, true, ActDtype>;
+  return View{configuration,    parameters.symmetric,      parameters.workspace,      parameters.local,
+              parameters.peers, parameters.fc1TaskDivisor, parameters.fc2TaskDivisor, parameters.fc1,
+              parameters.fc2};
 }
 
 // Routing scratch words ahead of the cached routes: four per-expert arrays, three per-rank arrays, a batch of

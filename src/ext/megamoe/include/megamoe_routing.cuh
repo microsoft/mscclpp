@@ -53,12 +53,12 @@ MSCCLPP_DEVICE_INLINE int reserveWarpSlots(int* counter, unsigned int lanes, int
   return base + __popc(lanes & ((1u << laneIdx) - 1));
 }
 
-// A local-expert route cached in shared memory: its global route index, its local expert, and its position among
+// A local-expert route cached in shared memory: its global route index, its local expert, and its row index among
 // this CTA's routes of that expert.
 struct alignas(8) CachedRoute {
-  uint32_t route;
-  uint16_t expert;
-  uint16_t position;
+  uint32_t routeIdx;
+  uint16_t expertIdx;
+  uint16_t rowInExpert;
 };
 
 static_assert(sizeof(CachedRoute) == sizeof(uint2));
@@ -297,7 +297,7 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingS
   constexpr bool ExpertMajor = KernelParams::Collective::ExpertMajorTasks;
   constexpr int DefaultMaxGroupBlocks = 512 / RoutingTileN > 1 ? 512 / RoutingTileN : 1;
   constexpr int MaxGroupBlocks = ExpertMajor && DefaultMaxGroupBlocks < 4 ? 4 : DefaultMaxGroupBlocks;
-  constexpr int MaxGroupShift =
+  constexpr int MaxTileGroupSizeLog2 =
       MaxGroupBlocks == 16 ? 4 : (MaxGroupBlocks == 8 ? 3 : (MaxGroupBlocks == 4 ? 2 : (MaxGroupBlocks == 2 ? 1 : 0)));
   const auto& workspace = params.workspace;
   int laneIdx = threadIdx.x % WARP_SIZE;
@@ -333,16 +333,17 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingS
     }
     const bool weightEvictNormal = nExpertRows > RoutingTileN;
     for (int block = blockIdx.x; block < nExpertBlocks; block += gridDim.x) {
-      int groupShift = 0;
+      int tileGroupSizeLog2 = 0;
       int tileIdxInGroup = 0;
       if (ExpertMajor || warpBlocks < 2 * warpExperts) {
         int xorBits = nFullBlocks ^ block;
-        groupShift = block < nFullBlocks ? (xorBits >= MaxGroupBlocks ? MaxGroupShift : (31 - __clz(xorBits))) : 0;
-        tileIdxInGroup = block & ((1 << groupShift) - 1);
+        tileGroupSizeLog2 =
+            block < nFullBlocks ? (xorBits >= MaxGroupBlocks ? MaxTileGroupSizeLog2 : (31 - __clz(xorBits))) : 0;
+        tileIdxInGroup = block & ((1 << tileGroupSizeLog2) - 1);
       }
       int blockRows = PartitionPolicy::blockRows(nExpertRows, block, tileRows);
       workspace.tokenTiles[firstBlock + block] =
-          TokenTile::make(expertIdx, blockRows, tileIdxInGroup, groupShift, weightEvictNormal);
+          TokenTile::make(expertIdx, blockRows, tileIdxInGroup, tileGroupSizeLog2, weightEvictNormal);
     }
     nPrecedingBlocks += warpBlocks;
   }
@@ -355,10 +356,10 @@ MSCCLPP_DEVICE_INLINE void resetReadyCounters(const KernelParams& params, int nT
   const auto& workspace = params.workspace;
   int stride = gridDim.x * KernelParams::ThreadCount;
   for (int block = blockIdx.x * KernelParams::ThreadCount + threadIdx.x; block < nTokenTiles; block += stride) {
-    workspace.inputReady[size_t(block) * W4ReadyCounterStride] = 0;
-    workspace.hiddenReady[size_t(block) * W4ReadyCounterStride] = 0;
-    for (int chunk = 0; chunk < w4InputChunks<typename KernelParams::Collective>(params.config.hidden) - 1; ++chunk)
-      *w4InputChunkCounter<typename KernelParams::Collective>(workspace, params.config.hidden, block, chunk) = 0;
+    workspace.inputReady[size_t(block) * ReadyFlagStride] = 0;
+    workspace.hiddenReady[size_t(block) * ReadyFlagStride] = 0;
+    for (int chunk = 0; chunk < inputChunkCount<typename KernelParams::Collective>(params.config.hidden) - 1; ++chunk)
+      *inputChunkReadyFlag<typename KernelParams::Collective>(workspace, params.config.hidden, block, chunk) = 0;
   }
 }
 
@@ -452,8 +453,9 @@ MSCCLPP_DEVICE_INLINE void writeCachedRoutes(const KernelParams& params, const R
 #pragma unroll 1
   for (int slot = threadIdx.x; slot < nCachedRoutes; slot += KernelParams::ThreadCount) {
     CachedRoute entry = scratch.cachedRoutes[slot];
-    int dst = routeWriteSlot<KernelParams>(scratch, entry.expert, scratch.routeOffsets[entry.expert] + entry.position);
-    params.workspace.routes[dst] = makeRoute(params, entry.route, nTokens);
+    int dst = routeWriteSlot<KernelParams>(scratch, entry.expertIdx,
+                                           scratch.routeOffsets[entry.expertIdx] + entry.rowInExpert);
+    params.workspace.routes[dst] = makeRoute(params, entry.routeIdx, nTokens);
   }
 }
 

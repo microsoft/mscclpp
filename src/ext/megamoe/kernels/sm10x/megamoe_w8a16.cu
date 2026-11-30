@@ -19,7 +19,7 @@ extern "C" int mscclpp_megamoe_w8_trace_copy(void* events, size_t bytes, uint32_
 
 template <int Hidden, int Intermediate, int LocalMode = 0,
           class Parameters = std::conditional_t<LocalMode != 0, W8A16LocalParameters, W8A16Parameters>>
-__global__ __launch_bounds__((LocalMode ? LocalThreads : W4Threads),
+__global__ __launch_bounds__((KernelLaunchConfig<WeightDtype::Mxfp8, LocalMode != 0>::NumThreads),
                              1) void megaMoeW8A16(__grid_constant__ const Parameters parameters, int nTokens,
                                                   __bfloat16* output, uint32_t* kernelEntrySignal, const void* input,
                                                   const int32_t* ids, const float* scores) {
@@ -34,7 +34,7 @@ __global__ __launch_bounds__((LocalMode ? LocalThreads : W4Threads),
 
   extern __shared__ __align__(1024) char rawSharedStorage[];
   auto& sharedStorage = *reinterpret_cast<SharedStorage*>(rawSharedStorage);
-  auto params = makeW8A16KernelView<Hidden, Intermediate>(parameters);
+  auto params = makeKernelView<Hidden, Intermediate, ActivationDtype::Bf16>(parameters);
   const KernelThreadLocation threadLoc = makeKernelThreadLocation<Parameters::Tiles::ClusterSize>();
   auto pipelines = initW8A16PipelinesAndStorage<Local>(sharedStorage, threadLoc);
 
