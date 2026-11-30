@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "hal/arch.cuh"
 #include "megamoe.hpp"
 #include "megamoe_jit.hpp"
 

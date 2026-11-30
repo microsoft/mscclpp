@@ -8,14 +8,7 @@
 #include <cstdint>
 #include <mscclpp/device.hpp>
 
-#ifndef WARP_SIZE
-#if defined(__HIP_PLATFORM_AMD__)
-#define WARP_SIZE 64
-#else
-#define WARP_SIZE 32
-#endif
-#endif
-
+#include "hal/primitives.cuh"
 #include "megamoe_specialization.hpp"
 
 #ifndef MSCCLPP_MEGAMOE_TRACE
@@ -111,9 +104,8 @@ MSCCLPP_DEVICE_INLINE void traceKernel(KernelTracePhase phase, bool begin, int32
     int track = blockIdx.x * KernelTraceWarpsPerCta + threadIdx.x / WARP_SIZE;
     uint32_t index = kernelTraceCounts[track]++;
     if (index < KernelTraceCapacity) {
-      uint64_t timestamp;
-      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(timestamp) : : "memory");
-      kernelTraceEvents[track * KernelTraceCapacity + index] = {timestamp, uint32_t(phase) * 2 + !begin, payload};
+      kernelTraceEvents[track * KernelTraceCapacity + index] = {hal::readGlobalTimerNs(), uint32_t(phase) * 2 + !begin,
+                                                                payload};
     }
   }
 #endif
@@ -121,9 +113,7 @@ MSCCLPP_DEVICE_INLINE void traceKernel(KernelTracePhase phase, bool begin, int32
 
 MSCCLPP_DEVICE_INLINE uint64_t traceKernelClock() {
 #if MSCCLPP_MEGAMOE_TRACE == 1
-  uint64_t timestamp;
-  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(timestamp) : : "memory");
-  return timestamp;
+  return hal::readGlobalTimerNs();
 #else
   return 0;
 #endif

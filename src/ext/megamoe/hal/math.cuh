@@ -1,33 +1,38 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#ifndef MSCCLPP_EXT_MEGAMOE_MATH_CUH_
-#define MSCCLPP_EXT_MEGAMOE_MATH_CUH_
+#ifndef MSCCLPP_EXT_MEGAMOE_HAL_MATH_CUH_
+#define MSCCLPP_EXT_MEGAMOE_HAL_MATH_CUH_
 
 #include <cstdint>
 #include <mscclpp/device.hpp>
 #include <mscclpp/gpu_data_types.hpp>
 
-#ifndef WARP_SIZE
-#if defined(__HIP_PLATFORM_AMD__)
-#define WARP_SIZE 64
-#else
-#define WARP_SIZE 32
-#endif
-#endif
+#include "hal/arch.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::hal {
 
+template <class Arch = ActiveArch>
+MSCCLPP_DEVICE_INLINE float approxEx2F32(float x) {
+  float out;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+  return out;
+}
+
+template <class Arch = ActiveArch>
+MSCCLPP_DEVICE_INLINE float approxRcpF32(float x) {
+  float out;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+  return out;
+}
+
+template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE float2 swigluPair(float2 gate, float2 up) {
   float2 product = __fmul2_rn(gate, up);
   float2 exponent = __fmul2_rn(gate, make_float2(-1.4426950408889634f, -1.4426950408889634f));
-  float2 denominator;
-  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(denominator.x) : "f"(exponent.x));
-  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(denominator.y) : "f"(exponent.y));
+  float2 denominator = make_float2(approxEx2F32<Arch>(exponent.x), approxEx2F32<Arch>(exponent.y));
   denominator = __fadd2_rn(denominator, make_float2(1.0f, 1.0f));
-  float2 inverse;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inverse.x) : "f"(denominator.x));
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inverse.y) : "f"(denominator.y));
+  float2 inverse = make_float2(approxRcpF32<Arch>(denominator.x), approxRcpF32<Arch>(denominator.y));
   return __fmul2_rn(product, inverse);
 }
 
@@ -43,16 +48,6 @@ MSCCLPP_DEVICE_INLINE void exchangeGateUpHalfIntraWarp(const Values& values, boo
     float peerValue = __shfl_xor_sync(0xffffffff, sentValue, WARP_SIZE / 2);
     gate[i] = isUpHalf ? peerValue : values(i);
     up[i] = isUpHalf ? values(i + HalfTokens) : peerValue;
-  }
-}
-
-template <int HalfTokens>
-MSCCLPP_DEVICE_INLINE void clampGateUpArray(float (&gate)[HalfTokens], float (&up)[HalfTokens], float clampLimit) {
-  if (clampLimit < 0.0f) return;
-#pragma unroll
-  for (int i = 0; i < HalfTokens; ++i) {
-    gate[i] = fminf(gate[i], clampLimit);
-    up[i] = fmaxf(-clampLimit, fminf(up[i], clampLimit));
   }
 }
 
@@ -112,6 +107,6 @@ MSCCLPP_DEVICE_INLINE void scaleFloat8(mscclpp::f32x8& values, float scale) {
   for (int element = 0; element < mscclpp::f32x8::Size; ++element) values.data[element] *= scale;
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::hal
 
-#endif  // MSCCLPP_EXT_MEGAMOE_MATH_CUH_
+#endif  // MSCCLPP_EXT_MEGAMOE_HAL_MATH_CUH_

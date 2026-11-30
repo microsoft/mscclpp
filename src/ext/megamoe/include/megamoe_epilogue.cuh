@@ -4,9 +4,9 @@
 #ifndef MSCCLPP_EXT_MEGAMOE_EPILOGUE_CUH_
 #define MSCCLPP_EXT_MEGAMOE_EPILOGUE_CUH_
 
+#include "hal/math.cuh"
+#include "hal/quantization.cuh"
 #include "megamoe_device.cuh"
-#include "megamoe_math.cuh"
-#include "megamoe_quantization.cuh"
 #include "megamoe_tasks.cuh"
 #include "megamoe_trace.cuh"
 
@@ -37,7 +37,17 @@ template <int EpilogueThreads>
 MSCCLPP_DEVICE_INLINE void syncBeforeFc1ScratchWrite(int tokenOffset, bool interleaved) {
   if (tokenOffset == 0 && interleaved) bulkStoreWaitSource();
   if (tokenOffset > 0 || interleaved) {
-    cutlass::arch::NamedBarrier::sync(EpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+    hal::namedBarrierSync(EpilogueThreads, hal::EpilogueBarrierId);
+  }
+}
+
+template <int HalfTokens>
+MSCCLPP_DEVICE_INLINE void clampGateUpArray(float (&gate)[HalfTokens], float (&up)[HalfTokens], float clampLimit) {
+  if (clampLimit < 0.0f) return;
+#pragma unroll
+  for (int i = 0; i < HalfTokens; ++i) {
+    gate[i] = fminf(gate[i], clampLimit);
+    up[i] = fmaxf(-clampLimit, fminf(up[i], clampLimit));
   }
 }
 
@@ -46,7 +56,7 @@ MSCCLPP_DEVICE_INLINE void writeSwigluPairsToScratch(float* scratch, int baseTok
                                                      const float (&gate)[HalfTokens], const float (&up)[HalfTokens]) {
 #pragma unroll
   for (int i = 0; i < HalfTokens; i += 2) {
-    float2 pair = swigluPair(make_float2(gate[i], gate[i + 1]), make_float2(up[i], up[i + 1]));
+    float2 pair = hal::swigluPair(make_float2(gate[i], gate[i + 1]), make_float2(up[i], up[i + 1]));
     scratch[fc1ScratchIndex<CtaFc1M>(baseToken + i, outFeature)] = pair.x;
     scratch[fc1ScratchIndex<CtaFc1M>(baseToken + i + 1, outFeature)] = pair.y;
   }
@@ -74,15 +84,15 @@ MSCCLPP_DEVICE_INLINE void computeFc1HiddenCoord(const Task& task, int tokenOffs
 template <int EpilogueThreads>
 MSCCLPP_DEVICE_INLINE void finalizeFc1TaskStores() {
   // FC2 loads hidden through TMA; order every generic store of this task before its completion release.
-  fenceAsyncProxyGlobal();
-  cutlass::arch::NamedBarrier::sync(EpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+  hal::fenceAsyncProxyGlobal();
+  hal::namedBarrierSync(EpilogueThreads, hal::EpilogueBarrierId);
 }
 
 template <ActivationDtype ActDtype>
-struct Fc1ActivationPolicy;
+struct Fc1Activation;
 
 template <>
-struct Fc1ActivationPolicy<ActivationDtype::Bf16> {
+struct Fc1Activation<ActivationDtype::Bf16> {
   template <int HalfTokens, class KernelParams>
   MSCCLPP_DEVICE_INLINE static void preprocessGateUp(const KernelParams&, float (&)[HalfTokens],
                                                      float (&)[HalfTokens]) {}
@@ -110,7 +120,7 @@ struct Fc1ActivationPolicy<ActivationDtype::Bf16> {
 };
 
 template <>
-struct Fc1ActivationPolicy<ActivationDtype::Fp8Static> {
+struct Fc1Activation<ActivationDtype::Fp8Static> {
   template <int HalfTokens, class KernelParams>
   MSCCLPP_DEVICE_INLINE static void preprocessGateUp(const KernelParams& params, float (&gate)[HalfTokens],
                                                      float (&up)[HalfTokens]) {
@@ -129,7 +139,7 @@ struct Fc1ActivationPolicy<ActivationDtype::Fp8Static> {
                                                            int intermediate) {
     const float actScale = params.config.activationScale;
     const float invActScale = actScale != 0.0f ? (1.0f / actScale) : 0.0f;
-    auto quantized = quantizeE4M3(activated, invActScale);
+    auto quantized = hal::quantizeE4M3(activated, invActScale);
     if (tokenInChunk < validRows) {
       using Tiles = typename KernelParams::Tiles;
       int storageRow = 0;
@@ -142,7 +152,7 @@ struct Fc1ActivationPolicy<ActivationDtype::Fp8Static> {
 };
 
 template <>
-struct Fc1ActivationPolicy<ActivationDtype::Mxfp8> {
+struct Fc1Activation<ActivationDtype::Mxfp8> {
   template <int HalfTokens, class KernelParams>
   MSCCLPP_DEVICE_INLINE static void preprocessGateUp(const KernelParams&, float (&)[HalfTokens],
                                                      float (&)[HalfTokens]) {}
@@ -152,9 +162,9 @@ struct Fc1ActivationPolicy<ActivationDtype::Mxfp8> {
                                                            const Activations& activated, int tokenOffset,
                                                            int tokenInChunk, int featureOffset, int validRows,
                                                            int intermediate) {
-    const float maxAbs = warpSubgroupMaxAbs<ThreadsPerScale>(activated);
-    const uint8_t scale = quantizeE8M0Scale(maxAbs);
-    auto quantized = quantizeE4M3(activated, inverseE8M0Scale(scale));
+    const float maxAbs = hal::warpSubgroupMaxAbs<ThreadsPerScale>(activated);
+    const uint8_t scale = hal::quantizeE8M0Scale(maxAbs);
+    auto quantized = hal::quantizeE4M3(activated, hal::inverseE8M0Scale(scale));
     if (tokenInChunk < validRows) {
       using Tiles = typename KernelParams::Tiles;
       int storageRow = 0;
@@ -174,7 +184,7 @@ MSCCLPP_DEVICE_INLINE void activateFc1Chunk(const KernelParams& params, const Ta
                                             const Values& values, int tokenOffset, int validRows, int intermediate,
                                             bool lastChunk, bool interleaved = false) {
   using Tiles = typename KernelParams::Tiles;
-  using Policy = Fc1ActivationPolicy<KernelParams::Activation>;
+  using Activation = Fc1Activation<KernelParams::Activation>;
   constexpr int CtaTileM = Tiles::CtaM;
   constexpr int CtaFc1M = Tiles::CtaFc1M;
   constexpr int ReaderGroups = EpilogueThreads / CtaTileM;
@@ -197,8 +207,8 @@ MSCCLPP_DEVICE_INLINE void activateFc1Chunk(const KernelParams& params, const Ta
   float gate[HalfTokens];
   float up[HalfTokens];
   if (readerGroup * ReadTokens < validRows) {
-    exchangeGateUpHalfIntraWarp<HalfTokens>(values, isUpHalf, gate, up);
-    Policy::template preprocessGateUp<HalfTokens>(params, gate, up);
+    hal::exchangeGateUpHalfIntraWarp<HalfTokens>(values, isUpHalf, gate, up);
+    Activation::template preprocessGateUp<HalfTokens>(params, gate, up);
     clampGateUpArray<HalfTokens>(gate, up, params.config.gateUpClamp);
   }
 
@@ -207,36 +217,20 @@ MSCCLPP_DEVICE_INLINE void activateFc1Chunk(const KernelParams& params, const Ta
   if (baseToken < validRows) {
     writeSwigluPairsToScratch<CtaFc1M, HalfTokens>(sharedStorage.epilogue.scratch, baseToken, outFeature, gate, up);
   }
-  cutlass::arch::NamedBarrier::sync(EpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+  hal::namedBarrierSync(EpilogueThreads, hal::EpilogueBarrierId);
 
-  // 3. Reload contiguous token features and quantize/store hidden activations via ActivationDtype policy.
+  // 3. Reload contiguous token features and quantize/store hidden activations for ActivationDtype.
   const int tokenInChunk = threadIdx.x / ThreadsPerToken;
   if ((threadIdx.x / WARP_SIZE) * (WARP_SIZE / ThreadsPerToken) < validRows) {
     const int featureOffset = (threadIdx.x % ThreadsPerToken) * Features;
     const auto activated =
         loadFc1ScratchVector<CtaFc1M, Features>(sharedStorage.epilogue.scratch, tokenInChunk, featureOffset);
-    Policy::template quantizeAndStoreHidden<LocalMode, ThreadsPerScale>(
+    Activation::template quantizeAndStoreHidden<LocalMode, ThreadsPerScale>(
         params, task, activated, tokenOffset, tokenInChunk, featureOffset, validRows, intermediate);
   }
 
   // 4. Order generic hidden stores before publishing FC1 tile completion.
   if (lastChunk) finalizeFc1TaskStores<EpilogueThreads>();
-}
-
-// 16-datapath TMEM loads return stmatrix fragments: for each 8-column group, thread t receives lanes t/4 and
-// t/4 + 8 at columns 2(t%4) and 2(t%4) + 1.
-template <int Groups>
-MSCCLPP_DEVICE_INLINE void loadFc2Accumulators(uint32_t address, uint32_t (&data)[4 * Groups]) {
-  using namespace cute;
-  if constexpr (Groups == 4) {
-    SM100_TMEM_LOAD_16dp256b4x::copy(address, data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-                                     data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15]);
-  } else if constexpr (Groups == 2) {
-    SM100_TMEM_LOAD_16dp256b2x::copy(address, data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]);
-  } else {
-    static_assert(Groups == 1);
-    SM100_TMEM_LOAD_16dp256b1x::copy(address, data[0], data[1], data[2], data[3]);
-  }
 }
 
 template <int LocalMode, class KernelParams>
@@ -274,7 +268,7 @@ MSCCLPP_DEVICE_INLINE void packFc2ChunkFp8Static(const KernelParams& params, con
       const uint32_t* pair = accumulator[i / 2] + group * 4 + i % 2 * 2;
       mscclpp::f32x2 scaled = __fmul2_rn(make_float2(__uint_as_float(pair[0]), __uint_as_float(pair[1])), weights);
       uint16_t fp8Pair = mscclpp::bit_cast<uint16_t>(mscclpp::to<mscclpp::f8_e4m3x2>(scaled));
-      storeTransposedFp8Quad(tokenRows, PackedFp8RowStride, warpFeatureBase + i * 8, laneIdx, fp8Pair);
+      hal::storeTransposedFp8Quad(tokenRows, PackedFp8RowStride, warpFeatureBase + i * 8, laneIdx, fp8Pair);
     }
   }
 }
@@ -299,8 +293,7 @@ MSCCLPP_DEVICE_INLINE void packFc2ChunkBf16(const KernelParams& params, const Ta
       mscclpp::f32x2 scaled = __fmul2_rn(make_float2(__uint_as_float(pair[0]), __uint_as_float(pair[1])), weights);
       words[i] = mscclpp::bit_cast<uint32_t>(mscclpp::to<mscclpp::bf16x2>(scaled));
     }
-    cute::SM90_U16x8_STSM_T::copy(words[0], words[1], words[2], words[3],
-                                  *reinterpret_cast<cute::uint128_t*>(rows + group * 8 * PackedRowStride));
+    hal::storeMatrixTileTranspose(words[0], words[1], words[2], words[3], rows + group * 8 * PackedRowStride);
   }
 }
 
@@ -431,9 +424,9 @@ MSCCLPP_DEVICE_INLINE void runOutputStoreOffloadRole(const KernelParams& params,
     if (warpIdx < OffloadBegin || warpIdx >= Schedule::NumWarps) return;
     using Tiles = typename KernelParams::Tiles;
     constexpr int CtaTileM = Tiles::CtaM;
-    cutlass::arch::NamedBarrier::arrive(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
+    hal::namedBarrierArrive(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
     while (true) {
-      cutlass::arch::NamedBarrier::sync(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
+      hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
       const OutputOffloadTask offloadTask = sharedStorage.outputOffloadTask;
       if (offloadTask.op() == OutputOffloadOp::Stop) break;
       if (offloadTask.op() == OutputOffloadOp::Store) {
@@ -476,7 +469,7 @@ MSCCLPP_DEVICE_INLINE void runOutputStoreOffloadRole(const KernelParams& params,
         }
         bulkStoreWaitSource();
       }
-      cutlass::arch::NamedBarrier::arrive(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
+      hal::namedBarrierArrive(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
     }
     bulkStoreWait();
   }
@@ -513,18 +506,8 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
     int readerGroup = threadIdx.x / CtaTileM;
     if (task.fc1) {
       int readerThread = threadIdx.x % CtaTileM;
-      auto acc = local_tile(matrix, make_shape(Int<CtaTileM>{}, Int<ReadTokens>{}),
-                            make_coord(0, tokenOffset / ReadTokens + readerGroup));
-      auto copyOp = make_tmem_copy(SM100_TMEM_LOAD_32dp32b8x{}, acc);
-      auto threadCopy = copyOp.get_slice(readerThread);
-      auto source = threadCopy.partition_S(acc);
-      auto identity = make_identity_tensor(make_shape(Int<CtaTileM>{}, Int<ChunkTokens>{}));
-      auto readIdentity =
-          local_tile(identity, make_shape(Int<CtaTileM>{}, Int<ReadTokens>{}), make_coord(0, readerGroup));
-      auto coordinates = threadCopy.partition_D(readIdentity);
-      auto values = make_tensor<float>(shape(coordinates));
-      if (readerGroup * ReadTokens < validRows) copy(copyOp, source, values);
-      cutlass::arch::fence_view_async_tmem_load();
+      auto values = hal::loadFc1Accumulators<CtaTileM, ChunkTokens, ReadTokens>(matrix, tokenOffset, readerGroup,
+                                                                                readerThread, validRows);
       if (lastChunk) pipeline.consumer_release(state);
       traceKernel(KernelTracePhase::ActivationQuantize, true, tokenOffset);
       activateFc1Chunk<EpilogueThreads, ChunkTokens, LocalMode>(params, task, sharedStorage, values, tokenOffset,
@@ -539,13 +522,13 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
       uint32_t address = raw_pointer_cast(matrix.data()) + tokenOffset + readerGroup * ReadTokens;
 #pragma unroll
       for (int half = 0; half < 2; ++half)
-        loadFc2Accumulators<ReadTokens / 8>(address + uint32_t((warpIdx % 4 * 32 + half * 16) << 16),
-                                            accumulator[half]);
+        hal::loadFc2Accumulators<ReadTokens / 8>(address + uint32_t((warpIdx % 4 * 32 + half * 16) << 16),
+                                                 accumulator[half]);
     }
-    cutlass::arch::fence_view_async_tmem_load();
+    hal::fenceTmemLoad();
     if (lastChunk) pipeline.consumer_release(state);
     if constexpr (OffloadOutput) {
-      cutlass::arch::NamedBarrier::sync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
+      hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
       if (readerGroup * ReadTokens < validRows)
         packFc2Chunk<ReadTokens, LocalMode>(params, task, sharedStorage, accumulator, tokenOffset, validRows,
                                             readerGroup);
@@ -553,15 +536,15 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
         sharedStorage.outputOffloadTask =
             OutputOffloadTask::makeStore(task.block * KernelTileN + tokenOffset, validRows, task.m);
       bulkFence();
-      cutlass::arch::NamedBarrier::arrive(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
+      hal::namedBarrierArrive(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
     } else {
       bulkStoreWaitSource();
-      cutlass::arch::NamedBarrier::sync(EpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+      hal::namedBarrierSync(EpilogueThreads, hal::EpilogueBarrierId);
       if (readerGroup * ReadTokens < validRows)
         packFc2Chunk<ReadTokens, LocalMode>(params, task, sharedStorage, accumulator, tokenOffset, validRows,
                                             readerGroup);
       bulkFence();
-      cutlass::arch::NamedBarrier::sync(EpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+      hal::namedBarrierSync(EpilogueThreads, hal::EpilogueBarrierId);
       traceKernel(KernelTracePhase::Fc2Store, true, tokenOffset);
       storeOutputChunk<EpilogueWarps, LocalMode>(params, task, sharedStorage, tokenOffset, validRows, hidden, warpIdx,
                                                  laneIdx, finalOutput, nTokens);
@@ -570,7 +553,7 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
   }
   ++state;
   if (task.fc1 && threadIdx.x == 0) {
-    signalReadyCounter(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride);
+    hal::signalReadyCounter(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride);
   }
 #endif
 }
@@ -579,7 +562,7 @@ template <class Schedule, int LocalMode = 0, class KernelParams, class Storage, 
 MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& sharedStorage, Accumulate& pipeline,
                                            Accumulators accumulators, int hidden, int intermediate, int clusterIdx,
                                            int nTasks, __bfloat16* finalOutput = nullptr, int nTokens = 0) {
-  cutlass::arch::warpgroup_reg_alloc<KernelParams::Collective::EpilogueRegisters>();
+  hal::regAlloc<KernelParams::Collective::EpilogueRegisters>();
   typename Accumulate::PipelineState state;
   const int nTokenTiles = taskTokenTiles(params, nTokens);
   const int nLocalExperts = params.config.numExperts / params.config.worldSize;
@@ -595,9 +578,9 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
       if (i + nClusters < nTasks) nextTask = scheduler.taskAt(params, i + nClusters, nTokens);
       if constexpr (OffloadOutput) {
         if (task.fc1 && interleaved && prevWasFc2) {
-          cutlass::arch::NamedBarrier::sync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
+          hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
           if (threadIdx.x == 0) sharedStorage.outputOffloadTask = OutputOffloadTask::makeNoop();
-          cutlass::arch::NamedBarrier::arrive(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
+          hal::namedBarrierArrive(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
         }
       }
       epilogue<Schedule, LocalMode>(params, task, sharedStorage, pipeline, state, accumulators, hidden, intermediate,
@@ -607,9 +590,9 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
   }
 #if MSCCLPP_BULK_AVAILABLE
   if constexpr (OffloadOutput) {
-    cutlass::arch::NamedBarrier::sync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
+    hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
     if (threadIdx.x == 0) sharedStorage.outputOffloadTask = OutputOffloadTask::makeStop();
-    cutlass::arch::NamedBarrier::arrive(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
+    hal::namedBarrierArrive(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
   } else {
     // Every lane may own FC2 bulk stores; they must complete before the CTA publishes its completion.
     bulkStoreWait();

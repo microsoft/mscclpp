@@ -40,7 +40,7 @@ MSCCLPP_DEVICE_INLINE int reserveRouteGroup(int* counters, int key, int laneIdx)
   if (key < 0) return -1;
   int leader = __ffs(group) - 1;
   int base = 0;
-  if (laneIdx == leader) base = atomicAddShared(counters + key, __popc(group));
+  if (laneIdx == leader) base = hal::atomicAddShared(counters + key, __popc(group));
   base = __shfl_sync(group, base, leader);
   return base + __popc(group & ((1u << laneIdx) - 1));
 }
@@ -48,7 +48,7 @@ MSCCLPP_DEVICE_INLINE int reserveRouteGroup(int* counters, int key, int laneIdx)
 // Reserve one shared slot per lane in `lanes`, with one atomic per warp. All lanes of the warp must call this.
 MSCCLPP_DEVICE_INLINE int reserveWarpSlots(int* counter, unsigned int lanes, int laneIdx) {
   int base = 0;
-  if (laneIdx == 0) base = atomicAddShared(counter, __popc(lanes));
+  if (laneIdx == 0) base = hal::atomicAddShared(counter, __popc(lanes));
   base = __shfl_sync(0xffffffff, base, 0);
   return base + __popc(lanes & ((1u << laneIdx) - 1));
 }
@@ -391,7 +391,7 @@ MSCCLPP_DEVICE_INLINE void completeEmptyRoutingBatch(const KernelParams& params)
     int nTokenTiles = buildTokenTileMetadata(params);
     if (threadIdx.x == 0) params.workspace.control->nTokenTiles = nTokenTiles;
   }
-  syncResidentGrid(&params.workspace.control->residentGridSyncState, gridDim.x);
+  hal::syncResidentGrid(&params.workspace.control->residentGridSyncState, gridDim.x);
 }
 
 template <class KernelParams>
@@ -425,7 +425,7 @@ MSCCLPP_DEVICE_INLINE void buildRoutingTilePlan(const KernelParams& params, cons
             ? atomicFetchAdd<int, scopeDevice>(workspace.counts + expertIdx, nExpertRoutes, memoryOrderRelaxed)
             : 0;
   }
-  syncResidentGrid(&workspace.control->residentGridSyncState, gridDim.x);
+  hal::syncResidentGrid(&workspace.control->residentGridSyncState, gridDim.x);
   if (threadIdx.x < WARP_SIZE) {
     int nTokenTiles = buildTokenTileMetadata(params, &scratch);
     if (threadIdx.x == 0) {
@@ -466,7 +466,7 @@ MSCCLPP_DEVICE_INLINE void finalizeRoutingStage(const KernelParams& params) {
 #if MSCCLPP_BULK_AVAILABLE
   bulkFence();
 #endif
-  syncResidentGrid(&workspace.control->residentGridSyncState, gridDim.x);
+  hal::syncResidentGrid(&workspace.control->residentGridSyncState, gridDim.x);
 #pragma unroll 1
   for (int expertIdx = blockIdx.x * KernelParams::ThreadCount + threadIdx.x; expertIdx < nLocalExperts;
        expertIdx += gridDim.x * KernelParams::ThreadCount) {
@@ -587,7 +587,7 @@ __device__ void prepareRoutes(const KernelParams& params, int nTokens, const int
   }
 
   const RoutingScratch scratch = initRoutingScratch(params);
-  cudaGridDependencySynchronize();
+  hal::waitProgrammaticLaunchDependency();
   collectDistributedRoutes<FixedTokenCount>(params, scratch, nTokens, ids, scores, epoch, firstChunkExpertId);
   buildRoutingTilePlan(params, scratch);
   materializeDistributedRoutes<FixedTokenCount>(params, scratch, nTokens, ids, scores, epoch, firstChunkExpertId);

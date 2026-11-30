@@ -4,7 +4,8 @@
 #ifndef MSCCLPP_EXT_MEGAMOE_MMA_CUH_
 #define MSCCLPP_EXT_MEGAMOE_MMA_CUH_
 
-#include "megamoe_collective.cuh"
+#include "hal/tcgen05.cuh"
+#include "megamoe_backend.cuh"
 #include "megamoe_tasks.cuh"
 #include "megamoe_trace.cuh"
 
@@ -24,39 +25,6 @@ MSCCLPP_DEVICE_INLINE Pipeline makeAccumulatorPipeline(typename Pipeline::Shared
   return Pipeline(storage, params, ClusterShape{}, cute::true_type{}, cute::false_type{});
 }
 
-MSCCLPP_DEVICE_INLINE void issueW8A16Mma(uint32_t destination, uint32_t weightAddress, uint64_t activationDescriptor,
-                                         uint32_t instruction, uint32_t accumulate) {
-  asm volatile(
-      "{ .reg .pred p; setp.ne.b32 p, %4, 0;"
-      "tcgen05.mma.cta_group::2.kind::f16 [%0], [%1], %2, %3,"
-      "{%5,%5,%5,%5,%5,%5,%5,%5}, p; }"
-      :
-      : "r"(destination), "r"(weightAddress), "l"(activationDescriptor), "r"(instruction), "r"(accumulate),
-        "r"(uint32_t(0)));
-}
-
-template <int ClusterSize>
-MSCCLPP_DEVICE_INLINE void issueW4A8BlockScaledMma(uint32_t destination, uint64_t descriptorA, uint64_t descriptorB,
-                                                   uint32_t instruction, uint32_t scaleA, uint32_t scaleB,
-                                                   uint32_t accumulate) {
-  static_assert(ClusterSize == 1 || ClusterSize == 2);
-  if constexpr (ClusterSize == 1) {
-    asm volatile(
-        "{ .reg .pred p; setp.ne.b32 p, %6, 0;"
-        "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0], %1, %2, %3, [%4], [%5], p; }"
-        :
-        : "r"(destination), "l"(descriptorA), "l"(descriptorB), "r"(instruction), "r"(scaleA), "r"(scaleB),
-          "r"(accumulate));
-  } else {
-    asm volatile(
-        "{ .reg .pred p; setp.ne.b32 p, %6, 0;"
-        "tcgen05.mma.cta_group::2.kind::mxf8f6f4.block_scale [%0], %1, %2, %3, [%4], [%5], p; }"
-        :
-        : "r"(destination), "l"(descriptorA), "l"(descriptorB), "r"(instruction), "r"(scaleA), "r"(scaleB),
-          "r"(accumulate));
-  }
-}
-
 template <bool Local = false, class FrgEngine, class FrgLayout, class TensorA, class TensorB>
 MSCCLPP_DEVICE_INLINE auto mmaW8A16Tiles(
     typename W8A16CollectiveTypesT<Local>::LoadB loadPipeline,
@@ -70,7 +38,7 @@ MSCCLPP_DEVICE_INLINE auto mmaW8A16Tiles(
   using namespace cute;
   using TiledMma = typename W8A16CollectiveTypesT<Local>::Mainloop::TiledMma;
   TiledMma tiledMma;
-  tiledMma.idesc_.n_dim_ = ((validRows + 15) / 16 * 16) >> 3;
+  hal::setMmaRuntimeN(tiledMma, validRows);
   auto currentLoad = loadState;
   auto nextLoad = loadState;
   auto currentTransform = transformState;
@@ -85,10 +53,10 @@ MSCCLPP_DEVICE_INLINE auto mmaW8A16Tiles(
   auto accumulator = accumulators(_, _, _, accumulateState.index());
   auto currentAccumulate = accumulateState;
   ++accumulateState;
-  tiledMma.accumulate_ = UMMA::ScaleOut::Zero;
-  bool issuer = elect_one_sync();
+  hal::resetMmaAccumulate(tiledMma);
+  bool issuer = hal::electOneSync();
   uint32_t destination = raw_pointer_cast(accumulator.data());
-  uint32_t instruction = uint32_t(UMMA::make_runtime_instr_desc<>(tiledMma.idesc_) >> 32);
+  uint32_t instruction = hal::makeW8A16MmaInstrDesc(tiledMma);
   CUTLASS_PRAGMA_NO_UNROLL
   for (; kTiles > 0; --kTiles) {
     loadPipeline.consumer_wait(currentLoad, loadReady);
@@ -103,11 +71,11 @@ MSCCLPP_DEVICE_INLINE auto mmaW8A16Tiles(
       for (int k = 0; k < size<2>(weights); ++k) {
         auto weight = a(_, _, k);
         auto activation = b(_, _, k);
-        issueW8A16Mma(destination, raw_pointer_cast(weight.data()), activation(0), instruction,
-                      k == 0 ? uint32_t(tiledMma.accumulate_) : 1u);
+        hal::issueMmaW8A16(destination, raw_pointer_cast(weight.data()), activation(0), instruction,
+                           k == 0 ? uint32_t(tiledMma.accumulate_) : 1u);
       }
     }
-    tiledMma.accumulate_ = UMMA::ScaleOut::One;
+    hal::enableMmaAccumulate(tiledMma);
     loadPipeline.consumer_release(currentLoad);
     transformPipeline.consumer_release(currentTransform);
     skip = kTiles <= 1;
@@ -131,11 +99,11 @@ MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadPipelin
   using namespace cute;
   auto [tiled, a, b, sfa, sfb, copyA, sourceA, targetA, copyB, sourceB, targetB] = inputs;
   auto tileSfb = Mainloop::sliceScaleFactorB(sfb, tileBlock);
-  tiled.idesc_.n_dim_ = ((validRows + 15) / 16 * 16) >> 3;
+  hal::setMmaRuntimeN(tiled, validRows);
   traceKernel(KernelTracePhase::AccumulatorFree, true, accState.index());
   accPipe.producer_acquire(accState);
   traceKernel(KernelTracePhase::AccumulatorFree, false, accState.index());
-  tiled.accumulate_ = UMMA::ScaleOut::Zero;
+  hal::resetMmaAccumulate(tiled);
   uint64_t waitNs = 0;
   uint64_t activationWaitNs = 0;
   uint64_t issueNs = 0;
@@ -144,16 +112,15 @@ MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadPipelin
   uint32_t activationReady = 0;
   const int iterations = kTiles;
   // Elect once for the entire K-tile loop while keeping pipeline waits/releases warp-wide.
-  const bool issuer = elect_one_sync();
+  const bool issuer = hal::electOneSync();
   const uint32_t destination = raw_pointer_cast(get<0>(accumulators).data());
   for (; kTiles > 0; --kTiles) {
 #if MSCCLPP_MEGAMOE_TRACE == 1
     // Nonblocking probes sample both operands before either blocking wait.
-    weightReady +=
-        cutlass::arch::ClusterBarrier::test_wait(loadPipe.producer_get_barrier(loadState), loadState.phase(), 1);
+    weightReady += hal::testClusterBarrierWait(loadPipe.producer_get_barrier(loadState), loadState.phase(), 1);
     if constexpr (SplitPipelines)
-      activationReady += cutlass::arch::ClusterBarrier::test_wait(activationPipe.producer_get_barrier(loadState),
-                                                                  loadState.phase(), 1);
+      activationReady +=
+          hal::testClusterBarrierWait(activationPipe.producer_get_barrier(loadState), loadState.phase(), 1);
 #endif
     auto start = traceKernelClock();
     loadPipe.consumer_wait(loadState);
@@ -172,13 +139,12 @@ MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadPipelin
       for (int k = 0; k < size<2>(a); ++k) {
         uint32_t scaleA = raw_pointer_cast(sfa(_, _, k).data());
         uint32_t scaleB = raw_pointer_cast(tileSfb(_, _, k).data());
-        uint32_t instruction =
-            uint32_t(UMMA::make_runtime_instr_desc_block_scaled<>(tiled.idesc_, scaleA, scaleB) >> 32);
-        issueW4A8BlockScaledMma<ClusterSize>(destination, a(_, _, k, stage)(0), b(_, _, k, stage)(0), instruction,
-                                             scaleA, scaleB, k == 0 ? uint32_t(tiled.accumulate_) : 1u);
+        uint32_t instruction = hal::makeW4A8MmaInstrDesc(tiled, scaleA, scaleB);
+        hal::issueMmaW4A8BlockScaled<ClusterSize>(destination, a(_, _, k, stage)(0), b(_, _, k, stage)(0), instruction,
+                                                  scaleA, scaleB, k == 0 ? uint32_t(tiled.accumulate_) : 1u);
       }
     }
-    tiled.accumulate_ = UMMA::ScaleOut::One;
+    hal::enableMmaAccumulate(tiled);
     issueNs += traceKernelClock() - start;
     start = traceKernelClock();
     loadPipe.consumer_release(loadState);
@@ -253,7 +219,7 @@ MSCCLPP_DEVICE_INLINE void runMmaRole(const KernelParams& params, Storage& share
     auto accumulateState = cutlass::make_producer_start_state<Accumulate>();
     auto mmaInputs = fc1.mma_init(tmemStorage, sharedStorage.tensors);
     if constexpr (KernelParams::Activation == ActivationDtype::Fp8Static) {
-      if (elect_one_sync()) {
+      if (hal::electOneSync()) {
         copy(mmaInputs.tiled_copy_s2t_SFB, mmaInputs.thr_tCsSFB_s2t(_, _, _, _, 0), mmaInputs.thr_tCtSFB_s2t);
       }
     }

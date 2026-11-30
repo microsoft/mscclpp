@@ -1,10 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#ifndef MSCCLPP_EXT_MEGAMOE_COLLECTIVE_CUH_
-#define MSCCLPP_EXT_MEGAMOE_COLLECTIVE_CUH_
-
-#include <cutlass/arch/reg_reconfig.h>
+#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_COLLECTIVE_CUH_
+#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_COLLECTIVE_CUH_
 
 #include <cute/tensor.hpp>
 #include <cutlass/detail/sm100_blockscaled_layout.hpp>
@@ -14,6 +12,7 @@
 #include <cutlass/gemm/collective/sm100_mma_warpspecialized_mixed_input.hpp>
 #include <mscclpp/device.hpp>
 
+#include "hal/arch.cuh"
 #include "megamoe_kernel.hpp"
 #include "megamoe_specialization.hpp"
 
@@ -21,8 +20,8 @@ namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
 using ProblemShape = cute::Shape<int, int, int, int>;
 }  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
 
-#include "megamoe_w4a8_collective.cuh"
-#include "megamoe_w8a16_collective.cuh"
+#include "kernels/sm10x/w4a8_mainloop.cuh"
+#include "kernels/sm10x/w8a16_mainloop.cuh"
 
 namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
 
@@ -50,7 +49,7 @@ struct W8A16CollectiveTypesT {
   static constexpr bool LocalExpert = Local;
   using ClusterShape = cute::Shape<cute::_2, cute::_1, cute::_1>;
   using WarpSchedule = W8A16WarpSchedule<Local>;
-  using Tiles = TilePolicy<128, 128>;
+  using Tiles = TileConfig<128, 128>;
   using KernelTile = cute::Shape<cute::_256, cute::_128, cute::_128>;
   using Weight = cutlass::float_e4m3_t;
   using Scale = cutlass::float_ue8m0_t;
@@ -77,10 +76,10 @@ struct W8A16CollectiveTypesT {
   using Accumulate = typename Mainloop::Mma2AccumPipeline;
 };
 
-// SM100 provides 512 TMEM columns per SM; reserve 64 columns for block-scaled SFA/SFB staging so accumulator stages
+// SM10x SMs provide 512 TMEM columns per SM; reserve 64 columns for block-scaled SFA/SFB staging so accumulator stages
 // scale uniformly across TileN in {128, 192, 256} (3 stages for N128, 2 for N192, 1 for N256).
 constexpr int w4AccumStages(int tileN) {
-  constexpr int TmemColumns = 512;
+  constexpr int TmemColumns = hal::ActiveArch::TmemColumns;
   constexpr int ScaleFactorReserveCols = 64;
   const int stages = (TmemColumns - ScaleFactorReserveCols) / tileN;
   return stages < 1 ? 1 : (stages > 3 ? 3 : stages);
@@ -112,7 +111,7 @@ struct W4A8CollectiveTypesT {
   static constexpr int AccumStages = w4AccumStages(TileN_);
   using ClusterShape = cute::Shape<cute::Int<W4ClusterSize>, cute::_1, cute::_1>;
   using WarpSchedule = W4A8WarpScheduleT<NumWarps, EpilogueWarps, DispatchWarps>;
-  using Tiles = TilePolicy<TileN_, TileK_>;
+  using Tiles = TileConfig<TileN_, TileK_>;
   using W4TileShape = cute::Shape<cute::Int<W4TileM>, cute::Int<(TileN_ < 64 ? 64 : TileN_)>, cute::Int<TileK_>>;
   using Weight = cutlass::mx_float4_t<cutlass::float_e2m1_t>;
   using Activation = cutlass::mx_float8_t<cutlass::float_e4m3_t>;
@@ -160,4 +159,4 @@ static_assert(W4A8CollectiveTypes::Load::Stages == W4LoadStages);
 
 }  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
 
-#endif  // MSCCLPP_EXT_MEGAMOE_COLLECTIVE_CUH_
+#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_COLLECTIVE_CUH_

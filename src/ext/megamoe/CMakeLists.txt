@@ -29,12 +29,18 @@ if(NOT EXISTS "${MSCCLPP_MEGAMOE_CUTLASS_ROOT}/include/cutlass/gemm/collective/s
     message(FATAL_ERROR "MegaMoE needs CUTLASS with the SM100 block-scaled and mixed-input collectives. Set MSCCLPP_MEGAMOE_CUTLASS_ROOT.")
 endif()
 
-add_library(mscclpp_megamoe SHARED runtime.cc megamoe_w8a16.cu megamoe_w4a8.cu megamoe_launch.cu)
+add_library(mscclpp_megamoe SHARED
+    runtime.cc
+    kernels/sm10x/megamoe_w8a16.cu
+    kernels/sm10x/megamoe_w4a8.cu
+    megamoe_launch.cu
+)
 target_include_directories(mscclpp_megamoe PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>
 )
+target_include_directories(mscclpp_megamoe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(mscclpp_megamoe SYSTEM PRIVATE "${MSCCLPP_MEGAMOE_CUTLASS_ROOT}/include")
 target_compile_options(mscclpp_megamoe PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;--expt-extended-lambda>
@@ -52,25 +58,35 @@ install(TARGETS mscclpp_megamoe LIBRARY DESTINATION ${INSTALL_PREFIX}/lib)
 install(FILES LICENSE.cutlass DESTINATION ${INSTALL_PREFIX}/licenses/mscclpp_megamoe)
 
 set(MEGAMOE_JIT_INSTALL_DIR "${INSTALL_PREFIX}/share/mscclpp/megamoe")
-install(FILES megamoe_w8a16.cu megamoe_w4a8.cu megamoe_launch.cu megamoe_jit.cu LICENSE.cutlass "${PROJECT_SOURCE_DIR}/LICENSE"
+install(FILES megamoe_launch.cu megamoe_jit.cu LICENSE.cutlass "${PROJECT_SOURCE_DIR}/LICENSE"
     DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}")
 install(FILES
-    include/megamoe_collective.cuh
+    hal/arch.cuh
+    hal/math.cuh
+    hal/primitives.cuh
+    hal/quantization.cuh
+    hal/tcgen05.cuh
+    DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/hal")
+install(FILES
+    kernels/sm10x/collective.cuh
+    kernels/sm10x/megamoe_w4a8.cu
+    kernels/sm10x/megamoe_w8a16.cu
+    kernels/sm10x/w4a8_mainloop.cuh
+    kernels/sm10x/w4a8_roles.cuh
+    kernels/sm10x/w8a16_mainloop.cuh
+    kernels/sm10x/w8a16_roles.cuh
+    DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/kernels/sm10x")
+install(FILES
+    include/megamoe_backend.cuh
     include/megamoe_combine.cuh
-    include/megamoe_dispatch.cuh
-    include/megamoe_math.cuh
-    include/megamoe_quantization.cuh
-    include/megamoe_w4a8_collective.cuh
-    include/megamoe_w4a8_roles.cuh
-    include/megamoe_w8a16_collective.cuh
-    include/megamoe_trace.cuh
     include/megamoe_device.cuh
+    include/megamoe_dispatch.cuh
     include/megamoe_epilogue.cuh
-    include/megamoe_mma.cuh
-    include/megamoe_w8a16_roles.cuh
-    include/megamoe_routing.cuh
-    include/megamoe_tasks.cuh
-    include/megamoe_kernel.hpp
     include/megamoe_jit.hpp
+    include/megamoe_kernel.hpp
+    include/megamoe_mma.cuh
+    include/megamoe_routing.cuh
     include/megamoe_specialization.hpp
+    include/megamoe_tasks.cuh
+    include/megamoe_trace.cuh
     DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/include")

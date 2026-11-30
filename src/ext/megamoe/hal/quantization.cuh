@@ -1,16 +1,21 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#ifndef MSCCLPP_EXT_MEGAMOE_QUANTIZATION_CUH_
-#define MSCCLPP_EXT_MEGAMOE_QUANTIZATION_CUH_
+#ifndef MSCCLPP_EXT_MEGAMOE_HAL_QUANTIZATION_CUH_
+#define MSCCLPP_EXT_MEGAMOE_HAL_QUANTIZATION_CUH_
 
 #if !(__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 3))
 #include <cutlass/numeric_conversion.h>
 #endif
 
-#include "megamoe_device.cuh"
+#include <cstdint>
+#include <mscclpp/gpu_data_types.hpp>
+#include <mscclpp/gpu_utils.hpp>
+#include <type_traits>
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
+#include "hal/arch.cuh"
+
+namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::hal {
 
 MSCCLPP_DEVICE_INLINE uint8_t quantizeE8M0Scale(float maximum) {
   if (maximum == 0.0f) return 127;
@@ -56,15 +61,22 @@ MSCCLPP_DEVICE_INLINE mscclpp::f32x8 dequantizeE4M3x8(uint2 raw) {
   return out;
 }
 
-MSCCLPP_DEVICE_INLINE uint32_t expandE8M0ScalePair(uint8_t scale) {
-  uint16_t packedScale = uint16_t(scale) | (uint16_t(scale) << 8);
+template <class Arch = ActiveArch>
+MSCCLPP_DEVICE_INLINE uint32_t expandE8M0ScalePairPacked(uint16_t scales) {
   uint32_t expanded;
-  asm("cvt.rn.bf16x2.ue8m0x2 %0, %1;" : "=r"(expanded) : "h"(packedScale));
+  asm("cvt.rn.bf16x2.ue8m0x2 %0, %1;" : "=r"(expanded) : "h"(scales));
   return expanded;
 }
 
-MSCCLPP_DEVICE_INLINE uint32_t decodeScaledPairWithExpandedScale(uint16_t weights, uint32_t expandedScale) {
-  uint32_t decoded, result;
+template <class Arch = ActiveArch>
+MSCCLPP_DEVICE_INLINE uint32_t expandE8M0ScalePair(uint8_t scale) {
+  const uint16_t packedScale = uint16_t(scale) | (uint16_t(scale) << 8);
+  return expandE8M0ScalePairPacked<Arch>(packedScale);
+}
+
+template <class Arch = ActiveArch>
+MSCCLPP_DEVICE_INLINE uint32_t cvtE4M3x2ToBf16x2(uint16_t weights) {
+  uint32_t decoded;
 #if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 3)
   asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(decoded) : "h"(weights));
 #else
@@ -73,16 +85,26 @@ MSCCLPP_DEVICE_INLINE uint32_t decodeScaledPairWithExpandedScale(uint16_t weight
   decoded = cuda::std::bit_cast<uint32_t>(
       cutlass::NumericArrayConverter<cutlass::bfloat16_t, Weight, 2>{}(cuda::std::bit_cast<PackedWeights>(weights)));
 #endif
-  asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(result) : "r"(decoded), "r"(expandedScale));
+  return decoded;
+}
+
+template <class Arch = ActiveArch>
+MSCCLPP_DEVICE_INLINE uint32_t mulBf16x2(uint32_t a, uint32_t b) {
+  uint32_t result;
+  asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(result) : "r"(a), "r"(b));
   return result;
 }
 
-MSCCLPP_DEVICE_INLINE uint32_t decodeScaledPair(uint16_t weights, uint16_t scales) {
-  uint32_t expanded;
-  asm("cvt.rn.bf16x2.ue8m0x2 %0, %1;" : "=r"(expanded) : "h"(scales));
-  return decodeScaledPairWithExpandedScale(weights, expanded);
+template <class Arch = ActiveArch>
+MSCCLPP_DEVICE_INLINE uint32_t decodeScaledPairWithExpandedScale(uint16_t weights, uint32_t expandedScale) {
+  return mulBf16x2<Arch>(cvtE4M3x2ToBf16x2<Arch>(weights), expandedScale);
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
+template <class Arch = ActiveArch>
+MSCCLPP_DEVICE_INLINE uint32_t decodeScaledPair(uint16_t weights, uint16_t scales) {
+  return decodeScaledPairWithExpandedScale<Arch>(weights, expandE8M0ScalePairPacked<Arch>(scales));
+}
 
-#endif  // MSCCLPP_EXT_MEGAMOE_QUANTIZATION_CUH_
+}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::hal
+
+#endif  // MSCCLPP_EXT_MEGAMOE_HAL_QUANTIZATION_CUH_

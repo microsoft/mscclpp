@@ -11,10 +11,12 @@
 #include <string>
 #include <variant>
 
+#include "hal/arch.cuh"
+#include "hal/math.cuh"
+#include "hal/primitives.cuh"
+#include "hal/quantization.cuh"
 #include "megamoe_device.cuh"
 #include "megamoe_kernel.hpp"
-#include "megamoe_math.cuh"
-#include "megamoe_quantization.cuh"
 
 namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE {
 namespace detail {
@@ -199,9 +201,9 @@ __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedI
     mscclpp::bf16x8 packedValues = mscclpp::bit_cast<mscclpp::bf16x8>(packed);
     mscclpp::f32x8 decoded = mscclpp::to<mscclpp::f32x8>(packedValues);
 
-    float maximum = warpSubgroupMaxAbs<ThreadsPerBlockScale>(decoded);
-    uint8_t scale = quantizeE8M0Scale(maximum);
-    auto quantized = quantizeE4M3(decoded, inverseE8M0Scale(scale));
+    float maximum = hal::warpSubgroupMaxAbs<ThreadsPerBlockScale>(decoded);
+    uint8_t scale = hal::quantizeE8M0Scale(maximum);
+    auto quantized = hal::quantizeE4M3(decoded, hal::inverseE8M0Scale(scale));
     auto output = quantizedInput + size_t(token) * hidden + block * 32 + lane * ValuesPerThread;
     *reinterpret_cast<uint2*>(output) = quantized.storage;
     if (lane == 0) quantizedInputScale[size_t(token) * scaleStride + block] = scale;
@@ -219,7 +221,7 @@ __global__ void quantizeInputStaticKernel(const __bfloat16* input, uint8_t* quan
     int4 packed = *reinterpret_cast<const int4*>(values);
     mscclpp::bf16x8 packedValues = mscclpp::bit_cast<mscclpp::bf16x8>(packed);
     mscclpp::f32x8 decoded = mscclpp::to<mscclpp::f32x8>(packedValues);
-    auto quantized = quantizeE4M3(decoded, invScale);
+    auto quantized = hal::quantizeE4M3(decoded, invScale);
     auto output = quantizedInput + size_t(token) * hidden + col;
     *reinterpret_cast<uint2*>(output) = quantized.storage;
   }
@@ -247,9 +249,9 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKern
   };
 
   uint32_t nextMask = (task < tasks) ? loadRouteMask(task) : 0u;
-  cudaGridDependencySynchronize();
+  hal::waitProgrammaticLaunchDependency();
   if constexpr (TriggerNext) {
-    if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
+    if (threadIdx.x == 0) hal::triggerProgrammaticLaunchCompletion();
   }
   if (task >= tasks) return;
 
@@ -264,7 +266,7 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKern
     const bool validVec = first < vectors;
 
     mscclpp::f32x8 sum;
-    zeroFloat8(sum);
+    hal::zeroFloat8(sum);
     for (int base = 0; base < topK; base += SlotBatch) {
       const uint32_t batchMask = (routedMask >> base) & ((1u << SlotBatch) - 1u);
       if (batchMask == 0u) continue;
@@ -282,7 +284,7 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKern
         const float slotWeight =
             (CombineRouteWeights && routed) ? routeWeights[size_t(token) * topK + base + slot] : 1.0f;
         auto partialValues = mscclpp::to<mscclpp::f32x8>(values[slot]);
-        accumulateWeightedFloat8<CombineRouteWeights>(sum, partialValues, slotWeight);
+        hal::accumulateWeightedFloat8<CombineRouteWeights>(sum, partialValues, slotWeight);
       }
     }
     if (validVec) {
@@ -508,7 +510,7 @@ KernelResources preflightKernel(const NativeConfig& c) {
   MSCCLPP_CUDATHROW(cudaGetDevice(&resources.device));
   cudaDeviceProp properties{};
   MSCCLPP_CUDATHROW(cudaGetDeviceProperties(&properties, resources.device));
-  if (properties.major != 10 || (properties.minor != 0 && properties.minor != 3 && properties.minor != 7))
+  if (!hal::isSupportedDeviceArch(properties))
     throw std::invalid_argument("Native MegaMoE currently requires an SM100-family GPU");
   const int clusterSize = c.weightDtype == WeightDtype::Mxfp4 ? detail::W4ClusterSize : 2;
   if (c.smMargin > properties.multiProcessorCount - clusterSize)

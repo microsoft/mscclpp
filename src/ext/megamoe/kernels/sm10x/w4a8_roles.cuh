@@ -1,9 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#ifndef MSCCLPP_EXT_MEGAMOE_W4A8_ROLES_CUH_
-#define MSCCLPP_EXT_MEGAMOE_W4A8_ROLES_CUH_
+#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_ROLES_CUH_
+#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_ROLES_CUH_
 
+#include "hal/tcgen05.cuh"
 #include "megamoe_combine.cuh"
 #include "megamoe_dispatch.cuh"
 #include "megamoe_epilogue.cuh"
@@ -41,9 +42,7 @@ MSCCLPP_DEVICE_INLINE auto makeW4A8LoadPipeline(Storage& storage, int warpIdx, i
   if constexpr (SharedProducers) {
     if (warpIdx == InitializingWarp) {
       // Both loaders arrive before the shared stage can become ready.
-      cutlass::arch::detail::initialize_barrier_array_pair_aligned<decltype(storage.full_barrier_),
-                                                                   decltype(storage.empty_barrier_), Load::Stages>(
-          storage.full_barrier_, storage.empty_barrier_, 2, 1);
+      hal::initBarrierArrayPairAligned<Load::Stages>(storage.full_barrier_, storage.empty_barrier_, 2, 1);
     }
   } else {
     Load::init_barriers(storage, pipelineParams, ClusterShape{});
@@ -82,8 +81,8 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
       if (!task.fc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
         traceKernel(KernelTracePhase::TokenReady, true, int(task.fc1));
         if (laneIdx == 0)
-          waitReadyCounter(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
-                           fc1CompletionCount<KernelParams>(intermediate));
+          hal::waitReadyCounter(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
+                                fc1CompletionCount<KernelParams>(intermediate));
         __syncwarp();
         traceKernel(KernelTracePhase::TokenReady, false, int(task.fc1));
       }
@@ -120,8 +119,9 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
         for (int first = 0; first < kTiles; first += TilesPerChunk) {
           traceKernel(KernelTracePhase::TokenReady, true, first / TilesPerChunk);
           if (laneIdx == 0)
-            waitReadyCounter(w4InputChunkCounter<Types>(params.workspace, hidden, task.block, first / TilesPerChunk),
-                             task.tokens.nTokens);
+            hal::waitReadyCounter(
+                w4InputChunkCounter<Types>(params.workspace, hidden, task.block, first / TilesPerChunk),
+                task.tokens.nTokens);
           __syncwarp();
           traceKernel(KernelTracePhase::TokenReady, false, first / TilesPerChunk);
           int count = min(TilesPerChunk, kTiles - first);
@@ -162,8 +162,7 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
 
 template <class Types>
 struct W4A8Pipelines {
-  using Allocator =
-      cute::conditional_t<Types::Tiles::ClusterSize == 1, cute::TMEM::Allocator1Sm, cute::TMEM::Allocator2Sm>;
+  using Allocator = hal::TmemAllocator<Types::Tiles::ClusterSize>;
   typename Types::Load load;
   typename Types::Load activation;
   typename Types::Accumulate accumulate;
@@ -190,14 +189,14 @@ MSCCLPP_DEVICE_INLINE W4A8Pipelines<Types> initW4A8PipelinesAndStorage(Storage& 
       makeAccumulatorPipeline<Accumulate, Schedule, ClusterShape>(sharedStorage.accumulated, threadLoc.warpIdx);
   typename W4A8Pipelines<Types>::Allocator allocator{};
   if (threadLoc.warpIdx < Schedule::DispatchBegin) {
-    loadPipeline.init_masks(ClusterShape{}, cute::block_id_in_cluster());
-    if constexpr (Types::SplitPipelines) activationPipeline.init_masks(ClusterShape{}, cute::block_id_in_cluster());
+    loadPipeline.init_masks(ClusterShape{}, hal::blockIdInCluster());
+    if constexpr (Types::SplitPipelines) activationPipeline.init_masks(ClusterShape{}, hal::blockIdInCluster());
     accumulatePipeline.init_masks(ClusterShape{});
     if (threadLoc.warpIdx == Schedule::MmaWarp) allocator.allocate(W4TmemColumns, &sharedStorage.tmem);
   } else {
     initDispatchStorage<Types::DispatchStages, Schedule>(sharedStorage, threadLoc.warpIdx, threadLoc.laneIdx);
   }
-  cutlass::arch::fence_barrier_init();
+  hal::fenceBarrierInit();
   return W4A8Pipelines<Types>{loadPipeline, activationPipeline, accumulatePipeline, allocator};
 }
 
@@ -221,11 +220,11 @@ MSCCLPP_DEVICE_INLINE void initW4A8StaticScaleStage(Storage& sharedStorage) {
     auto* sfbStage0 = reinterpret_cast<uint32_t*>(sharedStorage.tensors.smem_SFB.begin());
     for (int i = threadIdx.x; i < SfbWordsPerStage; i += W4Threads) sfbStage0[i] = 0x7f7f7f7fU;
     if constexpr (Types::Tiles::ClusterSize > 1) {
-      cute::cluster_sync();
+      hal::clusterSync();
     } else {
       __syncthreads();
     }
-    cutlass::arch::fence_view_async_shared();
+    hal::fenceAsyncShared();
   }
 }
 
@@ -301,7 +300,7 @@ MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, RoleFn&& runRole) {
   using Schedule = typename Types::WarpSchedule;
   if (warpIdx < Schedule::DispatchBegin) {
     // Reconfigure the complete transfer warpgroup before its load/MMA roles diverge.
-    if (warpIdx >= Schedule::EpilogueEnd) cutlass::arch::warpgroup_reg_dealloc<Types::TransferRegisters>();
+    if (warpIdx >= Schedule::EpilogueEnd) hal::regDealloc<Types::TransferRegisters>();
     const bool isLoadWarp =
         warpIdx == Schedule::LoadWarp || (Types::LoadWarps == 2 && warpIdx == Schedule::ActivationLoadWarp);
     if (isLoadWarp) {
@@ -322,7 +321,7 @@ MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, RoleFn&& runRole) {
         ~7;
     constexpr int DispatchRoleRegisters =
         AvailDispatchRegs < TransferRegisters ? TransferRegisters : (AvailDispatchRegs > 80 ? 80 : AvailDispatchRegs);
-    if constexpr (DispatchRoleRegisters < EntryRegisters) cutlass::arch::warpgroup_reg_dealloc<DispatchRoleRegisters>();
+    if constexpr (DispatchRoleRegisters < EntryRegisters) hal::regDealloc<DispatchRoleRegisters>();
     if (warpIdx < Schedule::DispatchEnd) {
       runRole.template operator()<WarpRole::Dispatch>();
     } else {
@@ -338,10 +337,10 @@ MSCCLPP_DEVICE_INLINE void finishW4A8KernelStage(const KernelParams& params, Sto
   // Join even idle roles before the next register reconfiguration.
   __syncthreads();
   if (warpIdx >= Schedule::EpilogueBegin && warpIdx < Schedule::EpilogueEnd)
-    cutlass::arch::warpgroup_reg_dealloc<EntryRegisters>();
+    hal::regDealloc<EntryRegisters>();
   else
-    cutlass::arch::warpgroup_reg_alloc<EntryRegisters>();
-  cute::cluster_sync();
+    hal::regAlloc<EntryRegisters>();
+  hal::clusterSync();
   if (warpIdx == Schedule::MmaWarp) {
     allocator.release_allocation_lock();
     allocator.free(sharedStorage.tmem, W4TmemColumns);
@@ -356,4 +355,4 @@ MSCCLPP_DEVICE_INLINE void finishW4A8KernelStage(const KernelParams& params, Sto
 
 }  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
 
-#endif  // MSCCLPP_EXT_MEGAMOE_W4A8_ROLES_CUH_
+#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_ROLES_CUH_

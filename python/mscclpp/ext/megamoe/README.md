@@ -15,8 +15,8 @@ CUDA IPC communication. Only routed W4A8 execution is supported.
 - One rank per GPU in the same active NVLink fabric
 
 Build with `MSCCLPP_BUILD_EXT_MEGAMOE=ON`. The installed JIT source bundle
-contains `megamoe_w4a8.cu`, `megamoe_launch.cu`, `megamoe_jit.cu`, and their
-internal headers.
+contains `kernels/sm10x/megamoe_w4a8.cu`, `megamoe_launch.cu`, `megamoe_jit.cu`,
+the `hal/` primitives, and their internal headers.
 
 ## Weights and configuration
 

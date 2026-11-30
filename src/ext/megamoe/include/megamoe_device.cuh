@@ -15,25 +15,15 @@
 #include <mscclpp/packet_device.hpp>
 #include <type_traits>
 
-#include "megamoe_collective.cuh"
+#include "hal/primitives.cuh"
+#include "hal/tcgen05.cuh"
+#include "megamoe_backend.cuh"
 #include "megamoe_kernel.hpp"
-
-#if defined(__CUDA_ARCH__) && (!defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || __CUDA_ARCH_FAMILY_SPECIFIC__ != 1000)
-#error "Native MegaMoE requires an SM100-family compilation target"
-#endif
-
-#ifndef WARP_SIZE
-#if defined(__HIP_PLATFORM_AMD__)
-#define WARP_SIZE 64
-#else
-#define WARP_SIZE 32
-#endif
-#endif
 
 namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
 
 constexpr int W4Threads = W4NumWarps * WARP_SIZE;
-constexpr int W4TmemColumns = 512;
+constexpr int W4TmemColumns = hal::ActiveArch::TmemColumns;
 constexpr int EntryRegisters = 128;
 constexpr int TransferRegisters = 32;
 constexpr int LocalThreads = W8A16WarpSchedule<true>::NumWarps * WARP_SIZE;
@@ -42,7 +32,7 @@ constexpr int LocalComputeRegisters = 232;
 static_assert(256 * LocalComputeRegisters + (LocalThreads - 256) * TransferRegisters <=
               LocalThreads * LocalEntryRegisters);
 constexpr int LocalTokenAlignment = 64;
-constexpr int64_t SpinLimit = 1000000000;
+using hal::SpinLimit;
 
 constexpr bool validW4RegisterBudget(int epilogueWarps, int epilogueRegisters, int transferRegisters) {
   int epilogueThreads = epilogueWarps * WARP_SIZE;
@@ -279,7 +269,7 @@ struct alignas(1024) W8A16SharedStorageT {
   typename Types::Transform::SharedStorage transformed;
   typename Types::Accumulate::SharedStorage accumulated;
   uint32_t tmem;
-  cutlass::arch::ClusterBarrier tmemReady;
+  hal::ClusterBarrier tmemReady;
   EpilogueStorage<Types::EpilogueTokens> epilogue;
   std::conditional_t<Types::LocalExpert, EmptyStorage, W4DispatchStorageT<Types>> dispatch;
 };
@@ -338,7 +328,7 @@ struct alignas(1024) W4A8SharedStorageT {
   std::conditional_t<Types::SplitPipelines, typename Types::Load::SharedStorage, EmptyStorage> activationLoad;
   typename Types::Accumulate::SharedStorage accumulated;
   uint32_t tmem;
-  cutlass::arch::ClusterBarrier tmemReady;
+  hal::ClusterBarrier tmemReady;
   EpilogueStorage<Types::EpilogueTokens> epilogue;
   W4DispatchStorageT<Types> dispatch;
   OutputOffloadTask outputOffloadTask;
@@ -398,13 +388,6 @@ MSCCLPP_DEVICE_INLINE KernelThreadLocation makeKernelThreadLocation() {
                               int(blockIdx.x / ClusterSize)};
 }
 
-// Notify a consumer stream that CTA 0 has entered the kernel, not that output is ready.
-MSCCLPP_DEVICE_INLINE void signalKernelEntry(uint32_t* kernelEntrySignal) {
-  if (blockIdx.x == 0 && threadIdx.x == 0 && kernelEntrySignal) {
-    atomicStore<uint32_t, scopeDevice>(kernelEntrySignal, 1, memoryOrderRelease);
-  }
-}
-
 template <int Hidden, int Intermediate, ActivationDtype ActDtype, class KernelParams>
 MSCCLPP_DEVICE_INLINE auto makeW4A8KernelView(const KernelParams& parameters) {
   NativeConfig configuration = parameters.config;
@@ -446,53 +429,6 @@ __host__ __device__ T* at(void* base, size_t offset) {
   return reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(base) + offset);
 }
 
-template <class T, auto Scope>
-__device__ void waitAtLeast(T* address, T value) {
-  POLL_MAYBE_JAILBREAK((atomicLoad<T, Scope>(address, memoryOrderAcquire) < value), SpinLimit);
-}
-
-MSCCLPP_DEVICE_INLINE void signalReadyCounter(int* counter, uint32_t count = 1u) {
-  asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(counter), "r"(count) : "memory");
-}
-
-MSCCLPP_DEVICE_INLINE void waitReadyCounter(int* counter, int expectedCount) {
-  waitAtLeast<int, scopeDevice>(counter, expectedCount);
-}
-
-MSCCLPP_DEVICE_INLINE int atomicAddShared(int* counter, int value) {
-  int old;
-  // An explicit shared address avoids the generic-address atomic instruction.
-  uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(counter));
-  asm volatile("atom.shared.add.u32 %0, [%1], %2;" : "=r"(old) : "r"(address), "r"(value) : "memory");
-  return old;
-}
-
-MSCCLPP_DEVICE_INLINE void addSharedRelease(uint32_t* counter, uint32_t value) {
-  uint32_t sharedAddr = static_cast<uint32_t>(__cvta_generic_to_shared(counter));
-  asm volatile("red.release.cta.shared.add.u32 [%0], %1;" ::"r"(sharedAddr), "r"(value) : "memory");
-}
-
-MSCCLPP_DEVICE_INLINE void resetSharedRelaxed(uint32_t* counter) {
-  uint32_t sharedAddr = static_cast<uint32_t>(__cvta_generic_to_shared(counter));
-  asm volatile("atom.relaxed.cta.shared.exch.b32 _, [%0], 0;" ::"r"(sharedAddr) : "memory");
-}
-
-MSCCLPP_DEVICE_INLINE void fenceAsyncProxyGlobal() { asm volatile("fence.proxy.async.global;" ::: "memory"); }
-
-// Sense-reversing barrier for a complete resident 1D grid. Every CTA must call each round, CTA0 must participate,
-// and the zero-initialized state cannot be shared by concurrent grids.
-MSCCLPP_DEVICE_INLINE void syncResidentGrid(uint32_t* state, int ctas) {
-  constexpr uint32_t Phase = 1u << 31;
-  __syncthreads();
-  if (ctas == 1) return;
-  if (threadIdx.x == 0) {
-    uint32_t increment = blockIdx.x == 0 ? Phase - uint32_t(ctas - 1) : 1u;
-    uint32_t phase = atomicFetchAdd<uint32_t, scopeDevice>(state, increment, memoryOrderRelease) & Phase;
-    POLL_MAYBE_JAILBREAK((atomicLoad<uint32_t, scopeDevice>(state, memoryOrderAcquire) & Phase) == phase, SpinLimit);
-  }
-  __syncthreads();
-}
-
 template <class T, class KernelParams>
 __device__ T* peerAt(const KernelParams& params, int rank, size_t offset) {
   return at<T>(reinterpret_cast<void*>(params.peers[rank]), offset);
@@ -500,12 +436,9 @@ __device__ T* peerAt(const KernelParams& params, int rank, size_t offset) {
 
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE void signalAndWait(const KernelParams& params, int peer) {
-  BaseMemoryChannelDeviceHandle channel{MemoryDevice2DeviceSemaphoreDeviceHandle{
-      at<uint64_t>(params.local, params.symmetric.peerSignals) + peer,
-      peerAt<uint64_t>(params, peer, params.symmetric.peerSignals) + params.config.rank,
-      at<uint64_t>(params.local, params.symmetric.expectedPeerSignals) + peer}};
-  channel.signal();
-  channel.wait(SpinLimit);
+  hal::signalAndWaitPeer(at<uint64_t>(params.local, params.symmetric.peerSignals) + peer,
+                         peerAt<uint64_t>(params, peer, params.symmetric.peerSignals) + params.config.rank,
+                         at<uint64_t>(params.local, params.symmetric.expectedPeerSignals) + peer);
 }
 
 // Synchronizes the resident grid and waits until all peer ranks have completed their partial-output stores for this
@@ -513,7 +446,7 @@ MSCCLPP_DEVICE_INLINE void signalAndWait(const KernelParams& params, int peer) {
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE bool syncPeerPartialOutputs(const KernelParams& params, bool ctaHasDownstreamWork) {
   traceKernel(KernelTracePhase::OutputJoin, true);
-  syncResidentGrid(&params.workspace.control->residentGridSyncState, gridDim.x);
+  hal::syncResidentGrid(&params.workspace.control->residentGridSyncState, gridDim.x);
   if (blockIdx.x > 0 && !ctaHasDownstreamWork) {
     traceKernel(KernelTracePhase::OutputJoin, false);
     return false;
@@ -526,8 +459,8 @@ MSCCLPP_DEVICE_INLINE bool syncPeerPartialOutputs(const KernelParams& params, bo
     if (blockIdx.x == 0) {
       signalAndWait(params, threadIdx.x);
     } else if (threadIdx.x != params.config.rank) {
-      waitAtLeast<uint64_t, scopeSystem>(at<uint64_t>(params.local, params.symmetric.peerSignals) + threadIdx.x,
-                                         params.workspace.control->epoch);
+      hal::waitAtLeast<uint64_t, scopeSystem>(at<uint64_t>(params.local, params.symmetric.peerSignals) + threadIdx.x,
+                                              params.workspace.control->epoch);
     }
   }
   __syncthreads();

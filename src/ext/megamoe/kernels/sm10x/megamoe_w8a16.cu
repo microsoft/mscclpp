@@ -4,8 +4,8 @@
 #include <array>
 #include <stdexcept>
 
+#include "kernels/sm10x/w8a16_roles.cuh"
 #include "megamoe_routing.cuh"
-#include "megamoe_w8a16_roles.cuh"
 
 namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
 
@@ -29,7 +29,7 @@ __global__ __launch_bounds__((LocalMode ? LocalThreads : W4Threads),
   using SharedStorage = typename Parameters::SharedStorage;
 
   // 1. Signal kernel entry and initialize pipelines, TMEM, and dispatch barriers.
-  signalKernelEntry(kernelEntrySignal);
+  hal::signalKernelEntry(kernelEntrySignal);
   if (Local && nTokens == 0) return;
 
   extern __shared__ __align__(1024) char rawSharedStorage[];

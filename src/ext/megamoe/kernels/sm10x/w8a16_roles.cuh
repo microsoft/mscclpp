@@ -1,15 +1,16 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#ifndef MSCCLPP_EXT_MEGAMOE_W8A16_ROLES_CUH_
-#define MSCCLPP_EXT_MEGAMOE_W8A16_ROLES_CUH_
+#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W8A16_ROLES_CUH_
+#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W8A16_ROLES_CUH_
 
-#include "megamoe_collective.cuh"
+#include "hal/quantization.cuh"
+#include "hal/tcgen05.cuh"
+#include "megamoe_backend.cuh"
 #include "megamoe_combine.cuh"
 #include "megamoe_dispatch.cuh"
 #include "megamoe_epilogue.cuh"
 #include "megamoe_mma.cuh"
-#include "megamoe_quantization.cuh"
 #include "megamoe_routing.cuh"
 #include "megamoe_tasks.cuh"
 
@@ -22,7 +23,7 @@ struct W8A16Pipelines {
   typename Types::LoadB loadB;
   typename Types::Transform transform;
   typename Types::Accumulate accumulate;
-  cute::TMEM::Allocator2Sm allocator;
+  hal::TmemAllocator<2> allocator;
 };
 
 template <bool Local, class Storage>
@@ -76,15 +77,15 @@ MSCCLPP_DEVICE_INLINE W8A16Pipelines<Local> initW8A16PipelinesAndStorage(Storage
 
   auto cPipeline =
       makeAccumulatorPipeline<Accumulate, Schedule, ClusterShape>(sharedStorage.accumulated, threadLoc.warpIdx);
-  aPipeline.init_masks(ClusterShape{}, cute::block_id_in_cluster(), cutlass::McastDirection::kRow);
+  aPipeline.init_masks(ClusterShape{}, hal::blockIdInCluster(), cutlass::McastDirection::kRow);
   bPipeline.init_masks(ClusterShape{}, cutlass::McastDirection::kCol);
   tPipeline.init_masks(ClusterShape{});
   cPipeline.init_masks(ClusterShape{});
-  cute::TMEM::Allocator2Sm allocator{};
-  if (threadLoc.warpIdx == Schedule::MmaWarp) allocator.allocate(512, &sharedStorage.tmem);
+  hal::TmemAllocator<2> allocator{};
+  if (threadLoc.warpIdx == Schedule::MmaWarp) allocator.allocate(hal::ActiveArch::TmemColumns, &sharedStorage.tmem);
   if constexpr (!Local)
     initDispatchStorage<Types::DispatchStages, Schedule>(sharedStorage, threadLoc.warpIdx, threadLoc.laneIdx);
-  cutlass::arch::fence_barrier_init();
+  hal::fenceBarrierInit();
   return W8A16Pipelines<Local>{aPipeline, bPipeline, tPipeline, cPipeline, allocator};
 }
 
@@ -93,7 +94,7 @@ MSCCLPP_DEVICE_INLINE int runW8A16RoutingStage(const KernelParams& params, int n
                                                const float* scores) {
   if constexpr (Local) {
     __syncthreads();
-    cute::cluster_sync();
+    hal::clusterSync();
     return (nTokens + KernelParams::Tiles::N - 1) / KernelParams::Tiles::N;
   } else {
     traceKernel(KernelTracePhase::Routing, true);
@@ -143,7 +144,6 @@ MSCCLPP_DEVICE_INLINE void transformWeights(
   static_assert(NumElements == NumScaleBlocks * MxfpScaleBlockSize);
   using ScaleStageLayout = decltype(smemScales(_, _, _, _, _0{}).layout());
   static_assert(hasUniformScaleBlocks<MxfpScaleBlockSize>(ScaleStageLayout{}));
-  cutlass::arch::NamedBarrier copyBarrier(128, cutlass::arch::ReservedNamedBarriers::TransformBarrier);
 
   CUTLASS_PRAGMA_NO_UNROLL
   for (int k = 0; k < kTiles; ++k) {
@@ -156,22 +156,22 @@ MSCCLPP_DEVICE_INLINE void transformWeights(
     for (int b = 0; b < NumScaleBlocks; ++b) {
       blockScales[b] = mscclpp::bit_cast<uint8_t>(stageScales(b * MxfpScaleBlockSize));
     }
-    copyBarrier.sync();
+    hal::namedBarrierSync(128, hal::TransformBarrierId);
     load.consumer_release(loadState);
     ++loadState;
 
     // Each K32 block shares one E8M0 scale byte; expand once per block and reuse across all 16 BF16 pairs.
 #pragma unroll
     for (int b = 0; b < NumScaleBlocks; ++b) {
-      const uint32_t expandedScale = expandE8M0ScalePair(blockScales[b]);
+      const uint32_t expandedScale = hal::expandE8M0ScalePair(blockScales[b]);
 #pragma unroll
       for (int j = 0; j < PairsPerScaleBlock; ++j) {
         const int pairIdx = b * PairsPerScaleBlock + j;
-        packedConverted(pairIdx) = decodeScaledPairWithExpandedScale(packedRaw(pairIdx), expandedScale);
+        packedConverted(pairIdx) = hal::decodeScaledPairWithExpandedScale(packedRaw(pairIdx), expandedScale);
       }
     }
     copy(copyOp, rConverted, converted(_, _, _, _, transformState.index()));
-    cutlass::arch::fence_view_async_tmem_store();
+    hal::fenceTmemStore();
     transformed.producer_commit(transformState);
     ++transformState;
   }
@@ -184,7 +184,7 @@ MSCCLPP_DEVICE_INLINE void runW8A16TransformRole(const KernelParams& params, int
                                                  const ProblemShape& shape1, Accumulators accumulators, int hidden,
                                                  int intermediate, int clusterIdx, int nTasks, int nTokenTiles,
                                                  int nLocalExperts) {
-  cutlass::arch::warpgroup_reg_alloc<KernelParams::Collective::TransformRegisters>();
+  hal::regAlloc<KernelParams::Collective::TransformRegisters>();
   typename LoadA::PipelineState loadState;
   auto transformState = cutlass::make_producer_start_state<Transform>();
   auto inputs = fc1.transform_init(params.fc1, shape1, accumulators, sharedStorage.tensors);
@@ -212,8 +212,8 @@ MSCCLPP_DEVICE_INLINE void loadW8A16ActivationTiles(const KernelParams& params, 
   using Types = typename KernelParams::Collective;
   if constexpr (Local) {
     if (!task.fc1)
-      waitReadyCounter(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
-                       fc1CompletionCount<KernelParams>(intermediate));
+      hal::waitReadyCounter(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
+                            fc1CompletionCount<KernelParams>(intermediate));
     loadTiles(0, kTiles);
     return;
   }
@@ -221,15 +221,15 @@ MSCCLPP_DEVICE_INLINE void loadW8A16ActivationTiles(const KernelParams& params, 
     constexpr int TilesPerChunk = Types::DispatchChunk / (KernelParams::Tiles::K * sizeof(__bfloat16));
     for (int first = 0; first < kTiles; first += TilesPerChunk) {
       traceKernel(KernelTracePhase::TokenReady, true, first / TilesPerChunk);
-      waitReadyCounter(w4InputChunkCounter<Types>(params.workspace, hidden, task.block, first / TilesPerChunk),
-                       task.tokens.nTokens);
+      hal::waitReadyCounter(w4InputChunkCounter<Types>(params.workspace, hidden, task.block, first / TilesPerChunk),
+                            task.tokens.nTokens);
       traceKernel(KernelTracePhase::TokenReady, false, first / TilesPerChunk);
       loadTiles(first, min(TilesPerChunk, kTiles - first));
     }
   } else {
     traceKernel(KernelTracePhase::TokenReady, true, int(task.fc1));
-    waitReadyCounter(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
-                     fc1CompletionCount<KernelParams>(intermediate));
+    hal::waitReadyCounter(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
+                          fc1CompletionCount<KernelParams>(intermediate));
     traceKernel(KernelTracePhase::TokenReady, false, int(task.fc1));
     loadTiles(0, kTiles);
   }
@@ -399,11 +399,11 @@ MSCCLPP_DEVICE_INLINE void dispatchW8A16WarpRole(int warpIdx, RoleFn&& runRole) 
     runRole.template operator()<WarpRole::Transform>();
   } else if constexpr (!Local) {
     if (warpIdx >= Schedule::DispatchBegin && warpIdx < Schedule::DispatchEnd) {
-      cutlass::arch::warpgroup_reg_dealloc<Types::DispatchRegisters>();
+      hal::regDealloc<Types::DispatchRegisters>();
       runRole.template operator()<WarpRole::Dispatch>();
       return;
     }
-    cutlass::arch::warpgroup_reg_dealloc<TransferRegisters>();
+    hal::regDealloc<TransferRegisters>();
     if (warpIdx == Schedule::LoadAWarp) {
       runRole.template operator()<WarpRole::LoadA>();
     } else if (warpIdx == Schedule::LoadBWarp) {
@@ -412,7 +412,7 @@ MSCCLPP_DEVICE_INLINE void dispatchW8A16WarpRole(int warpIdx, RoleFn&& runRole) 
       runRole.template operator()<WarpRole::Mma>();
     }
   } else {
-    cutlass::arch::warpgroup_reg_dealloc<TransferRegisters>();
+    hal::regDealloc<TransferRegisters>();
     if (warpIdx == Schedule::LoadAWarp) {
       runRole.template operator()<WarpRole::LoadA>();
     } else if (warpIdx == Schedule::LoadBWarp) {
@@ -432,14 +432,14 @@ MSCCLPP_DEVICE_INLINE void finishW8A16KernelStage(const KernelParams& params, St
   __syncthreads();
   if ((warpIdx >= Schedule::EpilogueBegin && warpIdx < Schedule::EpilogueEnd) ||
       (warpIdx >= Schedule::TransformBegin && warpIdx < Schedule::TransformEnd)) {
-    cutlass::arch::warpgroup_reg_dealloc<RestoreRegisters>();
+    hal::regDealloc<RestoreRegisters>();
   } else {
-    cutlass::arch::warpgroup_reg_alloc<RestoreRegisters>();
+    hal::regAlloc<RestoreRegisters>();
   }
-  cute::cluster_sync();
+  hal::clusterSync();
   if (warpIdx == Schedule::MmaWarp) {
     allocator.release_allocation_lock();
-    allocator.free(sharedStorage.tmem, 512);
+    allocator.free(sharedStorage.tmem, hal::ActiveArch::TmemColumns);
   }
   if constexpr (!Local) {
     if (!params.config.computeOnly) completeStandaloneCombineEpoch(params, nTokens);
@@ -448,4 +448,4 @@ MSCCLPP_DEVICE_INLINE void finishW8A16KernelStage(const KernelParams& params, St
 
 }  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
 
-#endif  // MSCCLPP_EXT_MEGAMOE_W8A16_ROLES_CUH_
+#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W8A16_ROLES_CUH_

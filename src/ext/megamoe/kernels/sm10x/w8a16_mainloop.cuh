@@ -27,16 +27,18 @@
 // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#ifndef MSCCLPP_EXT_MEGAMOE_W8A16_COLLECTIVE_CUH_
-#define MSCCLPP_EXT_MEGAMOE_W8A16_COLLECTIVE_CUH_
+#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W8A16_MAINLOOP_CUH_
+#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W8A16_MAINLOOP_CUH_
 
 #include <cute/tensor.hpp>
 #include <cutlass/gemm/collective/collective_builder.hpp>
 
+#include "hal/tcgen05.cuh"
+
 namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
 
-// Extends CUTLASS's SM100 mixed-input CollectiveMma (`Base`) with sub-tile activation TMA descriptors (N=64, N=32),
-// 2-CTA runtime row shifting, and adaptive L2 cache hints for weights and activations.
+// Extends CUTLASS's SM100-family mixed-input CollectiveMma (`Base`) with sub-tile activation TMA descriptors
+// (N=64, N=32), 2-CTA runtime row shifting, and adaptive L2 cache hints for weights and activations.
 template <class Base, int TileN, int TileK, int LoadStages>
 struct W8A16Mainloop : Base {
   static_assert(TileN == 128);
@@ -185,7 +187,7 @@ struct W8A16Mainloop : Base {
       pipe.producer_acquire(state, pipeFlag);
       const int writeStage = state.index();
       auto* barrier = pipe.producer_get_barrier(state);
-      if (ctaIdx == 0) cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(barrier, actTxBytes);
+      if (ctaIdx == 0) hal::arriveAndExpectTx(barrier, actTxBytes);
       ++state;
       skipWait = (kTileCount <= 1);
       pipeFlag = pipe.producer_try_acquire(state, skipWait);
@@ -199,4 +201,4 @@ struct W8A16Mainloop : Base {
 
 }  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
 
-#endif  // MSCCLPP_EXT_MEGAMOE_W8A16_COLLECTIVE_CUH_
+#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W8A16_MAINLOOP_CUH_

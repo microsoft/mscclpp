@@ -4,9 +4,9 @@
 #ifndef MSCCLPP_EXT_MEGAMOE_COMBINE_CUH_
 #define MSCCLPP_EXT_MEGAMOE_COMBINE_CUH_
 
+#include "hal/math.cuh"
+#include "hal/quantization.cuh"
 #include "megamoe_device.cuh"
-#include "megamoe_math.cuh"
-#include "megamoe_quantization.cuh"
 #include "megamoe_trace.cuh"
 
 namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
@@ -18,7 +18,7 @@ constexpr int CombineSlots = 8;
 __host__ __device__ constexpr int combineItems(int slots) { return slots <= 2 ? 8 : (slots <= 4 ? 4 : 1); }
 
 template <ActivationDtype ActDtype>
-struct CombinePartialPolicy {
+struct PartialOutput {
   using PackedType = uint4;
 
   MSCCLPP_DEVICE_INLINE static PackedType zero() { return make_uint4(0, 0, 0, 0); }
@@ -39,7 +39,7 @@ struct CombinePartialPolicy {
 };
 
 template <>
-struct CombinePartialPolicy<ActivationDtype::Fp8Static> {
+struct PartialOutput<ActivationDtype::Fp8Static> {
   using PackedType = uint2;
 
   MSCCLPP_DEVICE_INLINE static PackedType zero() { return make_uint2(0, 0); }
@@ -50,12 +50,12 @@ struct CombinePartialPolicy<ActivationDtype::Fp8Static> {
   }
 
   MSCCLPP_DEVICE_INLINE static mscclpp::f32x8 decodeToFloat8(const PackedType& rawValue) {
-    return dequantizeE4M3x8(rawValue);
+    return hal::dequantizeE4M3x8(rawValue);
   }
 
   template <class KernelParams>
   MSCCLPP_DEVICE_INLINE static void scaleOutputSum(mscclpp::f32x8& sum, const KernelParams& params) {
-    scaleFloat8(sum, params.config.activationScale);
+    hal::scaleFloat8(sum, params.config.activationScale);
   }
 };
 
@@ -96,15 +96,15 @@ MSCCLPP_DEVICE_INLINE void selectRoutedSlots(const int* routeIds, int tokenIdx, 
 }
 
 // Issues all Slots * Items L2-only loads up front before FP32 decoding/accumulation.
-template <class Policy, int Hidden, int Slots, int Items, int Elements, int TaskVectors>
-MSCCLPP_DEVICE_INLINE void loadRoutedPartialBatch(const typename Policy::PackedType* sourceBase, int nVectors,
+template <class Partial, int Hidden, int Slots, int Items, int Elements, int TaskVectors>
+MSCCLPP_DEVICE_INLINE void loadRoutedPartialBatch(const typename Partial::PackedType* sourceBase, int nVectors,
                                                   int firstVec, const bool (&routed)[Slots],
-                                                  typename Policy::PackedType (&rawPartials)[Slots][Items]) {
+                                                  typename Partial::PackedType (&rawPartials)[Slots][Items]) {
 #pragma unroll
   for (int slot = 0; slot < Slots; ++slot) {
 #pragma unroll
     for (int item = 0; item < Items; ++item) {
-      rawPartials[slot][item] = Policy::zero();
+      rawPartials[slot][item] = Partial::zero();
       if (routed[slot] && isValidCombineVector<Hidden, Elements, TaskVectors>(firstVec, item, nVectors)) {
         rawPartials[slot][item] = __ldcg(sourceBase + slot * nVectors + item * WARP_SIZE);
       }
@@ -112,8 +112,8 @@ MSCCLPP_DEVICE_INLINE void loadRoutedPartialBatch(const typename Policy::PackedT
   }
 }
 
-template <class Policy, bool CombineRouteWeights, int Slots, int Items>
-MSCCLPP_DEVICE_INLINE void accumulatePartialBatch(const typename Policy::PackedType (&rawPartials)[Slots][Items],
+template <class Partial, bool CombineRouteWeights, int Slots, int Items>
+MSCCLPP_DEVICE_INLINE void accumulatePartialBatch(const typename Partial::PackedType (&rawPartials)[Slots][Items],
                                                   const bool (&routed)[Slots], const float* slotWeightsBase,
                                                   mscclpp::f32x8 (&sums)[Items]) {
 #pragma unroll
@@ -121,19 +121,19 @@ MSCCLPP_DEVICE_INLINE void accumulatePartialBatch(const typename Policy::PackedT
     const float slotWeight = (CombineRouteWeights && routed[slot]) ? slotWeightsBase[slot] : 1.0f;
 #pragma unroll
     for (int item = 0; item < Items; ++item) {
-      const mscclpp::f32x8 partialValues = Policy::decodeToFloat8(rawPartials[slot][item]);
-      accumulateWeightedFloat8<CombineRouteWeights>(sums[item], partialValues, slotWeight);
+      const mscclpp::f32x8 partialValues = Partial::decodeToFloat8(rawPartials[slot][item]);
+      hal::accumulateWeightedFloat8<CombineRouteWeights>(sums[item], partialValues, slotWeight);
     }
   }
 }
 
-template <class Policy, int Hidden, int Items, int Elements, int TaskVectors, class KernelParams>
+template <class Partial, int Hidden, int Items, int Elements, int TaskVectors, class KernelParams>
 MSCCLPP_DEVICE_INLINE void storeCombinedTaskItems(const KernelParams& params, __bfloat16* output, int tokenIdx,
                                                   int nVectors, int firstVec, bool aligned,
                                                   mscclpp::f32x8 (&sums)[Items]) {
 #pragma unroll
   for (int item = 0; item < Items; ++item) {
-    Policy::scaleOutputSum(sums[item], params);
+    Partial::scaleOutputSum(sums[item], params);
     if (isValidCombineVector<Hidden, Elements, TaskVectors>(firstVec, item, nVectors)) {
       storeCombined(output + (size_t(tokenIdx) * nVectors + firstVec + item * WARP_SIZE) * Elements, sums[item],
                     aligned);
@@ -146,8 +146,8 @@ MSCCLPP_DEVICE_INLINE void storeCombinedTaskItems(const KernelParams& params, __
 template <int Hidden, int Slots, bool ProcessMultipleSlotBatches = false, bool CombineRouteWeights = false,
           class KernelParams>
 MSCCLPP_DEVICE_INLINE void combineSlots(const KernelParams& params, int nTokens, __bfloat16* output) {
-  using Policy = CombinePartialPolicy<KernelParams::Activation>;
-  using PackedPartial = typename Policy::PackedType;
+  using Partial = PartialOutput<KernelParams::Activation>;
+  using PackedPartial = typename Partial::PackedType;
   constexpr int Elements = mscclpp::bf16x8::Size;
   constexpr int Items = combineItems(Slots);
   constexpr int TaskVectors = Items * WARP_SIZE;
@@ -157,7 +157,7 @@ MSCCLPP_DEVICE_INLINE void combineSlots(const KernelParams& params, int nTokens,
   const int nTokenTasks = (nVectors + TaskVectors - 1) / TaskVectors;
   const int nTasks = nTokens * nTokenTasks;
   const int topK = params.config.topK;
-  const PackedPartial* partialBase = Policy::partialBase(params);
+  const PackedPartial* partialBase = Partial::partialBase(params);
   const int* routeIds = at<int>(params.local, params.symmetric.topkIds);
   const float* routeWeights = at<float>(params.local, params.symmetric.topkWeights);
   const bool aligned = (reinterpret_cast<uintptr_t>(output) & 15) == 0;
@@ -178,7 +178,7 @@ MSCCLPP_DEVICE_INLINE void combineSlots(const KernelParams& params, int nTokens,
 
     mscclpp::f32x8 sums[Items];
 #pragma unroll
-    for (int item = 0; item < Items; ++item) zeroFloat8(sums[item]);
+    for (int item = 0; item < Items; ++item) hal::zeroFloat8(sums[item]);
 
     for (int baseSlot = 0; baseSlot < (ProcessMultipleSlotBatches ? topK : 1); baseSlot += Slots) {
       bool routed[Slots];
@@ -186,14 +186,14 @@ MSCCLPP_DEVICE_INLINE void combineSlots(const KernelParams& params, int nTokens,
 
       const PackedPartial* sourceBase = partialBase + size_t(tokenIdx * topK + baseSlot) * nVectors + firstVec;
       PackedPartial rawPartials[Slots][Items];
-      loadRoutedPartialBatch<Policy, Hidden, Slots, Items, Elements, TaskVectors>(sourceBase, nVectors, firstVec,
-                                                                                  routed, rawPartials);
-      accumulatePartialBatch<Policy, CombineRouteWeights, Slots, Items>(
+      loadRoutedPartialBatch<Partial, Hidden, Slots, Items, Elements, TaskVectors>(sourceBase, nVectors, firstVec,
+                                                                                   routed, rawPartials);
+      accumulatePartialBatch<Partial, CombineRouteWeights, Slots, Items>(
           rawPartials, routed, routeWeights + tokenIdx * topK + baseSlot, sums);
     }
 
-    storeCombinedTaskItems<Policy, Hidden, Items, Elements, TaskVectors>(params, output, tokenIdx, nVectors, firstVec,
-                                                                         aligned, sums);
+    storeCombinedTaskItems<Partial, Hidden, Items, Elements, TaskVectors>(params, output, tokenIdx, nVectors, firstVec,
+                                                                          aligned, sums);
   }
 }
 
@@ -234,11 +234,11 @@ template <class KernelParams>
 MSCCLPP_DEVICE_INLINE void completeStandaloneCombineEpoch(const KernelParams& params, int nTokens) {
   if (!params.config.combineRouteWeights && params.config.worldSize == 1 && params.config.topK == 1) return;
   traceKernel(KernelTracePhase::OutputJoin, true);
-  syncResidentGrid(&params.workspace.control->residentGridSyncState, gridDim.x);
+  hal::syncResidentGrid(&params.workspace.control->residentGridSyncState, gridDim.x);
   if (blockIdx.x == 0) {
     if (threadIdx.x == 0) {
       *at<uint64_t>(params.local, params.symmetric.epoch) = params.workspace.control->epoch;
-      if (nTokens > 0) cudaTriggerProgrammaticLaunchCompletion();
+      if (nTokens > 0) hal::triggerProgrammaticLaunchCompletion();
     }
     if (threadIdx.x < params.config.worldSize) signalAndWait(params, threadIdx.x);
   }

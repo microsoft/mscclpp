@@ -111,7 +111,7 @@ def compiler_fixture(tmp_path, monkeypatch):
     for path in (
         package / "include/mscclpp/version.hpp",
         package / "lib/libmscclpp.so.0",
-        source / "megamoe_w4a8.cu",
+        source / "kernels/sm10x/megamoe_w4a8.cu",
         source / "megamoe_launch.cu",
         source / "megamoe_jit.cu",
         source / "include/megamoe_kernel.hpp",
@@ -268,7 +268,7 @@ def test_sm100_family_capabilities_use_one_jit_target(capability):
     assert jit._ARCHITECTURES[capability] == "sm_100f"
 
 
-@pytest.mark.parametrize("name", ["megamoe_w4a8.cu", "megamoe_launch.cu", "megamoe_jit.cu"])
+@pytest.mark.parametrize("name", ["kernels/sm10x/megamoe_w4a8.cu", "megamoe_launch.cu", "megamoe_jit.cu"])
 def test_missing_translation_unit_is_reported(compiler_fixture, name):
     cache, commands, _ = compiler_fixture
     (jit._source_root() / name).unlink()
@@ -279,8 +279,8 @@ def test_missing_translation_unit_is_reported(compiler_fixture, name):
 
 def test_installed_source_bundle_is_discovered(tmp_path, monkeypatch):
     source = tmp_path / "share/mscclpp/megamoe"
-    source.mkdir(parents=True)
-    (source / "megamoe_w4a8.cu").write_text("fixture")
+    (source / "kernels/sm10x").mkdir(parents=True)
+    (source / "kernels/sm10x/megamoe_w4a8.cu").write_text("fixture")
     monkeypatch.setattr(jit, "_package_root", lambda: tmp_path)
     assert jit._source_root() == source
 

@@ -15,7 +15,7 @@ MSCCLPP_DEVICE_INLINE float loadRouteWeight(const KernelParams& params, const Ro
   uint32_t bits;
   if (route.rank == params.config.rank) {
     auto* address = at<float>(params.local, params.symmetric.topkWeights) + index;
-    asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(bits) : "l"(address) : "memory");
+    bits = hal::loadVolatileU32(address);
   } else {
     // Each remote score has its own epoch, so it does not rely on the ID packet to publish side data.
     auto* packets = peerAt<mscclpp::LL8Packet>(params, route.rank, params.symmetric.routingPackets);
@@ -227,7 +227,7 @@ MSCCLPP_DEVICE_INLINE void storeDispatchChunkScales(const KernelParams& params, 
     *reinterpret_cast<uint32_t*>(params.workspace.inputScale + offset) =
         *reinterpret_cast<const uint32_t*>(dispatch.scales[localWarp][stage] + k);
   }
-  fenceAsyncProxyGlobal();
+  hal::fenceAsyncProxyGlobal();
   __syncwarp();
 }
 
@@ -314,15 +314,15 @@ MSCCLPP_DEVICE_INLINE void publishDispatchChunk(DispatchStorage& dispatch, int l
   // Every warp arrives, including padded rows; only live rows contribute to readiness.
   constexpr uint32_t Arrival = 1u << 16;
   const uint32_t contribution = Arrival + uint32_t(hasRow);
-  addSharedRelease(&dispatch.arrivals, contribution);
+  hal::addSharedRelease(&dispatch.arrivals, contribution);
   if (localWarp == 0) {
     uint32_t ready;
     POLL_MAYBE_JAILBREAK((ready = atomicLoad<uint32_t, cuda::thread_scope_block>(
                               &dispatch.arrivals, memoryOrderAcquire)) < Types::DispatchWarps * Arrival,
                          SpinLimit);
     const uint32_t nLiveRows = ready & (Arrival - 1);
-    if (nLiveRows) signalReadyCounter(counter, nLiveRows);
-    resetSharedRelaxed(&dispatch.arrivals);
+    if (nLiveRows) hal::signalReadyCounter(counter, nLiveRows);
+    hal::resetSharedRelaxed(&dispatch.arrivals);
     atomicStore<uint32_t, cuda::thread_scope_block>(&dispatch.publishedPhase, phase, memoryOrderRelease);
   } else {
     // Wait for the leader before reusing the shared counter for the next chunk.
@@ -358,7 +358,7 @@ struct PerWarpDispatchPublishPolicy {
 
   template <class Types, class DispatchStorage>
   MSCCLPP_DEVICE_INLINE static void publishChunk(DispatchStorage&, int, int* counter, bool hasRow, uint32_t&) {
-    if (hasRow) signalReadyCounter(counter);
+    if (hasRow) hal::signalReadyCounter(counter);
   }
 };
 

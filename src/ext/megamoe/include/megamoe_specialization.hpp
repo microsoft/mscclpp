@@ -155,7 +155,7 @@ static_assert(!W4OffloadOutputStore || (W4DispatchWarps >= 4 && W4EpilogueTokens
               "warps");
 
 template <int TileN_ = W4TileN, int TileK_ = W4TileK>
-struct TilePolicy {
+struct TileConfig {
   static constexpr int ClusterSize = W4ClusterSize;
   static constexpr int M = W4TileM;
   static constexpr int N = TileN_;

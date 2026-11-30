@@ -4,12 +4,12 @@
 #include <array>
 #include <stdexcept>
 
+#include "kernels/sm10x/w4a8_roles.cuh"
 #include "megamoe_dispatch.cuh"
 #include "megamoe_epilogue.cuh"
 #include "megamoe_mma.cuh"
 #include "megamoe_routing.cuh"
 #include "megamoe_tasks.cuh"
-#include "megamoe_w4a8_roles.cuh"
 
 namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
 
@@ -39,7 +39,7 @@ __global__ __launch_bounds__(W4Threads,
   const KernelThreadLocation threadLoc = makeKernelThreadLocation<Parameters::Tiles::ClusterSize>();
 
   // 1. Signal kernel entry and initialize pipelines, TMEM, and dispatch barriers.
-  signalKernelEntry(kernelEntrySignal);
+  hal::signalKernelEntry(kernelEntrySignal);
   auto pipelines = initW4A8PipelinesAndStorage<Types>(sharedStorage, threadLoc);
 
   // 2. Exchange routes and initialize static FP8 activation scales when required.

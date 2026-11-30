@@ -13,7 +13,7 @@
 //    this list of conditions and the following disclaimer in the documentation
 //    and/or other materials provided with the distribution.
 // 3. Neither the name of the copyright holder nor the names of its contributors
-//    may be used to endorse or promote products derived from this software
+//    may be used to endorse or promote products derived from the distribution
 //    without specific prior written permission.
 //
 // THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
@@ -27,17 +27,18 @@
 // LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
 // OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#ifndef MSCCLPP_EXT_MEGAMOE_W4A8_COLLECTIVE_CUH_
-#define MSCCLPP_EXT_MEGAMOE_W4A8_COLLECTIVE_CUH_
+#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_MAINLOOP_CUH_
+#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_MAINLOOP_CUH_
 
 #include <cute/tensor.hpp>
 #include <cutlass/gemm/collective/collective_builder.hpp>
 
+#include "hal/tcgen05.cuh"
 #include "megamoe_trace.cuh"
 
 namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail {
 
-// Extends CUTLASS's SM100 block-scaled CollectiveMma (`Base`) with a reusable sub-tile activation TMA selector,
+// Extends CUTLASS's SM100-family block-scaled CollectiveMma (`Base`) with a reusable sub-tile activation TMA selector,
 // general SFB TMEM sub-atom slicing, split weight/activation load warps (`Operands`), and static-FP8 scale bypass.
 template <class Base, int TileN, int TileK, int LoadStages, bool SplitPipelines, int ClusterSize,
           bool BalancedTokenTiles = false>
@@ -168,7 +169,7 @@ struct W4A8Mainloop : Base {
   }
 
   MSCCLPP_DEVICE_INLINE auto load_init(const ProblemShape& shape, TensorStorage& sharedTensors) {
-    if (cute::elect_one_sync()) {
+    if (hal::electOneSync()) {
       this->prefetch_tma_descriptors();
       params_.subtile_tma_b.prefetch();
     }
@@ -211,8 +212,8 @@ struct W4A8Mainloop : Base {
       auto* barrier = pipe.producer_get_barrier(state);
       int stage = state.index();
       start = traceKernelClock();
-      if (elect_one_sync()) {
-        if (ctaIdx == 0) cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(barrier, txBytes);
+      if (hal::electOneSync()) {
+        if (ctaIdx == 0) hal::arriveAndExpectTx(barrier, txBytes);
         if constexpr (Operands != 2) {
           copy(this->observed_tma_load_a_->with(*barrier, inputs.mcast_mask_a, weightHint), a(_, *iterator),
                inputs.tAsA(_, stage));
@@ -238,4 +239,4 @@ struct W4A8Mainloop : Base {
 
 }  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::detail
 
-#endif  // MSCCLPP_EXT_MEGAMOE_W4A8_COLLECTIVE_CUH_
+#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_MAINLOOP_CUH_
