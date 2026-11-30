@@ -203,6 +203,22 @@ validation of both buffer halves run outside bandwidth timing. These measurement
 SDK receive-consistency and software-command costs and are not directly equivalent to native
 local-only flush or an unconstrained streaming bandwidth test.
 
+The same framework provides `SingleQpBandwidthIbDocaRcxMode`, `TwoQpBandwidthIbDocaRcxMode`
+and `MultiQpBandwidthIbDocaRcxMode` in `PortChannelOneToOneTest` for 1, 2 and 4 network QPs
+on the selected HCA. These reuse the multi-QP setup with one 256-thread block per QP,
+one exclusive posting thread in each block and no host proxy. Each QP independently runs
+`putWithSignal/wait`; there is no per-iteration QP-0 handshake or cross-QP block barrier.
+The host synchronizes ranks before timing, and every QP flushes before its block exits.
+Existing host-backend loops retain their original synchronization. Each QP retains its own local
+DUMP consistency QP. The SDK cases use separate send/receive halves, QP/rank/index-specific
+payloads, and validate both halves of every QP outside timing. Each payload size uses
+100 warmup and 1,000 measured iterations, with final local drains included in timing.
+Sizes range from 1 KiB to 128 MiB **per QP**; the reported size and decimal `GB/s` aggregate
+all network QPs in **one direction during simultaneous bidirectional traffic**. These
+are independent connections, not multiple threads sharing one QP. Select an individual
+case by its full name with `--exact-filter`; `--filter=QpBandwidthIbDocaRcxMode
+--only-perf-tests` selects all three. The QP factory selector below applies to all of them.
+
 ### Selecting the SDK RCX QP creation API
 
 The SDK RCX backend creates QPs directly with `doca_verbs_qp_create()` by default.
