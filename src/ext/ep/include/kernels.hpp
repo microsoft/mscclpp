@@ -95,10 +95,10 @@ void throughputExchangeCounts(const ThroughputWorkspaceLayout& workspace, int* o
 void throughputSynchronizePeers(const DeviceContext& context, cudaStream_t stream);
 
 // The software grid barrier requires all blocks to be resident. Preparation can
-// be reused by either data format, so use their lower occupancy limit.
+// be reused by all data formats, so use their lowest occupancy limit.
 int maxResidentThroughputDispatchBlocks(DispatchLayout layout, const DeviceContext& context);
 
-void throughputDispatch(const void* input, const int64_t* topkIdx, const float* topkWeights, const float* inputScales,
+void throughputDispatch(const void* input, const int64_t* topkIdx, const float* topkWeights, const void* inputScales,
                         const Workload& workload, const ThroughputWorkspaceLayout& workspace,
                         const ThroughputPayloadView& payload, void* recvBuffer, const DeviceContext& context,
                         int numBlocks, cudaStream_t stream);

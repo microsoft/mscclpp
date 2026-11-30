@@ -201,6 +201,13 @@ with latency `DIRECT_SEND` (either layout). The default is `True` for
   `QuantConfig(format=DispatchDataType.MXFP8_E4M3)`. It takes BF16 input,
   returns E4M3 payload plus contiguous uint8 E8M0 scales with shape
   `[R, A, H//32]`, and requires `H` to be divisible by 32.
+* Throughput TOKEN_MAJOR and RANK_MAJOR support prequantized
+  `torch.float8_e4m3fn` input with
+  `QuantConfig(format=DispatchDataType.MXFP8_E4M3, block_scales=scales)`.
+  `scales` is contiguous CUDA uint8 `[num_input_tokens, H//32]`; each byte `s`
+  represents `2**(s - 127)` (255 denotes NaN). Payload and scales are transported
+  unchanged. Output scales have shape `tokens.shape[:-1] + (H//32,)` and are
+  contiguous, including hidden sizes divisible by 32 but not 128.
 * Combine always returns BF16. E4M3 expert input is supported only for latency
   RANK_MAJOR static-FP8 dispatch and must be explicitly configured. MXFP8
   dispatch and every other combine consume BF16 expert output.
@@ -350,7 +357,8 @@ dispatch/combine block configuration or DeepEP's communication SM budget.
 `fp8_e4m3` (128-element FP32 block-scaled on `expert_major`/`token_major`, or
 mapped to static FP8 on `rank_major` for MSCCL++ latency and DeepEP),
 `fp8_e4m3_static` (`rank_major` static FP8 for MSCCL++ latency and DeepEP), or
-`mxfp8_e4m3` (`rank_major` MXFP8 for MSCCL++ latency and DeepEP). NCCL-EP
+`mxfp8_e4m3` (`rank_major` MXFP8 for MSCCL++ latency and DeepEP, and both
+throughput layouts for MSCCL++ with quantization outside the timed loop). NCCL-EP
 supports `bf16` and `fp8_e4m3` (latency `expert_major`). For
 static FP8, `--fp8-scale` sets the scalar multiplier (default `1.0`),
 `--fp8-input-mode` selects MSCCL++ fused BF16 quantization (`quantize`,

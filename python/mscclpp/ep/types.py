@@ -58,6 +58,9 @@ class QuantConfig:
     MXFP8 E4M3 uses one uint8 E8M0 scale per 32 hidden elements. Latency
     RANK_MAJOR MXFP8 quantizes BF16 input and returns contiguous scales with shape
     ``[rank, row, hidden // 32]``.
+    Throughput MXFP8 takes prequantized E4M3 input and contiguous uint8 E8M0
+    ``block_scales`` of shape ``[num_tokens, hidden // 32]``. Output scales
+    have shape ``tokens.shape[:-1] + (hidden // 32,)`` in either throughput layout.
     BF16 dispatch does not use scales.
     """
 

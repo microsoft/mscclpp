@@ -75,7 +75,7 @@ def parse_args() -> argparse.Namespace:
         default="bf16",
         help="dispatch wire format. MSCCL++ latency supports bf16, fp8_e4m3 (block-scaled on expert_major "
         "or static FP8 on rank_major), fp8_e4m3_static (rank_major), and mxfp8_e4m3 (rank_major); "
-        "MSCCL++ throughput supports bf16 and fp8_e4m3. DeepEP EPBuffer supports all four "
+        "MSCCL++ throughput supports bf16, fp8_e4m3, and mxfp8_e4m3. DeepEP EPBuffer supports all four "
         "(pre-quantized input). NCCL-EP supports bf16 and fp8_e4m3 (latency expert_major).",
     )
     p.add_argument(

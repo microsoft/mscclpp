@@ -52,12 +52,14 @@ enum class DispatchDataType {
   FP8_E4M3,
   /// MXFP8 E4M3 payload with one uint8_t E8M0 scale per 32 hidden elements.
   ///
-  /// Supported for RANK_MAJOR in LATENCY mode only. Dispatch takes BF16 input
+  /// In LATENCY mode, supported for RANK_MAJOR only. Dispatch takes BF16 input
   /// and quantizes each token once before sending it to its destination ranks.
   /// Input values must be finite and hidden must be divisible by 32.
   /// Scales are powers of two rounded up to cover each block's maximum absolute
   /// value with E4M3's finite range, with scale bytes clamped to [1, 254].
   /// An all-zero block uses scale byte 127.
+  /// THROUGHPUT accepts prequantized E4M3 input and contiguous uint8_t E8M0
+  /// scales in TOKEN_MAJOR and RANK_MAJOR layouts, without requantization.
   MXFP8_E4M3,
   /// FP8 E4M3 payload with one caller-provided scalar scale.
   ///
@@ -217,10 +219,12 @@ struct LatencyDispatchRequest {
 struct ThroughputDispatchRequest {
   /// Input token payload, 16-byte aligned.
   ///
-  /// BF16 takes BF16 input. FP8_E4M3 takes prequantized E4M3 input.
+  /// BF16 takes BF16 input. FP8_E4M3 and MXFP8_E4M3 take prequantized E4M3 input.
   const void* input;
-  /// Optional input float scale factors for prequantized FP8_E4M3.
-  const float* inputScales;
+  /// Contiguous [numTokens, hidden / block size] scales for prequantized input:
+  /// float with block size 128 for FP8_E4M3, uint8_t E8M0 with block size 32
+  /// for MXFP8_E4M3. Not used for BF16.
+  const void* inputScales;
   /// Input top-k expert IDs.
   /// IDs outside [0, numExperts) are ignored.
   const int64_t* topkIdx;

@@ -63,17 +63,10 @@ def _expected_output(x, topk_idx, topk_weights, config, num_ranks):
         scaled = (x_float * static_scale).clamp(-448.0, 448.0)
         x_float = (scaled.to(torch.float8_e4m3fn).float() / static_scale).to(torch.bfloat16).float()
     elif quant is not None and quant.format == ep.DispatchDataType.MXFP8_E4M3:
-        blocks = x_float.reshape(x.size(0), x.size(1) // 32, 32)
-        amax = blocks.abs().amax(dim=-1)
-        bits = amax.view(torch.int32)
-        exponent = (bits >> 23) & 0xFF
-        scale = (exponent - 8 + ((bits & 0x7FFFFF) > 0x600000).to(torch.int32)).clamp(1, 254)
-        scale = torch.where(amax == 0, torch.full_like(scale, 127), scale)
-        inv_bits = torch.where(scale == 254, torch.full_like(scale, 0x00400000), (254 - scale) << 23)
-        inv_scale = inv_bits.view(torch.float32)
-        q = (blocks * inv_scale.unsqueeze(-1)).to(torch.float8_e4m3fn).float()
-        dequant_scale = torch.ldexp(torch.ones_like(inv_scale), scale - 127)
-        x_float = (q * dequant_scale.unsqueeze(-1)).reshape(x.shape).to(torch.bfloat16).float()
+        q, scales = _prequantize_mxfp8(x)
+        blocks = q.float().reshape(x.size(0), x.size(1) // 32, 32)
+        x_float = torch.ldexp(blocks, (scales.to(torch.int32) - 127).unsqueeze(-1))
+        x_float = x_float.reshape(x.shape).to(torch.bfloat16).float()
     elif quant is not None and quant.format == ep.DispatchDataType.FP8_E4M3:
         blocks = x_float.reshape(x.size(0), x.size(1) // 128, 128)
         amax = blocks.abs().amax(dim=-1).clamp(min=1e-4)
@@ -147,6 +140,21 @@ def _build_quant_config(args, mode, layout):
     return ep.QuantConfig(format=ep.DispatchDataType.FP8_E4M3)
 
 
+def _prequantize_mxfp8(x):
+    """Prepare contiguous E4M3 payload and E8M0 scales outside the timed loop."""
+    num_tokens, hidden = x.shape
+    if hidden % 32:
+        raise ValueError("MXFP8 requires hidden to be a multiple of 32")
+    blocks = x.float().view(num_tokens, hidden // 32, 32)
+    maximum = blocks.abs().amax(dim=-1)
+    bits = maximum.view(torch.int32)
+    # Match the native ceiling at 448 = 1.75 * 2**8 without log2 rounding.
+    scale = ((bits >> 23) & 0xFF) - 8 + ((bits & 0x7FFFFF) > 0x600000).to(torch.int32)
+    scale = torch.where(maximum == 0, 127, scale.clamp(1, 254)).to(torch.uint8)
+    values = torch.ldexp(blocks, (127 - scale.to(torch.int32)).unsqueeze(-1))
+    return values.to(torch.float8_e4m3fn).view(num_tokens, hidden).contiguous(), scale.contiguous()
+
+
 def setup_mscclpp(args, comm, rank, num_ranks, inputs):
     from mscclpp import CommGroup
     import mscclpp.ep as ep
@@ -192,7 +200,10 @@ def setup_mscclpp(args, comm, rank, num_ranks, inputs):
         preparation = moe.prepare(topk_idx, output_count=output_count)
     dispatch_input = x
     dispatch_quant = None
-    if not latency and quant is not None and quant.format == ep.DispatchDataType.FP8_E4M3:
+    if not latency and quant is not None and quant.format == ep.DispatchDataType.MXFP8_E4M3:
+        dispatch_input, block_scales = _prequantize_mxfp8(x)
+        dispatch_quant = ep.QuantConfig(format=ep.DispatchDataType.MXFP8_E4M3, block_scales=block_scales)
+    elif not latency and quant is not None and quant.format == ep.DispatchDataType.FP8_E4M3:
         if args.hidden % 128 != 0:
             raise ValueError("MSCCL++ throughput FP8 dispatch requires hidden to be a multiple of 128")
         x_blocks = x.float().view(args.num_tokens, args.hidden // 128, 128)
@@ -288,7 +299,7 @@ def setup_mscclpp(args, comm, rank, num_ranks, inputs):
         mode_tag = "prequantized" if quant.input_mode == ep.QuantConfig.InputMode.PREQUANTIZED else "fused-quant"
         effective_disp = f"FP8 E4M3 Static ({mode_tag})"
     elif quant.format == ep.DispatchDataType.MXFP8_E4M3:
-        effective_disp = "MXFP8 E4M3 (fused-quant)"
+        effective_disp = f"MXFP8 E4M3 ({'fused-quant' if latency else 'prequantized'})"
     else:
         mode_tag = "fused-quant" if latency else "prequantized"
         effective_disp = f"FP8 E4M3 ({mode_tag})"

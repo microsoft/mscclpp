@@ -84,6 +84,7 @@ class MoERuntime {
   /// MXFP8_E4M3 scales are contiguous uint8_t [numRanks, maxTokensPerRank,
   /// hidden / 32], with E8M0 byte s representing 2^(s - 127).
   /// Throughput FP8_E4M3 instead uses float [row, hidden / 128] scales.
+  /// Throughput MXFP8_E4M3 uses uint8_t E8M0 [row, hidden / 32] scales.
   void* outputScalesBuffer() const;
   /// Return the runtime-owned dispatch output buffer.
   ///

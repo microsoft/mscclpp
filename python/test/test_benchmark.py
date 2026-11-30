@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from mscclpp_benchmark.correctness import (
     _comparison_tolerance,
@@ -17,6 +18,27 @@ from mscclpp_benchmark.correctness import (
     _stats_values,
 )
 from mscclpp_benchmark.tuning_config import HardwareProfile, TunedConfig, TunedConfigStore
+
+
+def test_throughput_mxfp8_prequantization():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("mpi4py.MPI")
+    from mscclpp_benchmark.ep.bench_mscclpp import _prequantize_mxfp8
+
+    maxima = torch.tensor([0.0, 448.0, 452.0, 896.0, 1.0, 2.0**-120], dtype=torch.bfloat16)
+    x = maxima[:, None].expand(-1, 96).contiguous()
+    payload, scales = _prequantize_mxfp8(x)
+    assert payload.dtype == torch.float8_e4m3fn
+    assert scales.dtype == torch.uint8
+    assert scales.shape == (6, 3)
+    assert scales.is_contiguous() and payload.is_contiguous()
+    expected = torch.tensor([127, 127, 128, 128, 119, 1], dtype=torch.uint8)
+    torch.testing.assert_close(scales, expected[:, None].expand(-1, 3), rtol=0, atol=0)
+    decoded = torch.ldexp(payload.float().view(6, 3, 32), (scales.to(torch.int32) - 127).unsqueeze(-1)).view_as(x)
+    torch.testing.assert_close(decoded[[0, 1, 3, 4, 5]], x.float()[[0, 1, 3, 4, 5]], rtol=0, atol=0)
+    assert decoded[2].isfinite().all()
+    with pytest.raises(ValueError, match="multiple of 32"):
+        _prequantize_mxfp8(torch.empty((1, 33)))
 
 
 def test_allgather_requires_exact_match():
