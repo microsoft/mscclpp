@@ -388,6 +388,13 @@ MSCCLPP_DEVICE_INLINE KernelThreadLocation makeKernelThreadLocation() {
                               int(blockIdx.x / ClusterSize)};
 }
 
+// Notify a consumer stream that CTA 0 has entered the kernel, not that output is ready.
+MSCCLPP_DEVICE_INLINE void signalKernelEntry(uint32_t* kernelEntrySignal) {
+  if (blockIdx.x == 0 && threadIdx.x == 0 && kernelEntrySignal) {
+    hal::storeRelease<uint32_t, scopeDevice>(kernelEntrySignal, 1u);
+  }
+}
+
 template <int Hidden, int Intermediate, ActivationDtype ActDtype, class KernelParams>
 MSCCLPP_DEVICE_INLINE auto makeW4A8KernelView(const KernelParams& parameters) {
   NativeConfig configuration = parameters.config;

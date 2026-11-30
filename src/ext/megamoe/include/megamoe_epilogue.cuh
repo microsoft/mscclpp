@@ -553,7 +553,7 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
   }
   ++state;
   if (task.fc1 && threadIdx.x == 0) {
-    hal::signalReadyCounter(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride);
+    hal::atomicAddGlobalRelease(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride);
   }
 #endif
 }

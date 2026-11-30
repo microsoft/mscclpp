@@ -10,7 +10,7 @@
 
 #include "hal/arch.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::hal {
+namespace mscclpp::megamoe::hal {
 
 template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE float approxEx2F32(float x) {
@@ -107,6 +107,6 @@ MSCCLPP_DEVICE_INLINE void scaleFloat8(mscclpp::f32x8& values, float scale) {
   for (int element = 0; element < mscclpp::f32x8::Size; ++element) values.data[element] *= scale;
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::hal
+}  // namespace mscclpp::megamoe::hal
 
 #endif  // MSCCLPP_EXT_MEGAMOE_HAL_MATH_CUH_

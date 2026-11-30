@@ -15,7 +15,7 @@
 
 #include "hal/arch.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::hal {
+namespace mscclpp::megamoe::hal {
 
 MSCCLPP_DEVICE_INLINE uint8_t quantizeE8M0Scale(float maximum) {
   if (maximum == 0.0f) return 127;
@@ -105,6 +105,6 @@ MSCCLPP_DEVICE_INLINE uint32_t decodeScaledPair(uint16_t weights, uint16_t scale
   return decodeScaledPairWithExpandedScale<Arch>(weights, expandE8M0ScalePairPacked<Arch>(scales));
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::hal
+}  // namespace mscclpp::megamoe::hal
 
 #endif  // MSCCLPP_EXT_MEGAMOE_HAL_QUANTIZATION_CUH_

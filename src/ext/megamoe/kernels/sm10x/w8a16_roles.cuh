@@ -212,8 +212,8 @@ MSCCLPP_DEVICE_INLINE void loadW8A16ActivationTiles(const KernelParams& params, 
   using Types = typename KernelParams::Collective;
   if constexpr (Local) {
     if (!task.fc1)
-      hal::waitReadyCounter(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
-                            fc1CompletionCount<KernelParams>(intermediate));
+      hal::waitAtLeast(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
+                       fc1CompletionCount<KernelParams>(intermediate));
     loadTiles(0, kTiles);
     return;
   }
@@ -221,15 +221,15 @@ MSCCLPP_DEVICE_INLINE void loadW8A16ActivationTiles(const KernelParams& params, 
     constexpr int TilesPerChunk = Types::DispatchChunk / (KernelParams::Tiles::K * sizeof(__bfloat16));
     for (int first = 0; first < kTiles; first += TilesPerChunk) {
       traceKernel(KernelTracePhase::TokenReady, true, first / TilesPerChunk);
-      hal::waitReadyCounter(w4InputChunkCounter<Types>(params.workspace, hidden, task.block, first / TilesPerChunk),
-                            task.tokens.nTokens);
+      hal::waitAtLeast(w4InputChunkCounter<Types>(params.workspace, hidden, task.block, first / TilesPerChunk),
+                       task.tokens.nTokens);
       traceKernel(KernelTracePhase::TokenReady, false, first / TilesPerChunk);
       loadTiles(first, min(TilesPerChunk, kTiles - first));
     }
   } else {
     traceKernel(KernelTracePhase::TokenReady, true, int(task.fc1));
-    hal::waitReadyCounter(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
-                          fc1CompletionCount<KernelParams>(intermediate));
+    hal::waitAtLeast(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
+                     fc1CompletionCount<KernelParams>(intermediate));
     traceKernel(KernelTracePhase::TokenReady, false, int(task.fc1));
     loadTiles(0, kTiles);
   }

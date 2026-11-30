@@ -13,7 +13,7 @@
 
 #include "hal/arch.cuh"
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::hal {
+namespace mscclpp::megamoe::hal {
 
 using ClusterBarrier = cutlass::arch::ClusterBarrier;
 using ReservedBarrier = cutlass::arch::ReservedNamedBarriers;
@@ -174,6 +174,6 @@ MSCCLPP_DEVICE_INLINE void storeMatrixTileTranspose(uint32_t w0, uint32_t w1, ui
   cute::SM90_U16x8_STSM_T::copy(w0, w1, w2, w3, *reinterpret_cast<cute::uint128_t*>(dstShared16B));
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::hal
+}  // namespace mscclpp::megamoe::hal
 
 #endif  // MSCCLPP_EXT_MEGAMOE_HAL_TCGEN05_CUH_

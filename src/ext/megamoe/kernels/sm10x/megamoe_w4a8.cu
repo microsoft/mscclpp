@@ -39,7 +39,7 @@ __global__ __launch_bounds__(W4Threads,
   const KernelThreadLocation threadLoc = makeKernelThreadLocation<Parameters::Tiles::ClusterSize>();
 
   // 1. Signal kernel entry and initialize pipelines, TMEM, and dispatch barriers.
-  hal::signalKernelEntry(kernelEntrySignal);
+  signalKernelEntry(kernelEntrySignal);
   auto pipelines = initW4A8PipelinesAndStorage<Types>(sharedStorage, threadLoc);
 
   // 2. Exchange routes and initialize static FP8 activation scales when required.

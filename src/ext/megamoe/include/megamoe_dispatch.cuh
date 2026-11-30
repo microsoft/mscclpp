@@ -314,15 +314,15 @@ MSCCLPP_DEVICE_INLINE void publishDispatchChunk(DispatchStorage& dispatch, int l
   // Every warp arrives, including padded rows; only live rows contribute to readiness.
   constexpr uint32_t Arrival = 1u << 16;
   const uint32_t contribution = Arrival + uint32_t(hasRow);
-  hal::addSharedRelease(&dispatch.arrivals, contribution);
+  hal::atomicAddSharedRelease(&dispatch.arrivals, contribution);
   if (localWarp == 0) {
     uint32_t ready;
     POLL_MAYBE_JAILBREAK((ready = atomicLoad<uint32_t, cuda::thread_scope_block>(
                               &dispatch.arrivals, memoryOrderAcquire)) < Types::DispatchWarps * Arrival,
                          SpinLimit);
     const uint32_t nLiveRows = ready & (Arrival - 1);
-    if (nLiveRows) hal::signalReadyCounter(counter, nLiveRows);
-    hal::resetSharedRelaxed(&dispatch.arrivals);
+    if (nLiveRows) hal::atomicAddGlobalRelease(counter, nLiveRows);
+    hal::atomicResetSharedRelaxed(&dispatch.arrivals);
     atomicStore<uint32_t, cuda::thread_scope_block>(&dispatch.publishedPhase, phase, memoryOrderRelease);
   } else {
     // Wait for the leader before reusing the shared counter for the next chunk.
@@ -358,7 +358,7 @@ struct PerWarpDispatchPublishPolicy {
 
   template <class Types, class DispatchStorage>
   MSCCLPP_DEVICE_INLINE static void publishChunk(DispatchStorage&, int, int* counter, bool hasRow, uint32_t&) {
-    if (hasRow) hal::signalReadyCounter(counter);
+    if (hasRow) hal::atomicAddGlobalRelease(counter);
   }
 };
 

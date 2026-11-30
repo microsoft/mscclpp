@@ -81,8 +81,8 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
       if (!task.fc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
         traceKernel(KernelTracePhase::TokenReady, true, int(task.fc1));
         if (laneIdx == 0)
-          hal::waitReadyCounter(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
-                                fc1CompletionCount<KernelParams>(intermediate));
+          hal::waitAtLeast(params.workspace.hiddenReady + size_t(task.block) * W4ReadyCounterStride,
+                           fc1CompletionCount<KernelParams>(intermediate));
         __syncwarp();
         traceKernel(KernelTracePhase::TokenReady, false, int(task.fc1));
       }
@@ -119,9 +119,8 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
         for (int first = 0; first < kTiles; first += TilesPerChunk) {
           traceKernel(KernelTracePhase::TokenReady, true, first / TilesPerChunk);
           if (laneIdx == 0)
-            hal::waitReadyCounter(
-                w4InputChunkCounter<Types>(params.workspace, hidden, task.block, first / TilesPerChunk),
-                task.tokens.nTokens);
+            hal::waitAtLeast(w4InputChunkCounter<Types>(params.workspace, hidden, task.block, first / TilesPerChunk),
+                             task.tokens.nTokens);
           __syncwarp();
           traceKernel(KernelTracePhase::TokenReady, false, first / TilesPerChunk);
           int count = min(TilesPerChunk, kTiles - first);

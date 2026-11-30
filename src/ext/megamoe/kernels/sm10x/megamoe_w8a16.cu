@@ -29,7 +29,7 @@ __global__ __launch_bounds__((LocalMode ? LocalThreads : W4Threads),
   using SharedStorage = typename Parameters::SharedStorage;
 
   // 1. Signal kernel entry and initialize pipelines, TMEM, and dispatch barriers.
-  hal::signalKernelEntry(kernelEntrySignal);
+  signalKernelEntry(kernelEntrySignal);
   if (Local && nTokens == 0) return;
 
   extern __shared__ __align__(1024) char rawSharedStorage[];

@@ -9,8 +9,6 @@
 #include <cstdint>
 #include <mscclpp/device.hpp>
 
-#include "megamoe_specialization.hpp"
-
 #if defined(__CUDA_ARCH__) && (!defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || __CUDA_ARCH_FAMILY_SPECIFIC__ != 1000)
 #error "Native MegaMoE requires an SM100-family compilation target"
 #endif
@@ -23,7 +21,7 @@
 #endif
 #endif
 
-namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::hal {
+namespace mscclpp::megamoe::hal {
 
 // Compile-time target architecture tags used to specialize low-level PTX primitives.
 struct Sm100Tag {
@@ -46,6 +44,6 @@ inline bool isSupportedDeviceArch(const cudaDeviceProp& properties) {
   return properties.major == 10 && (properties.minor == 0 || properties.minor == 3 || properties.minor == 7);
 }
 
-}  // namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE::hal
+}  // namespace mscclpp::megamoe::hal
 
 #endif  // MSCCLPP_EXT_MEGAMOE_HAL_ARCH_CUH_
