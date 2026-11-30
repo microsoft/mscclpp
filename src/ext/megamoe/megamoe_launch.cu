@@ -113,8 +113,8 @@ MSCCLPP_DEVICE_INLINE int canonicalFc1Row(int row, int intermediate) {
 }
 
 template <int ValuesPerByte>
-MSCCLPP_DEVICE_INLINE void packWeightValues(const NativeConfig& c, const PackedWeights& src, const PackedWeights& dst,
-                                            size_t idx, size_t stride) {
+MSCCLPP_DEVICE_INLINE void packWeightValues(const NativeConfig& c, const Weights& src, const Weights& dst, size_t idx,
+                                            size_t stride) {
   int experts = c.numExperts / c.worldSize;
   int fc1RowBytes = c.hidden / ValuesPerByte;
   size_t fc1Size = size_t(experts) * 2 * c.intermediate * fc1RowBytes;
@@ -129,7 +129,7 @@ MSCCLPP_DEVICE_INLINE void packWeightValues(const NativeConfig& c, const PackedW
   for (size_t i = idx; i < fc2Size; i += stride) dst.fc2[i] = src.fc2[i];
 }
 
-__global__ void packWeightsKernel(NativeConfig c, PackedWeights src, PackedWeights dst) {
+__global__ void packWeightsKernel(NativeConfig c, Weights src, Weights dst) {
   size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   size_t stride = size_t(gridDim.x) * blockDim.x;
   int experts = c.numExperts / c.worldSize;
@@ -155,8 +155,8 @@ template <class Types>
 using W4ScaleLayout = typename Types::Mainloop::LayoutSFA;
 
 template <class Types>
-__global__ void packW4A8WeightsKernel(NativeConfig c, PackedWeights src, PackedWeights dst,
-                                      W4ScaleLayout<Types> fc1ScaleLayout, W4ScaleLayout<Types> fc2ScaleLayout) {
+__global__ void packW4A8WeightsKernel(NativeConfig c, Weights src, Weights dst, W4ScaleLayout<Types> fc1ScaleLayout,
+                                      W4ScaleLayout<Types> fc2ScaleLayout) {
   size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   size_t stride = size_t(gridDim.x) * blockDim.x;
   int experts = c.numExperts / c.worldSize;
@@ -312,7 +312,7 @@ W4ScaleLayout<Types> makeW4ScaleLayout(int m, int n, int k, int experts, bool ac
 
 template <class P>
 P makeParameters(const NativeConfig& c, void* symmetric, const uint64_t* peers, void* workspace,
-                 const PackedWeights& weights) {
+                 const Weights& weights) {
   using namespace cute;
   using Mainloop = typename P::Collective::Mainloop;
   P p{};
@@ -480,8 +480,7 @@ size_t getPrivateWorkspaceBytes(const NativeConfig& c) {
   return bytes;
 }
 
-void packNativeWeights(const NativeConfig& c, const PackedWeights& source, const PackedWeights& destination,
-                       cudaStream_t stream) {
+void packNativeWeights(const NativeConfig& c, const Weights& source, const Weights& destination, cudaStream_t stream) {
   validateNativeConfig(c);
   if (!source.fc1 || !source.fc1Scale || !source.fc2 || !source.fc2Scale || !destination.fc1 || !destination.fc1Scale ||
       !destination.fc2 || !destination.fc2Scale)
@@ -557,7 +556,7 @@ KernelResources preflightKernel(const NativeConfig& c) {
 }
 
 std::shared_ptr<KernelPlan> createKernelPlan(const NativeConfig& c, void* symmetric, const uint64_t* peers,
-                                             void* workspace, const PackedWeights& weights) {
+                                             void* workspace, const Weights& weights) {
   if (!symmetric || !peers || !workspace || !weights.fc1 || !weights.fc1Scale || !weights.fc2 || !weights.fc2Scale)
     throw std::invalid_argument("MegaMoE plan requires live workspaces, peer addresses, and packed weights");
   const auto resources = preflightKernel(c);

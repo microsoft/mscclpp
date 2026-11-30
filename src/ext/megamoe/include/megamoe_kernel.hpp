@@ -61,7 +61,7 @@ struct SymmetricLayout {
   size_t routingPackets = 0;
 };
 
-struct PackedWeights {
+struct Weights {
   uint8_t* fc1 = nullptr;
   uint8_t* fc1Scale = nullptr;
   uint8_t* fc2 = nullptr;
@@ -81,7 +81,7 @@ namespace MSCCLPP_MEGAMOE_KERNEL_NAMESPACE {
 // MXFP4 weights are packed uint8 [E_local, 2I, H/2] / [E_local, H, I/2],
 // with the lower nibble holding the even K element. Scales use canonical
 // row-major E8M0 [E_local, M, K/32].
-void packNativeWeights(const NativeConfig& config, const PackedWeights& source, const PackedWeights& destination,
+void packNativeWeights(const NativeConfig& config, const Weights& source, const Weights& destination,
                        cudaStream_t stream);
 
 SymmetricLayout getSymmetricLayout(const NativeConfig& config);
@@ -95,7 +95,7 @@ struct KernelPlan;
 // queued launch. Create outside CUDA Graph capture; initialize workspaces to zero.
 std::shared_ptr<KernelPlan> createKernelPlan(const NativeConfig& config, void* symmetricBase,
                                              const uint64_t* devicePeerBases, void* privateWorkspace,
-                                             const PackedWeights& weights);
+                                             const Weights& weights);
 int kernelPlanCtaCount(const KernelPlan& plan);
 size_t kernelPlanSharedBytes(const KernelPlan& plan);
 void launchNativeW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, const int32_t* ids,

@@ -87,7 +87,7 @@ MegaMoeJitConfigV1 jitConfig(const NativeConfig& c) {
                             int32_t(c.computeOnly)};
 }
 
-MegaMoeJitWeightsV1 jitWeights(const PackedWeights& weights) {
+MegaMoeJitWeightsV1 jitWeights(const Weights& weights) {
   return MegaMoeJitWeightsV1{weights.fc1, weights.fc1Scale, weights.fc2, weights.fc2Scale};
 }
 
@@ -328,6 +328,7 @@ struct MegaMoeContext::Impl {
   cudaEvent_t startResetEvent = nullptr;
   bool startRecorded = false;
   std::array<std::shared_ptr<uint8_t>, 4> weightBuffers;
+  std::array<size_t, 4> weightBufferBytes{};
   RegisteredMemory localMemory;
   std::vector<RegisteredMemory> peerMemories;
   std::vector<Connection> connections;
@@ -359,7 +360,7 @@ struct MegaMoeContext::Impl {
   }
 };
 
-MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeConfig& c, const PackedWeights& weights,
+MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeConfig& c, const Weights& weights,
                                cudaStream_t stream, int tag, const std::string& kernelPath, const std::string& kernelId)
     : impl_(std::make_unique<Impl>()) {
   if (!comm || !comm->bootstrap()) throw std::invalid_argument("MegaMoE requires a communicator with a bootstrap");
@@ -449,7 +450,7 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeC
   });
   validatePeers(comm, c, info);
   p.communicator = comm;
-  PackedWeights packed{};
+  Weights packed{};
   collectiveCheck(comm, "allocation and weight packing", [&] {
     p.symmetric = std::make_unique<GpuBuffer<char>>(p.layout.bytes);
     p.workspace = mscclpp::detail::gpuCallocShared<char>(p.workspaceBytes);
@@ -464,9 +465,10 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeC
         product({localExperts, 2, size_t(c.intermediate), size_t(c.hidden / 32)}),
         product({localExperts, size_t(c.hidden), size_t(c.intermediate)}) / valuesPerByte,
         product({localExperts, size_t(c.hidden), size_t(c.intermediate / 32)})};
+    p.weightBufferBytes = sizes;
     for (size_t i = 0; i < sizes.size(); ++i) p.weightBuffers[i] = mscclpp::detail::gpuCallocShared<uint8_t>(sizes[i]);
-    packed = PackedWeights{p.weightBuffers[0].get(), p.weightBuffers[1].get(), p.weightBuffers[2].get(),
-                           p.weightBuffers[3].get()};
+    packed =
+        Weights{p.weightBuffers[0].get(), p.weightBuffers[1].get(), p.weightBuffers[2].get(), p.weightBuffers[3].get()};
     packIntoWeightBuffers(weights, stream);
     MSCCLPP_CUDATHROW(cudaStreamSynchronize(stream));
   });
@@ -524,6 +526,11 @@ int MegaMoeContext::device() const { return impl_->device; }
 void* MegaMoeContext::input() const { return impl_->symmetric->data() + impl_->layout.input; }
 void* MegaMoeContext::topkIds() const { return impl_->symmetric->data() + impl_->layout.topkIds; }
 void* MegaMoeContext::topkWeights() const { return impl_->symmetric->data() + impl_->layout.topkWeights; }
+Weights MegaMoeContext::weights() const {
+  return Weights{impl_->weightBuffers[0].get(), impl_->weightBuffers[1].get(), impl_->weightBuffers[2].get(),
+                 impl_->weightBuffers[3].get()};
+}
+std::array<size_t, 4> MegaMoeContext::weightBytes() const { return impl_->weightBufferBytes; }
 int MegaMoeContext::ctaCount() const { return impl_->resources.ctas; }
 size_t MegaMoeContext::sharedBytes() const { return impl_->resources.sharedBytes; }
 size_t MegaMoeContext::symmetricBytes() const { return impl_->layout.bytes; }
@@ -710,9 +717,9 @@ void MegaMoeContext::forwardShared(const void* x, void* output, int tokens, cuda
   launchNativeSharedExpert(impl_->plan, tokens, output, stream);
 }
 
-void MegaMoeContext::packIntoWeightBuffers(const PackedWeights& weights, cudaStream_t stream) {
-  PackedWeights packed{impl_->weightBuffers[0].get(), impl_->weightBuffers[1].get(), impl_->weightBuffers[2].get(),
-                       impl_->weightBuffers[3].get()};
+void MegaMoeContext::packIntoWeightBuffers(const Weights& weights, cudaStream_t stream) {
+  Weights packed{impl_->weightBuffers[0].get(), impl_->weightBuffers[1].get(), impl_->weightBuffers[2].get(),
+                 impl_->weightBuffers[3].get()};
   if (impl_->module) {
     const auto config = jitConfig(impl_->config);
     const auto source = jitWeights(weights);
@@ -725,12 +732,19 @@ void MegaMoeContext::packIntoWeightBuffers(const PackedWeights& weights, cudaStr
   }
 }
 
-void MegaMoeContext::updateWeights(const PackedWeights& weights, cudaStream_t stream) {
+void MegaMoeContext::updateWeights(const Weights& weights, cudaStream_t stream) {
   int device;
   MSCCLPP_CUDATHROW(cudaGetDevice(&device));
   if (device != impl_->device) throw std::invalid_argument("MegaMoE updateWeights must use the context's CUDA device");
   if (!weights.fc1 || !weights.fc1Scale || !weights.fc2 || !weights.fc2Scale)
     throw std::invalid_argument("MegaMoE weight buffers must be non-null");
+  const std::array<const void*, 4> sources{weights.fc1, weights.fc1Scale, weights.fc2, weights.fc2Scale};
+  for (size_t i = 0; i < sources.size(); ++i) {
+    for (size_t j = 0; j < impl_->weightBuffers.size(); ++j) {
+      if (overlaps(sources[i], impl_->weightBufferBytes[i], impl_->weightBuffers[j].get(), impl_->weightBufferBytes[j]))
+        throw std::invalid_argument("MegaMoE updateWeights source buffers must not alias internal packed weights");
+    }
+  }
   packIntoWeightBuffers(weights, stream);
 }
 

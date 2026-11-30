@@ -587,3 +587,90 @@ def test_native_update_weights_preserves_cuda_graph(weight_dtype):
     expected_b = _reference(config, inputs, ids, scores, weights_b)
     torch.testing.assert_close(output, expected_b, rtol=0.05, atol=0.02)
     del graph, context
+
+
+@pytest.mark.parametrize("weight_dtype", ["mxfp4", "mxfp8"])
+def test_native_weight_views_in_place_migration_and_cuda_graph(weight_dtype):
+    from mscclpp import Communicator, TcpBootstrap
+    from mscclpp.ext.megamoe import MegaMoE, is_available
+    from mscclpp.ext.megamoe.benchmark import _reference, _weights
+
+    torch = pytest.importorskip("torch")
+    if (
+        not is_available()
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))
+    ):
+        pytest.skip("requires native MegaMoE on an SM100-family GPU")
+    device = torch.device("cuda", torch.cuda.current_device())
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    config = _config(
+        world_size=1,
+        max_tokens=32,
+        hidden=4096,
+        intermediate=4608,
+        num_experts=4,
+        top_k=2,
+        sm_margin=sm_count - 8,
+        weight_dtype=weight_dtype,
+    )
+    bootstrap = TcpBootstrap.create(0, 1)
+    bootstrap.initialize(TcpBootstrap.create_unique_id())
+    torch.manual_seed(8303)
+    weights = _weights(config, device)
+    context = MegaMoE(config, Communicator(bootstrap), *weights)
+
+    views = context.weight_views()
+    assert len(views) == 4
+    vpb = 2 if weight_dtype == "mxfp4" else 1
+    expected_cols = (
+        2 * config.intermediate * config.hidden // vpb,
+        2 * config.intermediate * (config.hidden // 32),
+        config.hidden * config.intermediate // vpb,
+        config.hidden * (config.intermediate // 32),
+    )
+    for view, cols in zip(views, expected_cols, strict=True):
+        assert view.device == device
+        assert view.dtype == torch.uint8
+        assert view.is_contiguous()
+        assert view.shape == (config.local_experts, cols)
+
+    # Aliasing internal packed weight buffers as update_weights sources must be rejected.
+    aliased_sources = tuple(v.view(w.dtype).view(w.shape) for v, w in zip(views, weights, strict=True))
+    with pytest.raises(ValueError, match="alias"):
+        context.update_weights(*aliased_sources)
+
+    inputs = torch.randn((32, 4096), device=device, dtype=torch.bfloat16).mul_(0.125)
+    ids = torch.arange(32, device=device, dtype=torch.int32).remainder(4)
+    ids = torch.stack((ids, (ids + 1).remainder(4)), dim=1).contiguous()
+    scores = torch.rand((32, 2), device=device, dtype=torch.float32)
+    scores /= scores.sum(dim=-1, keepdim=True)
+    output = torch.empty_like(inputs)
+
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.graph(graph, stream=stream):
+        context(inputs, ids, scores, output=output, stream=stream)
+
+    # Simulate EPLB in-place expert permutation & replication directly on packed views:
+    # new physical slots [0, 1, 2, 3] <- old slots [0, 3, 0, 1] (expert 0 duplicated, 1 & 3 moved).
+    mapping = [0, 3, 0, 1]
+    with torch.cuda.stream(stream):
+        for view in views:
+            snapshot = view.clone()
+            for dst_slot, src_slot in enumerate(mapping):
+                view[dst_slot].copy_(snapshot[src_slot])
+        output.zero_()
+        graph.replay()
+    stream.synchronize()
+
+    migrated_weights = tuple(w[mapping].contiguous() for w in weights)
+    expected = _reference(config, inputs, ids, scores, migrated_weights)
+    torch.testing.assert_close(output, expected, rtol=0.05, atol=0.02)
+
+    # Views keep the underlying context alive even after dropping the Python MegaMoE handle.
+    slice_ref = views[0][0]
+    del graph, context, views
+    assert slice_ref.numel() == expected_cols[0]
+    _ = int(slice_ref[:16].sum().item())

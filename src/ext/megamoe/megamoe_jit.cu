@@ -76,9 +76,9 @@ NativeConfig nativeConfig(const MegaMoeJitConfigV1* c) {
                       bool(c->computeOnly)};
 }
 
-PackedWeights nativeWeights(const MegaMoeJitWeightsV1* weights) {
+Weights nativeWeights(const MegaMoeJitWeightsV1* weights) {
   if (!weights) throw std::invalid_argument("Null MegaMoE JIT weight descriptor");
-  return PackedWeights{weights->fc1, weights->fc1Scale, weights->fc2, weights->fc2Scale};
+  return Weights{weights->fc1, weights->fc1Scale, weights->fc2, weights->fc2Scale};
 }
 
 int jitPreflight(const MegaMoeJitConfigV1* config, MegaMoeJitLayoutV1* output, char* error, size_t capacity) noexcept {

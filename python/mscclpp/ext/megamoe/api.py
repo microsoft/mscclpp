@@ -355,6 +355,19 @@ class MegaMoE:
             raise TypeError("num_tokens must be an integer")
         return torch.utils.dlpack.from_dlpack(self._native.input_dlpack(num_tokens))
 
+    def weight_views(self):
+        """Return zero-copy uint8 [local_experts, bytes_per_expert] views of packed weights.
+
+        Returns ``(fc1, fc1_scale, fc2, fc2_scale)`` backed directly by the context's
+        internal packed weight buffers while keeping the native context alive. Each
+        expert slice ``view[e]`` is contiguous and self-contained, enabling in-place
+        P2P expert migration or replication (e.g., EPLB) without repacking or
+        recapturing CUDA Graphs.
+        """
+        import torch
+
+        return tuple(torch.utils.dlpack.from_dlpack(cap) for cap in self._native.weight_dlpacks())
+
     def wait_until_started(self, stream):
         """Order ``stream`` after the latest signaled forward enters its kernel.
 

@@ -27,16 +27,15 @@ struct WorkspaceTensor {
   std::array<int64_t, 2> shape;
 };
 
-nb::capsule inputDlpack(std::shared_ptr<MegaMoeContext> context, int tokens) {
-  if (tokens < 0 || tokens > context->config().maxTokens)
-    throw std::invalid_argument("input_view token count exceeds MegaMoE capacity");
+nb::capsule makeDlpack2d(std::shared_ptr<MegaMoeContext> context, void* data, int64_t rows, int64_t cols,
+                         DLDataType dtype) {
   auto view = std::make_unique<WorkspaceTensor>();
-  view->shape = {tokens, context->config().hidden};
+  view->shape = {rows, cols};
   view->owner = std::move(context);
-  view->tensor.dl_tensor.data = view->owner->input();
+  view->tensor.dl_tensor.data = data;
   view->tensor.dl_tensor.device = {kDLCUDA, view->owner->device()};
   view->tensor.dl_tensor.ndim = 2;
-  view->tensor.dl_tensor.dtype = {kDLBfloat, 16, 1};
+  view->tensor.dl_tensor.dtype = dtype;
   view->tensor.dl_tensor.shape = view->shape.data();
   view->tensor.manager_ctx = view.get();
   view->tensor.deleter = [](DLManagedTensor* tensor) { delete static_cast<WorkspaceTensor*>(tensor->manager_ctx); };
@@ -48,6 +47,27 @@ nb::capsule inputDlpack(std::shared_ptr<MegaMoeContext> context, int tokens) {
   if (!capsule) throw nb::python_error();
   view.release();
   return nb::steal<nb::capsule>(capsule);
+}
+
+nb::capsule inputDlpack(std::shared_ptr<MegaMoeContext> context, int tokens) {
+  if (tokens < 0 || tokens > context->config().maxTokens)
+    throw std::invalid_argument("input_view token count exceeds MegaMoE capacity");
+  void* data = context->input();
+  const int64_t cols = context->config().hidden;
+  return makeDlpack2d(std::move(context), data, tokens, cols, DLDataType{kDLBfloat, 16, 1});
+}
+
+nb::tuple weightDlpacks(std::shared_ptr<MegaMoeContext> context) {
+  const auto& cfg = context->config();
+  const int64_t localExperts = cfg.numExperts / cfg.worldSize;
+  const Weights ptrs = context->weights();
+  const std::array<size_t, 4> bytes = context->weightBytes();
+  const std::array<void*, 4> data{ptrs.fc1, ptrs.fc1Scale, ptrs.fc2, ptrs.fc2Scale};
+  constexpr DLDataType u8{kDLUInt, 8, 1};
+  return nb::make_tuple(makeDlpack2d(context, data[0], localExperts, int64_t(bytes[0] / localExperts), u8),
+                        makeDlpack2d(context, data[1], localExperts, int64_t(bytes[1] / localExperts), u8),
+                        makeDlpack2d(context, data[2], localExperts, int64_t(bytes[2] / localExperts), u8),
+                        makeDlpack2d(std::move(context), data[3], localExperts, int64_t(bytes[3] / localExperts), u8));
 }
 }  // namespace
 #endif
@@ -85,8 +105,8 @@ void register_megamoe(nb::module_& m) {
           [](std::shared_ptr<mscclpp::Communicator> comm, const NativeConfig& config, uintptr_t fc1, uintptr_t fc1Scale,
              uintptr_t fc2, uintptr_t fc2Scale, uintptr_t stream, int tag, const std::string& kernelPath,
              const std::string& kernelId) {
-            PackedWeights weights{reinterpret_cast<uint8_t*>(fc1), reinterpret_cast<uint8_t*>(fc1Scale),
-                                  reinterpret_cast<uint8_t*>(fc2), reinterpret_cast<uint8_t*>(fc2Scale)};
+            Weights weights{reinterpret_cast<uint8_t*>(fc1), reinterpret_cast<uint8_t*>(fc1Scale),
+                            reinterpret_cast<uint8_t*>(fc2), reinterpret_cast<uint8_t*>(fc2Scale)};
             return std::make_shared<MegaMoeContext>(std::move(comm), config, weights,
                                                     reinterpret_cast<cudaStream_t>(stream), tag, kernelPath, kernelId);
           },
@@ -95,6 +115,7 @@ void register_megamoe(nb::module_& m) {
           nb::arg("kernel_id") = "", nb::call_guard<nb::gil_scoped_release>())
       .def("input_ptr", [](const MegaMoeContext& self) { return reinterpret_cast<uintptr_t>(self.input()); })
       .def("input_dlpack", &inputDlpack, nb::arg("num_tokens"))
+      .def("weight_dlpacks", &weightDlpacks)
       .def_prop_ro("device", &MegaMoeContext::device)
       .def_prop_ro("cta_count", &MegaMoeContext::ctaCount)
       .def_prop_ro("shared_bytes", &MegaMoeContext::sharedBytes)
@@ -128,8 +149,8 @@ void register_megamoe(nb::module_& m) {
           "update_weights",
           [](MegaMoeContext& self, uintptr_t fc1, uintptr_t fc1Scale, uintptr_t fc2, uintptr_t fc2Scale,
              uintptr_t stream) {
-            PackedWeights weights{reinterpret_cast<uint8_t*>(fc1), reinterpret_cast<uint8_t*>(fc1Scale),
-                                  reinterpret_cast<uint8_t*>(fc2), reinterpret_cast<uint8_t*>(fc2Scale)};
+            Weights weights{reinterpret_cast<uint8_t*>(fc1), reinterpret_cast<uint8_t*>(fc1Scale),
+                            reinterpret_cast<uint8_t*>(fc2), reinterpret_cast<uint8_t*>(fc2Scale)};
             self.updateWeights(weights, reinterpret_cast<cudaStream_t>(stream));
           },
           nb::arg("fc1"), nb::arg("fc1_scale"), nb::arg("fc2"), nb::arg("fc2_scale"), nb::arg("stream"),

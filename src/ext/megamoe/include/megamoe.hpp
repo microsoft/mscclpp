@@ -4,6 +4,7 @@
 #ifndef MSCCLPP_EXT_MEGAMOE_HPP_
 #define MSCCLPP_EXT_MEGAMOE_HPP_
 
+#include <array>
 #include <mscclpp/core.hpp>
 #include <string>
 
@@ -28,7 +29,7 @@ class MegaMoeContext {
   /// @param tag Bootstrap tag reserved for this collective context construction.
   /// @param kernelPath Absolute path to an optional native JIT module; empty selects the builtin kernel.
   /// @param kernelId Expected 64-character specialization digest; empty for the builtin kernel.
-  MegaMoeContext(std::shared_ptr<Communicator> communicator, const NativeConfig& config, const PackedWeights& weights,
+  MegaMoeContext(std::shared_ptr<Communicator> communicator, const NativeConfig& config, const Weights& weights,
                  cudaStream_t stream = nullptr, int tag = 17920, const std::string& kernelPath = "",
                  const std::string& kernelId = "");
   ~MegaMoeContext();
@@ -45,6 +46,14 @@ class MegaMoeContext {
   void* topkIds() const;
   /// Return the float32 [maxTokens, topK] registered router-weight buffer.
   void* topkWeights() const;
+  /// Return device pointers to the internal packed weight buffers `[fc1, fc1Scale, fc2, fc2Scale]`.
+  ///
+  /// Each buffer is laid out as `[localExperts, bytesPerExpert]` in uint8 with contiguous,
+  /// self-contained expert slices for in-place peer-to-peer expert migration without repacking
+  /// or recapturing CUDA Graphs. Buffers remain owned by this context.
+  Weights weights() const;
+  /// Return the byte sizes of the four internal packed weight buffers `[fc1, fc1Scale, fc2, fc2Scale]`.
+  std::array<size_t, 4> weightBytes() const;
   /// Return the number of CTAs launched by the persistent kernel.
   int ctaCount() const;
   /// Return the dynamic shared memory bytes per CTA.
@@ -138,11 +147,11 @@ class MegaMoeContext {
   /// respect to forwards and graph replays; source buffers must not alias this
   /// context's internal packed weight buffers and must remain valid until the
   /// stream finishes.
-  void updateWeights(const PackedWeights& weights, cudaStream_t stream);
+  void updateWeights(const Weights& weights, cudaStream_t stream);
 
  private:
   size_t validateForward(const void* input, void* output, int numTokens) const;
-  void packIntoWeightBuffers(const PackedWeights& weights, cudaStream_t stream);
+  void packIntoWeightBuffers(const Weights& weights, cudaStream_t stream);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
