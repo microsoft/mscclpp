@@ -404,13 +404,13 @@ MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
               parameters.fc2};
 }
 
-// Routing scratch words ahead of the cached routes: four per-expert arrays, three per-rank arrays, a batch of
+// Routing scratch words ahead of the cached routes: four per-expert arrays, two per-rank arrays, a batch of
 // RouteSegmentBatch segment bounds and bases, and three CTA words, rounded up to an even count so the 8-byte cached
 // routes stay aligned.
 constexpr int RouteSegmentBatch = WARP_SIZE;
 
 __host__ __device__ constexpr size_t numRoutingScratchHeaderInts(int localExperts, int worldSize) {
-  return (4 * size_t(localExperts) + 3 * size_t(worldSize) + 2 * RouteSegmentBatch + 3 + 1) / 2 * 2;
+  return (4 * size_t(localExperts) + 2 * size_t(worldSize) + 2 * RouteSegmentBatch + 3 + 1) / 2 * 2;
 }
 
 template <class T>
