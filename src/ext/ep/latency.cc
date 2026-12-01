@@ -170,7 +170,8 @@ void LatencyRuntimeContext::initialize() {
         auto semaphore =
             std::make_shared<mscclpp::PortDevice2DeviceSemaphore>(communicator_, rdmaConnectionFutures[r][q].get());
         portChannels_.emplace_back(semaphore, peerBufferMemories_[r], rdmaLocalMemory_);
-        portChannelHandles[static_cast<size_t>(r) * qpsPerPeer_ + q] = portChannels_.back().deviceHandle();
+        portChannelHandles[static_cast<size_t>(r) * qpsPerPeer_ + q] =
+            portChannels_.back().deviceHandle<mscclpp::PortChannelBackend::Device>();
       }
     }
   }

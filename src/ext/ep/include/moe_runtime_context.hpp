@@ -128,7 +128,7 @@ struct LatencyRuntimeContext {
   void** peerMappedBufferBasesGpu_ = nullptr;
   std::vector<mscclpp::BaseMemoryChannel> baseMemoryChannels_;
   std::shared_ptr<mscclpp::BaseMemoryChannelDeviceHandle> baseMemoryChannelHandles_;
-  std::vector<mscclpp::PortChannel<mscclpp::PortChannelBackend::Device>> portChannels_;
+  std::vector<mscclpp::PortChannel> portChannels_;
   std::shared_ptr<PortChannelDeviceHandle> portChannelHandles_;
   std::shared_ptr<ChannelCtx> portChannelCtx_;
   std::shared_ptr<int> hierarchicalDispatchScratch_;
