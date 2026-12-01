@@ -15,7 +15,7 @@
 #include <mscclpp/env.hpp>
 #include <mscclpp/errors.hpp>
 #include <mscclpp/utils.hpp>
-#include <sstream>
+#include <string_view>
 
 #include "logger.hpp"
 #include "utils_internal.hpp"
@@ -50,7 +50,7 @@ const char* SocketToString(union SocketAddress* addr, char* buf, const int numer
 static int getTcpFinTimeout() {
   std::ifstream ifs("/proc/sys/net/ipv4/tcp_fin_timeout");
   if (!ifs.is_open()) {
-    throw SysError("open /proc/sys/net/ipv4/tcp_fin_timeout failed", errno);
+    THROW(NET, SysError, errno, "open /proc/sys/net/ipv4/tcp_fin_timeout failed");
   }
   int timeout;
   ifs >> timeout;
@@ -228,7 +228,7 @@ int FindInterfaceMatchSubnet(char* ifNames, union SocketAddress* localAddrs, uni
 
 void SocketGetAddrFromString(union SocketAddress* ua, const char* ip_port_pair) {
   if (!(ip_port_pair && strlen(ip_port_pair) > 1)) {
-    throw Error("Net : string is null", ErrorCode::InvalidUsage);
+    THROW(NET, Error, ErrorCode::InvalidUsage, "Net : string is null");
   }
 
   bool ipv6 = ip_port_pair[0] == '[';
@@ -237,7 +237,7 @@ void SocketGetAddrFromString(union SocketAddress* ua, const char* ip_port_pair) 
     struct netIf ni;
     // parse <ip_or_hostname>:<port> string, expect one pair
     if (parseStringList(ip_port_pair, &ni, 1) != 1) {
-      throw Error("Net : No valid <IPv4_or_hostname>:<port> pair found", ErrorCode::InvalidUsage);
+      THROW(NET, Error, ErrorCode::InvalidUsage, "Net : No valid <IPv4_or_hostname>:<port> pair found");
     }
 
     struct addrinfo hints, *p;
@@ -247,9 +247,8 @@ void SocketGetAddrFromString(union SocketAddress* ua, const char* ip_port_pair) 
     hints.ai_socktype = SOCK_STREAM;
 
     if ((rv = getaddrinfo(ni.prefix, NULL, &hints, &p)) != 0) {
-      std::stringstream ss;
-      ss << "Net : error encountered when getting address info : " << gai_strerror(rv);
-      throw Error(ss.str(), ErrorCode::InvalidUsage);
+      THROW(NET, Error, ErrorCode::InvalidUsage,
+            "Net : error encountered when getting address info : ", std::string_view(gai_strerror(rv)));
     }
 
     // use the first
@@ -267,7 +266,7 @@ void SocketGetAddrFromString(union SocketAddress* ua, const char* ip_port_pair) 
       sin6.sin6_flowinfo = 0;           // needed by IPv6, but possibly obsolete
       sin6.sin6_scope_id = 0;           // should be global scope, set to 0
     } else {
-      throw Error("Net : unsupported IP family", ErrorCode::InvalidUsage);
+      THROW(NET, Error, ErrorCode::InvalidUsage, "Net : unsupported IP family");
     }
 
     freeaddrinfo(p);  // all done with this structure
@@ -280,7 +279,7 @@ void SocketGetAddrFromString(union SocketAddress* ua, const char* ip_port_pair) 
     }
     if (i == len) {
       WARN(NET, "No valid [IPv6]:port pair found");
-      throw Error("Net : No valid [IPv6]:port pair found", ErrorCode::InvalidUsage);
+      THROW(NET, Error, ErrorCode::InvalidUsage, "Net : No valid [IPv6]:port pair found");
     }
     bool global_scope = (j == -1 ? true : false);  // If no % found, global scope; otherwise, link scope
 
@@ -359,10 +358,9 @@ Socket::Socket(const SocketAddress* addr, uint64_t magic, enum SocketType type, 
     family = addr_.sa.sa_family;
     if (family != AF_INET && family != AF_INET6) {
       char line[SOCKET_NAME_MAXLEN + 1];
-      std::stringstream ss;
-      ss << "mscclppSocketInit: connecting to address " << SocketToString(&addr_, line) << " with family " << family
-         << " is neither AF_INET(" << AF_INET << ") nor AF_INET6(" << AF_INET6 << ")";
-      throw Error(ss.str(), ErrorCode::InvalidUsage);
+      THROW(NET, Error, ErrorCode::InvalidUsage, "mscclppSocketInit: connecting to address ",
+            std::string_view(SocketToString(&addr_, line)), " with family ", family, " is neither AF_INET(", AF_INET,
+            ") nor AF_INET6(", AF_INET6, ")");
     }
     salen_ = (family == AF_INET) ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
 
@@ -378,7 +376,7 @@ int Socket::createFd() const {
   const int type = SOCK_STREAM | ((asyncFlag_ || abortFlag_) ? SOCK_NONBLOCK : 0);
   const int fd = ::socket(addr_.sa.sa_family, type, 0);
   if (fd == -1) {
-    throw SysError("socket creation failed", errno);
+    THROW(NET, SysError, errno, "socket creation failed");
   }
   return fd;
 }
@@ -386,13 +384,13 @@ int Socket::createFd() const {
 static void setTcpNoDelay(int fd) {
   const int one = 1;
   if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
-    throw SysError("setsockopt(TCP_NODELAY) failed", errno);
+    THROW(NET, SysError, errno, "setsockopt(TCP_NODELAY) failed");
   }
 }
 
 void Socket::bind() {
   if (fd_ == -1) {
-    throw Error("file descriptor is -1", ErrorCode::InvalidUsage);
+    THROW(NET, Error, ErrorCode::InvalidUsage, "file descriptor is -1");
   }
 
   if (socketToPort(&addr_)) {
@@ -400,11 +398,11 @@ void Socket::bind() {
     int opt = 1;
 #if defined(SO_REUSEPORT)
     if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT, &opt, sizeof(opt)) != 0) {
-      throw SysError("::setsockopt(SO_REUSEADDR | SO_REUSEPORT) failed", errno);
+      THROW(NET, SysError, errno, "::setsockopt(SO_REUSEADDR | SO_REUSEPORT) failed");
     }
 #else
     if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) != 0) {
-      throw SysError("setsockopt(SO_REUSEADDR) failed", errno);
+      THROW(NET, SysError, errno, "setsockopt(SO_REUSEADDR) failed");
     }
 #endif
   }
@@ -417,21 +415,21 @@ void Socket::bind() {
   while (::bind(fd_, &addr_.sa, salen_) != 0) {
     // upon EADDRINUSE, retry up to for (finTimeout + 1) seconds
     if (errno != EADDRINUSE) {
-      throw SysError("bind failed", errno);
+      THROW(NET, SysError, errno, "bind failed");
     }
     if (remainSecs > 0) {
       INFO(NET, "No available ephemeral ports found, will retry after 1 second");
       sleep(1);
       remainSecs--;
     } else {
-      throw SysError("No available ephemeral ports found for " + std::to_string(retrySecs) + " seconds", errno);
+      THROW(NET, SysError, errno, "No available ephemeral ports found for ", retrySecs, " seconds");
     }
   }
 
   /* Get the assigned Port */
   socklen_t size = salen_;
   if (::getsockname(fd_, &addr_.sa, &size) != 0) {
-    throw SysError("getsockname failed", errno);
+    THROW(NET, SysError, errno, "getsockname failed");
   }
   state_ = SocketStateBound;
 }
@@ -447,7 +445,7 @@ void Socket::bindAndListen() {
    * NB: The backlog will be silently truncated to the value in /proc/sys/net/core/somaxconn
    */
   if (::listen(fd_, 16384) != 0) {
-    throw SysError("listen failed", errno);
+    THROW(NET, SysError, errno, "listen failed");
   }
   state_ = SocketStateReady;
 }
@@ -459,14 +457,12 @@ void Socket::connect(int64_t timeout) {
 #endif
 
   if (fd_ == -1) {
-    throw Error("file descriptor is -1", ErrorCode::InvalidUsage);
+    THROW(NET, Error, ErrorCode::InvalidUsage, "file descriptor is -1");
   }
 
   if (state_ != SocketStateInitialized) {
-    std::stringstream ss;
-    ss << "wrong socket state " << state_;
-    if (state_ == SocketStateError) throw Error(ss.str(), ErrorCode::RemoteError);
-    throw Error(ss.str(), ErrorCode::InternalError);
+    const auto code = state_ == SocketStateError ? ErrorCode::RemoteError : ErrorCode::InternalError;
+    THROW(NET, Error, code, "wrong socket state ", state_);
   }
 #ifdef MSCCLPP_ENABLE_TRACE
   DEBUG(NET, "Connecting to socket ", SocketToString(&addr_, line));
@@ -478,22 +474,22 @@ void Socket::connect(int64_t timeout) {
   do {
     progressState();
     if (timeout > 0 && timer.elapsed() > timeout) {
-      throw Error("connect timeout", ErrorCode::Timeout);
+      THROW(NET, Error, ErrorCode::Timeout, "connect timeout");
     }
   } while (asyncFlag_ == 0 && (abortFlag_ == NULL || *abortFlag_ == 0) &&
            (state_ == SocketStateConnecting || state_ == SocketStateConnectPolling || state_ == SocketStateConnected));
 
-  if (abortFlag_ && *abortFlag_ != 0) throw Error("aborted", ErrorCode::Aborted);
+  if (abortFlag_ && *abortFlag_ != 0) THROW(NET, Error, ErrorCode::Aborted, "aborted");
 }
 
 void Socket::accept(const Socket* listenSocket, int64_t timeout) {
   Timer timer;
 
   if (listenSocket == NULL) {
-    throw Error("listenSocket is NULL", ErrorCode::InvalidUsage);
+    THROW(NET, Error, ErrorCode::InvalidUsage, "listenSocket is NULL");
   }
   if (listenSocket->getState() != SocketStateReady) {
-    throw Error("listenSocket is in error state " + std::to_string(listenSocket->getState()), ErrorCode::InternalError);
+    THROW(NET, Error, ErrorCode::InternalError, "listenSocket is in error state ", listenSocket->getState());
   }
 
   if (acceptFd_ == -1) {
@@ -514,20 +510,18 @@ void Socket::accept(const Socket* listenSocket, int64_t timeout) {
   do {
     progressState();
     if (timeout > 0 && timer.elapsed() > timeout) {
-      throw Error("accept timeout", ErrorCode::Timeout);
+      THROW(NET, Error, ErrorCode::Timeout, "accept timeout");
     }
   } while (asyncFlag_ == 0 && (abortFlag_ == NULL || *abortFlag_ == 0) &&
            (state_ == SocketStateAccepting || state_ == SocketStateAccepted));
 
-  if (abortFlag_ && *abortFlag_ != 0) throw Error("aborted", ErrorCode::Aborted);
+  if (abortFlag_ && *abortFlag_ != 0) THROW(NET, Error, ErrorCode::Aborted, "aborted");
 }
 
 void Socket::send(void* ptr, int size) {
   int offset = 0;
   if (state_ != SocketStateReady) {
-    std::stringstream ss;
-    ss << "socket state (" << state_ << ") is not ready";
-    throw Error(ss.str(), ErrorCode::InternalError);
+    THROW(NET, Error, ErrorCode::InternalError, "socket state (", state_, ") is not ready");
   }
   socketWait(MSCCLPP_SOCKET_SEND, ptr, size, &offset);
 }
@@ -535,9 +529,7 @@ void Socket::send(void* ptr, int size) {
 void Socket::recv(void* ptr, int size) {
   int offset = 0;
   if (state_ != SocketStateReady) {
-    std::stringstream ss;
-    ss << "socket state (" << state_ << ") is not ready";
-    throw Error(ss.str(), ErrorCode::InternalError);
+    THROW(NET, Error, ErrorCode::InternalError, "socket state (", state_, ") is not ready");
   }
   socketWait(MSCCLPP_SOCKET_RECV, ptr, size, &offset);
 }
@@ -545,9 +537,7 @@ void Socket::recv(void* ptr, int size) {
 SocketRecvResult Socket::recvUntilEnd(void* ptr, int size, const std::atomic<bool>* localShutdown) {
   int offset = 0;
   if (state_ != SocketStateReady) {
-    std::stringstream ss;
-    ss << "socket state (" << state_ << ") is not ready in recvUntilEnd";
-    throw Error(ss.str(), ErrorCode::InternalError);
+    THROW(NET, Error, ErrorCode::InternalError, "socket state (", state_, ") is not ready in recvUntilEnd");
   }
 
   char* data = static_cast<char*>(ptr);
@@ -623,9 +613,7 @@ void Socket::tryAccept() {
   if (fd_ != -1) {
     state_ = SocketStateAccepted;
   } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-    std::stringstream ss;
-    ss << "accept failed (fd " << acceptFd_ << ")";
-    throw SysError(ss.str(), errno);
+    THROW(NET, SysError, errno, "accept failed (fd ", acceptFd_, ")");
   } else {
     usleep(SLEEP_INT);
     if (++acceptRetries_ % 1000 == 0)
@@ -654,9 +642,7 @@ void Socket::finalizeAccept() {
       state_ = SocketStateError;
       ::close(fd_);
       fd_ = -1;
-      std::stringstream ss;
-      ss << "wrong socket type " << type << " != " << type_;
-      throw Error(ss.str(), ErrorCode::InternalError);
+      THROW(NET, Error, ErrorCode::InternalError, "wrong socket type ", type, " != ", type_);
     } else {
       state_ = SocketStateReady;
     }
@@ -679,9 +665,7 @@ void Socket::startConnect() {
   } else {
     char line[SOCKET_NAME_MAXLEN + 1];
     state_ = SocketStateError;
-    std::stringstream ss;
-    ss << "connect to " << SocketToString(&addr_, line) << " failed";
-    throw SysError(ss.str(), errno);
+    THROW(NET, SysError, errno, "connect to ", std::string_view(SocketToString(&addr_, line)), " failed");
   }
 }
 
@@ -694,17 +678,17 @@ void Socket::pollConnect() {
   pfd.fd = fd_;
   pfd.events = POLLOUT;
   ret = ::poll(&pfd, 1, timeout);
-  if (ret == -1) throw SysError("poll failed", errno);
+  if (ret == -1) THROW(NET, SysError, errno, "poll failed");
   if (ret == 0) return;
 
   if (pfd.revents & POLLNVAL) {
-    throw Error("poll failed", ErrorCode::InternalError);
+    THROW(NET, Error, ErrorCode::InternalError, "poll failed");
   }
   if ((pfd.revents & (POLLOUT | POLLERR | POLLHUP)) == 0) return;
 
   /* Check SO_ERROR for both successful and failed nonblocking connects. */
   if (getsockopt(fd_, SOL_SOCKET, SO_ERROR, (void*)&ret, &rlen) == -1) {
-    throw SysError("getsockopt failed", errno);
+    THROW(NET, SysError, errno, "getsockopt failed");
   }
 
   if (ret == 0) {
@@ -722,7 +706,7 @@ void Socket::pollConnect() {
     state_ = SocketStateConnecting;
   } else if (ret != EINPROGRESS) {
     state_ = SocketStateError;
-    throw Error("connect failed", ErrorCode::SystemError);
+    THROW(NET, Error, ErrorCode::SystemError, "connect failed");
   }
 }
 
@@ -751,14 +735,14 @@ void Socket::socketProgressOpt(int op, void* ptr, int size, int* offset, int blo
     }
     if (bytes == -1) {
       if (errno != EINTR && errno != EWOULDBLOCK && errno != EAGAIN) {
-        throw SysError("recv failed", errno);
+        THROW(NET, SysError, errno, "recv failed");
       } else {
         bytes = 0;
       }
     }
     (*offset) += bytes;
     if (abortFlag_ && *abortFlag_ != 0) {
-      throw Error("aborted", ErrorCode::Aborted);
+      THROW(NET, Error, ErrorCode::Aborted, "aborted");
     }
   } while (bytes > 0 && (*offset) < size);
 }
@@ -768,8 +752,8 @@ void Socket::socketProgress(int op, void* ptr, int size, int* offset) {
   socketProgressOpt(op, ptr, size, offset, 0, &closed);
   if (closed) {
     char line[SOCKET_NAME_MAXLEN + 1];
-    throw Error("connection closed by remote peer " + std::string(SocketToString(&addr_, line, 0)),
-                ErrorCode::RemoteError);
+    THROW(NET, Error, ErrorCode::RemoteError, "connection closed by remote peer ",
+          std::string_view(SocketToString(&addr_, line, 0)));
   }
 }
 
