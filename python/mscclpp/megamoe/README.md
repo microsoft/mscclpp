@@ -5,14 +5,16 @@
 
 MegaMoE is an SM100-family routed SwiGLU expert implementation with packed
 MXFP4 weights, dynamically quantized E4M3 activations, BF16 inputs/outputs, and
-CUDA IPC communication. Only routed W4A8 execution is supported.
+CUDA IPC communication within an NVLink rack plus InfiniBand communication across
+racks. Only routed W4A8 execution is supported.
 
 ## Requirements
 
 - NVIDIA SM100-family GPU
 - CUDA toolkit and `nvcc` 13.0 or newer
 - A compatible CUTLASS checkout
-- One rank per GPU in the same active NVLink fabric
+- One rank per GPU; ranks of a rack share an active NVLink fabric
+- For more than one rack: InfiniBand with GPUDirect RDMA on every rank
 
 Build with `MSCCLPP_BUILD_EXT_MEGAMOE=ON`. The installed JIT source bundle
 contains `kernels/sm100/megamoe_w4a8.cu`, `megamoe_launch.cu`, `megamoe_jit.cu`,
@@ -61,6 +63,75 @@ output = moe(inputs, topk_ids, topk_weights)
 
 `inputs` and outputs are BF16. Routing IDs are int32; `-1` masks an unused slot.
 Routing weights are float32.
+
+## Inter-rack execution
+
+Ranks are grouped into contiguous racks of `ranks_per_rack` ranks (at most 72).
+Peers in the local rack keep the direct CUDA IPC path; peers in other racks are
+reached over InfiniBand through device-mode MSCCL++ port channels backed by DOCA
+GPUNetIO: GPU threads post the RDMA writes and atomics and ring the NIC doorbell
+themselves, so no host proxy thread is involved. This requires MSCCL++ built with
+the GPUNetIO backend (the default for CUDA builds with InfiniBand; see
+`docs/guide/gpunetio.md`). Up to 256 ranks are supported.
+
+```python
+config = MegaMoEConfig(
+    rank=rank, world_size=144, max_tokens=128, hidden=4096, intermediate=6656,
+    num_experts=1152, top_k=8, ranks_per_rack=72,
+)
+```
+
+`ranks_per_rack=0` (the default) detects racks from the NVLink fabric reported by
+NVML: a rack is rank 0's fabric when every fabric is a contiguous rank block of the
+same size, and a single rank when no fabric is active. An explicit value smaller
+than a fabric routes the remaining fabric peers over InfiniBand, which is useful
+for testing. `MegaMoE.ranks_per_rack` reports the value in effect.
+
+Inter-rack traffic is aggregated per rack over NIC rails: a rank talks over
+InfiniBand only to its rail peers, the ranks of the same lane (rank modulo
+`ranks_per_rack`) in the other racks, and each rail peer forwards for its rack
+over NVLink. Per forward and remote rack, every rank sends its rail peer there
+every token row once, as FP8 activations and E8M0 scales, plus the routes owned
+in that rack; the token rows leave at the start of the routed kernel, written
+there by the input quantization. The rail peer relays the routes into the routing
+slots of the rack's owners as if the source shared the rack, and the owners copy
+the token rows from the rail peer over NVLink as soon as they arrive, while the
+GEMM already runs on other rows. During FC2, owners add each weighted output row
+into the rail peer's per-token partial sum with BF16 bulk reductions over NVLink;
+once every owner of the rack has drained its FC2 stores, the rail peer returns
+one BF16 row per token, and the source's final combine adds it instead of the
+routes owned in that rack. So a token crosses InfiniBand at most once per remote
+rack in each direction. The rack partial sums accumulate in BF16, one rounding per
+added route, so inter-rack results carry more rounding error than NVLink-only
+ones. Inter-rack execution requires MXFP8 activations, and an idle warp after the
+dispatch warps (the default kernel configuration has a full idle warpgroup).
+
+Each rail pair uses `MSCCLPP_MEGAMOE_NET_QPS` queue pairs (default 4, at most 8;
+set it identically on every rank): the routes go on the first, the token rows
+on the others (or on the first if it is the only one), and the results on all
+of them. Token rows and results are pipelined in chunks of up to
+`MSCCLPP_MEGAMOE_NET_CHUNK_TOKENS` tokens (default 64; set it identically on
+every rank; smaller chunks are used when needed to give every queue pair one):
+each chunk is one RDMA write followed by an RDMA atomic on its queue pair's
+arrival counter, and the queue pairs take the chunks round robin, each posted by
+its own thread. The rail peer lets the owners copy a source's rows chunk by
+chunk as they arrive, and the source's final combine waits per token only for
+the result chunk holding it. Owners also order their GEMM tiles around the
+network: rows of sources in the local rack go first through dispatch and FC1
+while network rows arrive, and FC2 starts with the network sources' rows, so the
+rail peer returns their rack partial sums while the rest of FC2 runs (small
+experts keep their rows together when splitting them would add a tile). The
+forward stays CUDA Graph capturable. GPU *i* uses IB
+device *i*; `MSCCLPP_HCA_DEVICES` remaps devices, which matters when NICs use
+Data Direct: a GPU must use the NIC whose Data Direct engine shares its PCIe
+switch, or registration falls back to the slower non-Data-Direct path.
+
+The network workspace (`workspace_bytes["network"]`) is registered for
+InfiniBand and mapped by the rack's ranks over CUDA IPC. With `R` remote racks it
+is about `(1 + R) * max_tokens * (hidden + hidden/32) + 3 * R * max_tokens * hidden * 2`
+bytes plus the routing messages and `8 * max_tokens * top_k` bytes per rank
+outside the rack. JIT modules built before rail aggregation must be recompiled;
+the content-addressed cache does this automatically.
 
 ## Kernel policy and JIT
 
@@ -141,7 +212,8 @@ separate from the selectable JIT policies.
 
 ## Benchmark
 
-Launch the routed benchmark with `torchrun`:
+Launch the routed benchmark with `torchrun` (`--nnodes`, `--node-rank`, and
+`--master-addr` for several racks, optionally with `--ranks-per-rack`):
 
 ```bash
 torchrun --nproc-per-node=4 -m mscclpp_benchmark.megamoe.benchmark \

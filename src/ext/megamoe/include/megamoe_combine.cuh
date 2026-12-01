@@ -238,7 +238,11 @@ MSCCLPP_DEVICE_INLINE void completeStandaloneCombineEpoch(const KernelParams& pa
       *at<uint64_t>(params.local, params.symmetric.epoch) = params.workspace.control->epoch;
       if (nTokens > 0) hal::triggerProgrammaticLaunchCompletion();
     }
-    if (threadIdx.x < params.config.worldSize) signalAndWait(params, threadIdx.x);
+    // Network peers return their results over the rail instead (megamoe_net.hpp).
+    if (threadIdx.x < params.config.worldSize && !params.net.isNet(threadIdx.x)) signalAndWait(params, threadIdx.x);
+    // Without tokens no combine reads the results, but this launch must still end after the forwarders' last signal,
+    // which the next launch's routes rearm.
+    if (params.net.nNet && nTokens == 0 && threadIdx.x == 0) netWaitResults(params.net, 0, 0);
   }
   traceKernel(KernelTracePhase::OutputJoin, false);
 }
@@ -258,7 +262,8 @@ __device__ void joinAndCombineOutputs(const KernelParams& params, int nTokens, _
 template <int Threads, bool CombineRouteWeights, bool TriggerNext = false>
 __global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKernel(
     const uint4* __restrict__ partial, const int32_t* __restrict__ routeIds, const float* __restrict__ routeWeights,
-    __bfloat16* __restrict__ output, int tokens, int vectors, cutlass::FastDivmod tokenTasks, int topK) {
+    __bfloat16* __restrict__ output, int tokens, int vectors, cutlass::FastDivmod tokenTasks, int topK, NetDevice net,
+    int localExperts) {
   constexpr int Elements = mscclpp::bf16x8::Size;
   constexpr int WarpsPerCta = Threads / WARP_SIZE;
   constexpr int SlotBatch = 4;
@@ -273,7 +278,8 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKern
   auto loadRouteMask = [&](int t) -> uint32_t {
     const int token = (t < tasks) ? tokenTasks.div(t) : 0;
     const int id = (t < tasks && lane < topK) ? routeIds[size_t(token) * topK + lane] : -1;
-    return __ballot_sync(0xffffffff, id >= 0);
+    // Routes owned in another rack come back summed per rack below.
+    return __ballot_sync(0xffffffff, id >= 0 && !(net.nNet && net.isNet(id / localExperts)));
   };
 
   uint32_t nextMask = (task < tasks) ? loadRouteMask(task) : 0u;
@@ -313,6 +319,17 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKern
             (CombineRouteWeights && routed) ? routeWeights[size_t(token) * topK + base + slot] : 1.0f;
         auto partialValues = mscclpp::to<mscclpp::f32x8>(values[slot]);
         hal::accumulateWeightedFloat8<CombineRouteWeights>(sum, partialValues, slotWeight);
+      }
+    }
+    if (net.nNet) {
+      // Remote racks return their partial sums in chunks; wait only for the chunk holding this token.
+      if (lane == 0) netWaitResults(net, token, tokens);
+      __syncwarp();
+      for (int index = 0; index < net.nNet; ++index) {
+        if (!validVec) continue;
+        mscclpp::bf16x8 rack;
+        rack.storage = __ldcg(netCombineIn(net, index, token) + first);
+        hal::accumulateWeightedFloat8<false>(sum, mscclpp::to<mscclpp::f32x8>(rack), 1.0f);
       }
     }
     if (validVec) {

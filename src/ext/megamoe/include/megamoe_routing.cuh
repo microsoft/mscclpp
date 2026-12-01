@@ -15,6 +15,8 @@ namespace mscclpp::megamoe {
 // also writes its token count to every peer's LL8 tokenCount[source] at launch. Routes of local experts never leave
 // the source CTA. Entries, headers, and token counts carry the launch epoch, so owners poll only their own memory.
 // A rank's own routingPackets slice instead holds the LL8 weights of its remote routes, which owners read in dispatch.
+// Routes owned by another rack travel over the network instead (megamoe_net.hpp); the owner relays them into the same
+// LL8 slots, so received-route processing does not distinguish NVLink and network sources.
 
 // Pack a route entry: the owner's local expert and the route's offset in its source chunk.
 MSCCLPP_DEVICE_INLINE uint32_t packRouteEntry(int expertIdx, int offset) {
@@ -154,7 +156,8 @@ __device__ void processSourceRouteChunks(const KernelParams& params, int nTokens
   const int nLiveChunks = nRoutes ? numRouteChunks(nRoutes) : 0;
   // Thread `peer` sends that peer the headers of this rank's chunks.
   mscclpp::LL8Packet* peerHeaders = nullptr;
-  if (shouldSendHeaders && threadIdx.x < config.worldSize && threadIdx.x != config.rank)
+  if (shouldSendHeaders && threadIdx.x < config.worldSize && threadIdx.x != config.rank &&
+      !params.net.isNet(threadIdx.x))
     peerHeaders = peerAt<mscclpp::LL8Packet>(params, threadIdx.x, params.symmetric.routingHeaders) +
                   size_t(config.rank) * numRouteChunks(config.maxTokens * config.topK);
   for (int chunkIdx = blockIdx.x; chunkIdx < nLiveChunks; chunkIdx += gridDim.x) {
@@ -173,7 +176,8 @@ __device__ void processSourceRouteChunks(const KernelParams& params, int nTokens
       localExpert = expertId - ownerRank * nLocalExperts;
     }
     if constexpr (Publish) {
-      const bool isRemote = ownerRank >= 0 && ownerRank != config.rank;
+      // Network owners receive their routes from netSendRoutes and the relay instead.
+      const bool isRemote = ownerRank >= 0 && ownerRank != config.rank && !params.net.isNet(ownerRank);
       const bool sendRemoteWeights = isRemote && !config.combineRouteWeights;
       if (routeIndex < nRoutes && (shouldStageScores || sendRemoteWeights)) {
         float weight = scores ? scores[routeIndex] : localScores[routeIndex];
@@ -287,9 +291,13 @@ __device__ void processReceivedRouteChunks(const KernelParams& params, int nToke
   }
 }
 
-// Warp 0 of every CTA computes the expert prefixes; token-tile construction is distributed across CTAs.
-// Under greedy tiling, a CTA's per-expert route offsets become absolute positions; under balanced tiling, they remain
-// expert-local and each expert's first tile and nominal tile width are recorded in `scratch`.
+// Warp 0 of every CTA computes the prefixes of the route segments (routeSegments); token-tile construction is
+// distributed across CTAs. Under greedy tiling, a CTA's per-segment route offsets become absolute positions; under
+// balanced tiling, they remain segment-local and each segment's first tile and nominal tile width are recorded in
+// `scratch`. CTA 0 also records the first tile of the network segments. Under greedy tiling, splitting an expert's
+// rows may cost a partial tile, and so a weight load, which outweighs the overlap for an expert of at most
+// MaxMergedTiles tiles: such an expert whose rows fill fewer tiles together than apart keeps them together in its
+// network segment, local-rack rows first.
 template <class KernelParams>
 __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingScratch* scratch = nullptr) {
   using PartitionPolicy = SelectTokenTilePolicy<KernelParams>;
@@ -301,11 +309,36 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingS
       MaxGroupTiles == 16 ? 4 : (MaxGroupTiles == 8 ? 3 : (MaxGroupTiles == 4 ? 2 : (MaxGroupTiles == 2 ? 1 : 0)));
   const auto& workspace = params.workspace;
   int laneIdx = threadIdx.x % WARP_SIZE;
-  int nLocalExperts = params.config.numExperts / params.config.worldSize;
+  const int nExperts = params.config.numExperts / params.config.worldSize;
+  const bool hasNet = params.net.nNet > 0;
+  const int nLocalExperts = routeSegments(nExperts, hasNet);
+  constexpr int MaxMergedTiles = 2;
   int nPrecedingTiles = 0;
+  int netFirstTileIdx = 0;
   for (int base = 0; base < nLocalExperts; base += WARP_SIZE) {
     int expertIdx = base + laneIdx;
     int nExpertTokens = expertIdx < nLocalExperts ? workspace.routingCountsPerExpert[expertIdx] : 0;
+    // Both segments' rows of the expert, which decide its weight cache policy.
+    int nTotalExpertTokens = nExpertTokens;
+    // Local-rack rows merged ahead of this network segment's rows, and whether this local-rack segment was merged.
+    int nMergedTokens = 0;
+    bool merged = false;
+    if (hasNet && expertIdx < nLocalExperts) {
+      const bool isNetSegment = expertIdx >= nExperts;
+      const int nLocalRows = isNetSegment ? workspace.routingCountsPerExpert[expertIdx - nExperts] : nExpertTokens;
+      const int nNetRows = isNetSegment ? nExpertTokens : workspace.routingCountsPerExpert[expertIdx + nExperts];
+      nTotalExpertTokens = nLocalRows + nNetRows;
+      if constexpr (PartitionPolicy::HasUniformFullTiles) {
+        auto tiles = [](int rows) { return (rows + RoutingTileN - 1) / RoutingTileN; };
+        const int nMergedTiles = tiles(nLocalRows + nNetRows);
+        merged = nLocalRows && nNetRows && nMergedTiles <= MaxMergedTiles &&
+                 nMergedTiles < tiles(nLocalRows) + tiles(nNetRows);
+        if (merged) {
+          nMergedTokens = isNetSegment ? nLocalRows : 0;
+          nExpertTokens = isNetSegment ? nLocalRows + nNetRows : 0;
+        }
+      }
+    }
     int nExpertTiles = PartitionPolicy::numTiles(nExpertTokens);
     int nFullTiles = nExpertTokens / RoutingTileN;
     int maxTokensPerTile = PartitionPolicy::numTokensPerTile(nExpertTokens);
@@ -317,21 +350,29 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingS
     }
     int firstTile = nPrecedingTiles + scan - nExpertTiles;
     int warpTiles = __shfl_sync(0xffffffff, scan, WARP_SIZE - 1);
+    if (base < nExperts)
+      netFirstTileIdx = nPrecedingTiles + __shfl_sync(0xffffffff, scan, min(WARP_SIZE, nExperts - base) - 1);
     int warpExperts = min(WARP_SIZE, nLocalExperts - base);
     if (expertIdx < nLocalExperts && blockIdx.x == 0) {
       workspace.firstRouteIdxPerExpert[expertIdx] = firstTile * RoutingTileN;
-      // Downstream dispatch and cache policies read each expert's total routed tokens.
+      // Dispatch walks the segments' rows.
       workspace.numTokensPerExpert[expertIdx] = nExpertTokens;
     }
     if (expertIdx < nLocalExperts && scratch) {
       if constexpr (PartitionPolicy::HasUniformFullTiles) {
-        scratch->routeOffsetPerExpert[expertIdx] += firstTile * RoutingTileN;
+        // The network segment's lane places both halves of a merged expert.
+        if (nMergedTokens) {
+          scratch->routeOffsetPerExpert[expertIdx - nExperts] += firstTile * RoutingTileN;
+          scratch->routeOffsetPerExpert[expertIdx] += firstTile * RoutingTileN + nMergedTokens;
+        } else if (!merged) {
+          scratch->routeOffsetPerExpert[expertIdx] += firstTile * RoutingTileN;
+        }
       } else {
         scratch->firstTileIdxPerExpert[expertIdx] = firstTile;
         scratch->numTokensPerTileByExpert[expertIdx] = maxTokensPerTile;
       }
     }
-    const bool weightEvictNormal = nExpertTokens > RoutingTileN;
+    const bool weightEvictNormal = nTotalExpertTokens > RoutingTileN;
     for (int tileInExpert = blockIdx.x; tileInExpert < nExpertTiles; tileInExpert += gridDim.x) {
       int tileGroupSizeLog2 = 0;
       int tileIdxInGroup = 0;
@@ -343,10 +384,13 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingS
       }
       int nTileTokens = PartitionPolicy::numTokensInTile(nExpertTokens, tileInExpert, maxTokensPerTile);
       workspace.tokenTiles[firstTile + tileInExpert] =
-          TokenTile::make(expertIdx, nTileTokens, tileIdxInGroup, tileGroupSizeLog2, weightEvictNormal);
+          TokenTile::make(expertIdx % nExperts, nTileTokens, tileIdxInGroup, tileGroupSizeLog2, weightEvictNormal);
     }
     nPrecedingTiles += warpTiles;
+    // A later iteration may place a merged expert's local-rack rows.
+    __syncwarp();
   }
+  if (blockIdx.x == 0 && laneIdx == 0) workspace.control->netFirstTileIdx = hasNet ? netFirstTileIdx : nPrecedingTiles;
   __syncwarp();
   return nPrecedingTiles;
 }
@@ -371,7 +415,7 @@ MSCCLPP_DEVICE_INLINE uint64_t beginRoutingEpoch(const KernelParams& params, int
   if constexpr (!FixedTokenCount) {
     if (config.worldSize > 1 && blockIdx.x == gridDim.x - 1) {
       for (int peer = threadIdx.x; peer < config.worldSize; peer += KernelParams::ThreadCount) {
-        if (peer != config.rank) {
+        if (peer != config.rank && !params.net.isNet(peer)) {
           peerAt<mscclpp::LL8Packet>(params, peer, params.symmetric.tokenCount)[config.rank].write(uint32_t(nTokens),
                                                                                                    uint32_t(epoch));
         }
@@ -400,7 +444,7 @@ MSCCLPP_DEVICE_INLINE RoutingScratch initRoutingScratch(const KernelParams& para
   using SharedStorage = typename KernelParams::SharedStorage;
   extern __shared__ __align__(1024) char rawSharedStorage[];
   auto& sharedStorage = *reinterpret_cast<SharedStorage*>(rawSharedStorage);
-  const int nLocalExperts = params.config.numExperts / params.config.worldSize;
+  const int nLocalExperts = routeSegments(params.config.numExperts / params.config.worldSize, params.net.nNet > 0);
   const RoutingScratch scratch = makeRoutingScratch(sharedStorage, nLocalExperts, params.config.worldSize);
   // Each thread clears at most a few counters, so unrolling would only lengthen the setup every warp executes.
 #pragma unroll 1
@@ -417,7 +461,8 @@ MSCCLPP_DEVICE_INLINE RoutingScratch initRoutingScratch(const KernelParams& para
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE void buildRoutingTilePlan(const KernelParams& params, const RoutingScratch& scratch) {
   const auto& workspace = params.workspace;
-  const int nLocalExperts = params.config.numExperts / params.config.worldSize;
+  // One device atomic per CTA and route segment reserves the CTA's contiguous range of the segment's rows.
+  const int nLocalExperts = routeSegments(params.config.numExperts / params.config.worldSize, params.net.nNet > 0);
 #pragma unroll 1
   for (int expertIdx = threadIdx.x; expertIdx < nLocalExperts; expertIdx += KernelParams::ThreadCount) {
     int nExpertRoutes = scratch.numRoutesPerExpert[expertIdx];
@@ -465,7 +510,7 @@ MSCCLPP_DEVICE_INLINE void writeCachedRoutes(const KernelParams& params, const R
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE void finalizeRoutingStage(const KernelParams& params) {
   const auto& workspace = params.workspace;
-  const int nLocalExperts = params.config.numExperts / params.config.worldSize;
+  const int nLocalExperts = routeSegments(params.config.numExperts / params.config.worldSize, params.net.nNet > 0);
 #if MSCCLPP_BULK_AVAILABLE
   bulkFence();
 #endif
@@ -521,15 +566,68 @@ MSCCLPP_DEVICE_INLINE void materializeLocalGatherRoutes(const KernelParams& para
   });
 }
 
+// The route segment of a local expert's route: routes of network sources go to the expert's network segment.
+template <class KernelParams>
+MSCCLPP_DEVICE_INLINE int routeSegmentOf(const KernelParams& params, int expertIdx, uint32_t route) {
+  const auto& config = params.config;
+  const uint32_t nRoutesPerRank = uint32_t(config.maxTokens) * config.topK;
+  return expertIdx >= 0 && params.net.nNet && params.net.isNet(int(route / nRoutesPerRank))
+             ? expertIdx + config.numExperts / config.worldSize
+             : expertIdx;
+}
+
+// With an inter-rack path, the last CTAs send this rank's routes to each remote rack and further CTAs send its token
+// rows, before anything waits: rail peers count the signals of every launch, including empty ones. Every CTA also
+// zeroes its share of the accum rows of this launch's parity. The rows come from the input quantization, so this runs
+// after the launch dependency.
+template <class KernelParams>
+MSCCLPP_DEVICE_INLINE void sendNetworkRoutes(const KernelParams& params, int nTokens, const int32_t* ids,
+                                             const float* scores, uint64_t epoch) {
+  using SharedStorage = typename KernelParams::SharedStorage;
+  const auto& net = params.net;
+  if (!net.nNet) return;
+  extern __shared__ __align__(1024) char rawSharedStorage[];
+  auto& sharedStorage = *reinterpret_cast<SharedStorage*>(rawSharedStorage);
+  const auto& config = params.config;
+  for (int index = gridDim.x - 1 - blockIdx.x; index < net.nNet; index += gridDim.x) {
+    const NetSource source{nTokens, config.topK, config.numExperts / config.worldSize,
+                           ids ? ids : at<int32_t>(params.local, params.symmetric.topkIds),
+                           scores ? scores : at<float>(params.local, params.symmetric.topkWeights)};
+    netSendRoutes<KernelParams::ThreadCount>(net, index, source, sharedStorage.routing);
+  }
+  for (int index = gridDim.x - 1 - 2 * net.nNet - blockIdx.x; index >= 0 && index < net.nNet; index += gridDim.x) {
+    if (netFirstRowQp(net.qps)) netSendRows(net, index, nTokens);
+  }
+  netZeroAccum(net, epoch);
+}
+
+// Republish rail peers' routes to every owner of this rack as if their sources shared the rack. CTAs past the senders
+// relay, so the relay does not queue behind a CTA's own route chunks.
+template <bool FixedTokenCount, class KernelParams>
+MSCCLPP_DEVICE_INLINE void relayNetworkRoutes(const KernelParams& params, uint64_t epoch) {
+  const auto& net = params.net;
+  if (!net.nNet) return;
+  const auto& config = params.config;
+  const NetRouting netRouting{params.peers,
+                              FixedTokenCount ? 0 : params.symmetric.tokenCount,
+                              params.symmetric.routingHeaders,
+                              params.symmetric.routingPackets,
+                              numRouteChunks(config.maxTokens * config.topK),
+                              config.maxTokens * config.topK};
+  for (int index = gridDim.x - 1 - net.nNet - blockIdx.x; index >= 0 && index < net.nNet; index += gridDim.x)
+    netRelaySource<RouteChunk>(net, netRouting, index, epoch);
+}
+
 template <bool FixedTokenCount, class KernelParams>
 MSCCLPP_DEVICE_INLINE void collectDistributedRoutes(const KernelParams& params, const RoutingScratch& scratch,
                                                     int nTokens, const int32_t* ids, const float* scores,
                                                     uint64_t epoch, int firstChunkExpertId) {
   auto cacheOwnedRoute = [&](int expertIdx, uint32_t route, int laneIdx) {
-    cacheRoute(scratch, expertIdx, route, laneIdx);
+    cacheRoute(scratch, routeSegmentOf(params, expertIdx, route), route, laneIdx);
   };
   processSourceRouteChunks<true>(params, nTokens, ids, scores, epoch, scratch.numRoutesPerOwner, firstChunkExpertId,
                                  cacheOwnedRoute);
+  relayNetworkRoutes<FixedTokenCount>(params, epoch);
   if (params.config.worldSize > 1) {
     if constexpr (!FixedTokenCount) {
       tabulateSourceChunks(params, epoch, scratch);
@@ -551,9 +649,10 @@ MSCCLPP_DEVICE_INLINE void materializeDistributedRoutes(const KernelParams& para
   }
   // Rescan this CTA's routes and take positions directly from its expert offsets.
   auto placeOwnedRoute = [&](int expertIdx, uint32_t route, int laneIdx) {
-    int position = reserveRouteGroup(scratch.routeOffsetPerExpert, expertIdx, laneIdx);
+    const int segmentIdx = routeSegmentOf(params, expertIdx, route);
+    int position = reserveRouteGroup(scratch.routeOffsetPerExpert, segmentIdx, laneIdx);
     if (position >= 0) {
-      params.workspace.routes[routeWriteIdx<KernelParams>(scratch, expertIdx, position)] = makeRoute(params, route);
+      params.workspace.routes[routeWriteIdx<KernelParams>(scratch, segmentIdx, position)] = makeRoute(params, route);
     }
   };
   processSourceRouteChunks<false>(params, nTokens, ids, scores, epoch, scratch.numRoutesPerOwner, firstChunkExpertId,
@@ -584,6 +683,10 @@ __device__ void prepareRoutes(const KernelParams& params, int nTokens, const int
                               const float* scores = nullptr) {
   const int firstChunkExpertId = prefetchFirstChunkRouteId(params, ids, nTokens * params.config.topK);
   const uint64_t epoch = beginRoutingEpoch<FixedTokenCount>(params, nTokens);
+  if (params.net.nNet) {
+    hal::waitProgrammaticLaunchDependency();
+    sendNetworkRoutes(params, nTokens, ids, scores, epoch);
+  }
   if (isGloballyEmptyRoutingBatch<FixedTokenCount>(params, nTokens)) {
     completeEmptyRoutingBatch(params);
     return;

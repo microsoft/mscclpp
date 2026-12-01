@@ -298,22 +298,33 @@ MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, RoleFn&& runRole) {
     }
   } else {
     // Donate only the registers needed to fund epilogue growth; retain the remaining CTA budget on dispatch/offload
-    // warps.
+    // warps. When the network agent posts RDMA during the GEMM (W4NetAgentPosts), its warpgroup keeps
+    // W4NetAgentRegisters under its own setmaxnreg, which lets ptxas allocate the posting path, and the dispatch warps
+    // share the rest.
     using LaunchConfig = KernelLaunchConfig<WeightDtype::Mxfp4>;
-    constexpr int DispatchThreads = LaunchConfig::NumThreads - Types::EpilogueWarps * WARP_SIZE - 128;
+    constexpr int AgentThreads = W4NetAgentPosts ? LaunchConfig::NumThreads - W4NetAgentWarp * WARP_SIZE : 0;
+    constexpr int DispatchThreads = LaunchConfig::NumThreads - Types::EpilogueWarps * WARP_SIZE - 128 - AgentThreads;
     constexpr int AvailDispatchRegs =
         ((LaunchConfig::NumThreads * LaunchConfig::EntryRegisters -
-          Types::EpilogueWarps * WARP_SIZE * Types::EpilogueRegisters - 128 * Types::TransferRegisters) /
+          Types::EpilogueWarps * WARP_SIZE * Types::EpilogueRegisters - 128 * Types::TransferRegisters -
+          AgentThreads * W4NetAgentRegisters) /
          DispatchThreads) &
         ~7;
     constexpr int DispatchRoleRegisters = AvailDispatchRegs < MinTransferRegisters
                                               ? MinTransferRegisters
                                               : (AvailDispatchRegs > 80 ? 80 : AvailDispatchRegs);
-    if constexpr (DispatchRoleRegisters < LaunchConfig::EntryRegisters) hal::regDealloc<DispatchRoleRegisters>();
-    if (warpIdx < Schedule::DispatchEnd) {
-      runRole.template operator()<WarpRole::Dispatch>();
+    if (W4NetAgentPosts && warpIdx >= W4NetAgentWarp) {
+      hal::regDealloc<W4NetAgentRegisters>();
+      if (warpIdx == W4NetAgentWarp) runRole.template operator()<WarpRole::NetAgentPosting>();
     } else {
-      runRole.template operator()<WarpRole::OutputOffload>();
+      if constexpr (DispatchRoleRegisters < LaunchConfig::EntryRegisters) hal::regDealloc<DispatchRoleRegisters>();
+      if (warpIdx < Schedule::DispatchEnd) {
+        runRole.template operator()<WarpRole::Dispatch>();
+      } else if (W4NetAgent && warpIdx == W4NetAgentWarp) {
+        runRole.template operator()<WarpRole::NetAgent>();
+      } else {
+        runRole.template operator()<WarpRole::OutputOffload>();
+      }
     }
   }
 }
@@ -333,6 +344,11 @@ MSCCLPP_DEVICE_INLINE void finishW4A8KernelStage(const KernelParams& params, Sto
   if (warpIdx == Schedule::MmaWarp) {
     allocator.release_allocation_lock();
     allocator.free(sharedStorage.tmem, LaunchConfig::TmemColumns);
+  }
+  if constexpr (!W4NetAgentPosts) {
+    // The agent could not post during the GEMM, so the serving CTA returns the source's results now.
+    if (blockIdx.x < params.net.nNet && warpIdx < params.net.qps && threadIdx.x % WARP_SIZE == 0)
+      netReturnResults(params.net, blockIdx.x, params.workspace.control->epoch, warpIdx);
   }
   if (params.config.computeOnly) return;
   if constexpr (KernelParams::WeightMxfp4 && KernelParams::Activation == ActivationDtype::Mxfp8) {

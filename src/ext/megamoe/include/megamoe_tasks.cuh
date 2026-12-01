@@ -64,7 +64,8 @@ concept TaskSchedulePolicy =
                               ScheduledTaskCoord>;
     };
 
-// Executes all FC1 tasks across every token tile before starting FC2 tasks.
+// Executes all FC1 tasks across every token tile before starting FC2 tasks. With an inter-rack path, FC2 starts at the
+// network sources' tiles, whose rack partial sums then return while the rest of FC2 runs (megamoe_net.hpp).
 struct SequentialTaskSchedulePolicy {
   template <class KernelParams>
   MSCCLPP_DEVICE_INLINE static ScheduledTaskCoord mapOrdinal(const KernelParams& params, int taskOrdinal,
@@ -75,6 +76,12 @@ struct SequentialTaskSchedulePolicy {
     int tileIdx = 0;
     int mTileIdx = 0;
     (isFc1 ? params.fc1TaskDivisor : params.fc2TaskDivisor)(tileIdx, mTileIdx, layerOrdinal);
+    if constexpr (!KernelParams::LocalExpert) {
+      if (!isFc1 && params.net.nNet) {
+        tileIdx += params.workspace.control->netFirstTileIdx;
+        if (tileIdx >= nTokenTiles) tileIdx -= nTokenTiles;
+      }
+    }
     return ScheduledTaskCoord{isFc1, tileIdx, mTileIdx};
   }
 };
@@ -156,7 +163,9 @@ struct TaskScheduler {
   template <class KernelParams>
   MSCCLPP_DEVICE_INLINE Task taskAt(const KernelParams& params, int taskOrdinal, int numTokens = 0) const {
     if constexpr (SupportsInterleavedSchedule<KernelParams>) {
-      if (isInterleaved) {
+      // Interleaving would run network sources' FC2 late, after their late FC1, so the inter-rack path keeps the
+      // sequential schedule (SequentialTaskSchedulePolicy).
+      if (isInterleaved && !params.net.nNet) {
         return resolveScheduledTask<LaggedInterleavedTaskSchedulePolicy<InterleaveTileLag<KernelParams>>>(
             params, taskOrdinal, numTokenTiles, numFc1Tiles, numFc2Tiles, numTokens);
       }
