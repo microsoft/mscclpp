@@ -366,28 +366,29 @@ Socket::Socket(const SocketAddress* addr, uint64_t magic, enum SocketType type, 
     }
     salen_ = (family == AF_INET) ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
 
-    /* Connect to a hostname / port */
-    fd_ = ::socket(family, SOCK_STREAM, 0);
-    if (fd_ == -1) {
-      throw SysError("socket creation failed", errno);
-    }
+    fd_ = createFd();
   } else {
     memset(&addr_, 0, sizeof(union SocketAddress));
-  }
-
-  /* Set socket as non-blocking if async or if we need to be able to abort */
-  if ((asyncFlag_ || abortFlag_) && fd_ >= 0) {
-    int flags = fcntl(fd_, F_GETFL);
-    if (flags == -1) {
-      throw SysError("fcntl(F_GETFL) failed", errno);
-    }
-    if (fcntl(fd_, F_SETFL, flags | O_NONBLOCK) == -1) {
-      throw SysError("fcntl(F_SETFL) failed", errno);
-    }
   }
 }
 
 Socket::~Socket() { close(); }
+
+int Socket::createFd() const {
+  const int type = SOCK_STREAM | ((asyncFlag_ || abortFlag_) ? SOCK_NONBLOCK : 0);
+  const int fd = ::socket(addr_.sa.sa_family, type, 0);
+  if (fd == -1) {
+    throw SysError("socket creation failed", errno);
+  }
+  return fd;
+}
+
+static void setTcpNoDelay(int fd) {
+  const int one = 1;
+  if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
+    throw SysError("setsockopt(TCP_NODELAY) failed", errno);
+  }
+}
 
 void Socket::bind() {
   if (fd_ == -1) {
@@ -456,7 +457,6 @@ void Socket::connect(int64_t timeout) {
 #ifdef MSCCLPP_ENABLE_TRACE
   char line[SOCKET_NAME_MAXLEN + 1];
 #endif
-  const int one = 1;
 
   if (fd_ == -1) {
     throw Error("file descriptor is -1", ErrorCode::InvalidUsage);
@@ -472,9 +472,7 @@ void Socket::connect(int64_t timeout) {
   DEBUG(NET, "Connecting to socket ", SocketToString(&addr_, line));
 #endif
 
-  if (setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, (char*)&one, sizeof(int)) != 0) {
-    throw SysError("setsockopt(TCP_NODELAY) failed", errno);
-  }
+  setTcpNoDelay(fd_);
 
   state_ = SocketStateConnecting;
   do {
@@ -666,7 +664,7 @@ void Socket::finalizeAccept() {
 }
 
 void Socket::startConnect() {
-  /* blocking/non-blocking connect() is determined by asyncFlag. */
+  /* connect() is non-blocking when asyncFlag_ or abortFlag_ is set. */
   int ret = ::connect(fd_, &addr_.sa, salen_);
   if (ret == 0) {
     state_ = SocketStateConnected;
@@ -717,8 +715,10 @@ void Socket::pollConnect() {
     }
     usleep(SLEEP_INT);
 
-    ::close(fd_);
-    fd_ = ::socket(addr_.sa.sa_family, SOCK_STREAM, 0);
+    close();
+    state_ = SocketStateError;
+    fd_ = createFd();
+    setTcpNoDelay(fd_);
     state_ = SocketStateConnecting;
   } else if (ret != EINPROGRESS) {
     state_ = SocketStateError;
