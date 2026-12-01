@@ -4,10 +4,10 @@
 #include <cuda_runtime.h>
 
 #include <mscclpp/doca_rcx_primitives.hpp>
-#include <stdexcept>
-#include <string>
+#include <mscclpp/gpu_utils.hpp>
 
 #include "doca_rcx.hpp"
+#include "logger.hpp"
 
 namespace mscclpp::detail {
 namespace {
@@ -18,20 +18,16 @@ void initializeDocaRcxReceive(DocaRcxDeviceHandle handle) {
   auto statusOwner = allocateDocaRcxBuffer(sizeof(int));
   auto* status = static_cast<int*>(statusOwner.get());
   cudaStream_t stream = nullptr;
-  auto check = [](cudaError_t error) {
-    if (error != cudaSuccess)
-      throw std::runtime_error(std::string("SDK receive initialization: ") + cudaGetErrorString(error));
-  };
-  check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  MSCCLPP_CUDATHROW(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   initialize<<<1, 1, 0, stream>>>(handle, status);
   const auto launch = cudaGetLastError();
   const auto completion = cudaStreamSynchronize(stream);
   const auto cleanup = cudaStreamDestroy(stream);
-  check(launch);
-  check(completion);
-  check(cleanup);
+  MSCCLPP_CUDATHROW(launch);
+  MSCCLPP_CUDATHROW(completion);
+  MSCCLPP_CUDATHROW(cleanup);
   int result = 0;
-  check(cudaMemcpy(&result, status, sizeof(result), cudaMemcpyDeviceToHost));
-  if (result) throw std::runtime_error("SDK receive initialization returned " + std::to_string(result));
+  MSCCLPP_CUDATHROW(cudaMemcpy(&result, status, sizeof(result), cudaMemcpyDeviceToHost));
+  if (result) THROW(NET, Error, ErrorCode::InternalError, "SDK receive initialization returned ", result);
 }
 }  // namespace mscclpp::detail

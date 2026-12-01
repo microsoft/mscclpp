@@ -14,16 +14,19 @@
 #include <cstring>
 #include <exception>
 #include <iterator>
-#include <stdexcept>
-#include <string>
+#include <string_view>
+
+#include "logger.hpp"
 
 namespace mscclpp::detail {
 namespace {
 
 void checkNative(int status, const char* operation) {
-  if (status != 0)
-    throw std::runtime_error(std::string(operation) + ": native status=" + std::to_string(status) +
-                             " errno=" + std::to_string(errno) + " (" + std::strerror(errno) + ")");
+  if (status != 0) {
+    const int error = errno;
+    THROW(NET, Error, ErrorCode::SystemError, std::string_view(operation), ": native status=", status, " errno=", error,
+          " (", std::string_view(std::strerror(error)), ")");
+  }
 }
 
 template <typename T, int (*Destroy)(T*)>
@@ -82,7 +85,7 @@ struct DocaMrcQp::Impl {
     mrc_attr capability{};
     int supported = 0;
     checkNative(mrc_query_device(pd->context, &capability, &supported), "mrc_query_device");
-    if (!supported) throw std::runtime_error("Requested HCA does not support native MRC");
+    if (!supported) THROW(NET, Error, ErrorCode::InvalidUsage, "Requested HCA does not support native MRC");
     mrc_context_attr contextAttr{};
     contextAttr.mrc_api_version_used = MRC_API_VER_USED;
     context.pointer = mrc_create_context(pd->context, &contextAttr);
@@ -107,13 +110,12 @@ struct DocaMrcQp::Impl {
     checkNative(mrc_get_qpn(qp.pointer, &qpn), "mrc_get_qpn");
     if (capture.count != 1 || capture.qpn != qpn || capture.type != DOCA_VERBS_QP_TYPE_RCX || !capture.external ||
         !capture.context || !capture.qp || !capture.sendCq || !capture.recvCq) {
-      throw std::runtime_error("Native-MRC export requires one captured external RCX QP matching mrc_get_qpn: count=" +
-                               std::to_string(capture.count) + " native_qpn=" + std::to_string(qpn) +
-                               " captured_qpn=" + std::to_string(capture.qpn) +
-                               "; check capture-library symbol lookup order and SDK compatibility");
+      THROW(NET, Error, ErrorCode::SystemError,
+            "Native-MRC export requires one captured external RCX QP matching mrc_get_qpn: count=", capture.count,
+            " native_qpn=", qpn, " captured_qpn=", capture.qpn,
+            "; check capture-library symbol lookup order and SDK compatibility");
     }
-    std::fprintf(stderr, "DocaRcx native-MRC QP captured: qpn=%u type=0x%x external=%u\n", qpn, capture.type,
-                 capture.external);
+    DEBUG(NET, "DocaRcx native-MRC QP captured: qpn=", qpn, " type=", capture.type, " external=", capture.external);
   }
 };
 
@@ -153,7 +155,7 @@ void DocaMrcQp::connect(const DocaRcxAddress& local, const DocaRcxAddress& remot
       rtr.path_mtu = IBV_MTU_4096;
       break;
     default:
-      throw std::invalid_argument("Invalid native-MRC path MTU");
+      THROW(NET, Error, ErrorCode::InvalidUsage, "Invalid native-MRC path MTU");
   }
   rtr.dest_qp_num = remote.qpn;
   rtr.rq_psn = 0;

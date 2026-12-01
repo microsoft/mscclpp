@@ -25,10 +25,19 @@ set(resource_type STATIC)
 if(MSCCLPP_USE_DOCA_RCX)
     set(resource_type OBJECT)
 endif()
+# Standalone SDK consumers need core diagnostics, but must not link the OSS backend.
+# The integrated library supplies these same symbols from its existing core objects.
+add_library(mscclpp_doca_rcx_support STATIC ../core/errors.cc ../core/env.cpp ../core/logger.cc)
+set_target_properties(mscclpp_doca_rcx_support PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(mscclpp_doca_rcx_support PRIVATE
+    "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/src/core/include")
+target_link_libraries(mscclpp_doca_rcx_support PRIVATE CUDA::cudart CUDA::cuda_driver Threads::Threads)
+
 add_library(mscclpp_doca_rcx ${resource_type} doca_rcx.cc doca_rcx_init.cu)
 set_target_properties(mscclpp_doca_rcx PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mscclpp_doca_rcx PUBLIC
-    "${PROJECT_SOURCE_DIR}/src/include" "${PROJECT_SOURCE_DIR}/include")
+    "${PROJECT_SOURCE_DIR}/src/include" "${PROJECT_SOURCE_DIR}/include" "${PROJECT_BINARY_DIR}/include")
+target_include_directories(mscclpp_doca_rcx PRIVATE "${PROJECT_SOURCE_DIR}/src/core/include")
 target_include_directories(mscclpp_doca_rcx SYSTEM PRIVATE
     "${DOCA_GPUNETIO_INCLUDE_DIR}" "${DOCA_VERBS_INCLUDE_DIR}" ${IBVERBS_INCLUDE_DIRS} ${MLX5_INCLUDE_DIRS})
 target_compile_definitions(mscclpp_doca_rcx PRIVATE DOCA_ALLOW_EXPERIMENTAL_API)
@@ -61,4 +70,4 @@ if(MSCCLPP_DOCA_RCX_MRC_EXPORT)
 endif()
 target_link_libraries(mscclpp_doca_rcx PRIVATE
     "${DOCA_GPUNETIO_LIBRARY}" "${DOCA_VERBS_LIBRARY}" "${DOCA_COMMON_LIBRARY}"
-    CUDA::cudart CUDA::cuda_driver ${IBVERBS_LIBRARIES} ${MLX5_LIBRARIES})
+    mscclpp_doca_rcx_support CUDA::cudart CUDA::cuda_driver ${IBVERBS_LIBRARIES} ${MLX5_LIBRARIES})

@@ -18,14 +18,7 @@
 #include <infiniband/verbs.h>
 
 #include "common/doca_gpunetio_verbs_dev.h"
-
-#define MSCCLPP_DOCA_THROW(expr)                                                                            \
-  do {                                                                                                      \
-    doca_error_t status__ = (expr);                                                                         \
-    if (status__ != DOCA_SUCCESS) {                                                                         \
-      THROW(NET, Error, ErrorCode::SystemError, "DOCA GPUNetIO call failed: ", #expr, " (", status__, ")"); \
-    }                                                                                                       \
-  } while (0)
+#include "doca_checks.hpp"
 #endif  // defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
 
 namespace mscclpp {

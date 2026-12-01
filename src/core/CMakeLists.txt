@@ -23,6 +23,7 @@ target_include_directories(mscclpp_obj
 target_include_directories(mscclpp_obj PRIVATE 
     include
     ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src/include
 )
 
 target_link_libraries(mscclpp_obj PRIVATE ${GPU_LIBRARIES} ${NUMA_LIBRARIES} nlohmann_json::nlohmann_json Threads::Threads dl)

@@ -78,6 +78,12 @@ if(MSCCLPP_BUILD_DOCA_RCX OR MSCCLPP_USE_DOCA_RCX)
     if(MSCCLPP_DOCA_RCX_MRC_EXPORT)
         target_compile_definitions(doca_rcx_tests PRIVATE MSCCLPP_DOCA_RCX_MRC_EXPORT)
     endif()
+    add_executable(doca_rcx_error_tests doca_rcx_error_tests.cc)
+    target_include_directories(doca_rcx_error_tests ${TEST_INC_COMMON} ${TEST_INC_INTERNAL})
+    target_include_directories(doca_rcx_error_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/include")
+    target_include_directories(doca_rcx_error_tests SYSTEM PRIVATE "${DOCA_VERBS_INCLUDE_DIR}")
+    target_link_libraries(doca_rcx_error_tests PRIVATE mscclpp_doca_rcx_support test_framework ${GPU_LIBRARIES})
+    add_test(NAME doca_rcx_error_tests COMMAND doca_rcx_error_tests)
 endif()
 
 # mscclpp-test

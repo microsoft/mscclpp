@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mscclpp/gpu_utils.hpp>
 #include <string>
 #include <vector>
 
@@ -37,11 +38,12 @@ void closePd(ibv_pd* pd) {
   }
 }
 
-template <typename Exception, typename F>
+template <typename F>
 void requireThrows(F operation) {
   try {
     operation();
-  } catch (const Exception&) {
+  } catch (const mscclpp::Error& error) {
+    ASSERT_EQ(error.getErrorCode(), mscclpp::ErrorCode::InvalidUsage);
     return;
   }
   throw std::runtime_error("Expected resource-state rejection was not reported");
@@ -77,20 +79,20 @@ void withCallerResources(F exercise) {
 
 void exerciseLifecycle(ibv_pd* pd) {
   using namespace mscclpp::detail;
-  requireThrows<std::invalid_argument>([] { DocaRcxQp invalid(nullptr, {}); });
+  requireThrows([] { DocaRcxQp invalid(nullptr, {}); });
   DocaRcxConfig invalidDepth;
   invalidDepth.queueDepth = 65;
-  requireThrows<std::invalid_argument>([&] { DocaRcxQp invalid(pd, invalidDepth); });
+  requireThrows([&] { DocaRcxQp invalid(pd, invalidDepth); });
   DocaRcxConfig invalidWindow;
   invalidWindow.maxOutstanding = 0;
-  requireThrows<std::invalid_argument>([&] { DocaRcxQp invalid(pd, invalidWindow); });
+  requireThrows([&] { DocaRcxQp invalid(pd, invalidWindow); });
   invalidWindow.maxOutstanding = invalidWindow.queueDepth + 1;
-  requireThrows<std::invalid_argument>([&] { DocaRcxQp invalid(pd, invalidWindow); });
+  requireThrows([&] { DocaRcxQp invalid(pd, invalidWindow); });
   const int rank = mscclpp::test::utils::getMPIRank();
   for (int iteration = 0; iteration < 3; ++iteration) {
     DocaRcxQp qp(pd, {});
-    requireThrows<std::logic_error>([&] { qp.verifyReady(); });
-    requireThrows<std::invalid_argument>([&] { qp.connect({}); });
+    requireThrows([&] { qp.verifyReady(); });
+    requireThrows([&] { qp.connect({}); });
     const auto local = qp.address();
     DocaRcxAddress remote{};
     checkIb(MPI_Sendrecv(&local, sizeof(local), MPI_BYTE, 1 - rank, iteration, &remote, sizeof(remote), MPI_BYTE,
@@ -98,7 +100,7 @@ void exerciseLifecycle(ibv_pd* pd) {
             "MPI_Sendrecv(address)");
     qp.connect(remote);
     qp.verifyReady();
-    requireThrows<std::logic_error>([&] { qp.connect(remote); });
+    requireThrows([&] { qp.connect(remote); });
     cudaPointerAttributes attributes{};
     CUDA_CHECK(cudaPointerGetAttributes(&attributes, qp.gpuHandle()));
     ASSERT_EQ(attributes.type, cudaMemoryTypeDevice);
@@ -111,8 +113,8 @@ void exerciseLifecycle(ibv_pd* pd) {
     if (iteration != 1) {
       qp.close();
       qp.close();
-      requireThrows<std::logic_error>([&] { qp.gpuHandle(); });
-      requireThrows<std::logic_error>([&] { qp.connect(remote); });
+      requireThrows([&] { qp.gpuHandle(); });
+      requireThrows([&] { qp.connect(remote); });
     }
   }
 }
@@ -136,11 +138,11 @@ void exerciseFactorySelection(ibv_pd* pd) {
   RestoreEnvironment restore{name, previous != nullptr, previous ? previous : ""};
   for (const char* invalid : {"", "unknown"}) {
     checkIb(setenv(name, invalid, 1), "set invalid QP factory");
-    requireThrows<std::invalid_argument>([&] { DocaRcxQp qp(pd, {}); });
+    requireThrows([&] { DocaRcxQp qp(pd, {}); });
   }
 #ifndef MSCCLPP_DOCA_RCX_MRC_EXPORT
   checkIb(setenv(name, "mrc", 1), "select unavailable MRC factory");
-  requireThrows<std::runtime_error>([&] { DocaRcxQp qp(pd, {}); });
+  requireThrows([&] { DocaRcxQp qp(pd, {}); });
 #endif
   checkIb(setenv(name, "doca", 1), "select DOCA factory");
   DocaRcxQp explicitDoca(pd, {});
@@ -171,10 +173,9 @@ void exerciseRegistration(ibv_pd* pd) {
     std::shared_ptr<void> allocation(raw, freeAllocation);
     std::weak_ptr<void> lifetime = allocation;
     CUDA_CHECK(cudaMemset(raw, 0xa5, allocationBytes));
-    requireThrows<std::out_of_range>([&] { DocaRcxMemory invalid(pd, allocation, allocationBytes - 1, 2); });
-    requireThrows<std::out_of_range>(
-        [&] { DocaRcxMemory invalid(pd, allocation, std::numeric_limits<size_t>::max(), 1); });
-    requireThrows<std::invalid_argument>([&] { DocaRcxMemory invalid(pd, allocation, 0, 0); });
+    requireThrows([&] { DocaRcxMemory invalid(pd, allocation, allocationBytes - 1, 2); });
+    requireThrows([&] { DocaRcxMemory invalid(pd, allocation, std::numeric_limits<size_t>::max(), 1); });
+    requireThrows([&] { DocaRcxMemory invalid(pd, allocation, 0, 0); });
     {
       DocaRcxMemory memory(pd, allocation, offset, logicalBytes);
       allocation.reset();
@@ -182,9 +183,9 @@ void exerciseRegistration(ibv_pd* pd) {
       const auto view = memory.view(0, logicalBytes);
       ASSERT_EQ(view.address, reinterpret_cast<uintptr_t>(raw) + offset);
       ASSERT_EQ(view.bytes, logicalBytes);
-      requireThrows<std::out_of_range>([&] { memory.view(0, logicalBytes + 1); });
-      requireThrows<std::out_of_range>([&] { memory.view(logicalBytes, 1); });
-      requireThrows<std::out_of_range>([&] { memory.view(std::numeric_limits<size_t>::max(), 1); });
+      requireThrows([&] { memory.view(0, logicalBytes + 1); });
+      requireThrows([&] { memory.view(logicalBytes, 1); });
+      requireThrows([&] { memory.view(std::numeric_limits<size_t>::max(), 1); });
       uint8_t contents[logicalBytes]{};
       CUDA_CHECK(cudaMemcpy(contents, reinterpret_cast<void*>(view.address), logicalBytes, cudaMemcpyDeviceToHost));
       ASSERT_TRUE(std::all_of(std::begin(contents), std::end(contents), [](auto value) { return value == 0xa5; }));
@@ -193,7 +194,7 @@ void exerciseRegistration(ibv_pd* pd) {
       if (offset != 512) {
         memory.close();
         memory.close();
-        requireThrows<std::logic_error>([&] { memory.view(0, 1); });
+        requireThrows([&] { memory.view(0, 1); });
       }
     }
     ASSERT_TRUE(lifetime.expired());
@@ -581,6 +582,12 @@ void exerciseConcurrentAccumulation(ibv_pd* pd) {
 }
 
 }  // namespace
+
+TEST(DocaRcxTest, InvalidArgumentsUseMscclppErrors) {
+  requireThrows([] { mscclpp::detail::DocaRcxQp invalid(nullptr, {}); });
+  requireThrows([] { mscclpp::detail::DocaRcxMemory invalid(nullptr, {}, 0, 1); });
+  requireThrows([] { mscclpp::detail::allocateDocaRcxBuffer(0); });
+}
 
 TEST(DocaRcxTest, CreateConnectExportAndRelease) { runScoped(exerciseLifecycle); }
 
