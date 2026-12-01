@@ -17,6 +17,7 @@
 #include "hal/tcgen05.cuh"
 #include "megamoe_kernel.hpp"
 #include "megamoe_trace.cuh"
+#include "megamoe_net.cuh"
 
 namespace mscclpp::megamoe {
 
@@ -58,15 +59,38 @@ struct KernelLaunchConfig<WeightDtype::Mxfp8, Local> {
 
 constexpr uint64_t BulkReduceRingDepth = 2;
 
+// With an inter-rack path, the first idle warp past the dispatch warps runs the network agent (megamoe_net.cuh).
+constexpr int W4NetAgentWarp = W4A8WarpSchedule::DispatchEnd;
+constexpr bool W4NetAgent = W4NetAgentWarp < W4NumWarps;
+// When the idle warps past the dispatch warps form whole warpgroups that can keep W4NetAgentRegisters, enough for
+// GPUNetIO posting, the agent also returns results during the GEMM; otherwise its CTA returns them afterwards.
+constexpr int W4NetAgentRegisters = KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
+constexpr bool W4NetAgentPosts = W4NetAgent && !W4OffloadOutputStore && W4NetAgentWarp % 4 == 0 &&
+                                 W4EpilogueWarps * 32 * W4EpilogueRegisters + 128 * W4TransferRegisters +
+                                         W4DispatchWarps * 32 * MinTransferRegisters +
+                                         (W4NumWarps - W4NetAgentWarp) * 32 * W4NetAgentRegisters <=
+                                     KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads *
+                                         KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
+
 struct Control {
   uint64_t epoch;
   int numTokenTiles;
   uint32_t residentGridSyncState;
   int slotDirtyTokens[BulkReduceRingDepth];
+  // First token tile of network sources' rows; FC2 starts there (taskAt). numTokenTiles without a network path.
+  int netFirstTileIdx;
 };
+
+// With an inter-rack path, each local expert's rows form two segments: rows of sources in the local rack, then rows of
+// network sources. Segment s holds local expert s % nLocalExperts, and the local-rack segments of every expert come
+// first, so dispatch and FC1 start on rows that are already present while network rows still arrive, and FC2 starts
+// on the network rows so their rack partial sums can leave early (megamoe_net.hpp).
+__host__ __device__ constexpr int routeSegments(int nLocalExperts, bool net) { return net ? 2 * nLocalExperts : nLocalExperts; }
 
 // Routing exchanges a rank's routes in chunks of one route per kernel thread; even an empty batch has one chunk.
 constexpr int RouteChunk = KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads;
+// Network messages size their per-chunk count tables for the smallest routing chunk.
+static_assert(RouteChunk >= NetMinRouteChunk);
 
 __host__ __device__ constexpr int numRouteChunks(int routes) {
   return routes > RouteChunk ? routes / RouteChunk + (routes % RouteChunk != 0) : 1;
@@ -386,6 +410,7 @@ struct KernelParameters {
   Resource<hal::TaskDivmod> stepTaskDivisor;
   Resource<typename Types::Mainloop::Params> fc1;
   Resource<typename Types::Mainloop::Params> fc2;
+  Resource<NetDevice> net;
 };
 
 struct KernelThreadLocation {
@@ -423,7 +448,8 @@ MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
               parameters.fc2TaskDivisor,
               parameters.stepTaskDivisor,
               parameters.fc1,
-              parameters.fc2};
+              parameters.fc2,
+              parameters.net};
 }
 
 // Routing scratch words ahead of the cached routes: four per-expert arrays, two per-rank arrays, a batch of
@@ -457,6 +483,12 @@ __host__ __device__ constexpr bool useBulkReduceCombine(const Config& c) {
          c.weightDtype == WeightDtype::Mxfp4 && c.activationDtype == ActivationDtype::Mxfp8;
 }
 
+// The inter-rack path adds the rack partial sums in the standalone combine, so it never uses the bulk-reduce combine.
+template <class KernelParams>
+__host__ __device__ constexpr bool useBulkReduceCombine(const KernelParams& params) {
+  return !params.net.nNet && useBulkReduceCombine(params.config);
+}
+
 // Synchronizes the resident grid and waits until all peer ranks have completed their partial-output stores for this
 // epoch. Returns false for follower CTAs without downstream work so they can exit early after the grid barrier.
 template <class KernelParams>
@@ -469,7 +501,8 @@ MSCCLPP_DEVICE_INLINE bool syncPeerPartialOutputs(const KernelParams& params, bo
   }
   const uint64_t epoch = params.workspace.control->epoch;
   if (blockIdx.x == 0) {
-    if (threadIdx.x < params.config.worldSize && threadIdx.x != params.config.rank) {
+    // Network peers return their results over the rail instead (megamoe_net.hpp).
+    if (threadIdx.x < params.config.worldSize && threadIdx.x != params.config.rank && !params.net.isNet(threadIdx.x)) {
       signalAndWait(params, threadIdx.x);
     }
     __syncthreads();
