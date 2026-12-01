@@ -246,14 +246,14 @@ CommResult AllreduceFullmesh::allreduceKernelFunc(
 
 AlgorithmCtxKey AllreduceFullmesh::generateAllreduceContextKey(const void*, void* output, size_t, DataType,
                                                                bool symmetricMemory) {
-  static int tag = 0;
+  symmetricMemory_ = symmetricMemory;
+  if (!symmetricMemory_) {
+    // Without symmetric memory, peers' buffers may change between calls, so set up a new context every call.
+    return AlgorithmCtxKey{nullptr, nullptr, 0, 0, 0, /*cacheable=*/false};
+  }
   size_t recvBytes;
   CUdeviceptr recvBasePtr;
   MSCCLPP_CUTHROW(cuMemGetAddressRange(&recvBasePtr, &recvBytes, (CUdeviceptr)output));
-  symmetricMemory_ = symmetricMemory;
-  if (!symmetricMemory_) {
-    return AlgorithmCtxKey{nullptr, (void*)recvBasePtr, 0, recvBytes, tag++};
-  }
   return AlgorithmCtxKey{nullptr, (void*)recvBasePtr, 0, recvBytes, 0};
 }
 

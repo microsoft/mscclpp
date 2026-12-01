@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <filesystem>
 #include <mscclpp/algorithm.hpp>
 #include <mscclpp/errors.hpp>
@@ -49,7 +50,22 @@ CommResult NativeAlgorithm::execute(std::shared_ptr<Communicator> comm, const vo
     initFunc_(comm);
     initialized_ = true;
   }
+  cudaStreamCaptureStatus captureStatus;
+  MSCCLPP_CUDATHROW(cudaStreamIsCapturing(stream, &captureStatus));
+  const bool capturing = captureStatus != cudaStreamCaptureStatusNone;
+  // Querying events is not permitted while a stream is being captured.
+  if (!capturing) releaseCompletedContexts();
   AlgorithmCtxKey ctxKey = contextKeyGenFunc_(input, output, inputSize, outputSize, dtype, symmetricMemory);
+  if (!ctxKey.cacheable) {
+    // The algorithm redoes its setup on every call, so the context is never looked up again. Keep it only as long
+    // as the work launched below may use it; caching it would grow contexts_ (and the device memory and IPC
+    // mappings each context holds) by one entry per call.
+    auto ctx = contextInitFunc_(comm, input, output, inputSize, outputSize, dtype);
+    CommResult result = kernelLaunchFunc_(ctx, input, output, inputSize, outputSize, dtype, op, stream, nBlocks,
+                                          nThreadsPerBlock, extras, accumDtype);
+    holdUncachedContext(std::move(ctx), stream, capturing);
+    return result;
+  }
   auto it = contexts_.find(ctxKey);
   if (it == contexts_.end()) {
     INFO(ALGO, name_, " context cache MISS (creating new context, this triggers collective setup): rank=",
@@ -88,7 +104,38 @@ const CollectiveBufferMode& NativeAlgorithm::bufferMode() const { return bufferM
 
 Algorithm::Constraint NativeAlgorithm::constraint() const { return constraint_; }
 
-void NativeAlgorithm::reset() { contexts_.clear(); }
+void NativeAlgorithm::holdUncachedContext(std::shared_ptr<void> ctx, cudaStream_t stream, bool capturing) {
+  if (capturing) {
+    // Every replay of the captured graph uses this context, and we cannot tell when the graph is destroyed.
+    capturedContexts_.push_back(std::move(ctx));
+    return;
+  }
+  cudaEvent_t event;
+  MSCCLPP_CUDATHROW(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+  std::shared_ptr<std::remove_pointer_t<cudaEvent_t>> eventPtr(event, [](cudaEvent_t e) { (void)cudaEventDestroy(e); });
+  MSCCLPP_CUDATHROW(cudaEventRecord(event, stream));
+  pendingContexts_.push_back({std::move(eventPtr), std::move(ctx)});
+}
+
+void NativeAlgorithm::releaseCompletedContexts() {
+  auto done = [](const PendingContext& pending) {
+    cudaError_t status = cudaEventQuery(pending.event.get());
+    if (status == cudaErrorNotReady) return false;
+    MSCCLPP_CUDATHROW(status);
+    return true;
+  };
+  pendingContexts_.erase(std::remove_if(pendingContexts_.begin(), pendingContexts_.end(), done),
+                         pendingContexts_.end());
+}
+
+void NativeAlgorithm::reset() {
+  for (auto& pending : pendingContexts_) {
+    MSCCLPP_CUDATHROW(cudaEventSynchronize(pending.event.get()));
+  }
+  pendingContexts_.clear();
+  capturedContexts_.clear();
+  contexts_.clear();
+}
 
 void AlgorithmCollection::registerAlgorithm(const std::string collective, const std::string algoName,
                                             std::shared_ptr<Algorithm> algorithm) {

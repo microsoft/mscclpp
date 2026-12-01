@@ -10,6 +10,7 @@
 #include <mscclpp/port_channel.hpp>
 #include <mscclpp/switch_channel.hpp>
 #include <mscclpp/utils.hpp>
+#include <type_traits>
 #include <vector>
 
 namespace mscclpp {
@@ -140,6 +141,11 @@ struct AlgorithmCtxKey {
   size_t baseSendSize;
   size_t baseRecvSize;
   int tag;
+  /// Whether the context may be cached and reused by a later call with an equal key. An algorithm that has to
+  /// redo its setup on every call (for example, exchanging buffer handles when symmetric memory is disabled) sets
+  /// this to false. NativeAlgorithm then uses the context for that call only and releases it once the GPU work
+  /// that uses it has finished. This field is not part of the key's identity.
+  bool cacheable = true;
 
   bool operator==(const AlgorithmCtxKey& other) const {
     return baseSendBuff == other.baseSendBuff && baseRecvBuff == other.baseRecvBuff &&
@@ -261,6 +267,20 @@ class NativeAlgorithm : public Algorithm {
   std::unordered_map<std::string, uint64_t> tags_;
   Constraint constraint_;
   std::unordered_map<AlgorithmCtxKey, std::shared_ptr<void>> contexts_;
+
+  /// A context created for one call (non-cacheable key) together with an event recorded after that call.
+  struct PendingContext {
+    std::shared_ptr<std::remove_pointer_t<cudaEvent_t>> event;
+    std::shared_ptr<void> ctx;
+  };
+  /// Non-cacheable contexts whose GPU work may still be running.
+  std::vector<PendingContext> pendingContexts_;
+  /// Non-cacheable contexts used during CUDA graph capture. The graph replays kernels that reference them, so they
+  /// are kept until reset().
+  std::vector<std::shared_ptr<void>> capturedContexts_;
+
+  void holdUncachedContext(std::shared_ptr<void> ctx, cudaStream_t stream, bool capturing);
+  void releaseCompletedContexts();
 
   bool initialized_ = false;
 };

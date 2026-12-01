@@ -33,6 +33,8 @@ constexpr auto cudaErrorContextIsDestroyed = hipErrorContextIsDestroyed;
 constexpr auto cudaErrorInvalidDevice = hipErrorInvalidDevice;
 constexpr auto cudaErrorInvalidValue = hipErrorInvalidValue;
 constexpr auto cudaSuccess = hipSuccess;
+constexpr auto cudaErrorNotReady = hipErrorNotReady;
+constexpr auto cudaEventDisableTiming = hipEventDisableTiming;
 constexpr auto cudaErrorNotSupported = hipErrorNotSupported;
 constexpr auto cudaStreamNonBlocking = hipStreamNonBlocking;
 constexpr auto cudaStreamCaptureModeGlobal = hipStreamCaptureModeGlobal;
@@ -75,6 +77,7 @@ constexpr auto CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL = HIP_POINTER_ATTRIBUTE_DEVIC
 #define cudaEventDestroy(...) hipEventDestroy(__VA_ARGS__)
 #define cudaEventRecord(...) hipEventRecord(__VA_ARGS__)
 #define cudaEventSynchronize(...) hipEventSynchronize(__VA_ARGS__)
+#define cudaEventQuery(...) hipEventQuery(__VA_ARGS__)
 #define cudaEventElapsedTime(...) hipEventElapsedTime(__VA_ARGS__)
 #define cudaGetErrorString(...) hipGetErrorString(__VA_ARGS__)
 #define cudaGetDevice(...) hipGetDevice(__VA_ARGS__)
