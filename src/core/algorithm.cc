@@ -118,6 +118,11 @@ void NativeAlgorithm::holdUncachedContext(std::shared_ptr<void> ctx, cudaStream_
 }
 
 void NativeAlgorithm::releaseCompletedContexts() {
+  // Destroying a context frees device memory and closes IPC mappings, which synchronizes the device and stops the
+  // host from running ahead of the GPU. Release in batches so that cost is paid once per kReleaseBatch calls.
+  // Each pending context holds a few KB of device memory, so the batch bounds the growth.
+  constexpr size_t kReleaseBatch = 256;
+  if (pendingContexts_.size() < kReleaseBatch) return;
   auto done = [](const PendingContext& pending) {
     cudaError_t status = cudaEventQuery(pending.event.get());
     if (status == cudaErrorNotReady) return false;
