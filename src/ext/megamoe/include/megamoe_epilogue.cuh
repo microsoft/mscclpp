@@ -16,7 +16,7 @@ namespace mscclpp::megamoe {
 
 // Token-major post-SwiGLU FC1 scratch [ChunkTokens, 64].
 template <int CtaFc1M>
-MSCCLPP_DEVICE_INLINE int fc1ScratchIndex(int tokenIdx, int featureIdx) {
+MSCCLPP_DEVICE_INLINE int fc1ScratchIdx(int tokenIdx, int featureIdx) {
   static_assert(CtaFc1M == 64);
   int swizzle = ((tokenIdx & 3) << 2) | (((tokenIdx >> 3) & 1) << 4);
   return tokenIdx * CtaFc1M + (featureIdx ^ swizzle);
@@ -57,8 +57,8 @@ MSCCLPP_DEVICE_INLINE void writeSwigluPairsToScratch(float* scratch, int baseTok
 #pragma unroll
   for (int i = 0; i < HalfTokens; i += 2) {
     float2 pair = hal::swigluPair(make_float2(gate[i], gate[i + 1]), make_float2(up[i], up[i + 1]));
-    scratch[fc1ScratchIndex<CtaFc1M>(baseToken + i, outFeature)] = pair.x;
-    scratch[fc1ScratchIndex<CtaFc1M>(baseToken + i + 1, outFeature)] = pair.y;
+    scratch[fc1ScratchIdx<CtaFc1M>(baseToken + i, outFeature)] = pair.x;
+    scratch[fc1ScratchIdx<CtaFc1M>(baseToken + i + 1, outFeature)] = pair.y;
   }
 }
 
@@ -68,8 +68,8 @@ MSCCLPP_DEVICE_INLINE mscclpp::VectorType<float, Features> loadFc1ScratchVector(
   mscclpp::VectorType<float, Features> activated;
 #pragma unroll
   for (int i = 0; i < Features / 4; ++i) {
-    reinterpret_cast<mscclpp::f32x4*>(&activated)[i] = *reinterpret_cast<const mscclpp::f32x4*>(
-        scratch + fc1ScratchIndex<CtaFc1M>(tokenInChunk, featureOffset + 4 * i));
+    reinterpret_cast<mscclpp::f32x4*>(&activated)[i] =
+        *reinterpret_cast<const mscclpp::f32x4*>(scratch + fc1ScratchIdx<CtaFc1M>(tokenInChunk, featureOffset + 4 * i));
   }
   return activated;
 }
@@ -77,7 +77,7 @@ MSCCLPP_DEVICE_INLINE mscclpp::VectorType<float, Features> loadFc1ScratchVector(
 template <class Tiles>
 MSCCLPP_DEVICE_INLINE void computeFc1HiddenCoord(const Task& task, int tokenOffset, int tokenInChunk, int featureOffset,
                                                  int& dstRow, int& column) {
-  dstRow = storageRow<Tiles>(task.tileIdx * Tiles::N + tokenOffset + tokenInChunk);
+  dstRow = storageRowIdx<Tiles>(task.tileIdx * Tiles::N + tokenOffset + tokenInChunk);
   column = task.mTileIdx * Tiles::Fc1M + (blockIdx.x % Tiles::ClusterSize) * Tiles::CtaFc1M + featureOffset;
 }
 
@@ -114,7 +114,7 @@ struct Fc1Activation<ActivationDtype::Bf16> {
     for (int i = 0; i < Features; ++i) weighted[i] = __fmul_rn(weighted[i], weight);
     using PackedBf16 = mscclpp::VectorType<__bfloat16, Features>;
     auto* dst =
-        reinterpret_cast<__bfloat16*>(params.workspace.quantizedHidden) + size_t(storageRow) * intermediate + column;
+        reinterpret_cast<__bfloat16*>(params.workspace.hiddenActivations) + size_t(storageRow) * intermediate + column;
     *reinterpret_cast<PackedBf16*>(dst) = mscclpp::to<PackedBf16>(weighted);
   }
 };
@@ -145,7 +145,7 @@ struct Fc1Activation<ActivationDtype::Fp8Static> {
       int storageRow = 0;
       int column = 0;
       computeFc1HiddenCoord<Tiles>(task, tokenOffset, tokenInChunk, featureOffset, storageRow, column);
-      *reinterpret_cast<decltype(quantized)*>(params.workspace.quantizedHidden + size_t(storageRow) * intermediate +
+      *reinterpret_cast<decltype(quantized)*>(params.workspace.hiddenActivations + size_t(storageRow) * intermediate +
                                               column) = quantized;
     }
   }
@@ -171,9 +171,9 @@ struct Fc1Activation<ActivationDtype::Mxfp8> {
       int column = 0;
       computeFc1HiddenCoord<Tiles>(task, tokenOffset, tokenInChunk, featureOffset, storageRow, column);
       if (threadIdx.x % ThreadsPerScale == 0) {
-        params.workspace.hiddenScale[params.fc2.layout_SFB(cute::make_coord(storageRow, column, 0))] = scale;
+        params.workspace.hiddenScales[params.fc2.layout_SFB(cute::make_coord(storageRow, column, 0))] = scale;
       }
-      *reinterpret_cast<decltype(quantized)*>(params.workspace.quantizedHidden + size_t(storageRow) * intermediate +
+      *reinterpret_cast<decltype(quantized)*>(params.workspace.hiddenActivations + size_t(storageRow) * intermediate +
                                               column) = quantized;
     }
   }
@@ -431,7 +431,7 @@ MSCCLPP_DEVICE_INLINE void runOutputStoreOffloadRole(const KernelParams& params,
       const OutputOffloadTask offloadTask = sharedStorage.outputOffloadTask;
       if (offloadTask.op() == OutputOffloadOp::Stop) break;
       if (offloadTask.op() == OutputOffloadOp::Store) {
-        const int validRows = offloadTask.nTokens();
+        const int validRows = offloadTask.numTokens();
         const int feature =
             offloadTask.mTileIdx() * (CtaTileM * Tiles::ClusterSize) + (blockIdx.x % Tiles::ClusterSize) * CtaTileM;
         const int baseRow = offloadTask.baseRowIdx();
@@ -503,9 +503,9 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
   traceKernel(KernelTracePhase::EpilogueReady, true, int(task.isFc1));
   pipeline.consumer_wait(state);
   traceKernel(KernelTracePhase::EpilogueReady, false, int(task.isFc1));
-  for (int tokenOffset = 0; tokenOffset < task.tokenTile.nTokens; tokenOffset += ChunkTokens) {
-    int validRows = min(int(ChunkTokens), task.tokenTile.nTokens - tokenOffset);
-    bool lastChunk = tokenOffset + ChunkTokens >= task.tokenTile.nTokens;
+  for (int tokenOffset = 0; tokenOffset < task.tokenTile.numTokens; tokenOffset += ChunkTokens) {
+    int validRows = min(int(ChunkTokens), task.tokenTile.numTokens - tokenOffset);
+    bool lastChunk = tokenOffset + ChunkTokens >= task.tokenTile.numTokens;
     int readerGroup = threadIdx.x / CtaTileM;
     if (task.isFc1) {
       int readerThread = threadIdx.x % CtaTileM;
@@ -556,7 +556,7 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
   }
   ++state;
   if (task.isFc1 && threadIdx.x == 0) {
-    hal::atomicAddGlobalRelease(params.workspace.hiddenReady + size_t(task.tileIdx) * ReadyFlagStride);
+    hal::atomicAddGlobalRelease(params.workspace.hiddenReadyFlags + size_t(task.tileIdx) * ReadyFlagStride);
   }
 #endif
 }
@@ -567,9 +567,9 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
                                            int nTasks, __bfloat16* finalOutput = nullptr, int nTokens = 0) {
   hal::regAlloc<KernelParams::Collective::EpilogueRegisters>();
   typename Accumulate::PipelineState state;
-  const int nTokenTiles = taskTokenTiles(params, nTokens);
-  const int nLocalExperts = params.config.numExperts / params.config.worldSize;
-  const auto scheduler = makeTaskScheduler<KernelParams>(nTokenTiles, nLocalExperts, hidden, intermediate);
+  const int numTokenTiles = numTaskTokenTiles(params, nTokens);
+  const int numLocalExperts = params.config.numExperts / params.config.worldSize;
+  const auto scheduler = makeTaskScheduler<KernelParams>(numTokenTiles, numLocalExperts, hidden, intermediate);
   const int nClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
   const bool interleaved = scheduler.isInterleaved;
   constexpr bool OffloadOutput = UseOutputOffload<Schedule, LocalMode, KernelParams>;

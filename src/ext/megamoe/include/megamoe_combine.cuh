@@ -15,7 +15,7 @@ namespace mscclpp::megamoe {
 constexpr int MaxCombineSlots = 8;
 
 // 16-byte vectors processed per thread per combine task; 8-slot batches use 1 vector to fit in 128 registers.
-__host__ __device__ constexpr int combineItems(int slots) { return slots <= 2 ? 8 : (slots <= 4 ? 4 : 1); }
+__host__ __device__ constexpr int numCombineItems(int slots) { return slots <= 2 ? 8 : (slots <= 4 ? 4 : 1); }
 
 template <ActivationDtype ActDtype>
 struct PartialOutput {
@@ -145,7 +145,7 @@ MSCCLPP_DEVICE_INLINE void combineSlots(const KernelParams& params, int nTokens,
   using Partial = PartialOutput<KernelParams::Activation>;
   using PackedPartial = typename Partial::PackedType;
   constexpr int Elements = mscclpp::bf16x8::Size;
-  constexpr int Items = combineItems(Slots);
+  constexpr int Items = numCombineItems(Slots);
   constexpr int TaskVectors = Items * WARP_SIZE;
   static_assert((Hidden == 0 || Hidden % Elements == 0) && Slots <= MaxCombineSlots);
 
@@ -200,7 +200,7 @@ MSCCLPP_DEVICE_INLINE bool hasCombineWork(const KernelParams& params, int nToken
   const int vectors = (Hidden > 0 ? Hidden : params.config.hidden) / mscclpp::bf16x8::Size;
   const int topK = params.config.topK;
   const int slots = topK == 1 ? 1 : (topK == 2 ? 2 : (topK <= 4 ? 4 : MaxCombineSlots));
-  const int items = combineItems(slots);
+  const int items = numCombineItems(slots);
   const int tokenTasks = (vectors + items * WARP_SIZE - 1) / (items * WARP_SIZE);
   return int(blockIdx.x) < nTokens * tokenTasks;
 }

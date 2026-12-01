@@ -82,13 +82,13 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
       if (!task.isFc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
         traceKernel(KernelTracePhase::TokenReady, true, int(task.isFc1));
         if (laneIdx == 0)
-          hal::waitAtLeast(params.workspace.hiddenReady + size_t(task.tileIdx) * ReadyFlagStride,
-                           fc1CompletionCount<KernelParams>(intermediate));
+          hal::waitAtLeast(params.workspace.hiddenReadyFlags + size_t(task.tileIdx) * ReadyFlagStride,
+                           numFc1Completions<KernelParams>(intermediate));
         __syncwarp();
         traceKernel(KernelTracePhase::TokenReady, false, int(task.isFc1));
       }
       auto coord = taskCoord(params, task, ctaIdx);
-      int kTiles = taskKTiles(params, task, hidden, intermediate);
+      int kTiles = numTaskKTiles(params, task, hidden, intermediate);
       auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
       traceKernel(phase, true, i);
       auto loadTiles = [&](int first, int count) {
@@ -99,20 +99,21 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
             if (warpIdx == Schedule::LoadWarp)
               return task.isFc1
                          ? firstMainloop.template load<1, ActDtype>(producerPipeline, state, load1, coord, iterator,
-                                                                    count, task.tokenTile.nTokens, weightEvictNormal)
+                                                                    count, task.tokenTile.numTokens, weightEvictNormal)
                          : secondMainloop.template load<1, ActDtype>(producerPipeline, state, load2, coord, iterator,
-                                                                     count, task.tokenTile.nTokens, weightEvictNormal);
+                                                                     count, task.tokenTile.numTokens,
+                                                                     weightEvictNormal);
             return task.isFc1
                        ? firstMainloop.template load<2, ActDtype>(producerPipeline, state, load1, coord, iterator,
-                                                                  count, task.tokenTile.nTokens, weightEvictNormal)
+                                                                  count, task.tokenTile.numTokens, weightEvictNormal)
                        : secondMainloop.template load<2, ActDtype>(producerPipeline, state, load2, coord, iterator,
-                                                                   count, task.tokenTile.nTokens, weightEvictNormal);
+                                                                   count, task.tokenTile.numTokens, weightEvictNormal);
           } else {
             return task.isFc1
                        ? firstMainloop.template load<0, ActDtype>(loadPipeline, state, load1, coord, iterator, count,
-                                                                  task.tokenTile.nTokens, weightEvictNormal)
+                                                                  task.tokenTile.numTokens, weightEvictNormal)
                        : secondMainloop.template load<0, ActDtype>(loadPipeline, state, load2, coord, iterator, count,
-                                                                   task.tokenTile.nTokens, weightEvictNormal);
+                                                                   task.tokenTile.numTokens, weightEvictNormal);
           }
         }(fc1, fc2);
         state = get<0>(result);
@@ -123,7 +124,7 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
           traceKernel(KernelTracePhase::TokenReady, true, first / TilesPerChunk);
           if (laneIdx == 0)
             hal::waitAtLeast(inputChunkReadyFlag<Types>(params.workspace, hidden, task.tileIdx, first / TilesPerChunk),
-                             task.tokenTile.nTokens);
+                             task.tokenTile.numTokens);
           __syncwarp();
           traceKernel(KernelTracePhase::TokenReady, false, first / TilesPerChunk);
           int count = min(TilesPerChunk, kTiles - first);
@@ -238,9 +239,9 @@ struct W4A8ComputeContext {
   typename KernelParams::Collective::Mainloop fc2;
   ProblemShape shape1;
   ProblemShape shape2;
-  int nTokenTiles;
-  int nTasks;
-  int nLocalExperts;
+  int numTokenTiles;
+  int numTasks;
+  int numLocalExperts;
 };
 
 template <class KernelParams>
@@ -250,17 +251,17 @@ MSCCLPP_DEVICE_INLINE W4A8ComputeContext<KernelParams> makeW4A8ComputeContext(co
   using ClusterShape = typename Types::ClusterShape;
   const int hidden = params.config.hidden;
   const int intermediate = params.config.intermediate;
-  const int nTokenTiles = params.workspace.control->nTokenTiles;
-  const int nTasks = nTokenTiles * (fc1TaskTiles<KernelParams>(intermediate) + fc2TaskTiles<KernelParams>(hidden));
-  const int nLocalExperts = params.config.numExperts / params.config.worldSize;
-  const int storageRows = storageRow<typename KernelParams::Tiles>(params.workspace.poolRows);
+  const int numTokenTiles = params.workspace.control->numTokenTiles;
+  const int numTasks = numTokenTiles * (numFc1Tiles<KernelParams>(intermediate) + numFc2Tiles<KernelParams>(hidden));
+  const int numLocalExperts = params.config.numExperts / params.config.worldSize;
+  const int storageRows = storageRowIdx<typename KernelParams::Tiles>(params.workspace.numPoolRows);
   return W4A8ComputeContext<KernelParams>{Mainloop(params.fc1, ClusterShape{}, ctaIdx),
                                           Mainloop(params.fc2, ClusterShape{}, ctaIdx),
-                                          ProblemShape{2 * intermediate, storageRows, hidden, nLocalExperts},
-                                          ProblemShape{hidden, storageRows, intermediate, nLocalExperts},
-                                          nTokenTiles,
-                                          nTasks,
-                                          nLocalExperts};
+                                          ProblemShape{2 * intermediate, storageRows, hidden, numLocalExperts},
+                                          ProblemShape{hidden, storageRows, intermediate, numLocalExperts},
+                                          numTokenTiles,
+                                          numTasks,
+                                          numLocalExperts};
 }
 
 template <class KernelParams, class Storage, class Pipelines>
@@ -269,8 +270,8 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadStage(const KernelParams& params, Storage&
   auto computeCtx = makeW4A8ComputeContext(params, threadLoc.ctaIdx);
   runW4A8LoadRole(params, sharedStorage, pipelines.load, pipelines.activation, computeCtx.fc1, computeCtx.fc2,
                   computeCtx.shape1, computeCtx.shape2, params.config.hidden, params.config.intermediate,
-                  threadLoc.warpIdx, threadLoc.laneIdx, threadLoc.ctaIdx, threadLoc.clusterIdx, computeCtx.nTasks,
-                  computeCtx.nTokenTiles, computeCtx.nLocalExperts);
+                  threadLoc.warpIdx, threadLoc.laneIdx, threadLoc.ctaIdx, threadLoc.clusterIdx, computeCtx.numTasks,
+                  computeCtx.numTokenTiles, computeCtx.numLocalExperts);
 }
 
 template <class KernelParams, class Storage, class Pipelines>
@@ -283,7 +284,7 @@ MSCCLPP_DEVICE_INLINE void runW4A8MmaStage(const KernelParams& params, Storage& 
   Mainloop::set_tmem_offsets(tmemStorage, sharedStorage.tmem);
   runMmaRole(params, sharedStorage, pipelines.load, pipelines.activation, pipelines.accumulate, computeCtx.fc1,
              tmemStorage, params.config.hidden, params.config.intermediate, threadLoc.warpIdx, threadLoc.ctaIdx,
-             threadLoc.clusterIdx, computeCtx.nTasks, computeCtx.nTokenTiles, computeCtx.nLocalExperts);
+             threadLoc.clusterIdx, computeCtx.numTasks, computeCtx.numTokenTiles, computeCtx.numLocalExperts);
 }
 
 template <class Schedule, class KernelParams, class Storage, class Pipelines>
@@ -296,7 +297,7 @@ MSCCLPP_DEVICE_INLINE void runW4A8EpilogueStage(const KernelParams& params, Stor
   auto tmemStorage = Mainloop::template init_tmem_tensors<EpilogueTile, false>(EpilogueTile{});
   Mainloop::set_tmem_offsets(tmemStorage, sharedStorage.tmem);
   runEpilogueRole<Schedule>(params, sharedStorage, pipelines.accumulate, tmemStorage.accumulators, params.config.hidden,
-                            params.config.intermediate, threadLoc.clusterIdx, computeCtx.nTasks, output, nTokens);
+                            params.config.intermediate, threadLoc.clusterIdx, computeCtx.numTasks, output, nTokens);
 }
 
 template <class Types, class RoleFn>

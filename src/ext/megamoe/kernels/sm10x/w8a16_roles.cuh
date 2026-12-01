@@ -104,7 +104,7 @@ MSCCLPP_DEVICE_INLINE int runW8A16RoutingStage(const KernelParams& params, int n
       prepareRoutes<false>(params, nTokens, ids, scores);
     }
     traceKernel(KernelTracePhase::Routing, false);
-    return params.workspace.control->nTokenTiles;
+    return params.workspace.control->numTokenTiles;
   }
 }
 
@@ -198,7 +198,7 @@ MSCCLPP_DEVICE_INLINE void runW8A16TransformRole(const KernelParams& params, int
       auto phase = task.isFc1 ? KernelTracePhase::TransformFc1 : KernelTracePhase::TransformFc2;
       traceKernel(phase, true, i);
       transformWeights<Local>(loadPipeline, loadState, transformPipeline, transformState, inputs,
-                              taskKTiles(params, task, hidden, intermediate));
+                              numTaskKTiles(params, task, hidden, intermediate));
       if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters, nTokens);
       traceKernel(phase, false, i);
     }
@@ -212,8 +212,8 @@ MSCCLPP_DEVICE_INLINE void loadW8A16ActivationTiles(const KernelParams& params, 
   using Types = typename KernelParams::Collective;
   if constexpr (Local) {
     if (!task.isFc1)
-      hal::waitAtLeast(params.workspace.hiddenReady + size_t(task.tileIdx) * ReadyFlagStride,
-                       fc1CompletionCount<KernelParams>(intermediate));
+      hal::waitAtLeast(params.workspace.hiddenReadyFlags + size_t(task.tileIdx) * ReadyFlagStride,
+                       numFc1Completions<KernelParams>(intermediate));
     loadTiles(0, kTiles);
     return;
   }
@@ -222,14 +222,14 @@ MSCCLPP_DEVICE_INLINE void loadW8A16ActivationTiles(const KernelParams& params, 
     for (int first = 0; first < kTiles; first += TilesPerChunk) {
       traceKernel(KernelTracePhase::TokenReady, true, first / TilesPerChunk);
       hal::waitAtLeast(inputChunkReadyFlag<Types>(params.workspace, hidden, task.tileIdx, first / TilesPerChunk),
-                       task.tokenTile.nTokens);
+                       task.tokenTile.numTokens);
       traceKernel(KernelTracePhase::TokenReady, false, first / TilesPerChunk);
       loadTiles(first, min(TilesPerChunk, kTiles - first));
     }
   } else {
     traceKernel(KernelTracePhase::TokenReady, true, int(task.isFc1));
-    hal::waitAtLeast(params.workspace.hiddenReady + size_t(task.tileIdx) * ReadyFlagStride,
-                     fc1CompletionCount<KernelParams>(intermediate));
+    hal::waitAtLeast(params.workspace.hiddenReadyFlags + size_t(task.tileIdx) * ReadyFlagStride,
+                     numFc1Completions<KernelParams>(intermediate));
     traceKernel(KernelTracePhase::TokenReady, false, int(task.isFc1));
     loadTiles(0, kTiles);
   }
@@ -246,15 +246,15 @@ struct W8A16ComputeContext {
   Accumulators accumulators;
   ProblemShape shape1;
   ProblemShape shape2;
-  int nTokenTiles;
-  int nTasks;
-  int nLocalExperts;
+  int numTokenTiles;
+  int numTasks;
+  int numLocalExperts;
 };
 
 template <class KernelParams, class Storage>
 MSCCLPP_DEVICE_INLINE W8A16ComputeContext<KernelParams> makeW8A16ComputeContext(const KernelParams& params,
                                                                                 Storage& sharedStorage, int ctaIdx,
-                                                                                int nTokenTiles) {
+                                                                                int numTokenTiles) {
   using namespace cute;
   using Types = typename KernelParams::Collective;
   using Mainloop = typename Types::Mainloop;
@@ -266,17 +266,17 @@ MSCCLPP_DEVICE_INLINE W8A16ComputeContext<KernelParams> makeW8A16ComputeContext(
   auto acc =
       Mainloop::TiledMma::make_fragment_C(append(fc1.partition_accumulator_shape(), Int<Types::Accumulate::Stages>{}));
   acc.data() = sharedStorage.tmem;
-  const int nTasks = nTokenTiles * (fc1TaskTiles<KernelParams>(intermediate) + fc2TaskTiles<KernelParams>(hidden));
-  const int nLocalExperts = params.config.numExperts / params.config.worldSize;
+  const int numTasks = numTokenTiles * (numFc1Tiles<KernelParams>(intermediate) + numFc2Tiles<KernelParams>(hidden));
+  const int numLocalExperts = params.config.numExperts / params.config.worldSize;
   return W8A16ComputeContext<KernelParams>{
       fc1,
       fc2,
       acc,
-      ProblemShape{2 * intermediate, params.workspace.poolRows, hidden, nLocalExperts},
-      ProblemShape{hidden, params.workspace.poolRows, intermediate, nLocalExperts},
-      nTokenTiles,
-      nTasks,
-      nLocalExperts};
+      ProblemShape{2 * intermediate, params.workspace.numPoolRows, hidden, numLocalExperts},
+      ProblemShape{hidden, params.workspace.numPoolRows, intermediate, numLocalExperts},
+      numTokenTiles,
+      numTasks,
+      numLocalExperts};
 }
 
 template <class KernelParams, class Storage, class LoadA, class ComputeCtx>
@@ -291,15 +291,15 @@ MSCCLPP_DEVICE_INLINE void runW8A16LoadAStage(const KernelParams& params, Storag
   auto load1 = computeCtx.fc1.load_init(computeCtx.shape1, params.fc1, sharedStorage.tensors);
   auto load2 = computeCtx.fc2.load_init(computeCtx.shape2, params.fc2, sharedStorage.tensors);
   const auto scheduler =
-      makeTaskScheduler<KernelParams>(computeCtx.nTokenTiles, computeCtx.nLocalExperts, hidden, intermediate);
+      makeTaskScheduler<KernelParams>(computeCtx.numTokenTiles, computeCtx.numLocalExperts, hidden, intermediate);
   const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
-  if (threadLoc.clusterIdx < computeCtx.nTasks) {
+  if (threadLoc.clusterIdx < computeCtx.numTasks) {
     Task nextTask = scheduler.taskAt(params, threadLoc.clusterIdx, nTokens);
-    for (int i = threadLoc.clusterIdx; i < computeCtx.nTasks; i += numClusters) {
+    for (int i = threadLoc.clusterIdx; i < computeCtx.numTasks; i += numClusters) {
       Task task = nextTask;
-      const bool hasNext = (i + numClusters) < computeCtx.nTasks;
+      const bool hasNext = (i + numClusters) < computeCtx.numTasks;
       auto coord = taskCoord(params, task, threadLoc.ctaIdx);
-      int kTiles = taskKTiles(params, task, hidden, intermediate);
+      int kTiles = numTaskKTiles(params, task, hidden, intermediate);
       const bool weightEvictNormal =
           KernelParams::LocalExpert ? (nTokens > KernelParams::Tiles::N) : task.tokenTile.weightEvictNormal();
       auto iterator = cute::make_coord_iterator(0, kTiles);
@@ -329,23 +329,23 @@ MSCCLPP_DEVICE_INLINE void runW8A16LoadBStage(const KernelParams& params, Storag
   auto load1 = computeCtx.fc1.load_init(computeCtx.shape1, params.fc1, sharedStorage.tensors);
   auto load2 = computeCtx.fc2.load_init(computeCtx.shape2, params.fc2, sharedStorage.tensors);
   const auto scheduler =
-      makeTaskScheduler<KernelParams>(computeCtx.nTokenTiles, computeCtx.nLocalExperts, hidden, intermediate);
+      makeTaskScheduler<KernelParams>(computeCtx.numTokenTiles, computeCtx.numLocalExperts, hidden, intermediate);
   const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
-  if (threadLoc.clusterIdx < computeCtx.nTasks) {
+  if (threadLoc.clusterIdx < computeCtx.numTasks) {
     Task nextTask = scheduler.taskAt(params, threadLoc.clusterIdx, nTokens);
-    for (int i = threadLoc.clusterIdx; i < computeCtx.nTasks; i += numClusters) {
+    for (int i = threadLoc.clusterIdx; i < computeCtx.numTasks; i += numClusters) {
       Task task = nextTask;
-      const bool hasNext = (i + numClusters) < computeCtx.nTasks;
+      const bool hasNext = (i + numClusters) < computeCtx.numTasks;
       auto coord = taskCoord(params, task, threadLoc.ctaIdx);
-      int kTiles = taskKTiles(params, task, hidden, intermediate);
+      int kTiles = numTaskKTiles(params, task, hidden, intermediate);
       auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
       traceKernel(phase, true, i);
       loadW8A16ActivationTiles<Local>(params, task, hidden, intermediate, kTiles, [&](int first, int count) {
         auto iterator = cute::make_coord_iterator(first, kTiles);
         auto result = task.isFc1 ? computeCtx.fc1.load_B(params.fc1, bPipeline, state, load1, coord, iterator, count,
-                                                         task.tokenTile.nTokens)
+                                                         task.tokenTile.numTokens)
                                  : computeCtx.fc2.load_B(params.fc2, bPipeline, state, load2, coord, iterator, count,
-                                                         task.tokenTile.nTokens);
+                                                         task.tokenTile.numTokens);
         state = get<0>(result);
       });
       if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters, nTokens);
@@ -361,8 +361,8 @@ MSCCLPP_DEVICE_INLINE void runW8A16TransformStage(const KernelParams& params, St
                                                   const KernelThreadLocation& threadLoc, int nTokens) {
   runW8A16TransformRole<Local>(params, nTokens, sharedStorage, aPipeline, tPipeline, computeCtx.fc1, computeCtx.shape1,
                                computeCtx.accumulators, params.config.hidden, params.config.intermediate,
-                               threadLoc.clusterIdx, computeCtx.nTasks, computeCtx.nTokenTiles,
-                               computeCtx.nLocalExperts);
+                               threadLoc.clusterIdx, computeCtx.numTasks, computeCtx.numTokenTiles,
+                               computeCtx.numLocalExperts);
 }
 
 template <bool Local, class Schedule, class KernelParams, class Storage, class Pipelines, class ComputeCtx>
@@ -372,7 +372,7 @@ MSCCLPP_DEVICE_INLINE void runW8A16MmaStage(const KernelParams& params, Storage&
   runW8A16MmaRole<Local, Schedule>(
       params, nTokens, sharedStorage, pipelines.loadB, pipelines.transform, pipelines.accumulate, computeCtx.fc1,
       computeCtx.accumulators, params.config.hidden, params.config.intermediate, threadLoc.warpIdx, threadLoc.ctaIdx,
-      threadLoc.clusterIdx, computeCtx.nTasks, computeCtx.nTokenTiles, computeCtx.nLocalExperts);
+      threadLoc.clusterIdx, computeCtx.numTasks, computeCtx.numTokenTiles, computeCtx.numLocalExperts);
 }
 
 template <class Schedule, int LocalMode, class KernelParams, class Storage, class Accumulate, class ComputeCtx>
@@ -381,7 +381,7 @@ MSCCLPP_DEVICE_INLINE void runW8A16EpilogueStage(const KernelParams& params, Sto
                                                  const KernelThreadLocation& threadLoc, int nTokens,
                                                  __bfloat16* output) {
   runEpilogueRole<Schedule, LocalMode>(params, sharedStorage, cPipeline, computeCtx.accumulators, params.config.hidden,
-                                       params.config.intermediate, threadLoc.clusterIdx, computeCtx.nTasks, output,
+                                       params.config.intermediate, threadLoc.clusterIdx, computeCtx.numTasks, output,
                                        nTokens);
 }
 

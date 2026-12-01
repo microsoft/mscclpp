@@ -91,18 +91,18 @@ MSCCLPP_DEVICE_INLINE void enableMmaAccumulate(TiledMma& tiledMma) {
 }
 
 template <class TiledMma>
-MSCCLPP_DEVICE_INLINE uint32_t makeW8A16MmaInstrDesc(const TiledMma& tiledMma) {
+MSCCLPP_DEVICE_INLINE uint32_t makeMmaInstrDesc(const TiledMma& tiledMma) {
   return uint32_t(cute::UMMA::make_runtime_instr_desc<>(tiledMma.idesc_) >> 32);
 }
 
 template <class TiledMma>
-MSCCLPP_DEVICE_INLINE uint32_t makeW4A8MmaInstrDesc(const TiledMma& tiledMma, uint32_t scaleA, uint32_t scaleB) {
+MSCCLPP_DEVICE_INLINE uint32_t makeMmaInstrDesc(const TiledMma& tiledMma, uint32_t scaleA, uint32_t scaleB) {
   return uint32_t(cute::UMMA::make_runtime_instr_desc_block_scaled<>(tiledMma.idesc_, scaleA, scaleB) >> 32);
 }
 
 template <class Arch = ActiveArch>
-MSCCLPP_DEVICE_INLINE void issueMmaW8A16(uint32_t destination, uint32_t weightAddress, uint64_t activationDescriptor,
-                                         uint32_t instruction, uint32_t accumulate) {
+MSCCLPP_DEVICE_INLINE void issueMmaF16(uint32_t destination, uint32_t weightAddress, uint64_t activationDescriptor,
+                                       uint32_t instruction, uint32_t accumulate) {
   asm volatile(
       "{ .reg .pred p; setp.ne.b32 p, %4, 0;"
       "tcgen05.mma.cta_group::2.kind::f16 [%0], [%1], %2, %3,"
@@ -113,9 +113,9 @@ MSCCLPP_DEVICE_INLINE void issueMmaW8A16(uint32_t destination, uint32_t weightAd
 }
 
 template <int ClusterSize, class Arch = ActiveArch>
-MSCCLPP_DEVICE_INLINE void issueMmaW4A8BlockScaled(uint32_t destination, uint64_t descriptorA, uint64_t descriptorB,
-                                                   uint32_t instruction, uint32_t scaleA, uint32_t scaleB,
-                                                   uint32_t accumulate) {
+MSCCLPP_DEVICE_INLINE void issueMmaBlockScaled(uint32_t destination, uint64_t descriptorA, uint64_t descriptorB,
+                                               uint32_t instruction, uint32_t scaleA, uint32_t scaleB,
+                                               uint32_t accumulate) {
   static_assert(ClusterSize == 1 || ClusterSize == 2);
   if constexpr (ClusterSize == 1) {
     asm volatile(

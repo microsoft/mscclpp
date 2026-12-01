@@ -60,14 +60,14 @@ struct KernelLaunchConfig<WeightDtype::Mxfp8, Local> {
 
 struct Control {
   uint64_t epoch;
-  int nTokenTiles;
+  int numTokenTiles;
   uint32_t residentGridSyncState;
 };
 
 // Routing exchanges a rank's routes in chunks of one route per kernel thread; even an empty batch has one chunk.
 constexpr int RouteChunk = KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads;
 
-__host__ __device__ constexpr int routeChunks(int routes) {
+__host__ __device__ constexpr int numRouteChunks(int routes) {
   return routes > RouteChunk ? routes / RouteChunk + (routes % RouteChunk != 0) : 1;
 }
 
@@ -80,7 +80,7 @@ struct alignas(16) Route {
 
 struct alignas(8) TokenTile {
   int16_t expertIdx;
-  int16_t nTokens;
+  int16_t numTokens;
   int16_t tileIdxInGroup;
   // Packs log2(tile-group size) in the low bits and the weight L2 eviction flag in bit 8.
   int16_t packedFlags;
@@ -88,9 +88,9 @@ struct alignas(8) TokenTile {
   static constexpr int TileGroupSizeLog2Mask = 0x7f;
   static constexpr int16_t WeightEvictNormalFlag = int16_t(1 << 8);
 
-  __host__ __device__ static constexpr TokenTile make(int expertIdx, int nTokens, int tileIdxInGroup = 0,
+  __host__ __device__ static constexpr TokenTile make(int expertIdx, int numTokens, int tileIdxInGroup = 0,
                                                       int tileGroupSizeLog2 = 0, bool weightEvictNormal = false) {
-    return TokenTile{int16_t(expertIdx), int16_t(nTokens), int16_t(tileIdxInGroup),
+    return TokenTile{int16_t(expertIdx), int16_t(numTokens), int16_t(tileIdxInGroup),
                      int16_t(tileGroupSizeLog2 | (weightEvictNormal ? WeightEvictNormalFlag : 0))};
   }
 
@@ -101,81 +101,82 @@ struct alignas(8) TokenTile {
 
 static_assert(sizeof(TokenTile) == sizeof(uint2));
 
-// Partitions an expert's routed rows into greedy full TileN blocks followed by one tail block.
+// Partitions an expert's routed tokens into greedy full TileN tiles followed by one tail tile.
 template <int TileN_>
 struct GreedyTokenTilePolicy {
   static constexpr int TileN = TileN_;
   static constexpr bool HasUniformFullTiles = true;
 
-  __host__ __device__ static constexpr int numBlocks(int nExpertRows) { return (nExpertRows + TileN - 1) / TileN; }
+  __host__ __device__ static constexpr int numTiles(int nExpertTokens) { return (nExpertTokens + TileN - 1) / TileN; }
 
-  __host__ __device__ static constexpr int nominalTileRows(int) { return TileN; }
+  __host__ __device__ static constexpr int numTokensPerTile(int) { return TileN; }
 
-  __host__ __device__ static constexpr int blockRows(int nExpertRows, int blockIdxInExpert, int) {
-    const int remaining = nExpertRows - blockIdxInExpert * TileN;
+  __host__ __device__ static constexpr int numTokensInTile(int nExpertTokens, int tileIdxInExpert, int) {
+    const int remaining = nExpertTokens - tileIdxInExpert * TileN;
     return remaining < TileN ? remaining : TileN;
   }
 
-  __host__ __device__ static constexpr int routeSlot(int firstBlock, int, int localRow) {
-    return firstBlock * TileN + localRow;
+  __host__ __device__ static constexpr int routeIdx(int firstTileIdx, int, int tokenIdxInExpert) {
+    return firstTileIdx * TileN + tokenIdxInExpert;
   }
 
   template <int DispatchWarps>
-  __host__ __device__ static constexpr int dispatchGroupsPerTile(int) {
+  __host__ __device__ static constexpr int numDispatchGroupsPerTile(int) {
     return (TileN + DispatchWarps - 1) / DispatchWarps;
   }
 
   template <int DispatchWarps>
-  __host__ __device__ static constexpr int numDispatchGroups(int nExpertRows) {
+  __host__ __device__ static constexpr int numDispatchGroups(int nExpertTokens) {
     constexpr int groupsPerTile = (TileN + DispatchWarps - 1) / DispatchWarps;
-    const int nFullTiles = nExpertRows / TileN;
-    const int nTailRows = nExpertRows - nFullTiles * TileN;
-    return nFullTiles * groupsPerTile + (nTailRows + DispatchWarps - 1) / DispatchWarps;
+    const int nFullTiles = nExpertTokens / TileN;
+    const int nTailTokens = nExpertTokens - nFullTiles * TileN;
+    return nFullTiles * groupsPerTile + (nTailTokens + DispatchWarps - 1) / DispatchWarps;
   }
 };
 
-// Evenly partitions multi-tile experts into RowAlignment-aligned tiles while keeping the total block count unchanged.
-template <int TileN_, int RowAlignment = 32>
+// Evenly partitions multi-tile experts into TokenAlignment-aligned tiles while keeping the total tile count unchanged.
+template <int TileN_, int TokenAlignment = 32>
 struct BalancedTokenTilePolicy {
   static constexpr int TileN = TileN_;
   static constexpr bool HasUniformFullTiles = false;
-  static_assert(TileN % RowAlignment == 0);
+  static_assert(TileN % TokenAlignment == 0);
 
-  __host__ __device__ static constexpr int numBlocks(int nExpertRows) { return (nExpertRows + TileN - 1) / TileN; }
+  __host__ __device__ static constexpr int numTiles(int nExpertTokens) { return (nExpertTokens + TileN - 1) / TileN; }
 
-  __host__ __device__ static constexpr int nominalTileRows(int nExpertRows) {
-    const int blocks = numBlocks(nExpertRows);
-    if (blocks <= 1) return TileN;
-    const int perBlock = (nExpertRows + blocks - 1) / blocks;
-    const int aligned = (perBlock + RowAlignment - 1) & ~(RowAlignment - 1);
+  __host__ __device__ static constexpr int numTokensPerTile(int nExpertTokens) {
+    const int nTiles = numTiles(nExpertTokens);
+    if (nTiles <= 1) return TileN;
+    const int perTile = (nExpertTokens + nTiles - 1) / nTiles;
+    const int aligned = (perTile + TokenAlignment - 1) & ~(TokenAlignment - 1);
     return aligned < TileN ? aligned : TileN;
   }
 
-  __host__ __device__ static constexpr int blockRows(int nExpertRows, int blockIdxInExpert, int tileRows) {
-    const int remaining = nExpertRows - blockIdxInExpert * tileRows;
-    return remaining < tileRows ? remaining : tileRows;
+  __host__ __device__ static constexpr int numTokensInTile(int nExpertTokens, int tileIdxInExpert,
+                                                           int maxTokensPerTile) {
+    const int remaining = nExpertTokens - tileIdxInExpert * maxTokensPerTile;
+    return remaining < maxTokensPerTile ? remaining : maxTokensPerTile;
   }
 
-  __host__ __device__ static constexpr int routeSlot(int firstBlock, int tileRows, int localRow) {
-    if (tileRows == TileN) return firstBlock * TileN + localRow;
-    const int blockInExpert = localRow / tileRows;
-    const int rowInBlock = localRow - blockInExpert * tileRows;
-    return (firstBlock + blockInExpert) * TileN + rowInBlock;
-  }
-
-  template <int DispatchWarps>
-  __host__ __device__ static constexpr int dispatchGroupsPerTile(int nExpertRows) {
-    static_assert(RowAlignment % DispatchWarps == 0);
-    return nominalTileRows(nExpertRows) / DispatchWarps;
+  __host__ __device__ static constexpr int routeIdx(int firstTileIdx, int maxTokensPerTile, int tokenIdxInExpert) {
+    if (maxTokensPerTile == TileN) return firstTileIdx * TileN + tokenIdxInExpert;
+    const int tileInExpert = tokenIdxInExpert / maxTokensPerTile;
+    const int tokenInTile = tokenIdxInExpert - tileInExpert * maxTokensPerTile;
+    return (firstTileIdx + tileInExpert) * TileN + tokenInTile;
   }
 
   template <int DispatchWarps>
-  __host__ __device__ static constexpr int numDispatchGroups(int nExpertRows) {
-    const int blocks = numBlocks(nExpertRows);
-    if (blocks == 0) return 0;
-    const int tileRows = nominalTileRows(nExpertRows);
-    const int lastRows = nExpertRows - (blocks - 1) * tileRows;
-    return (blocks - 1) * (tileRows / DispatchWarps) + (lastRows + DispatchWarps - 1) / DispatchWarps;
+  __host__ __device__ static constexpr int numDispatchGroupsPerTile(int nExpertTokens) {
+    static_assert(TokenAlignment % DispatchWarps == 0);
+    return numTokensPerTile(nExpertTokens) / DispatchWarps;
+  }
+
+  template <int DispatchWarps>
+  __host__ __device__ static constexpr int numDispatchGroups(int nExpertTokens) {
+    const int nTiles = numTiles(nExpertTokens);
+    if (nTiles == 0) return 0;
+    const int maxTokensPerTile = numTokensPerTile(nExpertTokens);
+    const int tailTokens = nExpertTokens - (nTiles - 1) * maxTokensPerTile;
+    return (nTiles - 1) * (maxTokensPerTile / DispatchWarps) + (tailTokens + DispatchWarps - 1) / DispatchWarps;
   }
 };
 
@@ -193,26 +194,26 @@ struct Task {
 
 struct Workspace {
   Control* control;
-  int* counts;
-  int* starts;
-  int* cursors;
-  int* inputReady;
-  int* hiddenReady;
-  int* inputChunkReady;
+  int* routingCountsPerExpert;
+  int* firstRouteIdxPerExpert;
+  int* numTokensPerExpert;
+  int* inputReadyFlags;
+  int* hiddenReadyFlags;
+  int* inputChunkReadyFlags;
   Route* routes;
   TokenTile* tokenTiles;
-  uint8_t* quantizedInput;
-  uint8_t* inputScale;
-  uint8_t* quantizedHidden;
-  uint8_t* hiddenScale;
-  int poolRows;
+  uint8_t* inputActivations;
+  uint8_t* inputScales;
+  uint8_t* hiddenActivations;
+  uint8_t* hiddenScales;
+  int numPoolRows;
 };
 
 template <class Tiles>
-__host__ __device__ constexpr int storageRow(int row) {
+__host__ __device__ constexpr int storageRowIdx(int rowIdx) {
   // Block-scaled MMA requires an even TMEM scale-column address. N32 tiles
   // therefore occupy alternating halves of a 64-row activation/scale pitch.
-  return row / Tiles::N * Tiles::TokenStride + row % Tiles::N;
+  return rowIdx / Tiles::N * Tiles::TokenStride + rowIdx % Tiles::N;
 }
 
 constexpr int MxfpScaleBlockSize = 32;
@@ -225,7 +226,7 @@ __host__ __device__ constexpr int alignedMxfpScaleBytes(int elemBytes) {
 __host__ __device__ constexpr int sourceScaleStride(int hidden) { return alignedMxfpScaleBytes(hidden); }
 
 template <class Types>
-__host__ __device__ constexpr int inputChunkCount(int hidden) {
+__host__ __device__ constexpr int numInputChunks(int hidden) {
   constexpr int ElemBytes = Types::WeightMxfp4 ? sizeof(uint8_t) : sizeof(__bfloat16);
   return (hidden * ElemBytes + Types::DispatchChunk - 1) / Types::DispatchChunk;
 }
@@ -234,11 +235,11 @@ constexpr int ReadyFlagStride = 32;
 
 template <class Types>
 MSCCLPP_DEVICE_INLINE int* inputChunkReadyFlag(const Workspace& workspace, int hidden, int tileIdx, int chunkIdx) {
-  int chunks = inputChunkCount<Types>(hidden);
+  int chunks = numInputChunks<Types>(hidden);
   // The last chunk also publishes full-row readiness.
   return chunkIdx == chunks - 1
-             ? workspace.inputReady + size_t(tileIdx) * ReadyFlagStride
-             : workspace.inputChunkReady + (size_t(tileIdx) * (chunks - 1) + chunkIdx) * ReadyFlagStride;
+             ? workspace.inputReadyFlags + size_t(tileIdx) * ReadyFlagStride
+             : workspace.inputChunkReadyFlags + (size_t(tileIdx) * (chunks - 1) + chunkIdx) * ReadyFlagStride;
 }
 
 template <class Types>
@@ -287,16 +288,16 @@ struct alignas(8) OutputOffloadTask {
   static constexpr uint64_t MTileIdxFieldMask = 0xffffu;
   static constexpr int BaseRowIdxShift = 32;
 
-  __host__ __device__ static constexpr OutputOffloadTask make(OutputOffloadOp op, int baseRowIdx = 0, int nTokens = 0,
+  __host__ __device__ static constexpr OutputOffloadTask make(OutputOffloadOp op, int baseRowIdx = 0, int numTokens = 0,
                                                               int mTileIdx = 0) {
     return OutputOffloadTask{(uint64_t(uint32_t(baseRowIdx)) << BaseRowIdxShift) |
                              ((uint64_t(uint32_t(mTileIdx)) & MTileIdxFieldMask) << MTileIdxShift) |
-                             ((uint64_t(uint32_t(nTokens)) & NumTokensFieldMask) << NumTokensShift) |
+                             ((uint64_t(uint32_t(numTokens)) & NumTokensFieldMask) << NumTokensShift) |
                              (uint64_t(op) & OpFieldMask)};
   }
 
-  __host__ __device__ static constexpr OutputOffloadTask makeStore(int baseRowIdx, int nTokens, int mTileIdx) {
-    return make(OutputOffloadOp::Store, baseRowIdx, nTokens, mTileIdx);
+  __host__ __device__ static constexpr OutputOffloadTask makeStore(int baseRowIdx, int numTokens, int mTileIdx) {
+    return make(OutputOffloadOp::Store, baseRowIdx, numTokens, mTileIdx);
   }
 
   __host__ __device__ static constexpr OutputOffloadTask makeNoop() { return make(OutputOffloadOp::Noop); }
@@ -305,7 +306,7 @@ struct alignas(8) OutputOffloadTask {
 
   __host__ __device__ constexpr OutputOffloadOp op() const { return OutputOffloadOp(uint32_t(packed & OpFieldMask)); }
 
-  __host__ __device__ constexpr int nTokens() const { return int((packed >> NumTokensShift) & NumTokensFieldMask); }
+  __host__ __device__ constexpr int numTokens() const { return int((packed >> NumTokensShift) & NumTokensFieldMask); }
 
   __host__ __device__ constexpr int mTileIdx() const { return int((packed >> MTileIdxShift) & MTileIdxFieldMask); }
 
@@ -409,7 +410,7 @@ MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
 // routes stay aligned.
 constexpr int RouteSegmentBatch = WARP_SIZE;
 
-__host__ __device__ constexpr size_t routingScratchHeaderInts(int localExperts, int worldSize) {
+__host__ __device__ constexpr size_t numRoutingScratchHeaderInts(int localExperts, int worldSize) {
   return (4 * size_t(localExperts) + 3 * size_t(worldSize) + 2 * RouteSegmentBatch + 3 + 1) / 2 * 2;
 }
 

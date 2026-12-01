@@ -54,7 +54,7 @@ MSCCLPP_DEVICE_INLINE auto mmaW8A16Tiles(typename Types::LoadB loadPipeline,
   hal::resetMmaAccumulate(tiledMma);
   bool issuer = hal::electOneSync();
   uint32_t destination = raw_pointer_cast(accumulator.data());
-  uint32_t instruction = hal::makeW8A16MmaInstrDesc(tiledMma);
+  uint32_t instruction = hal::makeMmaInstrDesc(tiledMma);
   CUTLASS_PRAGMA_NO_UNROLL
   for (; kTiles > 0; --kTiles) {
     loadPipeline.consumer_wait(currentLoad, loadReady);
@@ -69,8 +69,8 @@ MSCCLPP_DEVICE_INLINE auto mmaW8A16Tiles(typename Types::LoadB loadPipeline,
       for (int k = 0; k < size<2>(weights); ++k) {
         auto weight = a(_, _, k);
         auto activation = b(_, _, k);
-        hal::issueMmaW8A16(destination, raw_pointer_cast(weight.data()), activation(0), instruction,
-                           k == 0 ? uint32_t(tiledMma.accumulate_) : 1u);
+        hal::issueMmaF16(destination, raw_pointer_cast(weight.data()), activation(0), instruction,
+                         k == 0 ? uint32_t(tiledMma.accumulate_) : 1u);
       }
     }
     hal::enableMmaAccumulate(tiledMma);
@@ -137,9 +137,9 @@ MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadPipelin
       for (int k = 0; k < size<2>(a); ++k) {
         uint32_t scaleA = raw_pointer_cast(sfa(_, _, k).data());
         uint32_t scaleB = raw_pointer_cast(tileSfb(_, _, k).data());
-        uint32_t instruction = hal::makeW4A8MmaInstrDesc(tiled, scaleA, scaleB);
-        hal::issueMmaW4A8BlockScaled<ClusterSize>(destination, a(_, _, k, stage)(0), b(_, _, k, stage)(0), instruction,
-                                                  scaleA, scaleB, k == 0 ? uint32_t(tiled.accumulate_) : 1u);
+        uint32_t instruction = hal::makeMmaInstrDesc(tiled, scaleA, scaleB);
+        hal::issueMmaBlockScaled<ClusterSize>(destination, a(_, _, k, stage)(0), b(_, _, k, stage)(0), instruction,
+                                              scaleA, scaleB, k == 0 ? uint32_t(tiled.accumulate_) : 1u);
       }
     }
     hal::enableMmaAccumulate(tiled);
@@ -186,7 +186,7 @@ MSCCLPP_DEVICE_INLINE void runW8A16MmaRole(const KernelParams& params, int nToke
         traceKernel(phase, true, i);
         auto result = mmaW8A16Tiles<typename KernelParams::Collective>(
             bPipeline, bState, tPipeline, tState, cPipeline, cState, accumulators, inputs,
-            taskKTiles(params, task, hidden, intermediate), task.tokenTile.nTokens);
+            numTaskKTiles(params, task, hidden, intermediate), task.tokenTile.numTokens);
         if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters, nTokens);
         traceKernel(phase, false, i);
         bState = cute::get<0>(result);
@@ -229,14 +229,14 @@ MSCCLPP_DEVICE_INLINE void runMmaRole(const KernelParams& params, Storage& share
       for (int i = clusterIdx; i < nTasks; i += numClusters) {
         Task task = nextTask;
         const bool hasNext = (i + numClusters) < nTasks;
-        int kTiles = taskKTiles(params, task, hidden, intermediate);
+        int kTiles = numTaskKTiles(params, task, hidden, intermediate);
         auto accumulator = Mainloop::slice_accumulator(tmemStorage, accumulateState.index());
         auto phase = task.isFc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
         traceKernel(phase, true, i);
         loadState =
             mmaW4A8Tiles<Mainloop, KernelParams::Tiles::ClusterSize, Types::SplitPipelines, KernelParams::Activation>(
                 loadPipeline, activationPipeline, loadState, accumulatePipeline, accumulateState, accumulator,
-                mmaInputs, kTiles, task.tokenTile.nTokens, task.tileIdx);
+                mmaInputs, kTiles, task.tokenTile.numTokens, task.tileIdx);
         if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters);
         traceKernel(phase, false, i);
         accumulatePipeline.producer_commit(accumulateState);

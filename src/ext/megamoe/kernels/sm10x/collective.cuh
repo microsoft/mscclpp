@@ -79,7 +79,7 @@ struct W8A16CollectiveTypesT {
 
 // SM10x SMs provide 512 TMEM columns per SM; reserve 64 columns for block-scaled SFA/SFB staging so accumulator stages
 // scale uniformly across TileN in {128, 192, 256} (3 stages for N128, 2 for N192, 1 for N256).
-constexpr int w4AccumStages(int tileN) {
+constexpr int numAccumStages(int tileN) {
   constexpr int TmemColumns = hal::ActiveArch::TmemColumns;
   constexpr int ScaleFactorReserveCols = 64;
   const int stages = (TmemColumns - ScaleFactorReserveCols) / tileN;
@@ -109,7 +109,7 @@ struct W4A8CollectiveTypesT {
   static constexpr bool WeightMxfp4 = true;
   static constexpr bool LocalExpert = false;
   static constexpr int ClusterSize = W4ClusterSize;
-  static constexpr int AccumStages = w4AccumStages(TileN_);
+  static constexpr int AccumStages = numAccumStages(TileN_);
   using ClusterShape = cute::Shape<cute::Int<W4ClusterSize>, cute::_1, cute::_1>;
   using WarpSchedule = W4A8WarpScheduleT<NumWarps, EpilogueWarps, DispatchWarps>;
   using Tiles = TileConfig<TileN_, TileK_>;

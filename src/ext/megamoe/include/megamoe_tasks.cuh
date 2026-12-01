@@ -9,24 +9,24 @@
 namespace mscclpp::megamoe {
 
 template <class KernelParams>
-MSCCLPP_DEVICE_INLINE int fc1TaskTiles(int intermediate) {
+MSCCLPP_DEVICE_INLINE int numFc1Tiles(int intermediate) {
   return 2 * intermediate / KernelParams::Tiles::M;
 }
 
 template <class KernelParams>
-MSCCLPP_DEVICE_INLINE int fc2TaskTiles(int hidden) {
+MSCCLPP_DEVICE_INLINE int numFc2Tiles(int hidden) {
   return (hidden + KernelParams::Tiles::M - 1) / KernelParams::Tiles::M;
 }
 
 template <class KernelParams>
-MSCCLPP_DEVICE_INLINE int fc1CompletionCount(int intermediate) {
-  return KernelParams::Tiles::ClusterSize * fc1TaskTiles<KernelParams>(intermediate);
+MSCCLPP_DEVICE_INLINE int numFc1Completions(int intermediate) {
+  return KernelParams::Tiles::ClusterSize * numFc1Tiles<KernelParams>(intermediate);
 }
 
 template <class KernelParams>
-MSCCLPP_DEVICE_INLINE int taskTokenTiles(const KernelParams& params, int nTokens) {
-  if constexpr (KernelParams::LocalExpert) return (nTokens + KernelParams::Tiles::N - 1) / KernelParams::Tiles::N;
-  return params.workspace.control->nTokenTiles;
+MSCCLPP_DEVICE_INLINE int numTaskTokenTiles(const KernelParams& params, int numTokens) {
+  if constexpr (KernelParams::LocalExpert) return (numTokens + KernelParams::Tiles::N - 1) / KernelParams::Tiles::N;
+  return params.workspace.control->numTokenTiles;
 }
 
 template <class KernelParams>
@@ -148,41 +148,41 @@ MSCCLPP_DEVICE_INLINE bool shouldInterleaveTasks(int nTokenTiles, int nLocalExpe
 }
 
 struct TaskScheduler {
-  int nTokenTiles;
-  int nFc1Tiles;
-  int nFc2Tiles;
+  int numTokenTiles;
+  int numFc1Tiles;
+  int numFc2Tiles;
   bool isInterleaved;
 
   template <class KernelParams>
-  MSCCLPP_DEVICE_INLINE Task taskAt(const KernelParams& params, int taskOrdinal, int nTokens = 0) const {
+  MSCCLPP_DEVICE_INLINE Task taskAt(const KernelParams& params, int taskOrdinal, int numTokens = 0) const {
     if constexpr (SupportsInterleavedSchedule<KernelParams>) {
       if (isInterleaved) {
         return resolveScheduledTask<LaggedInterleavedTaskSchedulePolicy<InterleaveTileLag<KernelParams>>>(
-            params, taskOrdinal, nTokenTiles, nFc1Tiles, nFc2Tiles, nTokens);
+            params, taskOrdinal, numTokenTiles, numFc1Tiles, numFc2Tiles, numTokens);
       }
     }
-    return resolveScheduledTask<SequentialTaskSchedulePolicy>(params, taskOrdinal, nTokenTiles, nFc1Tiles, nFc2Tiles,
-                                                              nTokens);
+    return resolveScheduledTask<SequentialTaskSchedulePolicy>(params, taskOrdinal, numTokenTiles, numFc1Tiles,
+                                                              numFc2Tiles, numTokens);
   }
 };
 
 template <class KernelParams>
-MSCCLPP_DEVICE_INLINE TaskScheduler makeTaskScheduler(int nTokenTiles, int nLocalExperts, int hidden,
+MSCCLPP_DEVICE_INLINE TaskScheduler makeTaskScheduler(int numTokenTiles, int numLocalExperts, int hidden,
                                                       int intermediate) {
-  return TaskScheduler{nTokenTiles, fc1TaskTiles<KernelParams>(intermediate), fc2TaskTiles<KernelParams>(hidden),
-                       shouldInterleaveTasks<KernelParams>(nTokenTiles, nLocalExperts)};
+  return TaskScheduler{numTokenTiles, numFc1Tiles<KernelParams>(intermediate), numFc2Tiles<KernelParams>(hidden),
+                       shouldInterleaveTasks<KernelParams>(numTokenTiles, numLocalExperts)};
 }
 
 template <class KernelParams>
-__device__ Task taskAt(const KernelParams& params, int taskOrdinal, int hidden, int intermediate, int nTokens = 0) {
-  const int nTokenTiles = taskTokenTiles(params, nTokens);
-  const int nLocalExperts = params.config.numExperts / params.config.worldSize;
-  return makeTaskScheduler<KernelParams>(nTokenTiles, nLocalExperts, hidden, intermediate)
-      .taskAt(params, taskOrdinal, nTokens);
+__device__ Task taskAt(const KernelParams& params, int taskOrdinal, int hidden, int intermediate, int numTokens = 0) {
+  const int numTiles = numTaskTokenTiles(params, numTokens);
+  const int numLocalExperts = params.config.numExperts / params.config.worldSize;
+  return makeTaskScheduler<KernelParams>(numTiles, numLocalExperts, hidden, intermediate)
+      .taskAt(params, taskOrdinal, numTokens);
 }
 
 template <class KernelParams>
-MSCCLPP_DEVICE_INLINE int taskKTiles(const KernelParams&, const Task& task, int hidden, int intermediate) {
+MSCCLPP_DEVICE_INLINE int numTaskKTiles(const KernelParams&, const Task& task, int hidden, int intermediate) {
   constexpr int KernelTileK = KernelParams::Tiles::K;
   return ((task.isFc1 ? hidden : intermediate) + KernelTileK - 1) / KernelTileK;
 }
