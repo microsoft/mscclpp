@@ -9,6 +9,8 @@ import torch
 
 from mpi4py import MPI
 
+from .quantization import dequantize_mxfp8
+
 
 # ----------------------------------------------------------------------------
 # Bootstrap shared by the benchmark backends.
@@ -138,12 +140,7 @@ def simulated_gemm_output(dispatch_out):
         return (tokens / quant.scale).to(torch.bfloat16)
     block_scales = quant.block_scales
     if block_scales.dtype == torch.uint8:
-        scales = torch.ldexp(
-            torch.ones_like(block_scales, dtype=torch.float32),
-            block_scales.to(torch.int32) - 127,
-        )
-        token_blocks = tokens.reshape(*tokens.shape[:-1], tokens.size(-1) // 32, 32)
-        return (token_blocks * scales.unsqueeze(-1)).reshape(tokens.shape).to(torch.bfloat16)
+        return dequantize_mxfp8(dispatch_out.tokens, block_scales).to(torch.bfloat16)
     token_blocks = tokens.reshape(*tokens.shape[:-1], tokens.size(-1) // 128, 128)
     return (token_blocks * block_scales.unsqueeze(-1)).reshape(tokens.shape).to(torch.bfloat16)
 
