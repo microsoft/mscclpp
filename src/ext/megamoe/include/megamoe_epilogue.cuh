@@ -247,7 +247,9 @@ MSCCLPP_DEVICE_INLINE float2 fc2RouteWeights(const KernelParams& params, const T
   const float scale = (KernelParams::Activation == ActivationDtype::Fp8Static && params.config.computeOnly)
                           ? params.config.activationScale
                           : 1.0f;
-  if (params.config.combineRouteWeights) return make_float2(scale, scale);
+  // With an inter-rack path, dispatch stores 1 for rows combined with their weights and the router weight for rows of
+  // network sources, which are summed per rack before the source combines them.
+  if (params.config.combineRouteWeights && !params.net.nNet) return make_float2(scale, scale);
   const Route* routes = params.workspace.routes + row;
   return make_float2(routes[0].weight * scale, routes[1].weight * scale);
 }
@@ -381,6 +383,14 @@ MSCCLPP_DEVICE_INLINE void storeOutputChunk(const KernelParams& params, const Ta
       size_t offset = (size_t(route.tokenIdx) * params.config.topK + route.slotIdx) * params.config.hidden + feature;
       bulkStore(output + offset, sharedStorage.epilogue.packedFp8 + tokenIdx * PackedFp8RowStride,
                 CtaTileM * sizeof(uint8_t));
+      bulkStoreCommit();
+      return;
+    }
+    if (params.net.isNet(route.srcRank)) {
+      // Network sources' rows are summed per token in their forwarder's accum row (megamoe_net.hpp).
+      bulkReduceStore<__nv_bfloat16>(
+          netAccumRow(params.net, route.srcRank, route.tokenIdx, params.workspace.control->epoch) + feature,
+          sharedStorage.epilogue.packed + tokenIdx * PackedRowStride, CtaTileM * sizeof(__bfloat16));
       bulkStoreCommit();
       return;
     }
@@ -572,14 +582,41 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
   const int numLocalExperts = params.config.numExperts / params.config.worldSize;
   const auto scheduler = makeTaskScheduler<KernelParams>(numTokenTiles, numLocalExperts, hidden, intermediate);
   const int nClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
-  const bool interleaved = scheduler.isInterleaved;
+  // The inter-rack path keeps the sequential schedule (TaskScheduler::taskAt).
+  const bool interleaved = scheduler.isInterleaved && !params.net.nNet;
   constexpr bool OffloadOutput = UseOutputOffload<Schedule, LocalMode, KernelParams>;
+  // With a network path, FC2 runs the network segments' tiles first (SequentialTaskSchedulePolicy). Once this CTA's
+  // epilogue passes them, it drains its reductions into the forwarders' accum rows and reports them (netEpilogueDone),
+  // so the forwarders return the rack partial sums while the rest of FC2 runs. The runtime rejects output offload
+  // with a network path, so these warps own every FC2 reduction.
+  const auto& net = params.net;
+  constexpr int EpilogueWarps = Schedule::EpilogueEnd - Schedule::EpilogueBegin;
+  const int epilogueWarp = int(threadIdx.x) / WARP_SIZE - Schedule::EpilogueBegin;
+  int netEnd = 0;
+  bool netReported = true;
+  // Inter-rack execution is W4A8 only.
+  if (KernelParams::WeightMxfp4 && !OffloadOutput && net.nNet) {
+    netEnd = numTokenTiles * scheduler.numFc1Tiles +
+             (numTokenTiles - params.workspace.control->netFirstTileIdx) * scheduler.numFc2Tiles;
+    netReported = false;
+  }
+  auto report = [&] {
+#if MSCCLPP_BULK_AVAILABLE
+    bulkStoreWait();
+#endif
+    hal::namedBarrierSync(EpilogueWarps * WARP_SIZE, hal::EpilogueBarrierId);
+    if (epilogueWarp == 0) netEpilogueDone(net);
+    netReported = true;
+  };
   bool prevWasFc2 = false;
   if (clusterIdx < nTasks) {
     Task nextTask = scheduler.taskAt(params, clusterIdx, nTokens);
     for (int i = clusterIdx; i < nTasks; i += nClusters) {
       Task task = nextTask;
       if (i + nClusters < nTasks) nextTask = scheduler.taskAt(params, i + nClusters, nTokens);
+      if constexpr (KernelParams::WeightMxfp4) {
+        if (!netReported && i >= netEnd) report();
+      }
       if constexpr (OffloadOutput) {
         if (task.isFc1 && interleaved && prevWasFc2) {
           hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
@@ -602,6 +639,9 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
     bulkStoreWait();
   }
 #endif
+  if constexpr (KernelParams::WeightMxfp4) {
+    if (!netReported) report();
+  }
 }
 
 }  // namespace mscclpp::megamoe
