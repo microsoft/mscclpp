@@ -12,9 +12,23 @@
 
 #if !defined(DEBUG_BUILD)
 
-/// Assert a condition on the device and print a message if the condition is false.
-/// This macro does nothing in a release mode build (when DEBUG_BUILD is undefined).
-#define MSCCLPP_ASSERT_DEVICE(__cond, __msg)
+/// Evaluate a condition once and trap on the device if it is false.
+/// Release builds do not evaluate the message or print assertion diagnostics.
+#if defined(MSCCLPP_DEVICE_HIP)
+#define MSCCLPP_ASSERT_DEVICE(__cond, __msg) \
+  do {                                       \
+    if (!(__cond)) {                         \
+      __builtin_trap();                      \
+    }                                        \
+  } while (0)
+#else  // !defined(MSCCLPP_DEVICE_HIP)
+#define MSCCLPP_ASSERT_DEVICE(__cond, __msg) \
+  do {                                       \
+    if (!(__cond)) {                         \
+      __trap();                              \
+    }                                        \
+  } while (0)
+#endif  // !defined(MSCCLPP_DEVICE_HIP)
 
 #else  // defined(DEBUG_BUILD)
 
@@ -26,8 +40,7 @@ extern "C" __host__ __device__ void __assert_fail(const char* __assertion, const
                                                   const char* __function) __THROW;
 #endif  // !defined(MSCCLPP_DEVICE_HIP)
 
-/// Assert a condition on the device and print a message if the condition is false.
-/// This macro does nothing in a release mode build (when DEBUG_BUILD is undefined).
+/// Evaluate a condition once and assert with message and source diagnostics if false.
 #define MSCCLPP_ASSERT_DEVICE(__cond, __msg)                         \
   do {                                                               \
     if (!(__cond)) {                                                 \

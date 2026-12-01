@@ -8,7 +8,7 @@
 
 #if defined(MSCCLPP_DEVICE_COMPILE)
 
-// If a spin is stuck, print a warning and keep spinning.
+// Fail on the device if the spin limit is reached; a negative limit disables the timeout.
 #define POLL_MAYBE_JAILBREAK(__cond, __max_spin_cnt)                                          \
   do {                                                                                        \
     [[maybe_unused]] int64_t __spin_cnt = 0;                                                  \
@@ -17,8 +17,7 @@
     }                                                                                         \
   } while (0);
 
-// the as POLL_MAYBE_JAILBREAK except that __cond1 is checked before __cond2
-// this is specially useful when __cond1 is faster to check
+// Like POLL_MAYBE_JAILBREAK, but check __cond1 before __cond2.
 #define OR_POLL_MAYBE_JAILBREAK(__cond1, __cond2, __max_spin_cnt)                                       \
   do {                                                                                                  \
     [[maybe_unused]] int64_t __spin_cnt = 0;                                                            \

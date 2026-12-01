@@ -51,6 +51,19 @@ steps:
 
 - template: run-remote-task.yml
   parameters:
+    name: DeviceAssertTests
+    displayName: Run isolated device assertion tests
+    remoteScript: |
+      set -e
+      for mode in release debug; do
+        for test_case in pass fail poll or_poll; do
+          echo "Running device assertion test: ${mode}/${test_case}"
+          ./build/bin/assert_device_${mode}_tests "${test_case}"
+        done
+      done
+
+- template: run-remote-task.yml
+  parameters:
     name: MpUnitTests
     displayName: Run mscclpp multi-process unit tests
     remoteScript: |
