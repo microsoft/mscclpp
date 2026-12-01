@@ -93,7 +93,6 @@ def _validate_profile(value):
         "num_warps",
         "transfer_registers",
         "load_warps",
-        "split_pipelines",
         "epilogue_tokens",
         "dispatch_chunk",
         "dispatch_warps",
@@ -116,8 +115,6 @@ def _validate_profile(value):
         "dispatch_stages",
     ):
         _integer(policy[field], field, 1)
-    if type(policy["split_pipelines"]) is not bool:
-        raise ValueError("split_pipelines must be bool")
     hints = policy["tma_cache_hints"]
     _fields(hints, ("weights", "weight_scales", "activations", "activation_scales"), hints, "TMA cache hints")
     if {hints["weights"], hints["weight_scales"]} != {"evict_first"} or {

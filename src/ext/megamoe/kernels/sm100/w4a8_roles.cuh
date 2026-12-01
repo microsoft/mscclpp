@@ -1,11 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_ROLES_CUH_
-#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_ROLES_CUH_
+#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W4A8_ROLES_CUH_
+#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W4A8_ROLES_CUH_
 
 #include "hal/tcgen05.cuh"
-#include "kernels/sm10x/collective.cuh"
+#include "kernels/sm100/collective.cuh"
 #include "megamoe_combine.cuh"
 #include "megamoe_dispatch.cuh"
 #include "megamoe_epilogue.cuh"
@@ -16,32 +16,28 @@
 
 namespace mscclpp::megamoe {
 
-template <bool Activation, class Types, class Storage>
-MSCCLPP_DEVICE_INLINE auto makeW4A8LoadPipeline(Storage& storage, int warpIdx, int laneIdx, int ctaIdx) {
+template <class Types, class Storage>
+MSCCLPP_DEVICE_INLINE auto makeW4A8LoadPipeline(Storage& storage, int warpIdx) {
   using namespace cute;
   using Load = typename Types::Load;
   using Mainloop = typename Types::Mainloop;
   using Schedule = typename Types::WarpSchedule;
   using ClusterShape = typename Types::ClusterShape;
-  constexpr int InitializingWarp = Activation ? Schedule::ActivationLoadWarp : Schedule::LoadWarp;
-  constexpr bool SharedProducers = !Activation && !Types::SplitPipelines && Types::LoadWarps == 2;
-  bool producer = warpIdx == InitializingWarp || (SharedProducers && warpIdx == Schedule::ActivationLoadWarp);
+  constexpr bool SharedProducers = Types::LoadWarps == 2;
+  bool producer = warpIdx == Schedule::LoadWarp || (SharedProducers && warpIdx == Schedule::ActivationLoadWarp);
   typename Load::Params pipelineParams{};
   pipelineParams.role =
       producer ? Load::ThreadCategory::Producer
                : (warpIdx == Schedule::MmaWarp ? Load::ThreadCategory::Consumer : Load::ThreadCategory::NonParticipant);
   pipelineParams.is_leader = false;
   pipelineParams.transaction_bytes =
-      Activation ? Mainloop::ActivationTransactionBytes
-                 : (Types::LoadWarps == 1 ? Mainloop::TmaTransactionBytes
-                                          : (warpIdx == Schedule::LoadWarp ? Mainloop::WeightTransactionBytes
-                                                                           : Mainloop::ActivationTransactionBytes));
-  if constexpr (Types::SplitPipelines && !Activation)
-    pipelineParams.transaction_bytes = Mainloop::WeightTransactionBytes;
-  pipelineParams.initializing_warp = InitializingWarp;
+      Types::LoadWarps == 1
+          ? Mainloop::TmaTransactionBytes
+          : (warpIdx == Schedule::LoadWarp ? Mainloop::WeightTransactionBytes : Mainloop::ActivationTransactionBytes);
+  pipelineParams.initializing_warp = Schedule::LoadWarp;
   Load pipeline(storage, pipelineParams, ClusterShape{}, false_type{}, false_type{});
   if constexpr (SharedProducers) {
-    if (warpIdx == InitializingWarp) {
+    if (warpIdx == Schedule::LoadWarp) {
       // Both loaders arrive before the shared stage can become ready.
       hal::initBarrierArrayPairAligned<Load::Stages>(storage.full_barrier_, storage.empty_barrier_, 2, 1);
     }
@@ -54,7 +50,6 @@ MSCCLPP_DEVICE_INLINE auto makeW4A8LoadPipeline(Storage& storage, int warpIdx, i
 template <class KernelParams, class Storage>
 MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& sharedStorage,
                                            typename KernelParams::Collective::Load& loadPipeline,
-                                           typename KernelParams::Collective::Load& activationPipeline,
                                            typename KernelParams::Collective::Mainloop& fc1,
                                            typename KernelParams::Collective::Mainloop& fc2, const ProblemShape& shape1,
                                            const ProblemShape& shape2, int hidden, int intermediate, int warpIdx,
@@ -65,8 +60,6 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
   using Load = typename KernelParams::Collective::Load;
   using Schedule = typename Types::WarpSchedule;
   (void)ctaIdx;
-  auto& producerPipeline =
-      Types::SplitPipelines && warpIdx == Schedule::ActivationLoadWarp ? activationPipeline : loadPipeline;
   auto state = cutlass::make_producer_start_state<Load>();
   auto load1 = fc1.load_init(shape1, sharedStorage.tensors);
   auto load2 = fc2.load_init(shape2, sharedStorage.tensors);
@@ -98,16 +91,15 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
           if constexpr (Types::LoadWarps == 2) {
             if (warpIdx == Schedule::LoadWarp)
               return task.isFc1
-                         ? firstMainloop.template load<1, ActDtype>(producerPipeline, state, load1, coord, iterator,
-                                                                    count, task.tokenTile.numTokens, weightEvictNormal)
-                         : secondMainloop.template load<1, ActDtype>(producerPipeline, state, load2, coord, iterator,
-                                                                     count, task.tokenTile.numTokens,
-                                                                     weightEvictNormal);
+                         ? firstMainloop.template load<1, ActDtype>(loadPipeline, state, load1, coord, iterator, count,
+                                                                    task.tokenTile.numTokens, weightEvictNormal)
+                         : secondMainloop.template load<1, ActDtype>(loadPipeline, state, load2, coord, iterator, count,
+                                                                     task.tokenTile.numTokens, weightEvictNormal);
             return task.isFc1
-                       ? firstMainloop.template load<2, ActDtype>(producerPipeline, state, load1, coord, iterator,
-                                                                  count, task.tokenTile.numTokens, weightEvictNormal)
-                       : secondMainloop.template load<2, ActDtype>(producerPipeline, state, load2, coord, iterator,
-                                                                   count, task.tokenTile.numTokens, weightEvictNormal);
+                       ? firstMainloop.template load<2, ActDtype>(loadPipeline, state, load1, coord, iterator, count,
+                                                                  task.tokenTile.numTokens, weightEvictNormal)
+                       : secondMainloop.template load<2, ActDtype>(loadPipeline, state, load2, coord, iterator, count,
+                                                                   task.tokenTile.numTokens, weightEvictNormal);
           } else {
             return task.isFc1
                        ? firstMainloop.template load<0, ActDtype>(loadPipeline, state, load1, coord, iterator, count,
@@ -160,14 +152,13 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
       traceKernel(phase, false, i);
     }
   }
-  fc1.load_tail(producerPipeline, state);
+  fc1.load_tail(loadPipeline, state);
 }
 
 template <class Types>
 struct W4A8Pipelines {
   using Allocator = hal::TmemAllocator<Types::Tiles::ClusterSize>;
   typename Types::Load load;
-  typename Types::Load activation;
   typename Types::Accumulate accumulate;
   Allocator allocator;
 };
@@ -178,22 +169,12 @@ MSCCLPP_DEVICE_INLINE W4A8Pipelines<Types> initW4A8PipelinesAndStorage(Storage& 
   using Schedule = typename Types::WarpSchedule;
   using ClusterShape = typename Types::ClusterShape;
   using Accumulate = typename Types::Accumulate;
-  auto loadPipeline = makeW4A8LoadPipeline<false, Types>(sharedStorage.mainloop, threadLoc.warpIdx, threadLoc.laneIdx,
-                                                         threadLoc.ctaIdx);
-  auto activationPipeline = [&](auto& activationStorage) {
-    if constexpr (Types::SplitPipelines) {
-      return makeW4A8LoadPipeline<true, Types>(activationStorage, threadLoc.warpIdx, threadLoc.laneIdx,
-                                               threadLoc.ctaIdx);
-    } else {
-      return loadPipeline;
-    }
-  }(sharedStorage.activationLoad);
+  auto loadPipeline = makeW4A8LoadPipeline<Types>(sharedStorage.mainloop, threadLoc.warpIdx);
   auto accumulatePipeline =
       makeAccumulatorPipeline<Accumulate, Schedule, ClusterShape>(sharedStorage.accumulated, threadLoc.warpIdx);
   typename W4A8Pipelines<Types>::Allocator allocator{};
   if (threadLoc.warpIdx < Schedule::DispatchBegin) {
     loadPipeline.init_masks(ClusterShape{}, hal::blockIdInCluster());
-    if constexpr (Types::SplitPipelines) activationPipeline.init_masks(ClusterShape{}, hal::blockIdInCluster());
     accumulatePipeline.init_masks(ClusterShape{});
     if (threadLoc.warpIdx == Schedule::MmaWarp)
       allocator.allocate(KernelLaunchConfig<WeightDtype::Mxfp4>::TmemColumns, &sharedStorage.tmem);
@@ -201,7 +182,7 @@ MSCCLPP_DEVICE_INLINE W4A8Pipelines<Types> initW4A8PipelinesAndStorage(Storage& 
     initDispatchStorage<Types::DispatchStages, Schedule>(sharedStorage, threadLoc.warpIdx, threadLoc.laneIdx);
   }
   hal::fenceBarrierInit();
-  return W4A8Pipelines<Types>{loadPipeline, activationPipeline, accumulatePipeline, allocator};
+  return W4A8Pipelines<Types>{loadPipeline, accumulatePipeline, allocator};
 }
 
 template <bool FixedTokenCount, class KernelParams>
@@ -268,9 +249,9 @@ template <class KernelParams, class Storage, class Pipelines>
 MSCCLPP_DEVICE_INLINE void runW4A8LoadStage(const KernelParams& params, Storage& sharedStorage, Pipelines& pipelines,
                                             const KernelThreadLocation& threadLoc) {
   auto computeCtx = makeW4A8ComputeContext(params, threadLoc.ctaIdx);
-  runW4A8LoadRole(params, sharedStorage, pipelines.load, pipelines.activation, computeCtx.fc1, computeCtx.fc2,
-                  computeCtx.shape1, computeCtx.shape2, params.config.hidden, params.config.intermediate,
-                  threadLoc.warpIdx, threadLoc.laneIdx, threadLoc.ctaIdx, threadLoc.clusterIdx, computeCtx.numTasks,
+  runW4A8LoadRole(params, sharedStorage, pipelines.load, computeCtx.fc1, computeCtx.fc2, computeCtx.shape1,
+                  computeCtx.shape2, params.config.hidden, params.config.intermediate, threadLoc.warpIdx,
+                  threadLoc.laneIdx, threadLoc.ctaIdx, threadLoc.clusterIdx, computeCtx.numTasks,
                   computeCtx.numTokenTiles, computeCtx.numLocalExperts);
 }
 
@@ -282,8 +263,8 @@ MSCCLPP_DEVICE_INLINE void runW4A8MmaStage(const KernelParams& params, Storage& 
   auto computeCtx = makeW4A8ComputeContext(params, threadLoc.ctaIdx);
   auto tmemStorage = Mainloop::template init_tmem_tensors<EpilogueTile, false>(EpilogueTile{});
   Mainloop::set_tmem_offsets(tmemStorage, sharedStorage.tmem);
-  runMmaRole(params, sharedStorage, pipelines.load, pipelines.activation, pipelines.accumulate, computeCtx.fc1,
-             tmemStorage, params.config.hidden, params.config.intermediate, threadLoc.warpIdx, threadLoc.ctaIdx,
+  runMmaRole(params, sharedStorage, pipelines.load, pipelines.accumulate, computeCtx.fc1, tmemStorage,
+             params.config.hidden, params.config.intermediate, threadLoc.warpIdx, threadLoc.ctaIdx,
              threadLoc.clusterIdx, computeCtx.numTasks, computeCtx.numTokenTiles, computeCtx.numLocalExperts);
 }
 
@@ -363,4 +344,4 @@ MSCCLPP_DEVICE_INLINE void finishW4A8KernelStage(const KernelParams& params, Sto
 
 }  // namespace mscclpp::megamoe
 
-#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_ROLES_CUH_
+#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W4A8_ROLES_CUH_

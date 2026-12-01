@@ -55,28 +55,28 @@ int jitCall(char* error, size_t capacity, Function&& function) noexcept {
   }
 }
 
-NativeConfig nativeConfig(const MegaMoeJitConfigV1* c) {
+Config makeConfig(const MegaMoeJitConfigV1* c) {
   if (!c) throw std::invalid_argument("Invalid MegaMoE JIT configuration");
   if (c->combineRouteWeights != 0 && c->combineRouteWeights != 1)
     throw std::invalid_argument("Invalid MegaMoE JIT combineRouteWeights flag");
   if (c->computeOnly != 0 && c->computeOnly != 1) throw std::invalid_argument("Invalid MegaMoE JIT computeOnly flag");
-  return NativeConfig{c->rank,
-                      c->worldSize,
-                      c->maxTokens,
-                      c->hidden,
-                      c->intermediate,
-                      c->numExperts,
-                      c->topK,
-                      c->smMargin,
-                      c->gateUpClamp,
-                      WeightDtype::Mxfp4,
-                      static_cast<ActivationDtype>(c->activationDtype),
-                      c->activationScale,
-                      bool(c->combineRouteWeights),
-                      bool(c->computeOnly)};
+  return Config{c->rank,
+                c->worldSize,
+                c->maxTokens,
+                c->hidden,
+                c->intermediate,
+                c->numExperts,
+                c->topK,
+                c->smMargin,
+                c->gateUpClamp,
+                WeightDtype::Mxfp4,
+                static_cast<ActivationDtype>(c->activationDtype),
+                c->activationScale,
+                bool(c->combineRouteWeights),
+                bool(c->computeOnly)};
 }
 
-Weights nativeWeights(const MegaMoeJitWeightsV1* weights) {
+Weights makeWeights(const MegaMoeJitWeightsV1* weights) {
   if (!weights) throw std::invalid_argument("Null MegaMoE JIT weight descriptor");
   return Weights{weights->fc1, weights->fc1Scale, weights->fc2, weights->fc2Scale};
 }
@@ -84,7 +84,7 @@ Weights nativeWeights(const MegaMoeJitWeightsV1* weights) {
 int jitPreflight(const MegaMoeJitConfigV1* config, MegaMoeJitLayoutV1* output, char* error, size_t capacity) noexcept {
   return jitCall(error, capacity, [&] {
     if (!output) throw std::invalid_argument("Null MegaMoE JIT layout descriptor");
-    auto c = nativeConfig(config);
+    auto c = makeConfig(config);
     auto layout = getSymmetricLayout(c);
     const size_t workspaceBytes = getPrivateWorkspaceBytes(c);
     auto resources = preflightKernel(c);
@@ -107,8 +107,8 @@ int jitPreflight(const MegaMoeJitConfigV1* config, MegaMoeJitLayoutV1* output, c
 int jitPack(const MegaMoeJitConfigV1* config, const MegaMoeJitWeightsV1* source, const MegaMoeJitWeightsV1* destination,
             void* stream, char* error, size_t capacity) noexcept {
   return jitCall(error, capacity, [&] {
-    packNativeWeights(nativeConfig(config), nativeWeights(source), nativeWeights(destination),
-                      reinterpret_cast<cudaStream_t>(stream));
+    packWeights(makeConfig(config), makeWeights(source), makeWeights(destination),
+                reinterpret_cast<cudaStream_t>(stream));
   });
 }
 
@@ -118,7 +118,7 @@ int jitCreate(const MegaMoeJitConfigV1* config, void* symmetric, const uint64_t*
   return jitCall(error, capacity, [&] {
     if (!plan) throw std::invalid_argument("Null MegaMoE JIT plan output");
     auto result = std::make_unique<JitPlan>(
-        createKernelPlan(nativeConfig(config), symmetric, peers, workspace, nativeWeights(weights)));
+        createKernelPlan(makeConfig(config), symmetric, peers, workspace, makeWeights(weights)));
     *plan = result.release();
   });
 }
@@ -130,8 +130,8 @@ int jitLaunchDirect(void* plan, const void* input, const uint8_t* inputScales, c
                     size_t capacity) noexcept {
   return jitCall(error, capacity, [&] {
     if (!plan) throw std::invalid_argument("Invalid MegaMoE JIT launch");
-    launchNativeW4A8(*static_cast<JitPlan*>(plan), input, ids, scores, tokens, output,
-                     reinterpret_cast<cudaStream_t>(stream), kernelEntrySignal, inputScales);
+    launchW4A8(*static_cast<JitPlan*>(plan), input, ids, scores, tokens, output, reinterpret_cast<cudaStream_t>(stream),
+               kernelEntrySignal, inputScales);
   });
 }
 
@@ -158,7 +158,6 @@ const MegaMoeJitApiV1 JitApi = [] {
   api.numWarps = W4NumWarps;
   api.transferRegisters = W4TransferRegisters;
   api.loadWarps = W4LoadWarps;
-  api.splitPipelines = int(W4SplitPipelines);
   api.epilogueTokens = W4EpilogueTokens;
   api.epilogueWarps = W4EpilogueWarps;
   api.epilogueRegisters = W4EpilogueRegisters;

@@ -83,36 +83,35 @@ void register_megamoe(nb::module_& m) {
       .value("Mxfp8", ActivationDtype::Mxfp8)
       .value("Fp8Static", ActivationDtype::Fp8Static)
       .value("Bf16", ActivationDtype::Bf16);
-  nb::class_<NativeConfig>(m, "CppMegaMoeConfig")
+  nb::class_<Config>(m, "CppMegaMoeConfig")
       .def(nb::init<>())
-      .def_rw("rank", &NativeConfig::rank)
-      .def_rw("world_size", &NativeConfig::worldSize)
-      .def_rw("max_tokens", &NativeConfig::maxTokens)
-      .def_rw("hidden", &NativeConfig::hidden)
-      .def_rw("intermediate", &NativeConfig::intermediate)
-      .def_rw("num_experts", &NativeConfig::numExperts)
-      .def_rw("top_k", &NativeConfig::topK)
-      .def_rw("sm_margin", &NativeConfig::smMargin)
-      .def_rw("gate_up_clamp", &NativeConfig::gateUpClamp)
-      .def_rw("weight_dtype", &NativeConfig::weightDtype)
-      .def_rw("activation_dtype", &NativeConfig::activationDtype)
-      .def_rw("activation_scale", &NativeConfig::activationScale)
-      .def_rw("combine_route_weights", &NativeConfig::combineRouteWeights)
-      .def_rw("compute_only", &NativeConfig::computeOnly);
+      .def_rw("rank", &Config::rank)
+      .def_rw("world_size", &Config::worldSize)
+      .def_rw("max_tokens", &Config::maxTokens)
+      .def_rw("hidden", &Config::hidden)
+      .def_rw("intermediate", &Config::intermediate)
+      .def_rw("num_experts", &Config::numExperts)
+      .def_rw("top_k", &Config::topK)
+      .def_rw("sm_margin", &Config::smMargin)
+      .def_rw("gate_up_clamp", &Config::gateUpClamp)
+      .def_rw("weight_dtype", &Config::weightDtype)
+      .def_rw("activation_dtype", &Config::activationDtype)
+      .def_rw("activation_scale", &Config::activationScale)
+      .def_rw("combine_route_weights", &Config::combineRouteWeights)
+      .def_rw("compute_only", &Config::computeOnly);
   nb::class_<MegaMoeContext>(m, "CppMegaMoeContext")
       .def_static(
           "create",
-          [](std::shared_ptr<mscclpp::Communicator> comm, const NativeConfig& config, uintptr_t fc1, uintptr_t fc1Scale,
-             uintptr_t fc2, uintptr_t fc2Scale, uintptr_t stream, int tag, const std::string& kernelPath,
-             const std::string& kernelId) {
+          [](std::shared_ptr<mscclpp::Communicator> comm, const Config& config, uintptr_t fc1, uintptr_t fc1Scale,
+             uintptr_t fc2, uintptr_t fc2Scale, uintptr_t stream, const std::string& kernelPath) {
             Weights weights{reinterpret_cast<uint8_t*>(fc1), reinterpret_cast<uint8_t*>(fc1Scale),
                             reinterpret_cast<uint8_t*>(fc2), reinterpret_cast<uint8_t*>(fc2Scale)};
             return std::make_shared<MegaMoeContext>(std::move(comm), config, weights,
-                                                    reinterpret_cast<cudaStream_t>(stream), tag, kernelPath, kernelId);
+                                                    reinterpret_cast<cudaStream_t>(stream), kernelPath);
           },
           nb::arg("communicator"), nb::arg("config"), nb::arg("fc1"), nb::arg("fc1_scale"), nb::arg("fc2"),
-          nb::arg("fc2_scale"), nb::arg("stream") = 0, nb::arg("tag") = 17920, nb::arg("kernel_path") = "",
-          nb::arg("kernel_id") = "", nb::call_guard<nb::gil_scoped_release>())
+          nb::arg("fc2_scale"), nb::arg("stream") = 0, nb::arg("kernel_path") = "",
+          nb::call_guard<nb::gil_scoped_release>())
       .def("input_ptr", [](const MegaMoeContext& self) { return reinterpret_cast<uintptr_t>(self.input()); })
       .def("input_dlpack", &inputDlpack, nb::arg("num_tokens"))
       .def("weight_dlpacks", &weightDlpacks)
@@ -131,7 +130,6 @@ void register_megamoe(nb::module_& m) {
       .def_prop_ro("kernel_num_warps", &MegaMoeContext::kernelNumWarps)
       .def_prop_ro("kernel_transfer_registers", &MegaMoeContext::kernelTransferRegisters)
       .def_prop_ro("kernel_load_warps", &MegaMoeContext::kernelLoadWarps)
-      .def_prop_ro("kernel_split_pipelines", &MegaMoeContext::kernelSplitPipelines)
       .def_prop_ro("kernel_epilogue_tokens", &MegaMoeContext::kernelEpilogueTokens)
       .def_prop_ro("kernel_epilogue_warps", &MegaMoeContext::kernelEpilogueWarps)
       .def_prop_ro("kernel_epilogue_registers", &MegaMoeContext::kernelEpilogueRegisters)

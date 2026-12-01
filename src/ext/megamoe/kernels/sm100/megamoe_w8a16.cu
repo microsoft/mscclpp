@@ -4,7 +4,7 @@
 #include <array>
 #include <stdexcept>
 
-#include "kernels/sm10x/w8a16_roles.cuh"
+#include "kernels/sm100/w8a16_roles.cuh"
 #include "megamoe_routing.cuh"
 
 namespace mscclpp::megamoe {
@@ -69,7 +69,7 @@ __global__ __launch_bounds__((KernelLaunchConfig<WeightDtype::Mxfp8, LocalMode !
 }
 
 struct W8A16KernelRegistration {
-  bool (*matches)(const NativeConfig&);
+  bool (*matches)(const Config&);
   W8A16KernelEntry<0> routedEntry;
   W8A16KernelEntry<1> localEntry;
   W8A16KernelEntry<2> sharedEntry;
@@ -78,13 +78,13 @@ struct W8A16KernelRegistration {
 template <int Hidden, int Intermediate>
 constexpr W8A16KernelRegistration registerW8A16Kernel() {
   static_assert(Hidden >= 4096);
-  return {[](const NativeConfig& config) { return config.hidden == Hidden && config.intermediate == Intermediate; },
+  return {[](const Config& config) { return config.hidden == Hidden && config.intermediate == Intermediate; },
           megaMoeW8A16<Hidden, Intermediate, 0>, megaMoeW8A16<Hidden, Intermediate, 1>,
           megaMoeW8A16<Hidden, Intermediate, 2>};
 }
 
 template <int LocalMode>
-W8A16KernelEntry<LocalMode> w8a16KernelEntry(const NativeConfig& config) {
+W8A16KernelEntry<LocalMode> w8a16KernelEntry(const Config& config) {
   static constexpr std::array kernels{registerW8A16Kernel<4096, 4352>(), registerW8A16Kernel<4096, 4608>(),
                                       registerW8A16Kernel<4096, 5120>(), registerW8A16Kernel<4096, 6656>(),
                                       registerW8A16Kernel<5120, 2688>(), registerW8A16Kernel<8192, 4096>(),
@@ -102,8 +102,8 @@ W8A16KernelEntry<LocalMode> w8a16KernelEntry(const NativeConfig& config) {
   throw std::invalid_argument("MegaMoE W8A16 H/I has no compiled specialization");
 }
 
-template W8A16KernelEntry<0> w8a16KernelEntry<0>(const NativeConfig&);
-template W8A16KernelEntry<1> w8a16KernelEntry<1>(const NativeConfig&);
-template W8A16KernelEntry<2> w8a16KernelEntry<2>(const NativeConfig&);
+template W8A16KernelEntry<0> w8a16KernelEntry<0>(const Config&);
+template W8A16KernelEntry<1> w8a16KernelEntry<1>(const Config&);
+template W8A16KernelEntry<2> w8a16KernelEntry<2>(const Config&);
 
 }  // namespace mscclpp::megamoe

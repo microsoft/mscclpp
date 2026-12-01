@@ -27,8 +27,8 @@
 // LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
 // OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_MAINLOOP_CUH_
-#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_MAINLOOP_CUH_
+#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W4A8_MAINLOOP_CUH_
+#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W4A8_MAINLOOP_CUH_
 
 #include <cute/tensor.hpp>
 #include <cutlass/gemm/collective/collective_builder.hpp>
@@ -40,8 +40,7 @@ namespace mscclpp::megamoe {
 
 // Extends CUTLASS's SM100-family block-scaled CollectiveMma (`Base`) with a reusable sub-tile activation TMA selector,
 // general SFB TMEM sub-atom slicing, split weight/activation load warps (`Operands`), and static-FP8 scale bypass.
-template <class Base, int TileN, int TileK, int LoadStages, bool SplitPipelines, int ClusterSize,
-          bool BalancedTokenTiles = false>
+template <class Base, int TileN, int TileK, int LoadStages, int ClusterSize, bool BalancedTokenTiles = false>
 struct W4A8Mainloop : Base {
   static_assert(ClusterSize == 1 || ClusterSize == 2);
   static_assert(TileN == 128 || TileN == 192 || TileN == 256);
@@ -239,4 +238,4 @@ struct W4A8Mainloop : Base {
 
 }  // namespace mscclpp::megamoe
 
-#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W4A8_MAINLOOP_CUH_
+#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W4A8_MAINLOOP_CUH_

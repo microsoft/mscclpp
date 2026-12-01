@@ -10,7 +10,7 @@
 // Internal W4A8 C ABI. No C++ objects, CUDA headers, ownership transfer of
 // caller buffers, or exceptions cross the module boundary. The contract remains V1;
 // exported entrypoints beyond the function table extend it without changing its layout.
-// Compile kernels/sm10x/megamoe_w4a8.cu, megamoe_launch.cu, and megamoe_jit.cu with C++20,
+// Compile kernels/sm100/megamoe_w4a8.cu, megamoe_launch.cu, and megamoe_jit.cu with C++20,
 // PIC/hidden visibility, -gencode=arch=compute_100f,code=sm_100f,
 // --expt-relaxed-constexpr, --expt-extended-lambda, MSCCLPP_USE_CUDA,
 // MSCCLPP_MEGAMOE_JIT_MODULE=1, the matching W4 policy definitions, and a
@@ -86,7 +86,6 @@ typedef struct MegaMoeJitApiV1 {
   int32_t numWarps;
   int32_t transferRegisters;
   int32_t loadWarps;
-  int32_t splitPipelines;
   int32_t epilogueTokens;
   int32_t epilogueWarps;
   int32_t epilogueRegisters;

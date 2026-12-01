@@ -25,14 +25,14 @@ enum class ActivationDtype : int32_t {
   Bf16 = 2,
 };
 
-struct NativeConfig {
+struct Config {
   int rank = 0;
-  int worldSize = 1;
-  int maxTokens = 32;
-  int hidden = 4096;
-  int intermediate = 6656;
-  int numExperts = 512;
-  int topK = 7;
+  int worldSize = 0;
+  int maxTokens = 0;
+  int hidden = 0;
+  int intermediate = 0;
+  int numExperts = 0;
+  int topK = 0;
   int smMargin = 0;
   // Negative disables clamping; otherwise gate <= clamp and -clamp <= up <= clamp.
   float gateUpClamp = -1.0f;
@@ -77,30 +77,27 @@ struct KernelResources {
 // MXFP4 weights are packed uint8 [E_local, 2I, H/2] / [E_local, H, I/2],
 // with the lower nibble holding the even K element. Scales use canonical
 // row-major E8M0 [E_local, M, K/32].
-void packNativeWeights(const NativeConfig& config, const Weights& source, const Weights& destination,
-                       cudaStream_t stream);
+void packWeights(const Config& config, const Weights& source, const Weights& destination, cudaStream_t stream);
 
-SymmetricLayout getSymmetricLayout(const NativeConfig& config);
-size_t getPrivateWorkspaceBytes(const NativeConfig& config);
-void validateNativeConfig(const NativeConfig& config);
-KernelResources preflightKernel(const NativeConfig& config);
+SymmetricLayout getSymmetricLayout(const Config& config);
+size_t getPrivateWorkspaceBytes(const Config& config);
+void validateConfig(const Config& config);
+KernelResources preflightKernel(const Config& config);
 
 struct KernelPlan;
 
 // All allocations and imported peer mappings must outlive this plan and every
 // queued launch. Create outside CUDA Graph capture; initialize workspaces to zero.
-std::shared_ptr<KernelPlan> createKernelPlan(const NativeConfig& config, void* symmetricBase,
-                                             const uint64_t* devicePeerBases, void* privateWorkspace,
-                                             const Weights& weights);
+std::shared_ptr<KernelPlan> createKernelPlan(const Config& config, void* symmetricBase, const uint64_t* devicePeerBases,
+                                             void* privateWorkspace, const Weights& weights);
 int kernelPlanCtaCount(const KernelPlan& plan);
 size_t kernelPlanSharedBytes(const KernelPlan& plan);
-void launchNativeW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, const int32_t* ids,
-                      const float* scores, int numTokens, void* output, cudaStream_t stream,
-                      uint32_t* kernelEntrySignal, const uint8_t* inputScales = nullptr);
-void launchNativeW8A16(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids, const float* scores, int numTokens,
-                       void* output, cudaStream_t stream, uint32_t* kernelEntrySignal, const void* input = nullptr);
-void launchNativeSharedExpert(const std::shared_ptr<KernelPlan>& plan, int numTokens, void* output,
-                              cudaStream_t stream);
+void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, const int32_t* ids, const float* scores,
+                int numTokens, void* output, cudaStream_t stream, uint32_t* kernelEntrySignal,
+                const uint8_t* inputScales = nullptr);
+void launchW8A16(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids, const float* scores, int numTokens,
+                 void* output, cudaStream_t stream, uint32_t* kernelEntrySignal, const void* input = nullptr);
+void launchSharedExpert(const std::shared_ptr<KernelPlan>& plan, int numTokens, void* output, cudaStream_t stream);
 
 }  // namespace mscclpp::megamoe
 

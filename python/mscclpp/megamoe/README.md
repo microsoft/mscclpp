@@ -15,7 +15,7 @@ CUDA IPC communication. Only routed W4A8 execution is supported.
 - One rank per GPU in the same active NVLink fabric
 
 Build with `MSCCLPP_BUILD_EXT_MEGAMOE=ON`. The installed JIT source bundle
-contains `kernels/sm10x/megamoe_w4a8.cu`, `megamoe_launch.cu`, `megamoe_jit.cu`,
+contains `kernels/sm100/megamoe_w4a8.cu`, `megamoe_launch.cu`, `megamoe_jit.cu`,
 the `hal/` primitives, and their internal headers.
 
 ## Weights and configuration
@@ -33,7 +33,7 @@ The low nibble stores the even K element. E8M0 scales are canonical row-major
 `uint8` tensors with shape `[local_experts, M, K // 32]`.
 
 ```python
-from mscclpp.ext.megamoe import MegaMoEConfig, quantize_mxfp4
+from mscclpp.megamoe import MegaMoEConfig, quantize_mxfp4
 
 config = MegaMoEConfig(
     rank=rank,
@@ -52,7 +52,7 @@ fc2, fc2_scale = quantize_mxfp4(fc2_fp32)
 Construction is collective and must happen outside CUDA Graph capture:
 
 ```python
-from mscclpp.ext.megamoe import MegaMoE
+from mscclpp.megamoe import MegaMoE
 
 moe = MegaMoE(config, communicator, fc1, fc1_scale, fc2, fc2_scale)
 output = moe(inputs, topk_ids, topk_weights)
@@ -68,7 +68,7 @@ a compiler at runtime. A non-default policy is compiled once and cached by
 content:
 
 ```python
-from mscclpp.ext.megamoe import W4A8KernelConfig, compile_kernel
+from mscclpp.megamoe import W4A8KernelConfig, compile_kernel
 
 policy = W4A8KernelConfig(
     tile_n=128,
@@ -143,7 +143,7 @@ separate from the selectable JIT policies.
 Launch the routed benchmark with `torchrun`:
 
 ```bash
-torchrun --nproc-per-node=4 -m mscclpp.ext.megamoe.benchmark \
+torchrun --nproc-per-node=4 -m mscclpp.megamoe.benchmark \
   --tokens 128 --hidden 4096 --intermediate 6656 --experts 128 --top-k 8 \
   --check
 ```

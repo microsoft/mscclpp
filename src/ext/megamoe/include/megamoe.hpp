@@ -26,18 +26,15 @@ class MegaMoeContext {
   /// @param weights Canonical local weights and E8M0 K32 scales. MXFP4 values
   /// are packed two per byte with the even K element in the lower nibble.
   /// @param stream CUDA stream used to pack weights; synchronized before returning.
-  /// @param tag Bootstrap tag reserved for this collective context construction.
   /// @param kernelPath Absolute path to an optional native JIT module; empty selects the builtin kernel.
-  /// @param kernelId Expected 64-character specialization digest; empty for the builtin kernel.
-  MegaMoeContext(std::shared_ptr<Communicator> communicator, const NativeConfig& config, const Weights& weights,
-                 cudaStream_t stream = nullptr, int tag = 17920, const std::string& kernelPath = "",
-                 const std::string& kernelId = "");
+  MegaMoeContext(std::shared_ptr<Communicator> communicator, const Config& config, const Weights& weights,
+                 cudaStream_t stream = nullptr, const std::string& kernelPath = "");
   ~MegaMoeContext();
   MegaMoeContext(const MegaMoeContext&) = delete;
   MegaMoeContext& operator=(const MegaMoeContext&) = delete;
 
   /// Return the immutable configuration.
-  const NativeConfig& config() const;
+  const Config& config() const;
   /// Return the owning CUDA device ordinal.
   int device() const;
   /// Return the BF16 [maxTokens, hidden] registered input buffer.
@@ -82,8 +79,6 @@ class MegaMoeContext {
   int kernelTransferRegisters() const;
   /// Return the W4A8 loader-warp count.
   int kernelLoadWarps() const;
-  /// Return whether the W4A8 weight and activation loaders use separate pipelines.
-  bool kernelSplitPipelines() const;
   /// Return the W4A8 epilogue token chunk.
   int kernelEpilogueTokens() const;
   /// Return the W4A8 epilogue warp count.

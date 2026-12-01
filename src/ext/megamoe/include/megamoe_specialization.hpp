@@ -22,9 +22,6 @@
 #ifndef MSCCLPP_MEGAMOE_W4_LOAD_WARPS
 #define MSCCLPP_MEGAMOE_W4_LOAD_WARPS 2
 #endif
-#ifndef MSCCLPP_MEGAMOE_W4_SPLIT_PIPELINES
-#define MSCCLPP_MEGAMOE_W4_SPLIT_PIPELINES 0
-#endif
 #ifndef MSCCLPP_MEGAMOE_W4_EPILOGUE_TOKENS
 #define MSCCLPP_MEGAMOE_W4_EPILOGUE_TOKENS 32
 #endif
@@ -101,7 +98,6 @@ constexpr int W4LoadStages = MSCCLPP_MEGAMOE_W4_LOAD_STAGES;
 constexpr int W4NumWarps = MSCCLPP_MEGAMOE_W4_NUM_WARPS;
 constexpr int W4TransferRegisters = MSCCLPP_MEGAMOE_W4_TRANSFER_REGISTERS;
 constexpr int W4LoadWarps = MSCCLPP_MEGAMOE_W4_LOAD_WARPS;
-constexpr bool W4SplitPipelines = MSCCLPP_MEGAMOE_W4_SPLIT_PIPELINES != 0;
 constexpr int W4EpilogueTokens = MSCCLPP_MEGAMOE_W4_EPILOGUE_TOKENS;
 constexpr int W4EpilogueWarps = MSCCLPP_MEGAMOE_W4_EPILOGUE_WARPS;
 constexpr int W4EpilogueRegisters = MSCCLPP_MEGAMOE_W4_EPILOGUE_REGISTERS;
@@ -126,7 +122,6 @@ static_assert(W4NumWarps == 12 || W4NumWarps == 16);
 static_assert(W4TransferRegisters == 32 || W4TransferRegisters == 64 || W4TransferRegisters == 96 ||
               W4TransferRegisters == 128);
 static_assert(W4LoadWarps == 1 || W4LoadWarps == 2);
-static_assert(!W4SplitPipelines || W4LoadWarps == 2);
 static_assert(W4EpilogueTokens == 16 || W4EpilogueTokens == 32);
 static_assert(W4EpilogueWarps == 4 || W4EpilogueWarps == 8);
 static_assert(W4EpilogueRegisters >= 128 && W4EpilogueRegisters <= 224 && W4EpilogueRegisters % 8 == 0);

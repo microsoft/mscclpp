@@ -10,7 +10,7 @@ import sys
 
 import pytest
 
-from mscclpp.ext.megamoe import jit
+from mscclpp.megamoe import jit
 
 
 @pytest.mark.parametrize(
@@ -25,8 +25,6 @@ from mscclpp.ext.megamoe import jit
         {"num_warps": 8},
         {"transfer_registers": 48},
         {"load_warps": 3},
-        {"split_pipelines": 1},
-        {"load_warps": 1, "split_pipelines": True},
         {"epilogue_tokens": 64},
         {"num_warps": 12, "epilogue_warps": 8},
         {"epilogue_warps": 8, "epilogue_registers": 224, "transfer_registers": 128},
@@ -85,7 +83,7 @@ def test_default_and_tuned_policies_validate():
 
 def test_benchmark_accepts_tile_n_and_rejects_invalid():
     result = subprocess.run(
-        [sys.executable, "-m", "mscclpp.ext.megamoe.benchmark", "--tile-n", "64"],
+        [sys.executable, "-m", "mscclpp.megamoe.benchmark", "--tile-n", "64"],
         capture_output=True,
         text=True,
         check=False,
@@ -111,7 +109,7 @@ def compiler_fixture(tmp_path, monkeypatch):
     for path in (
         package / "include/mscclpp/version.hpp",
         package / "lib/libmscclpp.so.0",
-        source / "kernels/sm10x/megamoe_w4a8.cu",
+        source / "kernels/sm100/megamoe_w4a8.cu",
         source / "megamoe_launch.cu",
         source / "megamoe_jit.cu",
         source / "include/megamoe_kernel.hpp",
@@ -170,7 +168,6 @@ def test_compile_is_cached_and_uses_every_policy_flag(compiler_fixture):
         "-DMSCCLPP_MEGAMOE_W4_NUM_WARPS=16",
         "-DMSCCLPP_MEGAMOE_W4_TRANSFER_REGISTERS=64",
         "-DMSCCLPP_MEGAMOE_W4_LOAD_WARPS=2",
-        "-DMSCCLPP_MEGAMOE_W4_SPLIT_PIPELINES=0",
         "-DMSCCLPP_MEGAMOE_W4_EPILOGUE_TOKENS=32",
         "-DMSCCLPP_MEGAMOE_W4_EPILOGUE_WARPS=8",
         "-DMSCCLPP_MEGAMOE_W4_EPILOGUE_REGISTERS=208",
@@ -268,7 +265,7 @@ def test_sm100_family_capabilities_use_one_jit_target(capability):
     assert jit._ARCHITECTURES[capability] == "sm_100f"
 
 
-@pytest.mark.parametrize("name", ["kernels/sm10x/megamoe_w4a8.cu", "megamoe_launch.cu", "megamoe_jit.cu"])
+@pytest.mark.parametrize("name", ["kernels/sm100/megamoe_w4a8.cu", "megamoe_launch.cu", "megamoe_jit.cu"])
 def test_missing_translation_unit_is_reported(compiler_fixture, name):
     cache, commands, _ = compiler_fixture
     (jit._source_root() / name).unlink()
@@ -279,8 +276,8 @@ def test_missing_translation_unit_is_reported(compiler_fixture, name):
 
 def test_installed_source_bundle_is_discovered(tmp_path, monkeypatch):
     source = tmp_path / "share/mscclpp/megamoe"
-    (source / "kernels/sm10x").mkdir(parents=True)
-    (source / "kernels/sm10x/megamoe_w4a8.cu").write_text("fixture")
+    (source / "kernels/sm100").mkdir(parents=True)
+    (source / "kernels/sm100/megamoe_w4a8.cu").write_text("fixture")
     monkeypatch.setattr(jit, "_package_root", lambda: tmp_path)
     assert jit._source_root() == source
 

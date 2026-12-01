@@ -31,8 +31,8 @@ endif()
 
 add_library(mscclpp_megamoe SHARED
     runtime.cc
-    kernels/sm10x/megamoe_w8a16.cu
-    kernels/sm10x/megamoe_w4a8.cu
+    kernels/sm100/megamoe_w8a16.cu
+    kernels/sm100/megamoe_w4a8.cu
     megamoe_launch.cu
 )
 target_include_directories(mscclpp_megamoe PUBLIC
@@ -68,14 +68,14 @@ install(FILES
     hal/tcgen05.cuh
     DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/hal")
 install(FILES
-    kernels/sm10x/collective.cuh
-    kernels/sm10x/megamoe_w4a8.cu
-    kernels/sm10x/megamoe_w8a16.cu
-    kernels/sm10x/w4a8_mainloop.cuh
-    kernels/sm10x/w4a8_roles.cuh
-    kernels/sm10x/w8a16_mainloop.cuh
-    kernels/sm10x/w8a16_roles.cuh
-    DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/kernels/sm10x")
+    kernels/sm100/collective.cuh
+    kernels/sm100/megamoe_w4a8.cu
+    kernels/sm100/megamoe_w8a16.cu
+    kernels/sm100/w4a8_mainloop.cuh
+    kernels/sm100/w4a8_roles.cuh
+    kernels/sm100/w8a16_mainloop.cuh
+    kernels/sm100/w8a16_roles.cuh
+    DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/kernels/sm100")
 install(FILES
     include/megamoe_combine.cuh
     include/megamoe_device.cuh

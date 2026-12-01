@@ -22,6 +22,7 @@ namespace mscclpp::megamoe {
 namespace {
 
 constexpr size_t ErrorCapacity = 1024;
+constexpr int BootstrapTag = 17920;
 
 struct RankStatus {
   int code = 0;
@@ -71,7 +72,7 @@ void checkJit(int status, const char* error, const char* operation) {
   throw std::runtime_error(message);
 }
 
-MegaMoeJitConfigV1 jitConfig(const NativeConfig& c) {
+MegaMoeJitConfigV1 jitConfig(const Config& c) {
   return MegaMoeJitConfigV1{c.rank,
                             c.worldSize,
                             c.maxTokens,
@@ -105,8 +106,7 @@ bool validW4Metadata(const MegaMoeJitApiV1& api) {
       epilogueThreads * api.epilogueRegisters + int64_t(128) * api.transferRegisters + lowRegisterThreads * 32;
   return (api.clusterSize == 1 || api.clusterSize == 2) && api.tileM == 128 * api.clusterSize && tileN && tileK &&
          api.loadStages >= 2 && api.loadStages <= 10 && (api.numWarps == 12 || api.numWarps == 16) && transfer &&
-         (api.loadWarps == 1 || api.loadWarps == 2) && (api.splitPipelines == 0 || api.splitPipelines == 1) &&
-         (!api.splitPipelines || api.loadWarps == 2) && (api.epilogueTokens == 16 || api.epilogueTokens == 32) &&
+         (api.loadWarps == 1 || api.loadWarps == 2) && (api.epilogueTokens == 16 || api.epilogueTokens == 32) &&
          api.tileN % api.epilogueTokens == 0 && (api.epilogueWarps == 4 || api.epilogueWarps == 8) &&
          api.epilogueRegisters >= 128 && api.epilogueRegisters <= 224 && api.epilogueRegisters % 8 == 0 &&
          dispatchChunk && api.dispatchChunk % api.tileK == 0 &&
@@ -127,9 +127,7 @@ struct JitModule {
     if (handle) (void)dlclose(handle);
   }
 
-  void load(const std::string& path, const std::string& id) {
-    if (!validKernelId(id))
-      throw std::invalid_argument("MegaMoE kernel_id must be a 64-character lowercase hex digest");
+  void load(const std::string& path) {
     if (path.empty() || path.front() != '/')
       throw std::invalid_argument("MegaMoE kernel_path must be an explicit absolute path");
     handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -145,8 +143,9 @@ struct JitModule {
     if (api->configBytes != sizeof(MegaMoeJitConfigV1) || api->weightsBytes != sizeof(MegaMoeJitWeightsV1) ||
         api->layoutBytes != sizeof(MegaMoeJitLayoutV1) || api->accumulatorStages != 2 || api->architecture != 1000)
       throw std::invalid_argument("MegaMoE JIT module metadata does not match the native ABI");
-    if (std::memcmp(api->kernelId, id.c_str(), MSCCLPP_MEGAMOE_JIT_ID_CAPACITY))
-      throw std::invalid_argument("MegaMoE JIT module kernel_id does not match the requested specialization");
+    const size_t idLen = strnlen(api->kernelId, MSCCLPP_MEGAMOE_JIT_ID_CAPACITY);
+    if (idLen != MSCCLPP_MEGAMOE_JIT_ID_CAPACITY - 1 || !validKernelId(std::string(api->kernelId, idLen)))
+      throw std::invalid_argument("MegaMoE JIT module declares an invalid kernel_id");
     if (!validW4Metadata(*api))
       throw std::invalid_argument("MegaMoE JIT module declares an unsupported specialization policy");
     (void)dlerror();
@@ -214,8 +213,7 @@ size_t product(std::initializer_list<size_t> factors) {
 
 struct RankInfo {
   std::array<int, 11> config;
-  int tag = 0;
-  std::array<int, 22> specialization;
+  std::array<int, 21> specialization;
   char kernelId[MSCCLPP_MEGAMOE_JIT_ID_CAPACITY]{};
   size_t symmetricBytes = 0;
   size_t privateBytes = 0;
@@ -226,7 +224,7 @@ struct RankInfo {
   bool fabricReady = false;
 };
 
-RankInfo rankInfo(const NativeConfig& c, int device) {
+RankInfo rankInfo(const Config& c, int device) {
   RankInfo info{};
   info.config = {c.worldSize,
                  c.maxTokens,
@@ -269,15 +267,15 @@ RankInfo rankInfo(const NativeConfig& c, int device) {
   return info;
 }
 
-void validatePeers(const std::shared_ptr<Communicator>& comm, const NativeConfig& c, const RankInfo& info) {
+void validatePeers(const std::shared_ptr<Communicator>& comm, const Config& c, const RankInfo& info) {
   std::vector<RankInfo> peers(c.worldSize);
   peers[c.rank] = info;
   comm->bootstrap()->allGather(peers.data(), sizeof(RankInfo));
   const auto& local = peers[c.rank];
   for (int rank = 0; rank < c.worldSize; ++rank) {
     const auto& peer = peers[rank];
-    if (peer.config != local.config || peer.gateUpClamp != local.gateUpClamp || peer.tag != local.tag)
-      throw std::invalid_argument("MegaMoE configurations and bootstrap tags must match on every rank (except rank)");
+    if (peer.config != local.config || peer.gateUpClamp != local.gateUpClamp)
+      throw std::invalid_argument("MegaMoE configurations must match on every rank (except rank)");
     if (peer.specialization != local.specialization ||
         std::memcmp(peer.kernelId, local.kernelId, sizeof(local.kernelId)) ||
         peer.symmetricBytes != local.symmetricBytes || peer.privateBytes != local.privateBytes)
@@ -314,7 +312,7 @@ void stage(void* destination, const void* source, size_t bytes, cudaStream_t str
 }  // namespace
 
 struct MegaMoeContext::Impl {
-  NativeConfig config;
+  Config config;
   std::string kernelId = "builtin";
   KernelResources resources;
   int device = -1;
@@ -360,18 +358,16 @@ struct MegaMoeContext::Impl {
   }
 };
 
-MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeConfig& c, const Weights& weights,
-                               cudaStream_t stream, int tag, const std::string& kernelPath, const std::string& kernelId)
+MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config& c, const Weights& weights,
+                               cudaStream_t stream, const std::string& kernelPath)
     : impl_(std::make_unique<Impl>()) {
   if (!comm || !comm->bootstrap()) throw std::invalid_argument("MegaMoE requires a communicator with a bootstrap");
   auto& p = *impl_;
   RankInfo info{};
   collectiveCheck(comm, "preflight", [&] {
-    validateNativeConfig(c);
+    validateConfig(c);
     if (comm->bootstrap()->getRank() != c.rank || comm->bootstrap()->getNranks() != c.worldSize)
       throw std::invalid_argument("MegaMoE rank/worldSize must match its communicator");
-    if (tag < 0 || tag == std::numeric_limits<int>::max())
-      throw std::invalid_argument("MegaMoE bootstrap tag must be in [0, INT_MAX-1)");
     if (!weights.fc1 || !weights.fc1Scale || !weights.fc2 || !weights.fc2Scale)
       throw std::invalid_argument("MegaMoE requires four non-null canonical weight buffers");
     cudaStreamCaptureStatus capture;
@@ -381,8 +377,6 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeC
     MSCCLPP_CUDATHROW(cudaGetDevice(&p.device));
     p.config = c;
     if (kernelPath.empty()) {
-      if (!kernelId.empty() && kernelId != "builtin")
-        throw std::invalid_argument("MegaMoE kernel_id requires an explicit kernel_path");
       p.layout = getSymmetricLayout(c);
       p.workspaceBytes = getPrivateWorkspaceBytes(c);
       p.resources = preflightKernel(c);
@@ -392,8 +386,8 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeC
       // Even rejected modules must stay mapped until Impl synchronizes: CUDA
       // may still have deferred registration work referencing their host stubs.
       p.module = std::make_shared<JitModule>();
-      p.module->load(kernelPath, kernelId);
-      p.kernelId = kernelId;
+      p.module->load(kernelPath);
+      p.kernelId = p.module->api->kernelId;
       const auto config = jitConfig(c);
       MegaMoeJitLayoutV1 layout{};
       char error[ErrorCapacity]{};
@@ -421,7 +415,6 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeC
         throw std::invalid_argument("MegaMoE JIT preflight returned invalid workspace or occupancy metadata");
     }
     info = rankInfo(c, p.device);
-    info.tag = tag;
     info.specialization = {kernelTileM(),
                            kernelTileN(),
                            kernelTileK(),
@@ -430,7 +423,6 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeC
                            kernelNumWarps(),
                            kernelTransferRegisters(),
                            kernelLoadWarps(),
-                           int(kernelSplitPipelines()),
                            kernelEpilogueTokens(),
                            kernelEpilogueWarps(),
                            kernelEpilogueRegisters(),
@@ -483,9 +475,9 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeC
     peerPointers.resize(c.worldSize);
     for (int rank = 0; rank < c.worldSize; ++rank) {
       if (rank == c.rank) continue;
-      connectionFutures[rank] = p.communicator->connect(Transport::CudaIpc, rank, tag);
-      p.communicator->sendMemory(p.localMemory, rank, tag + 1);
-      memoryFutures[rank] = p.communicator->recvMemory(rank, tag + 1);
+      connectionFutures[rank] = p.communicator->connect(Transport::CudaIpc, rank, BootstrapTag);
+      p.communicator->sendMemory(p.localMemory, rank, BootstrapTag + 1);
+      memoryFutures[rank] = p.communicator->recvMemory(rank, BootstrapTag + 1);
     }
   });
   collectiveCheck(comm, "peer mapping", [&] {
@@ -521,7 +513,7 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const NativeC
 }
 
 MegaMoeContext::~MegaMoeContext() = default;
-const NativeConfig& MegaMoeContext::config() const { return impl_->config; }
+const Config& MegaMoeContext::config() const { return impl_->config; }
 int MegaMoeContext::device() const { return impl_->device; }
 void* MegaMoeContext::input() const { return impl_->symmetric->data() + impl_->layout.input; }
 void* MegaMoeContext::topkIds() const { return impl_->symmetric->data() + impl_->layout.topkIds; }
@@ -570,10 +562,6 @@ int MegaMoeContext::kernelTransferRegisters() const {
 int MegaMoeContext::kernelLoadWarps() const {
   if (impl_->module) return impl_->module->api->loadWarps;
   return config().weightDtype == WeightDtype::Mxfp4 ? W4LoadWarps : 2;
-}
-bool MegaMoeContext::kernelSplitPipelines() const {
-  if (impl_->module) return bool(impl_->module->api->splitPipelines);
-  return config().weightDtype == WeightDtype::Mxfp4 ? W4SplitPipelines : false;
 }
 int MegaMoeContext::kernelEpilogueTokens() const {
   if (impl_->module) return impl_->module->api->epilogueTokens;
@@ -699,9 +687,9 @@ void MegaMoeContext::forward(const void* x, const int32_t* ids, const float* sco
                                          tokens, output, stream, signal, error, sizeof(error)),
              error, "launch");
   } else if (isW4) {
-    launchNativeW4A8(impl_->plan, launchInput, launchIds, launchScores, tokens, output, stream, signal, inputScales);
+    launchW4A8(impl_->plan, launchInput, launchIds, launchScores, tokens, output, stream, signal, inputScales);
   } else {
-    launchNativeW8A16(impl_->plan, launchIds, launchScores, tokens, output, stream, signal, launchInput);
+    launchW8A16(impl_->plan, launchIds, launchScores, tokens, output, stream, signal, launchInput);
   }
   impl_->startRecorded = signalStart;
 }
@@ -714,7 +702,7 @@ void MegaMoeContext::forwardShared(const void* x, void* output, int tokens, cuda
   const size_t inputBytes = validateForward(x, output, tokens);
   stage(input(), x, inputBytes, stream);
   impl_->startRecorded = false;
-  launchNativeSharedExpert(impl_->plan, tokens, output, stream);
+  launchSharedExpert(impl_->plan, tokens, output, stream);
 }
 
 void MegaMoeContext::packIntoWeightBuffers(const Weights& weights, cudaStream_t stream) {
@@ -728,7 +716,7 @@ void MegaMoeContext::packIntoWeightBuffers(const Weights& weights, cudaStream_t 
     checkJit(impl_->module->api->packWeights(&config, &source, &destination, stream, error, sizeof(error)), error,
              "weight packing");
   } else {
-    packNativeWeights(impl_->config, weights, packed, stream);
+    packWeights(impl_->config, weights, packed, stream);
   }
 }
 

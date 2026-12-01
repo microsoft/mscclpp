@@ -54,7 +54,6 @@ class W4A8KernelConfig:
     num_warps: int = 16
     transfer_registers: int = 128
     load_warps: int = 2
-    split_pipelines: bool = False
     epilogue_tokens: int = 32
     epilogue_warps: int = 4
     epilogue_registers: int = 224
@@ -94,8 +93,6 @@ class W4A8KernelConfig:
             raise ValueError("epilogue_registers must be an integer in [128, 224]")
         if self.epilogue_registers % 8:
             raise ValueError("epilogue_registers must be divisible by 8")
-        if type(self.split_pipelines) is not bool:
-            raise ValueError("split_pipelines must be bool")
         if type(self.fixed_token_count) is not bool:
             raise ValueError("fixed_token_count must be bool")
         for name in (
@@ -110,8 +107,6 @@ class W4A8KernelConfig:
                 raise ValueError(f"{name} must be bool")
         if self.cache_weights and self.adaptive_cache_weights:
             raise ValueError("cache_weights and adaptive_cache_weights are mutually exclusive")
-        if self.split_pipelines and self.load_warps != 2:
-            raise ValueError("split_pipelines requires load_warps=2")
         if self.tile_n % self.epilogue_tokens:
             raise ValueError("epilogue_tokens must divide tile_n")
         if self.dispatch_chunk % self.tile_k:
@@ -187,7 +182,6 @@ def _compile_definitions(config):
             "num_warps": "NUM_WARPS",
             "transfer_registers": "TRANSFER_REGISTERS",
             "load_warps": "LOAD_WARPS",
-            "split_pipelines": "SPLIT_PIPELINES",
             "epilogue_tokens": "EPILOGUE_TOKENS",
             "epilogue_warps": "EPILOGUE_WARPS",
             "epilogue_registers": "EPILOGUE_REGISTERS",
@@ -233,14 +227,14 @@ def _tree_hash(root, suffixes):
 
 
 def _package_root():
-    return Path(__file__).resolve().parents[2]
+    return Path(__file__).resolve().parents[1]
 
 
 def _source_root():
     installed = _package_root() / "share/mscclpp/megamoe"
-    checkout = Path(__file__).resolve().parents[4] / "src/ext/megamoe"
+    checkout = Path(__file__).resolve().parents[3] / "src/ext/megamoe"
     for root in (installed, checkout):
-        if (root / "kernels/sm10x/megamoe_w4a8.cu").is_file():
+        if (root / "kernels/sm100/megamoe_w4a8.cu").is_file():
             return root
     raise FileNotFoundError("MegaMoE JIT sources are missing; reinstall a build with MSCCLPP_BUILD_EXT_MEGAMOE=ON")
 
@@ -427,7 +421,7 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, cutlass_root=None, time
         return CompiledKernel(config, "", "builtin", True)
     environment = runtime_fingerprint()
     source_root = _source_root()
-    sources = [source_root / name for name in ("kernels/sm10x/megamoe_w4a8.cu", "megamoe_launch.cu", "megamoe_jit.cu")]
+    sources = [source_root / name for name in ("kernels/sm100/megamoe_w4a8.cu", "megamoe_launch.cu", "megamoe_jit.cu")]
     for source in sources:
         if not source.is_file():
             raise FileNotFoundError(f"Required MegaMoE JIT source not found: {source}")

@@ -12,16 +12,15 @@
 #include <variant>
 
 #include "hal/arch.cuh"
-#include "hal/math.cuh"
-#include "hal/primitives.cuh"
 #include "hal/quantization.cuh"
-#include "kernels/sm10x/collective.cuh"
+#include "kernels/sm100/collective.cuh"
+#include "megamoe_combine.cuh"
 #include "megamoe_device.cuh"
 #include "megamoe_kernel.hpp"
 
 namespace mscclpp::megamoe {
 
-constexpr bool isLocalExpert(const NativeConfig& c) {
+constexpr bool isLocalExpert(const Config& c) {
   return !c.combineRouteWeights && c.weightDtype == WeightDtype::Mxfp8 && c.worldSize == 1 && c.numExperts == 1 &&
          c.topK == 1;
 }
@@ -44,7 +43,7 @@ size_t blockScaleBytes(size_t rows, int width) {
   return paddedRows * scalesPerRow;
 }
 
-Workspace localWorkspaceLayout(const NativeConfig& c, void* base, size_t& bytes) {
+Workspace localWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   Workspace w{};
   bytes = 0;
   constexpr size_t LocalTileN = 128;
@@ -61,7 +60,7 @@ Workspace localWorkspaceLayout(const NativeConfig& c, void* base, size_t& bytes)
   return w;
 }
 
-Workspace routedWorkspaceLayout(const NativeConfig& c, void* base, size_t& bytes) {
+Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   Workspace w{};
   bytes = 0;
   const bool isW4 = c.weightDtype == WeightDtype::Mxfp4;
@@ -104,7 +103,7 @@ Workspace routedWorkspaceLayout(const NativeConfig& c, void* base, size_t& bytes
   return w;
 }
 
-Workspace workspaceLayout(const NativeConfig& c, void* base, size_t& bytes) {
+Workspace workspaceLayout(const Config& c, void* base, size_t& bytes) {
   return isLocalExpert(c) ? localWorkspaceLayout(c, base, bytes) : routedWorkspaceLayout(c, base, bytes);
 }
 
@@ -113,7 +112,7 @@ MSCCLPP_DEVICE_INLINE int canonicalFc1Row(int row, int intermediate) {
 }
 
 template <int ValuesPerByte>
-MSCCLPP_DEVICE_INLINE void packWeightValues(const NativeConfig& c, const Weights& src, const Weights& dst, size_t idx,
+MSCCLPP_DEVICE_INLINE void packWeightValues(const Config& c, const Weights& src, const Weights& dst, size_t idx,
                                             size_t stride) {
   int experts = c.numExperts / c.worldSize;
   int fc1RowBytes = c.hidden / ValuesPerByte;
@@ -129,7 +128,7 @@ MSCCLPP_DEVICE_INLINE void packWeightValues(const NativeConfig& c, const Weights
   for (size_t i = idx; i < fc2Size; i += stride) dst.fc2[i] = src.fc2[i];
 }
 
-__global__ void packWeightsKernel(NativeConfig c, Weights src, Weights dst) {
+__global__ void packWeightsKernel(Config c, Weights src, Weights dst) {
   size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   size_t stride = size_t(gridDim.x) * blockDim.x;
   int experts = c.numExperts / c.worldSize;
@@ -155,7 +154,7 @@ template <class Types>
 using W4ScaleLayout = typename Types::Mainloop::LayoutSFA;
 
 template <class Types>
-__global__ void packW4A8WeightsKernel(NativeConfig c, Weights src, Weights dst, W4ScaleLayout<Types> fc1ScaleLayout,
+__global__ void packW4A8WeightsKernel(Config c, Weights src, Weights dst, W4ScaleLayout<Types> fc1ScaleLayout,
                                       W4ScaleLayout<Types> fc2ScaleLayout) {
   size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   size_t stride = size_t(gridDim.x) * blockDim.x;
@@ -227,79 +226,6 @@ __global__ void quantizeInputStaticKernel(const __bfloat16* input, uint8_t* quan
   }
 }
 
-template <int Threads, bool CombineRouteWeights, bool TriggerNext = false>
-__global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKernel(
-    const uint4* __restrict__ partial, const int32_t* __restrict__ routeIds, const float* __restrict__ routeWeights,
-    __bfloat16* __restrict__ output, int tokens, int vectors, cutlass::FastDivmod tokenTasks, int topK) {
-  constexpr int Elements = mscclpp::bf16x8::Size;
-  constexpr int WarpsPerCta = Threads / WARP_SIZE;
-  constexpr int SlotBatch = 4;
-  static_assert(Threads == 512 || Threads == 1024);
-
-  const int tasks = tokens * tokenTasks.divisor;
-  const int lane = threadIdx.x % WARP_SIZE;
-  const int warps = int(gridDim.x) * WarpsPerCta;
-  int task = (int(threadIdx.x) / WARP_SIZE) * int(gridDim.x) + int(blockIdx.x);
-
-  // `topK <= 32` fits in one warp, so each lane prefetches one slot's route ID for the next task.
-  auto loadRouteMask = [&](int t) -> uint32_t {
-    const int token = (t < tasks) ? tokenTasks.div(t) : 0;
-    const int id = (t < tasks && lane < topK) ? routeIds[size_t(token) * topK + lane] : -1;
-    return __ballot_sync(0xffffffff, id >= 0);
-  };
-
-  uint32_t nextMask = (task < tasks) ? loadRouteMask(task) : 0u;
-  hal::waitProgrammaticLaunchDependency();
-  if constexpr (TriggerNext) {
-    if (threadIdx.x == 0) hal::triggerProgrammaticLaunchCompletion();
-  }
-  if (task >= tasks) return;
-
-  const bool aligned = (reinterpret_cast<uintptr_t>(output) & 15) == 0;
-  for (; task < tasks; task += warps) {
-    int token = 0;
-    int taskInToken = 0;
-    tokenTasks(token, taskInToken, task);
-    const int first = taskInToken * WARP_SIZE + lane;
-    const uint32_t routedMask = nextMask;
-    nextMask = loadRouteMask(task + warps);
-    const bool validVec = first < vectors;
-
-    mscclpp::f32x8 sum;
-    hal::zeroFloat8(sum);
-    for (int base = 0; base < topK; base += SlotBatch) {
-      const uint32_t batchMask = (routedMask >> base) & ((1u << SlotBatch) - 1u);
-      if (batchMask == 0u) continue;
-      const uint4* source = partial + size_t(token * topK + base) * vectors + first;
-      mscclpp::bf16x8 values[SlotBatch];
-#pragma unroll
-      for (int slot = 0; slot < SlotBatch; ++slot) {
-        values[slot].storage = make_uint4(0, 0, 0, 0);
-        if (((batchMask & (1u << slot)) != 0) && validVec)
-          values[slot].storage = __ldcg(source + size_t(slot) * vectors);
-      }
-#pragma unroll
-      for (int slot = 0; slot < SlotBatch; ++slot) {
-        const bool routed = (batchMask & (1u << slot)) != 0;
-        const float slotWeight =
-            (CombineRouteWeights && routed) ? routeWeights[size_t(token) * topK + base + slot] : 1.0f;
-        auto partialValues = mscclpp::to<mscclpp::f32x8>(values[slot]);
-        hal::accumulateWeightedFloat8<CombineRouteWeights>(sum, partialValues, slotWeight);
-      }
-    }
-    if (validVec) {
-      auto outValues = mscclpp::to<mscclpp::bf16x8>(sum);
-      __bfloat16* dst = output + (size_t(token) * vectors + first) * Elements;
-      if (aligned) {
-        *reinterpret_cast<uint4*>(dst) = outValues.storage;
-      } else {
-#pragma unroll
-        for (int element = 0; element < Elements; ++element) dst[element] = outValues.data[element];
-      }
-    }
-  }
-}
-
 template <class Types>
 W4ScaleLayout<Types> makeW4ScaleLayout(int m, int n, int k, int experts, bool activation) {
   using namespace cute;
@@ -311,8 +237,7 @@ W4ScaleLayout<Types> makeW4ScaleLayout(int m, int n, int k, int experts, bool ac
 }
 
 template <class P>
-P makeParameters(const NativeConfig& c, void* symmetric, const uint64_t* peers, void* workspace,
-                 const Weights& weights) {
+P makeParameters(const Config& c, void* symmetric, const uint64_t* peers, void* workspace, const Weights& weights) {
   using namespace cute;
   using Mainloop = typename P::Collective::Mainloop;
   P p{};
@@ -396,7 +321,7 @@ struct KernelPlan {
   bool localExpert = false;
 };
 
-void validateNativeConfig(const NativeConfig& c) {
+void validateConfig(const Config& c) {
   if (c.worldSize < 1 || c.worldSize > 72 || c.rank < 0 || c.rank >= c.worldSize)
     throw std::invalid_argument("MegaMoE requires 1 <= worldSize <= 72 and rank in [0, worldSize)");
   if (c.weightDtype != WeightDtype::Mxfp4 && c.weightDtype != WeightDtype::Mxfp8)
@@ -439,8 +364,8 @@ void validateNativeConfig(const NativeConfig& c) {
   }
 }
 
-SymmetricLayout getSymmetricLayout(const NativeConfig& c) {
-  validateNativeConfig(c);
+SymmetricLayout getSymmetricLayout(const Config& c) {
+  validateConfig(c);
   SymmetricLayout layout{};
   const size_t rankMultiplier = c.computeOnly ? size_t(c.worldSize) : 1;
   const size_t inputTokens = isLocalExpert(c) ? aligned(c.maxTokens, LocalTokenAlignment) : size_t(c.maxTokens);
@@ -469,15 +394,15 @@ SymmetricLayout getSymmetricLayout(const NativeConfig& c) {
   return layout;
 }
 
-size_t getPrivateWorkspaceBytes(const NativeConfig& c) {
-  validateNativeConfig(c);
+size_t getPrivateWorkspaceBytes(const Config& c) {
+  validateConfig(c);
   size_t bytes;
   workspaceLayout(c, nullptr, bytes);
   return bytes;
 }
 
-void packNativeWeights(const NativeConfig& c, const Weights& source, const Weights& destination, cudaStream_t stream) {
-  validateNativeConfig(c);
+void packWeights(const Config& c, const Weights& source, const Weights& destination, cudaStream_t stream) {
+  validateConfig(c);
   if (!source.fc1 || !source.fc1Scale || !source.fc2 || !source.fc2Scale || !destination.fc1 || !destination.fc1Scale ||
       !destination.fc2 || !destination.fc2Scale)
     throw std::invalid_argument("MegaMoE weight buffers must be non-null");
@@ -497,8 +422,8 @@ void packNativeWeights(const NativeConfig& c, const Weights& source, const Weigh
   MSCCLPP_CUDATHROW(cudaGetLastError());
 }
 
-KernelResources preflightKernel(const NativeConfig& c) {
-  validateNativeConfig(c);
+KernelResources preflightKernel(const Config& c) {
+  validateConfig(c);
   KernelResources resources{};
   MSCCLPP_CUDATHROW(cudaGetDevice(&resources.device));
   cudaDeviceProp properties{};
@@ -550,8 +475,8 @@ KernelResources preflightKernel(const NativeConfig& c) {
   return resources;
 }
 
-std::shared_ptr<KernelPlan> createKernelPlan(const NativeConfig& c, void* symmetric, const uint64_t* peers,
-                                             void* workspace, const Weights& weights) {
+std::shared_ptr<KernelPlan> createKernelPlan(const Config& c, void* symmetric, const uint64_t* peers, void* workspace,
+                                             const Weights& weights) {
   if (!symmetric || !peers || !workspace || !weights.fc1 || !weights.fc1Scale || !weights.fc2 || !weights.fc2Scale)
     throw std::invalid_argument("MegaMoE plan requires live workspaces, peer addresses, and packed weights");
   const auto resources = preflightKernel(c);
@@ -573,7 +498,7 @@ std::shared_ptr<KernelPlan> createKernelPlan(const NativeConfig& c, void* symmet
 int kernelPlanCtaCount(const KernelPlan& plan) { return plan.ctas; }
 size_t kernelPlanSharedBytes(const KernelPlan& plan) { return plan.sharedBytes; }
 
-void launchStandaloneCombine(const NativeConfig& config, void* local, const SymmetricLayout& symmetric, int planCtas,
+void launchStandaloneCombine(const Config& config, void* local, const SymmetricLayout& symmetric, int planCtas,
                              const int32_t* ids, const float* scores, int tokens, void* output, cudaStream_t stream,
                              bool triggerNext) {
   if (tokens <= 0 || config.computeOnly || (!config.combineRouteWeights && config.worldSize == 1 && config.topK == 1)) {
@@ -623,9 +548,9 @@ void launchStandaloneCombine(const NativeConfig& config, void* local, const Symm
   }
 }
 
-void launchNativeW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, const int32_t* ids,
-                      const float* scores, int tokens, void* output, cudaStream_t stream, uint32_t* kernelEntrySignal,
-                      const uint8_t* inputScales) {
+void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, const int32_t* ids, const float* scores,
+                int tokens, void* output, cudaStream_t stream, uint32_t* kernelEntrySignal,
+                const uint8_t* inputScales) {
   if (!plan) throw std::invalid_argument("MegaMoE kernel plan is null");
   int device;
   MSCCLPP_CUDATHROW(cudaGetDevice(&device));
@@ -760,8 +685,8 @@ void launchW8A16Mode(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids
   }
 }
 
-void launchNativeW8A16(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids, const float* scores, int tokens,
-                       void* output, cudaStream_t stream, uint32_t* kernelEntrySignal, const void* input) {
+void launchW8A16(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids, const float* scores, int tokens,
+                 void* output, cudaStream_t stream, uint32_t* kernelEntrySignal, const void* input) {
   if (plan && plan->localExpert) {
     launchW8A16Mode<1>(plan, ids, scores, tokens, output, stream, kernelEntrySignal, input);
     return;
@@ -769,7 +694,7 @@ void launchNativeW8A16(const std::shared_ptr<KernelPlan>& plan, const int32_t* i
   launchW8A16Mode<0>(plan, ids, scores, tokens, output, stream, kernelEntrySignal, input);
 }
 
-void launchNativeSharedExpert(const std::shared_ptr<KernelPlan>& plan, int tokens, void* output, cudaStream_t stream) {
+void launchSharedExpert(const std::shared_ptr<KernelPlan>& plan, int tokens, void* output, cudaStream_t stream) {
   if (!plan || !plan->localExpert) throw std::invalid_argument("Shared forward requires a single local W8A16 expert");
   launchW8A16Mode<2>(plan, nullptr, nullptr, tokens, output, stream);
 }

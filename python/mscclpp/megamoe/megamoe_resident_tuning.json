@@ -27,7 +27,6 @@
     "num_warps": 16,
     "transfer_registers": 128,
     "load_warps": 2,
-    "split_pipelines": false,
     "epilogue_tokens": 32,
     "dispatch_chunk": 3072,
     "dispatch_warps": 4,

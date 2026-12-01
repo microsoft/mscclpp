@@ -88,12 +88,11 @@ MSCCLPP_DEVICE_INLINE auto mmaW8A16Tiles(typename Types::LoadB loadPipeline,
   return make_tuple(currentLoad, currentTransform, accumulateState);
 }
 
-template <class Mainloop, int ClusterSize, bool SplitPipelines, ActivationDtype ActDtype, class LoadPipeline,
-          class LoadState, class AccumulatePipeline, class AccumulateState, class Accumulators, class MmaInputs>
-MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadPipeline& activationPipe, LoadState loadState,
-                                             AccumulatePipeline& accPipe, AccumulateState accState,
-                                             Accumulators accumulators, const MmaInputs& inputs, int kTiles,
-                                             int validRows, int tileBlock) {
+template <class Mainloop, int ClusterSize, ActivationDtype ActDtype, class LoadPipeline, class LoadState,
+          class AccumulatePipeline, class AccumulateState, class Accumulators, class MmaInputs>
+MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadState loadState, AccumulatePipeline& accPipe,
+                                             AccumulateState accState, Accumulators accumulators,
+                                             const MmaInputs& inputs, int kTiles, int validRows, int tileBlock) {
   using namespace cute;
   auto [tiled, a, b, sfa, sfb, copyA, sourceA, targetA, copyB, sourceB, targetB] = inputs;
   auto tileSfb = Mainloop::sliceScaleFactorB(sfb, tileBlock);
@@ -103,31 +102,20 @@ MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadPipelin
   traceKernel(KernelTracePhase::AccumulatorFree, false, accState.index());
   hal::resetMmaAccumulate(tiled);
   uint64_t waitNs = 0;
-  uint64_t activationWaitNs = 0;
   uint64_t issueNs = 0;
   uint64_t releaseNs = 0;
-  uint32_t weightReady = 0;
-  uint32_t activationReady = 0;
+  uint32_t inputReady = 0;
   const int iterations = kTiles;
   // Elect once for the entire K-tile loop while keeping pipeline waits/releases warp-wide.
   const bool issuer = hal::electOneSync();
   const uint32_t destination = raw_pointer_cast(get<0>(accumulators).data());
   for (; kTiles > 0; --kTiles) {
 #if MSCCLPP_MEGAMOE_TRACE == 1
-    // Nonblocking probes sample both operands before either blocking wait.
-    weightReady += hal::testClusterBarrierWait(loadPipe.producer_get_barrier(loadState), loadState.phase(), 1);
-    if constexpr (SplitPipelines)
-      activationReady +=
-          hal::testClusterBarrierWait(activationPipe.producer_get_barrier(loadState), loadState.phase(), 1);
+    inputReady += hal::testClusterBarrierWait(loadPipe.producer_get_barrier(loadState), loadState.phase(), 1);
 #endif
     auto start = traceKernelClock();
     loadPipe.consumer_wait(loadState);
     waitNs += traceKernelClock() - start;
-    if constexpr (SplitPipelines) {
-      start = traceKernelClock();
-      activationPipe.consumer_wait(loadState);
-      activationWaitNs += traceKernelClock() - start;
-    }
     int stage = loadState.index();
     start = traceKernelClock();
     if (issuer) {
@@ -146,19 +134,11 @@ MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadPipelin
     issueNs += traceKernelClock() - start;
     start = traceKernelClock();
     loadPipe.consumer_release(loadState);
-    if constexpr (SplitPipelines) activationPipe.consumer_release(loadState);
     releaseNs += traceKernelClock() - start;
     ++loadState;
   }
-  if constexpr (SplitPipelines) {
-    traceKernelTotal(KernelTracePhase::MmaWeightWait, waitNs, iterations);
-    traceKernelTotal(KernelTracePhase::MmaActivationWait, activationWaitNs, iterations);
-    traceKernelCount(KernelTracePhase::WeightReadyAtEntry, weightReady, iterations);
-    traceKernelCount(KernelTracePhase::ActivationReadyAtEntry, activationReady, iterations);
-  } else {
-    traceKernelTotal(KernelTracePhase::MmaInputWait, waitNs, iterations);
-    traceKernelCount(KernelTracePhase::InputReadyAtEntry, weightReady, iterations);
-  }
+  traceKernelTotal(KernelTracePhase::MmaInputWait, waitNs, iterations);
+  traceKernelCount(KernelTracePhase::InputReadyAtEntry, inputReady, iterations);
   traceKernelTotal(KernelTracePhase::MmaIssue, issueNs, iterations);
   traceKernelTotal(KernelTracePhase::StageRelease, releaseNs, iterations);
   return loadState;
@@ -201,7 +181,6 @@ MSCCLPP_DEVICE_INLINE void runW8A16MmaRole(const KernelParams& params, int nToke
 template <class KernelParams, class Storage, class TmemStorage>
 MSCCLPP_DEVICE_INLINE void runMmaRole(const KernelParams& params, Storage& sharedStorage,
                                       typename KernelParams::Collective::Load& loadPipeline,
-                                      typename KernelParams::Collective::Load& activationPipeline,
                                       typename KernelParams::Collective::Accumulate& accumulatePipeline,
                                       typename KernelParams::Collective::Mainloop& fc1, TmemStorage tmemStorage,
                                       int hidden, int intermediate, int warpIdx, int ctaIdx, int clusterIdx, int nTasks,
@@ -233,10 +212,9 @@ MSCCLPP_DEVICE_INLINE void runMmaRole(const KernelParams& params, Storage& share
         auto accumulator = Mainloop::slice_accumulator(tmemStorage, accumulateState.index());
         auto phase = task.isFc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
         traceKernel(phase, true, i);
-        loadState =
-            mmaW4A8Tiles<Mainloop, KernelParams::Tiles::ClusterSize, Types::SplitPipelines, KernelParams::Activation>(
-                loadPipeline, activationPipeline, loadState, accumulatePipeline, accumulateState, accumulator,
-                mmaInputs, kTiles, task.tokenTile.numTokens, task.tileIdx);
+        loadState = mmaW4A8Tiles<Mainloop, KernelParams::Tiles::ClusterSize, KernelParams::Activation>(
+            loadPipeline, loadState, accumulatePipeline, accumulateState, accumulator, mmaInputs, kTiles,
+            task.tokenTile.numTokens, task.tileIdx);
         if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters);
         traceKernel(phase, false, i);
         accumulatePipeline.producer_commit(accumulateState);

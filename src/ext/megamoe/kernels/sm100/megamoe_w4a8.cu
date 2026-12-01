@@ -4,7 +4,7 @@
 #include <array>
 #include <stdexcept>
 
-#include "kernels/sm10x/w4a8_roles.cuh"
+#include "kernels/sm100/w4a8_roles.cuh"
 #include "megamoe_dispatch.cuh"
 #include "megamoe_epilogue.cuh"
 #include "megamoe_mma.cuh"
@@ -70,7 +70,7 @@ __global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
 }
 
 struct W4A8KernelRegistration {
-  bool (*matches)(const NativeConfig&);
+  bool (*matches)(const Config&);
   W4A8KernelEntry entry;
   W4A8KernelEntry captureEntry;
   W4A8KernelEntry staticFp8Entry;
@@ -80,14 +80,14 @@ struct W4A8KernelRegistration {
 template <int Hidden, int Intermediate>
 constexpr W4A8KernelRegistration registerW4A8Kernel() {
   static_assert(Hidden >= 4096);
-  return {[](const NativeConfig& config) { return config.hidden == Hidden && config.intermediate == Intermediate; },
+  return {[](const Config& config) { return config.hidden == Hidden && config.intermediate == Intermediate; },
           megaMoeW4A8<Hidden, Intermediate, false, ActivationDtype::Mxfp8>,
           megaMoeW4A8<Hidden, Intermediate, W4FixedTokenCount, ActivationDtype::Mxfp8>,
           megaMoeW4A8<Hidden, Intermediate, false, ActivationDtype::Fp8Static>,
           megaMoeW4A8<Hidden, Intermediate, W4FixedTokenCount, ActivationDtype::Fp8Static>};
 }
 
-W4A8KernelEntry w4a8KernelEntry(const NativeConfig& config, bool capturing) {
+W4A8KernelEntry w4a8KernelEntry(const Config& config, bool capturing) {
   static constexpr std::array kernels{registerW4A8Kernel<4096, 4352>(), registerW4A8Kernel<4096, 4608>(),
                                       registerW4A8Kernel<4096, 5120>(), registerW4A8Kernel<4096, 6656>(),
                                       registerW4A8Kernel<5120, 2688>(), registerW4A8Kernel<8192, 4096>(),

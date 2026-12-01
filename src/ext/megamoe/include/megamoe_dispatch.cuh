@@ -94,22 +94,23 @@ MSCCLPP_DEVICE_INLINE void resolveDispatchRouteSource(const KernelParams& params
   }
 }
 
-// A warp's window of up to WARP_SIZE consecutive local experts. Lane i describes expert firstExpertIdx + i. A group is
-// DispatchWarps consecutive rows of a tile, and only groups with live rows are counted.
-struct ExpertWindow {
-  int firstExpertIdx;    // first local expert of the window
-  int endGroupIdx;       // first group after the window
-  int firstGroupIdx;     // first group of this lane's expert
-  int firstTileIdx;      // first tile of this lane's expert
-  int numGroupsPerTile;  // dispatch groups per non-final tile of this lane's expert
+// A warp's forward-scanning cursor over up to WARP_SIZE consecutive local experts. Lane i describes expert
+// batchFirstExpertIdx + i. A dispatch group is DispatchWarps consecutive rows of a tile, and only groups with live
+// rows are counted.
+struct DispatchCursor {
+  int batchFirstExpertIdx;     // warp-uniform: first local expert in the current warp batch
+  int batchEndGroupIdx;        // warp-uniform: first dispatch group after the current warp batch
+  int expertFirstGroupIdx;     // per-lane: first dispatch group of this lane's expert
+  int expertFirstTileIdx;      // per-lane: first tile of this lane's expert
+  int expertNumGroupsPerTile;  // per-lane: dispatch groups per non-final tile of this lane's expert
 };
 
-// Load the window of experts starting at firstExpertIdx, whose groups start at firstGroupIdx. All lanes of the warp
-// must call this.
+// Load a warp batch of experts starting at batchFirstExpertIdx, whose groups start at batchFirstGroupIdx. All lanes of
+// the warp must call this.
 template <class PartitionPolicy, int DispatchWarps>
-MSCCLPP_DEVICE_INLINE ExpertWindow loadExpertWindow(const Workspace& workspace, int numLocalExperts, int firstExpertIdx,
-                                                    int firstGroupIdx, int laneIdx) {
-  const int expertIdx = firstExpertIdx + laneIdx;
+MSCCLPP_DEVICE_INLINE DispatchCursor loadDispatchCursor(const Workspace& workspace, int numLocalExperts,
+                                                        int batchFirstExpertIdx, int batchFirstGroupIdx, int laneIdx) {
+  const int expertIdx = batchFirstExpertIdx + laneIdx;
   const int numExpertTokens = expertIdx < numLocalExperts ? workspace.numTokensPerExpert[expertIdx] : 0;
   const int numGroupsPerTile = PartitionPolicy::template numDispatchGroupsPerTile<DispatchWarps>(numExpertTokens);
   const int numExpertGroups = PartitionPolicy::template numDispatchGroups<DispatchWarps>(numExpertTokens);
@@ -119,37 +120,38 @@ MSCCLPP_DEVICE_INLINE ExpertWindow loadExpertWindow(const Workspace& workspace, 
     int other = __shfl_up_sync(0xffffffff, scan, distance);
     if (laneIdx >= distance) scan += other;
   }
-  ExpertWindow window;
-  window.firstExpertIdx = firstExpertIdx;
-  window.endGroupIdx = firstGroupIdx + __shfl_sync(0xffffffff, scan, WARP_SIZE - 1);
-  window.firstGroupIdx = firstGroupIdx + scan - numExpertGroups;
-  window.firstTileIdx =
+  DispatchCursor cursor;
+  cursor.batchFirstExpertIdx = batchFirstExpertIdx;
+  cursor.batchEndGroupIdx = batchFirstGroupIdx + __shfl_sync(0xffffffff, scan, WARP_SIZE - 1);
+  cursor.expertFirstGroupIdx = batchFirstGroupIdx + scan - numExpertGroups;
+  cursor.expertFirstTileIdx =
       expertIdx < numLocalExperts ? workspace.firstRouteIdxPerExpert[expertIdx] / PartitionPolicy::TileN : 0;
-  window.numGroupsPerTile = numGroupsPerTile;
-  return window;
+  cursor.expertNumGroupsPerTile = numGroupsPerTile;
+  return cursor;
 }
 
-// Map a live group to its tile and its group within the tile. Groups must arrive in increasing order, so the window
+// Map a live group to its tile and its group within the tile. Groups must arrive in increasing order, so the cursor
 // only moves forward. Returns false past the last live group. All lanes of the warp must call this.
 template <class PartitionPolicy, int DispatchWarps>
-MSCCLPP_DEVICE_INLINE bool mapGroupToTile(const Workspace& workspace, int numLocalExperts, ExpertWindow& window,
+MSCCLPP_DEVICE_INLINE bool mapGroupToTile(const Workspace& workspace, int numLocalExperts, DispatchCursor& cursor,
                                           int dispatchGroupIdx, int laneIdx, int& tileIdx, int& groupIdxInTile) {
   constexpr int numGroupsPerFullTile = (PartitionPolicy::TileN + DispatchWarps - 1) / DispatchWarps;
-  while (dispatchGroupIdx >= window.endGroupIdx) {
-    const int nextExpertIdx = window.firstExpertIdx + WARP_SIZE;
+  while (dispatchGroupIdx >= cursor.batchEndGroupIdx) {
+    const int nextExpertIdx = cursor.batchFirstExpertIdx + WARP_SIZE;
     if (nextExpertIdx >= numLocalExperts) return false;
-    window = loadExpertWindow<PartitionPolicy, DispatchWarps>(workspace, numLocalExperts, nextExpertIdx,
-                                                              window.endGroupIdx, laneIdx);
+    cursor = loadDispatchCursor<PartitionPolicy, DispatchWarps>(workspace, numLocalExperts, nextExpertIdx,
+                                                                cursor.batchEndGroupIdx, laneIdx);
   }
   // The group belongs to the last expert whose first group does not follow it, which skips experts without rows.
-  const unsigned int startedExperts = __ballot_sync(
-      0xffffffff, window.firstExpertIdx + laneIdx < numLocalExperts && dispatchGroupIdx >= window.firstGroupIdx);
+  const unsigned int startedExperts =
+      __ballot_sync(0xffffffff, cursor.batchFirstExpertIdx + laneIdx < numLocalExperts &&
+                                    dispatchGroupIdx >= cursor.expertFirstGroupIdx);
   const int expertLane = (WARP_SIZE - 1) - __clz(startedExperts);
-  const int expertGroup = dispatchGroupIdx - __shfl_sync(0xffffffff, window.firstGroupIdx, expertLane);
+  const int expertGroup = dispatchGroupIdx - __shfl_sync(0xffffffff, cursor.expertFirstGroupIdx, expertLane);
   const int groupsPerTile = PartitionPolicy::HasUniformFullTiles
                                 ? numGroupsPerFullTile
-                                : __shfl_sync(0xffffffff, window.numGroupsPerTile, expertLane);
-  tileIdx = __shfl_sync(0xffffffff, window.firstTileIdx, expertLane) + expertGroup / groupsPerTile;
+                                : __shfl_sync(0xffffffff, cursor.expertNumGroupsPerTile, expertLane);
+  tileIdx = __shfl_sync(0xffffffff, cursor.expertFirstTileIdx, expertLane) + expertGroup / groupsPerTile;
   groupIdxInTile = expertGroup % groupsPerTile;
   return true;
 }
@@ -373,7 +375,7 @@ template <class PublishPolicy, bool LocalGather, int DispatchBytes, class Kernel
                                  std::remove_reference_t<decltype(std::declval<Storage&>().dispatch)>>
 MSCCLPP_DEVICE_INLINE void stageExpertTokensWithPolicy(const KernelParams& params, Storage& sharedStorage,
                                                        int localWarp, int laneIdx, int hidden, int rowBytes,
-                                                       int nChunks, int nLocalExperts, ExpertWindow window,
+                                                       int nChunks, int nLocalExperts, DispatchCursor cursor,
                                                        int nRuntimeTokens, const uint8_t* directInput,
                                                        const uint8_t* directInputScale, const float* directScores) {
 #if MSCCLPP_BULK_AVAILABLE
@@ -394,7 +396,7 @@ MSCCLPP_DEVICE_INLINE void stageExpertTokensWithPolicy(const KernelParams& param
   for (int dispatchGroupIdx = blockIdx.x;; dispatchGroupIdx += gridDim.x) {
     int tileIdx = 0;
     int groupIdxInTile = 0;
-    if (!mapGroupToTile<PartitionPolicy, Types::DispatchWarps>(workspace, nLocalExperts, window, dispatchGroupIdx,
+    if (!mapGroupToTile<PartitionPolicy, Types::DispatchWarps>(workspace, nLocalExperts, cursor, dispatchGroupIdx,
                                                                laneIdx, tileIdx, groupIdxInTile)) {
       break;
     }
@@ -467,10 +469,10 @@ MSCCLPP_DEVICE_INLINE void stageExpertTokens(const KernelParams& params, Storage
   const int rowBytes = hidden * ElemBytes;
   const int nChunks = (rowBytes + DispatchBytes - 1) / DispatchBytes;
   const int nLocalExperts = params.config.numExperts / params.config.worldSize;
-  const ExpertWindow window =
-      loadExpertWindow<PartitionPolicy, Types::DispatchWarps>(params.workspace, nLocalExperts, 0, 0, laneIdx);
+  const DispatchCursor cursor =
+      loadDispatchCursor<PartitionPolicy, Types::DispatchWarps>(params.workspace, nLocalExperts, 0, 0, laneIdx);
   stageExpertTokensWithPolicy<PublishPolicy, LocalGather, DispatchBytes>(
-      params, sharedStorage, localWarp, laneIdx, hidden, rowBytes, nChunks, nLocalExperts, window, nRuntimeTokens,
+      params, sharedStorage, localWarp, laneIdx, hidden, rowBytes, nChunks, nLocalExperts, cursor, nRuntimeTokens,
       directInput, directInputScale, directScores);
 #endif
 }

@@ -255,6 +255,72 @@ __device__ void joinAndCombineOutputs(const KernelParams& params, int nTokens, _
   traceKernel(KernelTracePhase::Combine, false);
 }
 
+template <int Threads, bool CombineRouteWeights, bool TriggerNext = false>
+__global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKernel(
+    const uint4* __restrict__ partial, const int32_t* __restrict__ routeIds, const float* __restrict__ routeWeights,
+    __bfloat16* __restrict__ output, int tokens, int vectors, cutlass::FastDivmod tokenTasks, int topK) {
+  constexpr int Elements = mscclpp::bf16x8::Size;
+  constexpr int WarpsPerCta = Threads / WARP_SIZE;
+  constexpr int SlotBatch = 4;
+  static_assert(Threads == 512 || Threads == 1024);
+
+  const int tasks = tokens * tokenTasks.divisor;
+  const int lane = threadIdx.x % WARP_SIZE;
+  const int warps = int(gridDim.x) * WarpsPerCta;
+  int task = (int(threadIdx.x) / WARP_SIZE) * int(gridDim.x) + int(blockIdx.x);
+
+  // `topK <= 32` fits in one warp, so each lane prefetches one slot's route ID for the next task.
+  auto loadRouteMask = [&](int t) -> uint32_t {
+    const int token = (t < tasks) ? tokenTasks.div(t) : 0;
+    const int id = (t < tasks && lane < topK) ? routeIds[size_t(token) * topK + lane] : -1;
+    return __ballot_sync(0xffffffff, id >= 0);
+  };
+
+  uint32_t nextMask = (task < tasks) ? loadRouteMask(task) : 0u;
+  hal::waitProgrammaticLaunchDependency();
+  if constexpr (TriggerNext) {
+    if (threadIdx.x == 0) hal::triggerProgrammaticLaunchCompletion();
+  }
+  if (task >= tasks) return;
+
+  const bool aligned = (reinterpret_cast<uintptr_t>(output) & 15) == 0;
+  for (; task < tasks; task += warps) {
+    int token = 0;
+    int taskInToken = 0;
+    tokenTasks(token, taskInToken, task);
+    const int first = taskInToken * WARP_SIZE + lane;
+    const uint32_t routedMask = nextMask;
+    nextMask = loadRouteMask(task + warps);
+    const bool validVec = first < vectors;
+
+    mscclpp::f32x8 sum;
+    hal::zeroFloat8(sum);
+    for (int base = 0; base < topK; base += SlotBatch) {
+      const uint32_t batchMask = (routedMask >> base) & ((1u << SlotBatch) - 1u);
+      if (batchMask == 0u) continue;
+      const uint4* source = partial + size_t(token * topK + base) * vectors + first;
+      mscclpp::bf16x8 values[SlotBatch];
+#pragma unroll
+      for (int slot = 0; slot < SlotBatch; ++slot) {
+        values[slot].storage = make_uint4(0, 0, 0, 0);
+        if (((batchMask & (1u << slot)) != 0) && validVec)
+          values[slot].storage = __ldcg(source + size_t(slot) * vectors);
+      }
+#pragma unroll
+      for (int slot = 0; slot < SlotBatch; ++slot) {
+        const bool routed = (batchMask & (1u << slot)) != 0;
+        const float slotWeight =
+            (CombineRouteWeights && routed) ? routeWeights[size_t(token) * topK + base + slot] : 1.0f;
+        auto partialValues = mscclpp::to<mscclpp::f32x8>(values[slot]);
+        hal::accumulateWeightedFloat8<CombineRouteWeights>(sum, partialValues, slotWeight);
+      }
+    }
+    if (validVec) {
+      storeCombined(output + (size_t(token) * vectors + first) * Elements, sum, aligned);
+    }
+  }
+}
+
 }  // namespace mscclpp::megamoe
 
 #endif  // MSCCLPP_EXT_MEGAMOE_COMBINE_CUH_

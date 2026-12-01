@@ -326,7 +326,6 @@ struct alignas(1024) KernelSharedStorage<WeightDtype::Mxfp4, Types> {
     int routing[sizeof(typename Types::Mainloop::TensorStorage) / sizeof(int)];
   };
   typename Types::Load::SharedStorage mainloop;
-  std::conditional_t<Types::SplitPipelines, typename Types::Load::SharedStorage, EmptyStorage> activationLoad;
   typename Types::Accumulate::SharedStorage accumulated;
   uint32_t tmem;
   hal::ClusterBarrier tmemReady;
@@ -363,7 +362,7 @@ struct KernelParameters {
   static constexpr bool WeightMxfp4 = Types::WeightMxfp4;
   static constexpr bool LocalExpert = Types::LocalExpert;
   static constexpr ActivationDtype Activation = ActDtype;
-  NativeConfig config;
+  Config config;
   Resource<SymmetricLayout> symmetric;
   Resource<Workspace> workspace;
   void* local;
@@ -396,7 +395,7 @@ MSCCLPP_DEVICE_INLINE void signalKernelEntry(uint32_t* kernelEntrySignal) {
 
 template <int Hidden, int Intermediate, ActivationDtype ActDtype = ActivationDtype::Bf16, class KernelParams>
 MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
-  NativeConfig configuration = parameters.config;
+  Config configuration = parameters.config;
   configuration.hidden = Hidden;
   configuration.intermediate = Intermediate;
   using View = KernelParameters<typename KernelParams::Collective, true, ActDtype>;

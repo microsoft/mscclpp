@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_COLLECTIVE_CUH_
-#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_COLLECTIVE_CUH_
+#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_COLLECTIVE_CUH_
+#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_COLLECTIVE_CUH_
 
 #include <cute/tensor.hpp>
 #include <cutlass/detail/sm100_blockscaled_layout.hpp>
@@ -21,8 +21,8 @@ namespace mscclpp::megamoe {
 using ProblemShape = cute::Shape<int, int, int, int>;
 }  // namespace mscclpp::megamoe
 
-#include "kernels/sm10x/w4a8_mainloop.cuh"
-#include "kernels/sm10x/w8a16_mainloop.cuh"
+#include "kernels/sm100/w4a8_mainloop.cuh"
+#include "kernels/sm100/w8a16_mainloop.cuh"
 
 namespace mscclpp::megamoe {
 
@@ -37,7 +37,6 @@ struct W8A16CollectiveTypesT {
   static constexpr int DispatchRegisters = 80;
   static constexpr int TransferRegisters = 32;
   static constexpr int LoadWarps = 2;
-  static constexpr bool SplitPipelines = false;
   static constexpr int EpilogueTokens = 32;
   static constexpr int DispatchChunk = W4DispatchChunk;
   static constexpr int DispatchWarps = 4;
@@ -87,8 +86,8 @@ constexpr int numAccumStages(int tileN) {
 }
 
 template <int TileN_, int TileK_, int LoadStages_, int NumWarps_, int TransferRegisters_, int LoadWarps_,
-          bool SplitPipelines_, int EpilogueTokens_, int EpilogueWarps_, int EpilogueRegisters_, int DispatchChunk_,
-          int DispatchWarps_, int DispatchStages_, bool ExpertMajorTasks_ = W4ExpertMajorTasks,
+          int EpilogueTokens_, int EpilogueWarps_, int EpilogueRegisters_, int DispatchChunk_, int DispatchWarps_,
+          int DispatchStages_, bool ExpertMajorTasks_ = W4ExpertMajorTasks,
           bool BalancedTokenTiles_ = W4BalancedTokenTiles, bool OffloadOutputStore_ = W4OffloadOutputStore,
           bool SpreadClusterScheduling_ = W4SpreadClusterScheduling>
 struct W4A8CollectiveTypesT {
@@ -97,7 +96,6 @@ struct W4A8CollectiveTypesT {
   static constexpr int EpilogueRegisters = EpilogueRegisters_;
   static constexpr int TransferRegisters = TransferRegisters_;
   static constexpr int LoadWarps = LoadWarps_;
-  static constexpr bool SplitPipelines = SplitPipelines_;
   static constexpr int EpilogueTokens = EpilogueTokens_;
   static constexpr int DispatchChunk = DispatchChunk_;
   static constexpr int DispatchWarps = DispatchWarps_;
@@ -132,14 +130,12 @@ struct W4A8CollectiveTypesT {
       typename Builder::GmemTiledCopyPairA, typename Builder::SmemLayoutAtomPairA, typename Builder::SmemCopyAtomA,
       typename Builder::TransformA, typename Builder::GmemTiledCopyPairB, typename Builder::SmemLayoutAtomPairB,
       typename Builder::SmemCopyAtomB, typename Builder::TransformB>;
-  using Mainloop =
-      W4A8Mainloop<CollectiveBase, TileN_, TileK_, LoadStages_, SplitPipelines, W4ClusterSize, BalancedTokenTiles>;
+  using Mainloop = W4A8Mainloop<CollectiveBase, TileN_, TileK_, LoadStages_, W4ClusterSize, BalancedTokenTiles>;
   using Load = typename Mainloop::MainloopPipeline;
   using Accumulate = cutlass::PipelineUmmaAsync<AccumStages, typename Mainloop::AtomThrShapeMNK>;
   using ScaleConfig = typename Mainloop::Sm1xxBlkScaledConfig;
   static_assert(NumWarps == 12 || NumWarps == 16);
   static_assert(LoadWarps == 1 || LoadWarps == 2);
-  static_assert(!SplitPipelines || LoadWarps == 2);
   static_assert(EpilogueTokens == 16 || EpilogueTokens == 32);
   static_assert(TileN_ % EpilogueTokens == 0);
   static_assert(EpilogueWarps == 4 || EpilogueWarps == 8);
@@ -152,9 +148,8 @@ struct W4A8CollectiveTypesT {
 };
 
 using W4A8CollectiveTypes =
-    W4A8CollectiveTypesT<W4TileN, W4TileK, W4LoadStages, W4NumWarps, W4TransferRegisters, W4LoadWarps, W4SplitPipelines,
-                         W4EpilogueTokens, W4EpilogueWarps, W4EpilogueRegisters, W4DispatchChunk, W4DispatchWarps,
-                         W4DispatchStages>;
+    W4A8CollectiveTypesT<W4TileN, W4TileK, W4LoadStages, W4NumWarps, W4TransferRegisters, W4LoadWarps, W4EpilogueTokens,
+                         W4EpilogueWarps, W4EpilogueRegisters, W4DispatchChunk, W4DispatchWarps, W4DispatchStages>;
 
 static_assert(W4A8CollectiveTypes::Load::Stages == W4LoadStages);
 
@@ -164,15 +159,15 @@ using W8A16LocalParameters = KernelParameters<W8A16CollectiveTypesT<true>, false
 
 using W4A8KernelEntry = void (*)(W4A8Parameters, int, __bfloat16*, uint32_t*, const void*, const uint8_t*,
                                  const int32_t*, const float*);
-W4A8KernelEntry w4a8KernelEntry(const NativeConfig& config, bool capturing = false);
+W4A8KernelEntry w4a8KernelEntry(const Config& config, bool capturing = false);
 
 template <int LocalMode = 0>
 using W8A16KernelEntry = void (*)(std::conditional_t<LocalMode != 0, W8A16LocalParameters, W8A16Parameters>, int,
                                   __bfloat16*, uint32_t*, const void*, const int32_t*, const float*);
 
 template <int LocalMode = 0>
-W8A16KernelEntry<LocalMode> w8a16KernelEntry(const NativeConfig& config);
+W8A16KernelEntry<LocalMode> w8a16KernelEntry(const Config& config);
 
 }  // namespace mscclpp::megamoe
 
-#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_COLLECTIVE_CUH_
+#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_COLLECTIVE_CUH_

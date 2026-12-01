@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from mscclpp.ext.megamoe import MegaMoEConfig, ResidentTuningMismatchError, resolve_resident_tuning
+from mscclpp.megamoe import MegaMoEConfig, ResidentTuningMismatchError, resolve_resident_tuning
 
 HARDWARE = {"device_name": "NVIDIA GB200", "compute_capability": [10, 0], "sm_count": 152}
 
@@ -87,7 +87,7 @@ def test_resident_hardware_mismatch(hardware, match):
 
 
 def test_resident_profile_schema_rejects_invalid_cta_count(tmp_path):
-    packaged = Path(__file__).parents[1] / "mscclpp" / "ext" / "megamoe" / "megamoe_resident_tuning.json"
+    packaged = Path(__file__).parents[1] / "mscclpp" / "megamoe" / "megamoe_resident_tuning.json"
     value = json.loads(packaged.read_text())
     value["entries"][0]["winner"]["ctas"] = 146
     path = tmp_path / "resident.json"
@@ -97,7 +97,7 @@ def test_resident_profile_schema_rejects_invalid_cta_count(tmp_path):
 
 
 def test_resident_profile_rejects_stale_measurements(tmp_path):
-    packaged = Path(__file__).parents[1] / "mscclpp" / "ext" / "megamoe" / "megamoe_resident_tuning.json"
+    packaged = Path(__file__).parents[1] / "mscclpp" / "megamoe" / "megamoe_resident_tuning.json"
     value = json.loads(packaged.read_text())
     value["entries"][0]["measurement"]["measured_kernel_commit"] = "0" * 40
     path = tmp_path / "resident.json"

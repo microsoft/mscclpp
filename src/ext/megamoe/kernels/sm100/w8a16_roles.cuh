@@ -1,12 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W8A16_ROLES_CUH_
-#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W8A16_ROLES_CUH_
+#ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W8A16_ROLES_CUH_
+#define MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W8A16_ROLES_CUH_
 
 #include "hal/quantization.cuh"
 #include "hal/tcgen05.cuh"
-#include "kernels/sm10x/collective.cuh"
+#include "kernels/sm100/collective.cuh"
 #include "megamoe_combine.cuh"
 #include "megamoe_dispatch.cuh"
 #include "megamoe_epilogue.cuh"
@@ -450,4 +450,4 @@ MSCCLPP_DEVICE_INLINE void finishW8A16KernelStage(const KernelParams& params, St
 
 }  // namespace mscclpp::megamoe
 
-#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM10X_W8A16_ROLES_CUH_
+#endif  // MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W8A16_ROLES_CUH_

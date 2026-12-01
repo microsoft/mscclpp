@@ -168,7 +168,6 @@ class MegaMoE:
         fc2_scale,
         *,
         stream=None,
-        tag=17920,
         kernel=None,
     ):
         if not isinstance(config, MegaMoEConfig):
@@ -242,9 +241,7 @@ class MegaMoE:
             fc2.data_ptr(),
             fc2_scale.data_ptr(),
             stream.cuda_stream,
-            tag,
             kernel.path,
-            "" if kernel.key == "builtin" else kernel.key,
         )
 
     @property
@@ -263,7 +260,6 @@ class MegaMoE:
             "num_warps": self._native.kernel_num_warps,
             "transfer_registers": self._native.kernel_transfer_registers,
             "load_warps": self._native.kernel_load_warps,
-            "split_pipelines": self._native.kernel_split_pipelines,
             "epilogue_tokens": self._native.kernel_epilogue_tokens,
             "epilogue_warps": self._native.kernel_epilogue_warps,
             "epilogue_registers": self._native.kernel_epilogue_registers,

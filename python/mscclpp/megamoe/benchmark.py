@@ -375,12 +375,6 @@ def main():
         "--transfer-registers", type=int, default=None, help="override W4A8KernelConfig.transfer_registers"
     )
     parser.add_argument("--load-warps", type=int, default=None, help="override W4A8KernelConfig.load_warps")
-    parser.add_argument(
-        "--split-pipelines",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="override W4A8KernelConfig.split_pipelines",
-    )
     parser.add_argument("--epilogue-tokens", type=int, default=None, help="override W4A8KernelConfig.epilogue_tokens")
     parser.add_argument("--epilogue-warps", type=int, default=None, help="override W4A8KernelConfig.epilogue_warps")
     parser.add_argument(
@@ -515,7 +509,6 @@ def main():
             "num_warps",
             "transfer_registers",
             "load_warps",
-            "split_pipelines",
             "epilogue_tokens",
             "epilogue_warps",
             "epilogue_registers",

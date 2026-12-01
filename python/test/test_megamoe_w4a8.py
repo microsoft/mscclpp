@@ -8,9 +8,9 @@ import json
 from pathlib import Path
 
 import pytest
-from mscclpp.ext.megamoe import w4a8
+from mscclpp.megamoe import w4a8
 
-from mscclpp.ext.megamoe import (
+from mscclpp.megamoe import (
     MegaMoEConfig,
     W4A8KernelConfig,
     W4A8KernelProfileMismatchError,
@@ -57,7 +57,6 @@ def test_packaged_gb300_ep32_dynamic_n128_policy(tokens, tile_k, load_stages, di
         num_warps=16,
         transfer_registers=128,
         load_warps=2,
-        split_pipelines=False,
         epilogue_tokens=32,
         epilogue_warps=4,
         epilogue_registers=224,
@@ -176,7 +175,7 @@ def test_w4a8_profile_requires_an_exact_match(config):
 
 
 def test_w4a8_profile_schema_rejects_unknown_policy_fields(tmp_path):
-    packaged = Path(__file__).parents[1] / "mscclpp" / "ext" / "megamoe" / "megamoe_w4a8_profiles.json"
+    packaged = Path(__file__).parents[1] / "mscclpp" / "megamoe" / "megamoe_w4a8_profiles.json"
     value = json.loads(packaged.read_text())
     value["GB300"]["entries"][0]["config"]["unknown"] = 1
     path = tmp_path / "w4a8.json"
@@ -277,7 +276,7 @@ def test_w4a8_profiles_roundtrip_adaptive_cache_policy(tmp_path):
 
 
 def test_w4a8_profile_schema_rejects_duplicates_and_versions(tmp_path):
-    packaged = Path(__file__).parents[1] / "mscclpp" / "ext" / "megamoe" / "megamoe_w4a8_profiles.json"
+    packaged = Path(__file__).parents[1] / "mscclpp" / "megamoe" / "megamoe_w4a8_profiles.json"
     value = json.loads(packaged.read_text())
     value["GB300"]["entries"].append(value["GB300"]["entries"][0])
     duplicate = tmp_path / "duplicate.json"
