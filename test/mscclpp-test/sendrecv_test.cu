@@ -173,7 +173,9 @@ void SendRecvTestEngine::setupConnections() {
   std::vector<std::shared_future<mscclpp::RegisteredMemory>> futureRemoteMemory;
 
   for (int i : {0, 1}) {
-    auto regMem = comm_->registerMemory(devicePtrs_[i].get(), args_.maxBytes, mscclpp::Transport::CudaIpc | ibDevice);
+    mscclpp::TransportFlags transports = mscclpp::Transport::CudaIpc;
+    if (args_.totalRanks > args_.nRanksPerNode) transports |= ibDevice;
+    auto regMem = comm_->registerMemory(devicePtrs_[i].get(), args_.maxBytes, transports);
     comm_->sendMemory(regMem, ranks[i]);
     localMemories.push_back(regMem);
     futureRemoteMemory.push_back(comm_->recvMemory(ranks[1 - i]));
