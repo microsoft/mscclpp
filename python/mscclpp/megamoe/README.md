@@ -33,7 +33,8 @@ The low nibble stores the even K element. E8M0 scales are canonical row-major
 `uint8` tensors with shape `[local_experts, M, K // 32]`.
 
 ```python
-from mscclpp.megamoe import MegaMoEConfig, quantize_mxfp4
+from mscclpp.megamoe import MegaMoEConfig
+from mscclpp.megamoe._quantization import quantize_mxfp4
 
 config = MegaMoEConfig(
     rank=rank,
@@ -68,7 +69,7 @@ a compiler at runtime. A non-default policy is compiled once and cached by
 content:
 
 ```python
-from mscclpp.megamoe import W4A8KernelConfig, compile_kernel
+from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
 policy = W4A8KernelConfig(
     tile_n=128,
@@ -117,8 +118,8 @@ kernel = compile_kernel(W4A8KernelConfig(adaptive_cache_weights=True))
 ```
 
 Packaged exact-match policies can be loaded with
-`resolve_w4a8_kernel_config`. Resident-grid results can be loaded with
-`resolve_resident_tuning`.
+`mscclpp.megamoe.w4a8.resolve_w4a8_kernel_config`. Resident-grid results can be
+loaded with `mscclpp.megamoe.resident_tuning.resolve_resident_tuning`.
 
 JIT profile JSON is grouped by GPU model, for example `"GB300": {"entries": [...],
 "provenance": {...}}`. Resolution automatically uses the current CUDA device name
@@ -143,7 +144,7 @@ separate from the selectable JIT policies.
 Launch the routed benchmark with `torchrun`:
 
 ```bash
-torchrun --nproc-per-node=4 -m mscclpp.megamoe.benchmark \
+torchrun --nproc-per-node=4 -m mscclpp_benchmark.megamoe.benchmark \
   --tokens 128 --hidden 4096 --intermediate 6656 --experts 128 --top-k 8 \
   --check
 ```

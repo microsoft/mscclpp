@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from mscclpp.megamoe import MegaMoEConfig, ResidentTuningMismatchError, resolve_resident_tuning
+from mscclpp.megamoe import MegaMoEConfig
+from mscclpp.megamoe.resident_tuning import ResidentTuningMismatchError, resolve_resident_tuning
 
 HARDWARE = {"device_name": "NVIDIA GB200", "compute_capability": [10, 0], "sm_count": 152}
 

@@ -31,7 +31,7 @@ _JIT_ONLY = pytest.mark.skipif(
 
 def _routing_reference(config, sample, weights):
     """Match the configured quantization and FP32 slot sum, entirely on CPU."""
-    from mscclpp.megamoe.benchmark import _reference
+    from mscclpp_benchmark.megamoe.benchmark import _reference
 
     assert all(tensor.device.type == "cpu" for tensor in (*sample, *weights))
     return _reference(config, *sample, weights)
@@ -79,7 +79,7 @@ def _sample(config, tokens, pattern, *, valid_tokens=None):
 
 def _host_weights(config):
     import torch
-    from mscclpp.megamoe.benchmark import _weights
+    from mscclpp_benchmark.megamoe.benchmark import _weights
 
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(3701 + config.rank)
@@ -395,7 +395,7 @@ def test_native_routing_local_expert_boundary(routing_runtime, local_experts):
 def test_native_routing_reservation_boundary_graph_reuse(
     routing_runtime, fixed_token_count, cluster_size, num_warps, ctas
 ):
-    from mscclpp.megamoe import W4A8KernelConfig, compile_kernel
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
     runtime, torch = routing_runtime, routing_runtime.torch
     policy = W4A8KernelConfig(
@@ -455,7 +455,7 @@ def test_native_routing_reservation_boundary_graph_reuse(
 @_JIT_ONLY
 @pytest.mark.parametrize("fixed_token_count", [False, True])
 def test_native_routing_scratch_overflow_graph_reuse(routing_runtime, fixed_token_count):
-    from mscclpp.megamoe import W4A8KernelConfig, compile_kernel
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
     runtime, torch = routing_runtime, routing_runtime.torch
     # Balanced 2048-token samples exceed one CTA's N128 two-stage route cache, as do 1024-token hot samples on
@@ -543,7 +543,7 @@ def test_native_w4a8_chunk_readiness_graph_reuse(routing_runtime, capacity, dire
 
 @pytest.mark.parametrize("use_jit", [False, pytest.param(True, marks=_JIT_ONLY)], ids=["native", "jit-split-two-stage"])
 def test_native_w4a8_runtime_geometry_ragged_graph_reuse(routing_runtime, use_jit):
-    from mscclpp.megamoe import W4A8KernelConfig, compile_kernel
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
     runtime, torch = routing_runtime, routing_runtime.torch
     config = runtime.config(128, local_experts=2, top_k=2, hidden=8192, intermediate=4096)
@@ -725,7 +725,7 @@ def test_native_w4a8_configuration_selection_graph_reuse(
 @_JIT_ONLY
 @pytest.mark.parametrize("remaining_sms", [2, 8])
 def test_native_w4a8_decode_fixed_rows_masked_graph_reuse(routing_runtime, remaining_sms):
-    from mscclpp.megamoe import W4A8KernelConfig, compile_kernel
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
     runtime, torch = routing_runtime, routing_runtime.torch
     config = runtime.config(129, local_experts=2, top_k=2, hidden=4096, intermediate=6656)
@@ -832,7 +832,7 @@ def test_native_w4a8_expert_task_order_graph_reuse(
     cache_weights,
     adaptive_cache_weights,
 ):
-    from mscclpp.megamoe import W4A8KernelConfig, compile_kernel
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
     runtime, torch = routing_runtime, routing_runtime.torch
     capacity = 129
@@ -913,7 +913,7 @@ def test_native_w4a8_expert_task_order_graph_reuse(
 @_JIT_ONLY
 @pytest.mark.parametrize("flag", ["expert_major_tasks", "cache_weights", "adaptive_cache_weights", "cluster_size"])
 def test_native_w4a8_optimization_flags_must_match_across_ranks(routing_runtime, flag):
-    from mscclpp.megamoe import W4A8KernelConfig, compile_kernel
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
     runtime = routing_runtime
     if runtime.world == 1:
@@ -941,7 +941,7 @@ def test_native_w4a8_optimization_flags_must_match_across_ranks(routing_runtime,
 def test_native_w4a8_cluster_occupancy_and_fixed_graph_replay(
     routing_runtime, cluster_size, remaining_sms, adaptive_cache_weights
 ):
-    from mscclpp.megamoe import W4A8KernelConfig, compile_kernel
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
     runtime, torch = routing_runtime, routing_runtime.torch
     config = runtime.config(65, local_experts=2, top_k=2)
@@ -998,7 +998,7 @@ def test_native_w4a8_cluster_occupancy_and_fixed_graph_replay(
 def test_native_w4a8_cluster_variants_match(
     routing_runtime, tile_k, load_stages, load_warps, epilogue_tokens, adaptive_cache_weights
 ):
-    from mscclpp.megamoe import W4A8KernelConfig, compile_kernel
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
     runtime, torch = routing_runtime, routing_runtime.torch
     config = runtime.config(129, local_experts=2, top_k=2)
@@ -1045,7 +1045,8 @@ def test_native_w4a8_cluster_variants_match(
 @_JIT_ONLY
 @pytest.mark.parametrize("capacity", [32, 64, 128, 256, 512, 1024])
 def test_native_w4a8_jit_profile_ep32_graph_correctness(configuration_runtime, capacity):
-    from mscclpp.megamoe import compile_kernel, resolve_w4a8_kernel_config
+    from mscclpp.megamoe.jit import compile_kernel
+    from mscclpp.megamoe.w4a8 import resolve_w4a8_kernel_config
 
     runtime, torch = configuration_runtime, configuration_runtime.torch
     if runtime.world != 32:

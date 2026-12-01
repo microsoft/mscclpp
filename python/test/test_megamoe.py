@@ -5,9 +5,8 @@
 
 import pytest
 
-from mscclpp.megamoe import (
-    MegaMoEConfig,
-    W4A8KernelConfig,
+from mscclpp.megamoe import MegaMoEConfig
+from mscclpp.megamoe._quantization import (
     dequantize_fp8_static,
     dequantize_mxfp4,
     dequantize_mxfp8,
@@ -15,6 +14,7 @@ from mscclpp.megamoe import (
     quantize_mxfp4,
     quantize_mxfp8,
 )
+from mscclpp.megamoe.jit import W4A8KernelConfig
 
 
 def _config(**overrides):
@@ -156,7 +156,7 @@ def test_mxfp4_canonical_rounding_and_layout():
 @pytest.mark.parametrize("pattern", ["balanced", "zipf", "zipf_skewed", "hot_experts", "lognormal"])
 def test_benchmark_unbalanced_routing_generation(pattern):
     torch = pytest.importorskip("torch")
-    from mscclpp.megamoe.benchmark import _build_global_expert_counts, _generate_routing
+    from mscclpp_benchmark.megamoe.benchmark import _build_global_expert_counts, _generate_routing
 
     config = MegaMoEConfig(
         rank=0, world_size=4, max_tokens=64, hidden=4096, intermediate=6656, num_experts=128, top_k=8
@@ -348,7 +348,7 @@ def test_native_w4a8_combine_route_weights(
 ):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
-    from mscclpp.megamoe.benchmark import _reference, _weights
+    from mscclpp_benchmark.megamoe.benchmark import _reference, _weights
 
     torch = pytest.importorskip("torch")
     if (
@@ -393,8 +393,9 @@ def test_native_w4a8_combine_route_weights(
 @pytest.mark.parametrize("weight_dtype", ["mxfp4", "mxfp8"])
 def test_native_compute_only_graph(weight_dtype):
     from mscclpp import Communicator, TcpBootstrap
-    from mscclpp.megamoe import MegaMoE, is_available, quantize_mxfp8
-    from mscclpp.megamoe.benchmark import _reference, _weights
+    from mscclpp.megamoe import MegaMoE, is_available
+    from mscclpp.megamoe._quantization import quantize_mxfp8
+    from mscclpp_benchmark.megamoe.benchmark import _reference, _weights
 
     torch = pytest.importorskip("torch")
     if (
@@ -453,8 +454,9 @@ def test_native_compute_only_graph(weight_dtype):
 
 def test_native_w4a8_jit_tile_n192(tmp_path):
     from mscclpp import Communicator, TcpBootstrap
-    from mscclpp.megamoe import MegaMoE, W4A8KernelConfig, compile_kernel, is_available
-    from mscclpp.megamoe.benchmark import _reference, _weights
+    from mscclpp.megamoe import MegaMoE, is_available
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
+    from mscclpp_benchmark.megamoe.benchmark import _reference, _weights
 
     torch = pytest.importorskip("torch")
     if (
@@ -531,7 +533,7 @@ def test_native_w4a8_jit_tile_n192(tmp_path):
 def test_native_update_weights_preserves_cuda_graph(weight_dtype):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
-    from mscclpp.megamoe.benchmark import _reference, _weights
+    from mscclpp_benchmark.megamoe.benchmark import _reference, _weights
 
     torch = pytest.importorskip("torch")
     if (
@@ -593,7 +595,7 @@ def test_native_update_weights_preserves_cuda_graph(weight_dtype):
 def test_native_weight_views_in_place_migration_and_cuda_graph(weight_dtype):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
-    from mscclpp.megamoe.benchmark import _reference, _weights
+    from mscclpp_benchmark.megamoe.benchmark import _reference, _weights
 
     torch = pytest.importorskip("torch")
     if (

@@ -8,11 +8,10 @@ import json
 from pathlib import Path
 
 import pytest
+from mscclpp.megamoe import MegaMoEConfig
+from mscclpp.megamoe.jit import W4A8KernelConfig
 from mscclpp.megamoe import w4a8
-
-from mscclpp.megamoe import (
-    MegaMoEConfig,
-    W4A8KernelConfig,
+from mscclpp.megamoe.w4a8 import (
     W4A8KernelProfileMismatchError,
     load_w4a8_kernel_profiles,
     resolve_w4a8_kernel_config,

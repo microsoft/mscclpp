@@ -83,7 +83,7 @@ def test_default_and_tuned_policies_validate():
 
 def test_benchmark_accepts_tile_n_and_rejects_invalid():
     result = subprocess.run(
-        [sys.executable, "-m", "mscclpp.megamoe.benchmark", "--tile-n", "64"],
+        [sys.executable, "-m", "mscclpp_benchmark.megamoe.benchmark", "--tile-n", "64"],
         capture_output=True,
         text=True,
         check=False,

@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Canonical W4A8 MXFP4 weight and E4M3 activation K32 utilities."""
+"""Internal MXFP4/MXFP8/FP8 quantization helpers for tests and benchmarks only."""
 
 
 def quantize_mxfp8(weights):

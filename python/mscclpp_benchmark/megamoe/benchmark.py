@@ -206,7 +206,7 @@ def _routing_summary(config, ids, tile_n):
 
 def _weights(config, device):
     import torch
-    from .quantization import quantize_mxfp4, quantize_mxfp8
+    from mscclpp.megamoe._quantization import quantize_mxfp4, quantize_mxfp8
 
     tensors = []
     for m, k in ((2 * config.intermediate, config.hidden), (config.hidden, config.intermediate)):
@@ -229,7 +229,7 @@ def _reference(config, inputs, ids, scores, weights):
     import torch
     import torch.distributed as dist
     import torch.nn.functional as functional
-    from .quantization import (
+    from mscclpp.megamoe._quantization import (
         dequantize_fp8_static,
         dequantize_mxfp4,
         dequantize_mxfp8,
@@ -468,9 +468,9 @@ def main():
     import torch
     import torch.distributed as dist
     from mscclpp import Communicator, TcpBootstrap
-    from .api import MegaMoE, MegaMoEConfig, is_available
-    from .jit import W4A8KernelConfig, compile_kernel
-    from .w4a8 import resolve_w4a8_kernel_config
+    from mscclpp.megamoe import MegaMoE, MegaMoEConfig, is_available
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
+    from mscclpp.megamoe.w4a8 import resolve_w4a8_kernel_config
 
     if not is_available():
         parser.error("MSCCL++ lacks native MegaMoE: build with MSCCLPP_BUILD_EXT_MEGAMOE=ON")
@@ -550,7 +550,7 @@ def main():
     inputs, ids, scores = raw_inputs, raw_ids, raw_scores
     input_scales = None
     if config.compute_only:
-        from .quantization import quantize_fp8_static, quantize_mxfp8
+        from mscclpp.megamoe._quantization import quantize_fp8_static, quantize_mxfp8
 
         gathered_inputs = [torch.empty_like(raw_inputs) for _ in range(world)]
         gathered_ids = [torch.empty_like(raw_ids) for _ in range(world)]
