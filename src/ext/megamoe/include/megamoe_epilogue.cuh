@@ -584,10 +584,10 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
   // The inter-rack path keeps the sequential schedule (TaskScheduler::taskAt).
   const bool interleaved = scheduler.isInterleaved && !params.net.nNet;
   constexpr bool OffloadOutput = UseOutputOffload<Schedule, LocalMode, KernelParams>;
-  // With a network path, FC2 runs the network segments' tiles first (SequentialTaskSchedulePolicy). Once this CTA's
-  // epilogue passes them, it drains its reductions into the forwarders' accum rows and reports them (netEpilogueDone),
-  // so the forwarders return the rack partial sums while the rest of FC2 runs. The runtime rejects output offload
-  // with a network path, so these warps own every FC2 reduction.
+  // With a network path, the network segments' tiles go through FC2 before the rest of the GEMMs
+  // (SequentialTaskSchedulePolicy). Once this CTA's epilogue passes them, it drains its reductions into the forwarders'
+  // accum rows and reports them (netEpilogueDone), so the forwarders return the rack partial sums while the rest runs.
+  // The runtime rejects output offload with a network path, so these warps own every FC2 reduction.
   const auto& net = params.net;
   constexpr int EpilogueWarps = Schedule::EpilogueEnd - Schedule::EpilogueBegin;
   const int epilogueWarp = int(threadIdx.x) / WARP_SIZE - Schedule::EpilogueBegin;
@@ -595,8 +595,10 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
   bool netReported = true;
   // Inter-rack execution is W4A8 only.
   if (KernelParams::WeightMxfp4 && !OffloadOutput && net.nNet) {
-    netEnd = numTokenTiles * scheduler.numFc1Tiles +
-             (numTokenTiles - params.workspace.control->netFirstTileIdx) * scheduler.numFc2Tiles;
+    // The network tiles' FC2 tasks end after the FC1 of tiles [0, netEnd) (SequentialTaskSchedulePolicy).
+    const int netEndTile = params.workspace.control->netEndTileIdx;
+    netEnd = netEndTile * scheduler.numFc1Tiles +
+             (netEndTile - params.workspace.control->netFirstTileIdx) * scheduler.numFc2Tiles;
     netReported = false;
   }
   auto report = [&] {
@@ -605,6 +607,10 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
 #endif
     hal::namedBarrierSync(EpilogueWarps * WARP_SIZE, hal::EpilogueBarrierId);
     if (epilogueWarp == 0) netEpilogueDone(net);
+    if (threadIdx.x % WARP_SIZE == 0 && epilogueWarp == 0) {
+      netTrace(net, NetTrace::Fc2ReportFirst, params.workspace.control->epoch);
+      netTrace(net, NetTrace::Fc2ReportLast, params.workspace.control->epoch);
+    }
     netReported = true;
   };
   bool prevWasFc2 = false;
@@ -640,6 +646,7 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
 #endif
   if constexpr (KernelParams::WeightMxfp4) {
     if (!netReported) report();
+    if (threadIdx.x % WARP_SIZE == 0) netTrace(net, NetTrace::EpilogueEnd, params.workspace.control->epoch);
   }
 }
 

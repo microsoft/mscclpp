@@ -117,10 +117,13 @@ arrival counter, and the queue pairs take the chunks round robin, each posted by
 its own thread. The rail peer lets the owners copy a source's rows chunk by
 chunk as they arrive, and the source's final combine waits per token only for
 the result chunk holding it. Owners also order their GEMM tiles around the
-network: rows of sources in the local rack go first through dispatch and FC1
-while network rows arrive, and FC2 starts with the network sources' rows, so the
-rail peer returns their rack partial sums while the rest of FC2 runs (small
-experts keep their rows together when splitting them would add a tile). The
+network: rows of sources in the local rack of the first
+`MSCCLPP_MEGAMOE_NET_LOCAL_LEAD` percent of the local experts (default 50) go
+first through dispatch and FC1 while network rows arrive, then the network
+sources' rows go through FC1 and FC2, so the rail peer returns their rack
+partial sums while the remaining local-rack rows run. Experts of at most
+`MSCCLPP_MEGAMOE_NET_MAX_MERGED_TILES` tiles (default 3) keep their local-rack
+and network rows together when splitting them would add a tile. The
 forward stays CUDA Graph capturable. GPU *i* uses IB
 device *i*; `MSCCLPP_HCA_DEVICES` remaps devices, which matters when NICs use
 Data Direct: a GPU must use the NIC whose Data Direct engine shares its PCIe
