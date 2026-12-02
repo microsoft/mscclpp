@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#ifndef MSCCLPP_DOCA_RCX_BACKEND_HPP_
-#define MSCCLPP_DOCA_RCX_BACKEND_HPP_
+#ifndef MSCCLPP_DOCA_MRC_BACKEND_HPP_
+#define MSCCLPP_DOCA_MRC_BACKEND_HPP_
 
 #include "device.hpp"
 #include "doca_rcx_types.hpp"
@@ -65,7 +65,7 @@ struct GpuNetIoDeviceHandle {
   MSCCLPP_DEVICE_INLINE void check(int status, const char* operation = "operation") const {
     if (status) {
       if (primitive.progress) primitive.progress->error = status;
-      printf("DocaRcx GPU backend error: %d at %s tx_commands=%llu rx_commands=%llu acknowledged=%llu\n", status,
+      printf("DocaMrc GPU backend error: %d at %s tx_commands=%llu rx_commands=%llu acknowledged=%llu\n", status,
              operation, static_cast<unsigned long long>(control ? control->transmitted : 0),
              static_cast<unsigned long long>(control ? control->received : 0),
              static_cast<unsigned long long>(control ? control->acknowledged : 0));
@@ -97,7 +97,7 @@ struct GpuNetIoDeviceHandle {
             reinterpret_cast<const uint64_t*>(localControl.address + rcxReceiveAck + slot * rcxAckStride));
         if (acknowledgment % rcxCommandSlots != slot || acknowledgment < control->acknowledged ||
             acknowledgment > control->transmitted) {
-          printf("DocaRcx observed acknowledgment=%llu\n", static_cast<unsigned long long>(acknowledgment));
+          printf("DocaMrc observed acknowledgment=%llu\n", static_cast<unsigned long long>(acknowledgment));
           check(-EPROTO, "acknowledgment");
         }
         control->acknowledged = acknowledgment;
@@ -106,7 +106,7 @@ struct GpuNetIoDeviceHandle {
       check(control->received == UINT64_MAX ? -EOVERFLOW : 0);
       const uint32_t slot = static_cast<uint32_t>(control->received % rcxCommandSlots);
       if (immediate != (commandImmediate | slot)) {
-        printf("DocaRcx immediate=%x expected=%x\n", immediate, commandImmediate | slot);
+        printf("DocaMrc immediate=%x expected=%x\n", immediate, commandImmediate | slot);
         check(-EPROTO, "command notification");
       }
       auto* command = reinterpret_cast<DocaRcxCommand*>(localControl.address + rcxRingBytes) + slot;
@@ -115,7 +115,7 @@ struct GpuNetIoDeviceHandle {
       const uint64_t delta = doca_rcx::loadDmaWord(&command->delta);
       const uint32_t key = doca_rcx::loadDmaWord(&command->key);
       if (sequence != control->received + 1 || address % sizeof(uint64_t)) {
-        printf("DocaRcx command sequence=%llu target=%llx\n", static_cast<unsigned long long>(sequence),
+        printf("DocaMrc command sequence=%llu target=%llx\n", static_cast<unsigned long long>(sequence),
                static_cast<unsigned long long>(address));
         check(-EPROTO, "command contents");
       }
@@ -266,4 +266,4 @@ using DeviceMemoryHandle = detail::GpuNetIoMemoryDeviceHandle;
 using DeviceBackendHandle = detail::GpuNetIoDeviceHandle;
 }  // namespace mscclpp
 
-#endif  // MSCCLPP_DOCA_RCX_BACKEND_HPP_
+#endif  // MSCCLPP_DOCA_MRC_BACKEND_HPP_

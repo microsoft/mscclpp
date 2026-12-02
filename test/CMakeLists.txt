@@ -39,6 +39,11 @@ configure_file(run_mpi_test.sh.in run_mpi_test.sh)
 
 include(CTest)
 
+add_test(NAME doca_mrc_options_tests
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${PROJECT_SOURCE_DIR}
+            -DTEST_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}/doca_mrc_options
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/doca_mrc_options_tests.cmake)
+
 # Build test framework library
 add_library(test_framework STATIC framework.cc)
 target_include_directories(test_framework PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${TEST_INC_COMMON})
@@ -67,7 +72,7 @@ target_include_directories(mp_unit_tests ${TEST_INC_COMMON} ${TEST_INC_INTERNAL}
 add_subdirectory(mp_unit)
 add_test(NAME mp_unit_tests COMMAND ${CMAKE_CURRENT_BINARY_DIR}/run_mpi_test.sh mp_unit_tests 2)
 
-if(MSCCLPP_BUILD_DOCA_RCX OR MSCCLPP_USE_DOCA_RCX)
+if(MSCCLPP_BUILD_DOCA_MRC OR MSCCLPP_USE_DOCA_MRC)
     # SDK and OSS GPUNetIO descriptors and exported symbols are incompatible.
     add_executable(doca_rcx_tests doca_rcx_tests.cc doca_rcx_test_kernels.cu)
     target_include_directories(doca_rcx_tests ${TEST_INC_COMMON})
@@ -75,8 +80,8 @@ if(MSCCLPP_BUILD_DOCA_RCX OR MSCCLPP_USE_DOCA_RCX)
         "${DOCA_GPUNETIO_INCLUDE_DIR}" "${DOCA_VERBS_INCLUDE_DIR}")
     target_link_libraries(doca_rcx_tests PRIVATE mscclpp_doca_rcx test_framework
         ${GPU_LIBRARIES} ${IBVERBS_LIBRARIES} MPI::MPI_CXX)
-    if(MSCCLPP_DOCA_RCX_MRC_EXPORT)
-        target_compile_definitions(doca_rcx_tests PRIVATE MSCCLPP_DOCA_RCX_MRC_EXPORT)
+    if(MSCCLPP_DOCA_MRC_NATIVE_EXPORT)
+        target_compile_definitions(doca_rcx_tests PRIVATE MSCCLPP_DOCA_MRC_NATIVE_EXPORT)
     endif()
     add_executable(doca_rcx_error_tests doca_rcx_error_tests.cc)
     target_include_directories(doca_rcx_error_tests ${TEST_INC_COMMON} ${TEST_INC_INTERNAL})
@@ -87,10 +92,10 @@ if(MSCCLPP_BUILD_DOCA_RCX OR MSCCLPP_USE_DOCA_RCX)
 endif()
 
 # mscclpp-test
-if(MSCCLPP_USE_DOCA_RCX)
-    add_executable(doca_rcx_port_channel_tests doca_rcx_port_channel_tests.cu)
-    target_include_directories(doca_rcx_port_channel_tests ${TEST_INC_COMMON})
-    target_link_libraries(doca_rcx_port_channel_tests PRIVATE ${TEST_LIBS_COMMON} test_framework MPI::MPI_CXX)
+if(MSCCLPP_USE_DOCA_MRC)
+    add_executable(doca_mrc_port_channel_tests doca_mrc_port_channel_tests.cu)
+    target_include_directories(doca_mrc_port_channel_tests ${TEST_INC_COMMON})
+    target_link_libraries(doca_mrc_port_channel_tests PRIVATE ${TEST_LIBS_COMMON} test_framework MPI::MPI_CXX)
 endif()
 
 add_subdirectory(mscclpp-test)

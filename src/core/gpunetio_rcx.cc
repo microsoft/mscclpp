@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
 
 #include <cstring>
 #include <mscclpp/gpu_utils.hpp>
@@ -60,7 +60,7 @@ struct GpuNetIoQp::Impl {
 GpuNetIoQp::GpuNetIoQp(IbCtx& context, int gpuId, int port, int gidIndex) : gpuId_(gpuId) {
   context.getPortInfo(port, gidIndex);
   if (port <= 0 || port > UINT8_MAX || gidIndex < 0 || gidIndex > UINT8_MAX) {
-    THROW(NET, Error, ErrorCode::InvalidUsage, "DocaRcx port/GID index exceeds the SDK range");
+    THROW(NET, Error, ErrorCode::InvalidUsage, "DocaMrc port/GID index exceeds the SDK range");
   }
   impl_ = std::make_unique<Impl>(context, gpuId, port, gidIndex);
   const auto address = impl_->qp->address();
@@ -84,7 +84,7 @@ void GpuNetIoQp::connectControl(const detail::DocaRcxControlAddress& remote) {
   if (!remote.commands.address || remote.commands.address % alignof(detail::DocaRcxCommand) ||
       remote.commands.bytes != detail::rcxRingBytes || !remote.acknowledgments.address ||
       remote.acknowledgments.address % detail::rcxAckStride || remote.acknowledgments.bytes != detail::rcxAckBytes) {
-    THROW(CONN, Error, ErrorCode::InvalidUsage, "Invalid DocaRcx control mailbox");
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "Invalid DocaMrc control mailbox");
   }
   impl_->remoteControl = remote;
 }
@@ -108,11 +108,11 @@ DeviceBackendHandle GpuNetIoQp::sdkHandle() const {
   auto [version, regions] = impl_->context.sdkMemorySnapshot(gpuId_);
   if (impl_->registry && version != impl_->registryVersion) {
     THROW(CONN, Error, ErrorCode::InvalidUsage,
-          "DocaRcx registration set changed after handle publication; retain registrations and publish handles last");
+          "DocaMrc registration set changed after handle publication; retain registrations and publish handles last");
   }
   if (!impl_->registry) {
     if (regions.empty() || regions.size() > 4096)
-      THROW(CONN, Error, ErrorCode::InvalidUsage, "DocaRcx requires 1-4096 live GPU registrations");
+      THROW(CONN, Error, ErrorCode::InvalidUsage, "DocaMrc requires 1-4096 live GPU registrations");
     const size_t bytes = regions.size() * sizeof(detail::DocaRcxMemoryView);
     impl_->registry = detail::allocateDocaRcxBuffer(bytes);
     MSCCLPP_CUDATHROW(cudaMemcpy(impl_->registry.get(), regions.data(), bytes, cudaMemcpyHostToDevice));
@@ -135,9 +135,9 @@ GpuNetIoConnection::GpuNetIoConnection(std::shared_ptr<Context> context, const E
       transport_(local.transport()),
       remoteTransport_(remote.transport()),
       qp_(getImpl(local).gpuNetIoQp_) {
-  if (!qp_ || local.config().ib.mode != EndpointConfig::Ib::Mode::DocaRcx ||
-      remote.config().ib.mode != EndpointConfig::Ib::Mode::DocaRcx) {
-    THROW(CONN, Error, ErrorCode::InvalidUsage, "DocaRcx requires matching SDK-only GPU endpoints");
+  if (!qp_ || local.config().ib.mode != EndpointConfig::Ib::Mode::DocaMrc ||
+      remote.config().ib.mode != EndpointConfig::Ib::Mode::DocaMrc) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "DocaMrc requires matching SDK-only GPU endpoints");
   }
   qp_->connectControl(getImpl(remote).rcxControl_);
   qp_->connect(getImpl(remote).ibQpInfo_);
@@ -151,7 +151,7 @@ DeviceMemoryHandle GpuNetIoConnection::getDeviceMemoryInfo(const RegisteredMemor
     const auto& info = impl.getTransportInfo(transport_);
     if (info.ibLocal) {
       if (!info.ibMrInfo.gpuDataDirect || detail::gpuIdFromAddress(impl.originalDataPtr) != localDevice().id)
-        THROW(CONN, Error, ErrorCode::InvalidUsage, "DocaRcx requires Data Direct memory on the endpoint GPU");
+        THROW(CONN, Error, ErrorCode::InvalidUsage, "DocaMrc requires Data Direct memory on the endpoint GPU");
       return {info.ibMrInfo.addr, info.ibMr->getLkey(), impl.size};
     }
   }
@@ -159,14 +159,14 @@ DeviceMemoryHandle GpuNetIoConnection::getDeviceMemoryInfo(const RegisteredMemor
     const auto& info = impl.getTransportInfo(remoteTransport_);
     if (!info.ibLocal) {
       if (!info.ibMrInfo.gpuDataDirect)
-        THROW(CONN, Error, ErrorCode::InvalidUsage, "DocaRcx requires remote Data Direct GPU memory");
+        THROW(CONN, Error, ErrorCode::InvalidUsage, "DocaMrc requires remote Data Direct GPU memory");
       return {info.ibMrInfo.addr, info.ibMrInfo.rkey, impl.size};
     }
   }
-  THROW(CONN, Error, ErrorCode::InvalidUsage, "RegisteredMemory does not support this DocaRcx connection");
+  THROW(CONN, Error, ErrorCode::InvalidUsage, "RegisteredMemory does not support this DocaMrc connection");
 }
 
-static const char* hostOperationError = "DocaRcx supports only GPU-initiated PortChannel operations";
+static const char* hostOperationError = "DocaMrc supports only GPU-initiated PortChannel operations";
 void GpuNetIoConnection::write(RegisteredMemory, uint64_t, RegisteredMemory, uint64_t, uint64_t) {
   THROW(CONN, Error, ErrorCode::InvalidUsage, hostOperationError);
 }
@@ -179,4 +179,4 @@ void GpuNetIoConnection::accumulate(RegisteredMemory, uint64_t, int64_t) {
 void GpuNetIoConnection::flush(int64_t) { THROW(CONN, Error, ErrorCode::InvalidUsage, hostOperationError); }
 
 }  // namespace mscclpp
-#endif  // MSCCLPP_USE_DOCA_RCX
+#endif  // MSCCLPP_USE_DOCA_MRC

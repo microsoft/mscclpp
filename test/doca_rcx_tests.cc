@@ -121,7 +121,7 @@ void exerciseLifecycle(ibv_pd* pd) {
 
 void exerciseFactorySelection(ibv_pd* pd) {
   using namespace mscclpp::detail;
-  constexpr auto name = "MSCCLPP_DOCA_RCX_QP_FACTORY";
+  constexpr auto name = "MSCCLPP_DOCA_MRC_QP_FACTORY";
   struct RestoreEnvironment {
     const char* name;
     bool present;
@@ -136,11 +136,22 @@ void exerciseFactorySelection(ibv_pd* pd) {
   };
   const char* previous = std::getenv(name);
   RestoreEnvironment restore{name, previous != nullptr, previous ? previous : ""};
+  constexpr auto oldName = "MSCCLPP_DOCA_RCX_QP_FACTORY";
+  const char* oldValue = std::getenv(oldName);
+  RestoreEnvironment restoreOld{oldName, oldValue != nullptr, oldValue ? oldValue : ""};
+  for (const char* invalid : {"", "mrc"}) {
+    checkIb(unsetenv(name), "clear current QP factory");
+    checkIb(setenv(oldName, invalid, 1), "select obsolete QP factory variable");
+    requireThrows([&] { DocaRcxQp qp(pd, {}); });
+    checkIb(setenv(name, "doca", 1), "select current QP factory variable");
+    requireThrows([&] { DocaRcxQp qp(pd, {}); });
+  }
+  checkIb(unsetenv(oldName), "clear obsolete QP factory variable");
   for (const char* invalid : {"", "unknown"}) {
     checkIb(setenv(name, invalid, 1), "set invalid QP factory");
     requireThrows([&] { DocaRcxQp qp(pd, {}); });
   }
-#ifndef MSCCLPP_DOCA_RCX_MRC_EXPORT
+#ifndef MSCCLPP_DOCA_MRC_NATIVE_EXPORT
   checkIb(setenv(name, "mrc", 1), "select unavailable MRC factory");
   requireThrows([&] { DocaRcxQp qp(pd, {}); });
 #endif

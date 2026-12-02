@@ -29,7 +29,7 @@ struct TransportInfo {
 };
 
 struct RegisteredMemory::Impl {
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   // Declared first so registrations are destroyed before their context/PD owner.
   std::shared_ptr<Context> contextOwner;
 #endif

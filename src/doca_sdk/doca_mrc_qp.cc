@@ -115,7 +115,7 @@ struct DocaMrcQp::Impl {
             " native_qpn=", qpn, " captured_qpn=", capture.qpn,
             "; check capture-library symbol lookup order and SDK compatibility");
     }
-    DEBUG(NET, "DocaRcx native-MRC QP captured: qpn=", qpn, " type=", capture.type, " external=", capture.external);
+    DEBUG(NET, "DocaMrc native-MRC QP captured: qpn=", qpn, " type=", capture.type, " external=", capture.external);
   }
 };
 

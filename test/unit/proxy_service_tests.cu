@@ -53,7 +53,7 @@ TEST(ProxyServiceTest, PlainHandleDefaults) {
   EXPECT_EQ(host.src_, 0u);
   EXPECT_EQ(host.dst_, 0u);
   EXPECT_TRUE(host.fifo_.head == nullptr && host.flushDonePos_ == nullptr);
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   EXPECT_TRUE(device.device_.primitive.qp == nullptr);
 #else
   EXPECT_TRUE(device.device_.qp == nullptr);

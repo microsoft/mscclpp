@@ -73,7 +73,7 @@ MSCCLPP_API_CPP PortChannel<Backend>::PortChannel(std::shared_ptr<PortDevice2Dev
       src_(0),
       dstMemory_(std::move(dst)),
       srcMemory_(std::move(src)) {
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   auto connection = BaseConnection::getImpl(this->semaphore_->connection());
   connection->getDeviceMemoryInfo(dstMemory_);
   connection->getDeviceMemoryInfo(srcMemory_);

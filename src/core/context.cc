@@ -74,7 +74,7 @@ MSCCLPP_API_CPP Context::Context() : pimpl_(std::make_unique<Impl>()) {}
 MSCCLPP_API_CPP Context::~Context() = default;
 
 MSCCLPP_API_CPP RegisteredMemory Context::registerMemory(void* ptr, size_t size, TransportFlags transports) {
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   auto memory = std::make_shared<RegisteredMemory::Impl>(ptr, size, transports, *pimpl_);
   memory->contextOwner = shared_from_this();
   return RegisteredMemory(std::move(memory));
@@ -105,10 +105,10 @@ MSCCLPP_API_CPP Connection Context::connect(const Endpoint& localEndpoint, const
   if (localTransport == Transport::CudaIpc) {
     conn = std::make_shared<CudaIpcConnection>(shared_from_this(), localEndpoint, remoteEndpoint);
   } else if (AllIBTransports.has(localTransport)) {
-    const bool localRcx = localEndpoint.config().ib.mode == EndpointConfig::Ib::Mode::DocaRcx;
-    const bool remoteRcx = remoteEndpoint.config().ib.mode == EndpointConfig::Ib::Mode::DocaRcx;
+    const bool localRcx = localEndpoint.config().ib.mode == EndpointConfig::Ib::Mode::DocaMrc;
+    const bool remoteRcx = remoteEndpoint.config().ib.mode == EndpointConfig::Ib::Mode::DocaMrc;
     if (localRcx != remoteRcx)
-      THROW(CONN, Error, ErrorCode::InvalidUsage, "DocaRcx requires matching SDK-only peer endpoints");
+      THROW(CONN, Error, ErrorCode::InvalidUsage, "DocaMrc requires matching SDK-only peer endpoints");
     if (localRcx || localEndpoint.config().ib.mode == EndpointConfig::Ib::Mode::Device) {
       conn = std::make_shared<GpuNetIoConnection>(shared_from_this(), localEndpoint, remoteEndpoint);
     } else {

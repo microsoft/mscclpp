@@ -15,7 +15,7 @@
 #include "context.hpp"
 #include "ib.hpp"
 
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_USE_DOCA_RCX)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_USE_DOCA_MRC)
 extern "C" {
 #include "host/doca_gpunetio.h"
 #include "host/doca_gpunetio_high_level.h"
@@ -31,7 +31,7 @@ struct GpuNetIoDevice {
   explicit GpuNetIoDevice(IbCtx& ibCtx);
   ~GpuNetIoDevice();
 
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_USE_DOCA_RCX)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_USE_DOCA_MRC)
   doca_gpu_t* gpu(int gpuId);
 
   std::mutex mutex_;
@@ -56,19 +56,19 @@ class GpuNetIoQp {
 
   /// The GPU-resident QP (`doca_gpu_dev_verbs_qp*`) used by device code.
   void* deviceQp() const { return deviceQp_; }
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   detail::DocaRcxControlAddress controlAddress() const;
   void connectControl(const detail::DocaRcxControlAddress& remote);
   DeviceBackendHandle sdkHandle() const;
 #endif
 
  private:
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   struct Impl;
   std::unique_ptr<Impl> impl_;
 #endif
   GpuNetIoDevice* device_ = nullptr;
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_USE_DOCA_RCX)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_USE_DOCA_MRC)
   doca_gpu_verbs_qp_hl* qp_ = nullptr;
 #endif
   void* deviceQp_ = nullptr;

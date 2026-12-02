@@ -1,4 +1,4 @@
-if(MSCCLPP_BUILD_DOCA_RCX OR MSCCLPP_USE_DOCA_RCX)
+if(MSCCLPP_BUILD_DOCA_MRC OR MSCCLPP_USE_DOCA_MRC)
     add_subdirectory(doca_sdk)
 endif()
 add_subdirectory(core)

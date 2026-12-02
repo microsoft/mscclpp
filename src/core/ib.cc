@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 #include "ib.hpp"
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
 #include "doca_rcx.hpp"
 #endif
 
@@ -85,7 +85,7 @@ IbMr::IbMr(ibv_pd* pd, void* buff, std::size_t size, bool isDataDirect) : mr_(nu
 
   int gpuId = detail::gpuIdFromAddress(buff_);
   bool isGpuBuff = (gpuId != -1);
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   if (isGpuBuff) {
     sdkMemory_ = detail::DocaRcxMemory::borrow(pd, buff, size);
     gpuId_ = gpuId;
@@ -170,7 +170,7 @@ IbMr::IbMr(ibv_pd* pd, void* buff, std::size_t size, bool isDataDirect) : mr_(nu
 }
 
 IbMr::~IbMr() {
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   if (sdkMemory_) {
     if (sdkContext_) sdkContext_->unregisterSdkMemory(this);
     return;
@@ -182,7 +182,7 @@ IbMr::~IbMr() {
 IbMrInfo IbMr::getInfo() const {
   IbMrInfo info;
   info.addr = reinterpret_cast<uint64_t>(buff_);
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   info.gpuDataDirect = false;
   if (sdkMemory_) {
     info.rkey = sdkMemory_->view(0, size_).rkey;
@@ -197,7 +197,7 @@ IbMrInfo IbMr::getInfo() const {
 const void* IbMr::getBuff() const { return buff_; }
 
 uint32_t IbMr::getLkey() const {
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   if (sdkMemory_) return sdkMemory_->view(0, size_).lkey;
 #endif
   return mr_->lkey;
@@ -678,7 +678,7 @@ IbQpInfo IbCtx::getPortInfo(int& port, int gidIndex) const {
 
 std::unique_ptr<const IbMr> IbCtx::registerMr(void* buff, std::size_t size) {
   auto memory = std::unique_ptr<IbMr>(new IbMr(pd_, buff, size, isDataDirect_));
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   if (memory->sdkMemory_) {
     std::lock_guard lock(sdkMutex_);
     sdkMemories_.push_back(memory.get());
@@ -689,7 +689,7 @@ std::unique_ptr<const IbMr> IbCtx::registerMr(void* buff, std::size_t size) {
   return memory;
 }
 
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
 std::pair<uint64_t, std::vector<detail::DocaRcxMemoryView>> IbCtx::sdkMemorySnapshot(int gpuId) const {
   std::lock_guard lock(sdkMutex_);
   std::vector<detail::DocaRcxMemoryView> regions;

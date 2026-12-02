@@ -32,7 +32,7 @@ struct Endpoint::Impl {
   IbQpInfo ibQpInfo_;
   // Only used for EndpointConfig::Ib::Mode::Device, in place of ibQp_.
   std::shared_ptr<GpuNetIoQp> gpuNetIoQp_;
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   detail::DocaRcxControlAddress rcxControl_{};
 #endif
 

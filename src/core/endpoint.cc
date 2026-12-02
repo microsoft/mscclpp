@@ -29,14 +29,14 @@ Endpoint::Impl::Impl(const EndpointConfig& config, Context::Impl& contextImpl)
       config_.maxWriteQueueSize = config_.ib.maxCqSize;
     }
 
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
     if (config_.ib.mode == EndpointConfig::Ib::Mode::Device) {
-      THROW(NET, Error, ErrorCode::InvalidUsage, "SDK-only builds require DocaRcx, not native Device mode");
+      THROW(NET, Error, ErrorCode::InvalidUsage, "SDK-only builds require DocaMrc, not native Device mode");
     }
-    const auto deviceMode = EndpointConfig::Ib::Mode::DocaRcx;
+    const auto deviceMode = EndpointConfig::Ib::Mode::DocaMrc;
 #else
-    if (config_.ib.mode == EndpointConfig::Ib::Mode::DocaRcx) {
-      THROW(NET, Error, ErrorCode::InvalidUsage, "DocaRcx requires an SDK-only MSCCLPP_USE_DOCA_RCX build");
+    if (config_.ib.mode == EndpointConfig::Ib::Mode::DocaMrc) {
+      THROW(NET, Error, ErrorCode::InvalidUsage, "DocaMrc requires an SDK-only MSCCLPP_USE_DOCA_MRC build");
     }
     const auto deviceMode = EndpointConfig::Ib::Mode::Device;
 #endif
@@ -51,7 +51,7 @@ Endpoint::Impl::Impl(const EndpointConfig& config, Context::Impl& contextImpl)
       gpuNetIoQp_ = std::make_shared<GpuNetIoQp>(*contextImpl.getIbContext(config_.transport), config_.device.id,
                                                  config_.ib.port, config_.ib.gidIndex);
       ibQpInfo_ = gpuNetIoQp_->info();
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
       ibNoAtomic_ = true;
       rcxControl_ = gpuNetIoQp_->controlAddress();
 #endif
@@ -110,11 +110,11 @@ Endpoint::Impl::Impl(const std::vector<char>& serialization) {
     ibLocal_ = false;
     it = detail::deserialize(it, ibQpInfo_);
     it = detail::deserialize(it, ibNoAtomic_);
-#ifdef MSCCLPP_USE_DOCA_RCX
-    if (config_.ib.mode == EndpointConfig::Ib::Mode::DocaRcx) it = detail::deserialize(it, rcxControl_);
+#ifdef MSCCLPP_USE_DOCA_MRC
+    if (config_.ib.mode == EndpointConfig::Ib::Mode::DocaMrc) it = detail::deserialize(it, rcxControl_);
 #else
-    if (config_.ib.mode == EndpointConfig::Ib::Mode::DocaRcx)
-      THROW(NET, Error, ErrorCode::InvalidUsage, "DocaRcx endpoints require an SDK-only build");
+    if (config_.ib.mode == EndpointConfig::Ib::Mode::DocaMrc)
+      THROW(NET, Error, ErrorCode::InvalidUsage, "DocaMrc endpoints require an SDK-only build");
 #endif
   } else if (config_.transport == Transport::Ethernet) {
     it = detail::deserialize(it, socketAddress_);
@@ -146,8 +146,8 @@ MSCCLPP_API_CPP std::vector<char> Endpoint::serialize() const {
   if (AllIBTransports.has(pimpl_->config_.transport)) {
     detail::serialize(data, pimpl_->ibQpInfo_);
     detail::serialize(data, pimpl_->ibNoAtomic_);
-#ifdef MSCCLPP_USE_DOCA_RCX
-    if (pimpl_->config_.ib.mode == EndpointConfig::Ib::Mode::DocaRcx) detail::serialize(data, pimpl_->rcxControl_);
+#ifdef MSCCLPP_USE_DOCA_MRC
+    if (pimpl_->config_.ib.mode == EndpointConfig::Ib::Mode::DocaMrc) detail::serialize(data, pimpl_->rcxControl_);
 #endif
   } else if (pimpl_->config_.transport == Transport::Ethernet) {
     detail::serialize(data, pimpl_->socketAddress_);

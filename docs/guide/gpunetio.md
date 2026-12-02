@@ -21,7 +21,7 @@ The GPUNetIO license is installed to `share/licenses/mscclpp/gpunetio`.
 
 ## Isolated SDK RCX qualification
 
-`MSCCLPP_BUILD_DOCA_RCX=ON` additionally builds the internal `mscclpp_doca_rcx` resource target
+`MSCCLPP_BUILD_DOCA_MRC=ON` additionally builds the internal `mscclpp_doca_rcx` resource target
 and, with tests enabled, `doca_rcx_tests`. This is a staged resource-lifecycle qualification path,
 **not** an implementation of the public Device channel backend. The existing backend remains unchanged.
 It requires the DOCA SDK host libraries and GPUNetIO SDK headers/runtime, including `doca_verbs_mp.h`
@@ -97,25 +97,25 @@ Resource-only primitives do not automatically insert the public backend's receiv
 barrier described below. Their existing qualification does not cover sustained large-payload
 consumption inside running GPU kernels; such consumers require explicit receiver-side DMA synchronization.
 
-## SDK-only public MRC/RCX backend
+## SDK-only public DOCA MRC backend
 
-`MSCCLPP_USE_DOCA_RCX=ON` instead selects a separate SDK-only build of `libmscclpp`, its static
+`MSCCLPP_USE_DOCA_MRC=ON` instead selects a separate SDK-only build of `libmscclpp`, its static
 library and the public `PortChannel<PortChannelBackend::Device>` backend. The entire bundled OSS
 GPUNetIO build/header graph is omitted; do not load this variant alongside an OSS-backed
 `libmscclpp` or compile consumers against the other variant's handle layout. SDK headers/runtime,
 CUDA, mlx5 Direct Verbs and RCX subtype 0 support are required. `MSCCLPP_USE_MRC` remains OFF.
 Point `MSCCLPP_DOCA_ROOT` at the SDK prefix; consumers using the CMake library target inherit the
-SDK include paths and `MSCCLPP_USE_DOCA_RCX` definition. Independently built consumers must supply
+SDK include paths and `MSCCLPP_USE_DOCA_MRC` definition. Independently built consumers must supply
 that definition and the matching external SDK include/library paths themselves.
 
-Select `EndpointConfig::Ib::Mode::DocaRcx` on **both** GPU endpoints, then construct the semaphore
+Select `EndpointConfig::Ib::Mode::DocaMrc` on **both** GPU endpoints, then construct the semaphore
 and Device PortChannel as in the native example below. Native `Device` mode is rejected in this
-variant, and `DocaRcx` is rejected in default builds. Mixed endpoint modes are rejected before
+variant, and `DocaMrc` is rejected in default builds. Mixed endpoint modes are rejected before
 connecting/posting. Neither NIC remote reads nor NIC remote atomics are enabled or posted.
 
 ```cpp
 cfg.device = {mscclpp::DeviceType::GPU, gpuId};
-cfg.ib.mode = mscclpp::EndpointConfig::Ib::Mode::DocaRcx;
+cfg.ib.mode = mscclpp::EndpointConfig::Ib::Mode::DocaMrc;
 // In the single GPU thread owning the QP:
 channel.putWithSignal<decltype(channel)::Concurrency::Exclusive>(offset, bytes);
 channel.flush<decltype(channel)::Concurrency::Exclusive>();
@@ -173,7 +173,7 @@ print their status and trap even in Release. A timeout/error is not quiescence: 
 reconcile both participants and recreate the QP rather than replaying uncertain operations.
 Host-side Connection writes/signals/accumulation/flush are rejected.
 
-With tests enabled, `doca_rcx_port_channel_tests` links the actual SDK-only `libmscclpp` and uses
+With tests enabled, `doca_mrc_port_channel_tests` links the actual SDK-only `libmscclpp` and uses
 real Context/Endpoint/Connection/PortChannel objects. Its supported MRC cases cover bidirectional
 1-byte through 1-MiB GPU payloads, guards, another warp's signal-acquire visibility, immediate source
 reuse after flush, windows 8/64, partial batches, control-ring and 16-bit WQE wrap, full-width
@@ -183,8 +183,8 @@ performance-regression claims. Select only these exact tests on explicitly reser
 participants; do not run the existing native Device/atomic tests as MRC assertions.
 
 The existing two-rank `mp_unit_tests` performance framework also has SDK-only
-`PortChannelOneToOneTest.PingPongPerfIbDocaRcxMode` and
-`PortChannelOneToOneTest.BandwidthIbDocaRcxMode` cases. Run each with `--exact-filter=<full-name>`,
+`PortChannelOneToOneTest.PingPongPerfIbDocaMrcMode` and
+`PortChannelOneToOneTest.BandwidthIbDocaMrcMode` cases. Run each with `--exact-filter=<full-name>`,
 `--only-perf-tests` and `--ib_gid_index=3` on qualified participants. Both use a single network
 QP and one exclusive GPU owner per rank; its separate local DUMP QP carries no network traffic.
 The fixture uses retained CUDA allocations rather than NVLS virtual-memory buffers and publishes
@@ -203,8 +203,8 @@ validation of both buffer halves run outside bandwidth timing. These measurement
 SDK receive-consistency and software-command costs and are not directly equivalent to native
 local-only flush or an unconstrained streaming bandwidth test.
 
-The same framework provides `SingleQpBandwidthIbDocaRcxMode`, `TwoQpBandwidthIbDocaRcxMode`
-and `MultiQpBandwidthIbDocaRcxMode` in `PortChannelOneToOneTest` for 1, 2 and 4 network QPs
+The same framework provides `SingleQpBandwidthIbDocaMrcMode`, `TwoQpBandwidthIbDocaMrcMode`
+and `MultiQpBandwidthIbDocaMrcMode` in `PortChannelOneToOneTest` for 1, 2 and 4 network QPs
 on the selected HCA. These reuse the multi-QP setup with one 256-thread block per QP,
 one exclusive posting thread in each block and no host proxy. Each QP independently runs
 `putWithSignal/wait`; there is no per-iteration QP-0 handshake or cross-QP block barrier.
@@ -216,19 +216,19 @@ payloads, and validate both halves of every QP outside timing. Each payload size
 Sizes range from 1 KiB to 128 MiB **per QP**; the reported size and decimal `GB/s` aggregate
 all network QPs in **one direction during simultaneous bidirectional traffic**. These
 are independent connections, not multiple threads sharing one QP. Select an individual
-case by its full name with `--exact-filter`; `--filter=QpBandwidthIbDocaRcxMode
+case by its full name with `--exact-filter`; `--filter=QpBandwidthIbDocaMrcMode
 --only-perf-tests` selects all three. The QP factory selector below applies to all of them.
 
-### Selecting the SDK RCX QP creation API
+### Selecting the DOCA MRC QP creation API
 
-The SDK RCX backend creates QPs directly with `doca_verbs_qp_create()` by default.
+The DOCA MRC backend creates RCX QPs directly with `doca_verbs_qp_create()` by default.
 To additionally build the experimental native-MRC creation/export path:
 
 ```bash
 cmake -S . -B build-sdk \
   -DMSCCLPP_USE_CUDA=ON \
-  -DMSCCLPP_USE_DOCA_RCX=ON \
-  -DMSCCLPP_DOCA_RCX_MRC_EXPORT=ON \
+  -DMSCCLPP_USE_DOCA_MRC=ON \
+  -DMSCCLPP_DOCA_MRC_NATIVE_EXPORT=ON \
   -DMSCCLPP_USE_MRC=OFF \
   -DMSCCLPP_DOCA_ROOT=/path/to/doca-sdk
 cmake --build build-sdk -j
@@ -238,8 +238,8 @@ This requires the matching native `mrc.h` headers and `libnv_mrc`, in addition t
 With that option enabled, select either factory in the same binary:
 
 ```bash
-export MSCCLPP_DOCA_RCX_QP_FACTORY=doca  # Direct DOCA creation; also the default when unset.
-export MSCCLPP_DOCA_RCX_QP_FACTORY=mrc   # Native mrc_create_qp(), then SDK GPUNetIO export.
+export MSCCLPP_DOCA_MRC_QP_FACTORY=doca  # Direct DOCA creation; also the default when unset.
+export MSCCLPP_DOCA_MRC_QP_FACTORY=mrc   # Native mrc_create_qp(), then SDK GPUNetIO export.
 ```
 
 Set the variable before creating QPs/endpoints and propagate it to every MPI rank.
@@ -262,8 +262,30 @@ native/SDK versions; capture/export failures are reported, never retried with an
 CMake links `libmscclpp_doca_mrc_capture` before SDK verbs and installs it beside `libmscclpp`.
 Keep that helper and `libnv_mrc` available at runtime, even when selecting `doca` in an
 MRC-export-enabled build. No `LD_PRELOAD` or legacy MRC/OSS shim is needed.
-Leave `MSCCLPP_DOCA_RCX_MRC_EXPORT=OFF` (the default) to avoid the native library/capture dependency entirely.
-The option also works with isolated `MSCCLPP_BUILD_DOCA_RCX` resource tests.
+Leave `MSCCLPP_DOCA_MRC_NATIVE_EXPORT=OFF` (the default) to avoid the native library/capture dependency entirely.
+The option also works with isolated `MSCCLPP_BUILD_DOCA_MRC` resource tests.
+
+### Migrating the public DOCA backend names
+
+The public backend is named **DOCA MRC**. RCX remains the SDK QP type and the name
+of low-level resource classes and qualification tests; it is not the public endpoint mode.
+
+| Previous name | Current name |
+| --- | --- |
+| `MSCCLPP_BUILD_DOCA_RCX` | `MSCCLPP_BUILD_DOCA_MRC` |
+| `MSCCLPP_USE_DOCA_RCX` | `MSCCLPP_USE_DOCA_MRC` |
+| `MSCCLPP_DOCA_RCX_MRC_EXPORT` | `MSCCLPP_DOCA_MRC_NATIVE_EXPORT` |
+| `MSCCLPP_DOCA_RCX_QP_FACTORY` | `MSCCLPP_DOCA_MRC_QP_FACTORY` |
+| `EndpointConfig::Ib::Mode::DocaRcx` | `EndpointConfig::Ib::Mode::DocaMrc` |
+| `mscclpp/doca_rcx_backend.hpp` | `mscclpp/doca_mrc_backend.hpp` |
+| `doca_rcx_port_channel_tests` | `doca_mrc_port_channel_tests` |
+| `*IbDocaRcxMode` performance cases | `*IbDocaMrcMode` performance cases |
+
+Use a fresh build directory or remove the obsolete CMake options from its cache.
+Obsolete build options, the old consumer build macro and the old QP-factory environment
+variable fail explicitly rather than silently selecting a different backend or factory.
+Rebuild consumers against the matching library and headers. The legacy `MSCCLPP_USE_MRC`
+shim option is unchanged and remains OFF for the DOCA MRC backend.
 
 ## Native OSS backend requirements
 

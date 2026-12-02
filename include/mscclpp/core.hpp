@@ -394,7 +394,7 @@ struct EndpointConfig {
       Host,          // Use the host stack with RDMA atomics.
       HostNoAtomic,  // Use the host stack with write-with-immediate signaling (no RDMA atomics).
       Device,        // GPU-initiated RDMA using bundled OSS GPUNetIO.
-      DocaRcx        ///< SDK-only MRC/RCX Device backend; requires MSCCLPP_USE_DOCA_RCX.
+      DocaMrc        ///< SDK-only MRC Device backend; requires MSCCLPP_USE_DOCA_MRC.
     };
 
     static constexpr int DefaultPort = -1;

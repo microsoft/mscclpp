@@ -36,7 +36,7 @@ class DocaRcxMemory {
 
 // SDK-only resources; never combine with the OSS GPUNetIO backend in one process.
 // The imported PD/context must outlive this object. Keep its CUDA device current through teardown.
-// MSCCLPP_DOCA_RCX_QP_FACTORY selects doca (default) or the opt-in experimental mrc export path.
+// MSCCLPP_DOCA_MRC_QP_FACTORY selects doca (default) or the opt-in experimental mrc export path.
 class DocaRcxQp {
  public:
   DocaRcxQp(ibv_pd* pd, const DocaRcxConfig& config);

@@ -385,7 +385,7 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::Device> {
   /// Check if the port channel has been signaled.
   /// @return true if the port channel has been signaled.
   MSCCLPP_DEVICE_INLINE bool poll() {
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
     device_.pump();
 #endif
     return semaphore_.poll();
@@ -394,7 +394,7 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::Device> {
   /// Wait for the port channel to be signaled.
   /// @param maxSpinCount Maximum spin count; negative disables it. SDK-only waits retain a wall-clock deadline.
   MSCCLPP_DEVICE_INLINE void wait(int64_t maxSpinCount = 10000000) {
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
     device_.waitSemaphore(semaphore_.inboundToken, semaphore_.expectedInboundToken, maxSpinCount);
 #else
     semaphore_.wait(maxSpinCount);

@@ -74,7 +74,7 @@ struct Fixture {
     mscclpp::EndpointConfig config;
     config.transport = mscclpp::Transport::IB0;
     config.device = {mscclpp::DeviceType::GPU, 0};
-    config.ib.mode = mscclpp::EndpointConfig::Ib::Mode::DocaRcx;
+    config.ib.mode = mscclpp::EndpointConfig::Ib::Mode::DocaMrc;
     config.ib.port = 1;
     config.ib.gidIndex = 3;
     auto local = context->createEndpoint(config);
@@ -351,10 +351,10 @@ void scoped(int kind) {
 }
 }  // namespace
 
-TEST(DocaRcxPortChannelTest, PutSignalWaitAndSourceReuse) { scoped(0); }
-TEST(DocaRcxPortChannelTest, WindowAndQueueWrap) { scoped(1); }
-TEST(DocaRcxPortChannelTest, FullWidthSignalAndSignedAccumulation) { scoped(2); }
-TEST(DocaRcxPortChannelTest, LargeWindowDmaVisibility) { scoped(3); }
+TEST(DocaMrcPortChannelTest, PutSignalWaitAndSourceReuse) { scoped(0); }
+TEST(DocaMrcPortChannelTest, WindowAndQueueWrap) { scoped(1); }
+TEST(DocaMrcPortChannelTest, FullWidthSignalAndSignedAccumulation) { scoped(2); }
+TEST(DocaMrcPortChannelTest, LargeWindowDmaVisibility) { scoped(3); }
 
 int main(int argc, char* argv[]) {
   const int result = RUN_ALL_TESTS();

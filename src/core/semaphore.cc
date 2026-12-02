@@ -11,7 +11,7 @@
 #include "logger.hpp"
 #include "registered_memory.hpp"
 #include "serialization.hpp"
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
 #include "doca_rcx.hpp"
 #endif
 
@@ -33,7 +33,7 @@ struct SemaphoreStub::Impl {
 };
 
 std::shared_ptr<uint64_t> SemaphoreStub::Impl::gpuCallocToken([[maybe_unused]] std::shared_ptr<Context> context) {
-#ifdef MSCCLPP_USE_DOCA_RCX
+#ifdef MSCCLPP_USE_DOCA_MRC
   if (BaseConnection::getImpl(connection_)->isDeviceBackend()) {
     auto owner = detail::allocateDocaRcxBuffer(sizeof(uint64_t));
     return std::shared_ptr<uint64_t>(owner, static_cast<uint64_t*>(owner.get()));

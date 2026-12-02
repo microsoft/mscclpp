@@ -3,7 +3,7 @@
 
 #include "doca_rcx.hpp"
 
-#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+#ifdef MSCCLPP_DOCA_MRC_NATIVE_EXPORT
 #include "doca_mrc_qp.hpp"
 #endif
 
@@ -39,14 +39,18 @@ namespace mscclpp::detail {
 namespace {
 
 bool useNativeMrcQps() {
-  const char* factory = std::getenv("MSCCLPP_DOCA_RCX_QP_FACTORY");
+  if (std::getenv("MSCCLPP_DOCA_RCX_QP_FACTORY"))
+    THROW(NET, Error, ErrorCode::InvalidUsage,
+          "MSCCLPP_DOCA_RCX_QP_FACTORY was renamed to MSCCLPP_DOCA_MRC_QP_FACTORY");
+  const char* factory = std::getenv("MSCCLPP_DOCA_MRC_QP_FACTORY");
   if (!factory || std::strcmp(factory, "doca") == 0) return false;
   if (std::strcmp(factory, "mrc") != 0)
-    THROW(NET, Error, ErrorCode::InvalidUsage, "MSCCLPP_DOCA_RCX_QP_FACTORY must be doca or mrc");
-#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+    THROW(NET, Error, ErrorCode::InvalidUsage, "MSCCLPP_DOCA_MRC_QP_FACTORY must be doca or mrc");
+#ifdef MSCCLPP_DOCA_MRC_NATIVE_EXPORT
   return true;
 #else
-  THROW(NET, Error, ErrorCode::InvalidUsage, "Native-MRC QP export was not built; enable MSCCLPP_DOCA_RCX_MRC_EXPORT");
+  THROW(NET, Error, ErrorCode::InvalidUsage,
+        "Native-MRC QP export was not built; enable MSCCLPP_DOCA_MRC_NATIVE_EXPORT");
 #endif
 }
 
@@ -274,7 +278,7 @@ struct DocaRcxQp::Impl {
   bool connectionAttempted = false;
   bool closing = false;
   const bool nativeFactory = useNativeMrcQps();
-#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+#ifdef MSCCLPP_DOCA_MRC_NATIVE_EXPORT
   std::unique_ptr<DocaMrcQp> nativeQp;
 #endif
   Resource<doca_verbs_context> context{"doca_verbs_context_destroy", doca_verbs_context_destroy};
@@ -297,7 +301,7 @@ struct DocaRcxQp::Impl {
                                 [this](void* ptr) { return doca_gpu_mem_free(gpu.get(), ptr); }};
 
   doca_verbs_qp* qpHandle() const {
-#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+#ifdef MSCCLPP_DOCA_MRC_NATIVE_EXPORT
     if (nativeQp) return nativeQp->captured().qp;
 #endif
     return qp.get();
@@ -372,7 +376,7 @@ struct DocaRcxQp::Impl {
       default:
         THROW(NET, Error, ErrorCode::InvalidUsage, "Unsupported RCX active MTU");
     }
-#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+#ifdef MSCCLPP_DOCA_MRC_NATIVE_EXPORT
     if (nativeFactory) {
       nativeQp = std::make_unique<DocaMrcQp>(callerPd, config);
       const auto& captured = nativeQp->captured();
@@ -450,7 +454,7 @@ struct DocaRcxQp::Impl {
     pd.close();
     device.close();
     context.close();
-#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+#ifdef MSCCLPP_DOCA_MRC_NATIVE_EXPORT
     nativeQp.reset();
 #endif
   }
@@ -504,7 +508,7 @@ void DocaRcxQp::connect(const DocaRcxAddress& remote) {
   }
   const auto mtu = mtuFromBytes(remote.mtu);
   const auto localMtu = mtuFromBytes(impl_->local.mtu);
-#ifdef MSCCLPP_DOCA_RCX_MRC_EXPORT
+#ifdef MSCCLPP_DOCA_MRC_NATIVE_EXPORT
   if (impl_->nativeQp) {
     impl_->connectionAttempted = true;
     impl_->nativeQp->connect(impl_->local, remote);

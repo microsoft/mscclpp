@@ -5,7 +5,11 @@
 #define MSCCLPP_GPUNETIO_DEVICE_HPP_
 
 #ifdef MSCCLPP_USE_DOCA_RCX
-#include "doca_rcx_backend.hpp"
+#error "MSCCLPP_USE_DOCA_RCX was renamed to MSCCLPP_USE_DOCA_MRC; rebuild with matching headers and library"
+#endif
+
+#ifdef MSCCLPP_USE_DOCA_MRC
+#include "doca_mrc_backend.hpp"
 #else
 
 #include <cstdint>
@@ -392,5 +396,5 @@ using DeviceBackendHandle = detail::GpuNetIoDeviceHandle;
 
 }  // namespace mscclpp
 
-#endif  // MSCCLPP_USE_DOCA_RCX
+#endif  // MSCCLPP_USE_DOCA_MRC
 #endif  // MSCCLPP_GPUNETIO_DEVICE_HPP_

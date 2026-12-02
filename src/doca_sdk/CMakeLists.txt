@@ -22,7 +22,7 @@ endforeach()
 
 # The public SDK variant excludes OSS objects entirely.
 set(resource_type STATIC)
-if(MSCCLPP_USE_DOCA_RCX)
+if(MSCCLPP_USE_DOCA_MRC)
     set(resource_type OBJECT)
 endif()
 # Standalone SDK consumers need core diagnostics, but must not link the OSS backend.
@@ -41,7 +41,7 @@ target_include_directories(mscclpp_doca_rcx PRIVATE "${PROJECT_SOURCE_DIR}/src/c
 target_include_directories(mscclpp_doca_rcx SYSTEM PRIVATE
     "${DOCA_GPUNETIO_INCLUDE_DIR}" "${DOCA_VERBS_INCLUDE_DIR}" ${IBVERBS_INCLUDE_DIRS} ${MLX5_INCLUDE_DIRS})
 target_compile_definitions(mscclpp_doca_rcx PRIVATE DOCA_ALLOW_EXPERIMENTAL_API)
-if(MSCCLPP_DOCA_RCX_MRC_EXPORT)
+if(MSCCLPP_DOCA_MRC_NATIVE_EXPORT)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(FATAL_ERROR "Native-MRC QP capture requires Linux ELF symbol interposition.")
     endif()
@@ -64,7 +64,7 @@ if(MSCCLPP_DOCA_RCX_MRC_EXPORT)
     install(TARGETS mscclpp_doca_mrc_capture LIBRARY DESTINATION ${INSTALL_PREFIX}/lib)
     target_sources(mscclpp_doca_rcx PRIVATE doca_mrc_qp.cc)
     target_include_directories(mscclpp_doca_rcx SYSTEM PRIVATE "${DOCA_NATIVE_MRC_INCLUDE_DIR}")
-    target_compile_definitions(mscclpp_doca_rcx PRIVATE MSCCLPP_DOCA_RCX_MRC_EXPORT)
+    target_compile_definitions(mscclpp_doca_rcx PRIVATE MSCCLPP_DOCA_MRC_NATIVE_EXPORT)
     # Capture must precede SDK verbs in ELF lookup order; never use the legacy MRC shim.
     target_link_libraries(mscclpp_doca_rcx PRIVATE mscclpp_doca_mrc_capture "${DOCA_NATIVE_MRC_LIBRARY}")
 endif()
