@@ -647,8 +647,11 @@ NCCL_API ncclResult_t ncclAllReduce(const void* sendbuff, void* recvbuff, size_t
                                         .dtype = dtype,
                                         .hints = {}};
 
-  // Reduction ops without a native implementation (only sum and min have one) also use the fallback.
-  const bool nativeOp = ncclRedOpToMscclpp(reductionOperation) != mscclpp::ReduceOp::NOP;
+  // Reduction ops without a native implementation (only sum and min have one) also use the fallback, and so does
+  // min on uint32: the native kernels reduce UINT32 as int32, which only gives the right result for sum.
+  const mscclpp::ReduceOp mscclppOp = ncclRedOpToMscclpp(reductionOperation);
+  const bool nativeOp = mscclppOp != mscclpp::ReduceOp::NOP &&
+                        !(dtype == mscclpp::DataType::UINT32 && mscclppOp == mscclpp::ReduceOp::MIN);
   auto algo = (nativeDtype && nativeOp) ? comm->algorithmCollection.selectAlgorithm(request) : nullptr;
   if (algo != nullptr) {
     return static_cast<ncclResult_t>(algo->execute(comm->comm, sendbuff, recvbuff, bytes, bytes, dtype,
@@ -707,7 +710,9 @@ NCCL_API ncclResult_t ncclReduceScatter(const void* sendbuff, void* recvbuff, si
                                         .collective = "reducescatter",
                                         .dtype = dtype,
                                         .hints = {}};
-  const bool nativeOp = ncclRedOpToMscclpp(op) != mscclpp::ReduceOp::NOP;
+  const mscclpp::ReduceOp mscclppOp = ncclRedOpToMscclpp(op);
+  const bool nativeOp = mscclppOp != mscclpp::ReduceOp::NOP &&
+                        !(dtype == mscclpp::DataType::UINT32 && mscclppOp == mscclpp::ReduceOp::MIN);
   auto algo = (nativeDtype && nativeOp) ? comm->algorithmCollection.selectAlgorithm(request) : nullptr;
   if (algo != nullptr) {
     return static_cast<ncclResult_t>(algo->execute(comm->comm, sendbuff, recvbuff, bytes * nRank, bytes, dtype,
