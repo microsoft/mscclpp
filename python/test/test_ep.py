@@ -889,6 +889,14 @@ def test_preparation_validation(ep_group):
             ):
                 with pytest.raises(Error, match="must match the preparation"):
                     runtime.dispatch(payload, ids, prepare_handle=preparation, runtime_max_tokens_per_rank=active)
+            with pytest.raises(Error, match="must match the preparation"):
+                runtime.dispatch(
+                    input,
+                    routes,
+                    prepare_handle=preparation,
+                    runtime_max_tokens_per_rank=active_capacity,
+                    stream=torch.cuda.Stream(),
+                )
 
             result, handle = runtime.dispatch(
                 input, routes, prepare_handle=preparation, runtime_max_tokens_per_rank=active_capacity
@@ -932,10 +940,9 @@ def test_dispatch_handle_validation(ep_group):
             input = torch.ones((num_tokens, HIDDEN), dtype=torch.bfloat16, device="cuda")
             with pytest.raises(ValueError, match="dtype"):
                 runtime.dispatch(input.float(), routes, stream=other_stream)
-            assert runtime._stream is None
 
             result, handle = runtime.dispatch(input, routes)
-            assert runtime._stream.cuda_stream == stream.cuda_stream
+            assert handle._stream.cuda_stream == stream.cuda_stream
             with pytest.raises(TypeError, match="DispatchHandle"):
                 runtime.combine(result.tokens, object())
             with pytest.raises(ValueError, match="belongs to another MoECommunicator"):
@@ -952,12 +959,21 @@ def test_dispatch_handle_validation(ep_group):
                     runtime.combine(result.tokens, replace(handle, **invalid))
             with pytest.raises(TypeError):
                 runtime.combine(result.tokens, replace(handle, _native=object()))
-            with pytest.raises(ValueError, match="another CUDA stream"):
+            with pytest.raises(ValueError, match="CUDA stream of its dispatch"):
                 runtime.combine(result.tokens, handle, stream=other_stream)
 
             combined = runtime.combine(result.tokens, handle)
             stream.synchronize()
             torch.testing.assert_close(combined, input * NUM_TOPK, rtol=0, atol=0)
+
+        # A later dispatch/combine pair may use another stream once ordered after earlier work.
+        other_stream.wait_stream(stream)
+        with torch.cuda.stream(other_stream):
+            result, handle = runtime.dispatch(input, routes)
+            assert handle._stream.cuda_stream == other_stream.cuda_stream
+            combined = runtime.combine(result.tokens, handle)
+        other_stream.synchronize()
+        torch.testing.assert_close(combined, input * NUM_TOPK, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -991,7 +1007,6 @@ def test_runtime_owned_buffers(ep_group, mode, layout):
                     output_buffer=torch.empty_like(buffer),
                     runtime_max_tokens_per_rank=active_capacity,
                 )
-            assert runtime._stream is None
             result, handle = runtime.dispatch(
                 input, routes, output_buffer=buffer, runtime_max_tokens_per_rank=active_capacity
             )

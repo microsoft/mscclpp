@@ -21,9 +21,10 @@ struct ThroughputRuntimeContext;
 /// sized from the runtime configuration. LATENCY exposes expert-major or
 /// rank-major rows. THROUGHPUT exposes compact token-major or fixed-stride
 /// rank-major rows within that storage and keeps routing workspace private.
-/// Operations enqueue asynchronously on the supplied CUDA stream. All GPU work
-/// sharing a runtime, including expert computation, must use that same stream.
-/// Cross-stream execution is not supported.
+/// Operations enqueue asynchronously on the supplied CUDA stream. A dispatch,
+/// its expert computation, and its combine must use the same stream. Later
+/// operations may use another stream only if the caller orders them after all
+/// earlier GPU work sharing the runtime, including CUDA graph replays.
 /// Host calls sharing a runtime must be serialized.
 class MoERuntime {
  public:

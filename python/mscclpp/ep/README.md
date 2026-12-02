@@ -237,12 +237,15 @@ Runtime views are reused by later operations, not independent results.
 
 ## Streams, handles, and limitations
 
-* The first successful preparation or dispatch binds the runtime to the supplied
-  stream (`None` means the device's current PyTorch stream). Dispatch, expert
-  computation, and combine must then use that same stream. The wrapper creates
-  no internal CUDA stream or event, inserts no cross-stream dependencies, and
-  performs no host count readback. Host calls sharing a communicator must be
-  serialized.
+* Each operation runs on the supplied stream (`None` means the device's current
+  PyTorch stream). Expert computation and combine must use the stream of their
+  dispatch; combine raises `ValueError` on a different stream. A dispatch that
+  reuses a `PrepareHandle` must use the preparation stream. Later operations may
+  use another stream only if the caller orders them after all earlier work on
+  the communicator, including CUDA graph replays, which the wrapper cannot see.
+  The wrapper creates no internal CUDA stream or event, inserts no cross-stream
+  dependencies, and performs no host count readback. Host calls sharing a
+  communicator must be serialized.
 * `prepare` is throughput-only. Pass an `output_count` CUDA int32 tensor only
   when per-expert or per-rank counts are needed. Omit `prepare_handle` for
   count-free automatic GPU preparation, or reuse a `PrepareHandle` for unchanged
