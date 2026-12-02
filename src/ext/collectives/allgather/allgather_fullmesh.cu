@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#include <cstdint>
+#include <mscclpp/gpu_utils.hpp>
+#include <type_traits>
+
 #include "allgather/allgather_fullmesh.hpp"
 #include "collective_utils.hpp"
 #include "debug.h"
@@ -11,9 +15,59 @@ namespace collective {
 namespace {
 constexpr int kMaxBlocks = 56;
 constexpr int kMaxThreadsPerBlock = 1024;
+constexpr int kUnrollPerThread = 4;  // int4 words each thread moves per pipeline step
+
+// Bytes of scratch one rank's slot needs for the largest launch.
+constexpr size_t kScratchBytesPerRank = sizeof(int4) * kMaxBlocks * kMaxThreadsPerBlock * kUnrollPerThread;
+
+template <int Align>
+using AlignedWordT =
+    std::conditional_t<Align == 8, uint64_t,
+                       std::conditional_t<Align == 4, uint32_t, std::conditional_t<Align == 2, uint16_t, uint8_t>>>;
+
+// Load/store the i-th 16-byte word of a user buffer whose base address is aligned to Align bytes. The scratch buffer
+// is always 16-byte aligned; user buffers may not be, and the alignment can differ between ranks, so each rank picks
+// the access width for its own buffers without changing what is exchanged through scratch.
+template <int Align>
+MSCCLPP_DEVICE_INLINE int4 loadWord(const void* base, size_t i) {
+  if constexpr (Align == 16) {
+    return reinterpret_cast<const int4*>(base)[i];
+  } else {
+    using W = AlignedWordT<Align>;
+    constexpr int kN = sizeof(int4) / sizeof(W);
+    const W* src = reinterpret_cast<const W*>(base) + i * kN;
+    int4 val;
+    W* dst = reinterpret_cast<W*>(&val);
+#pragma unroll
+    for (int k = 0; k < kN; ++k) dst[k] = src[k];
+    return val;
+  }
+}
+
+template <int Align>
+MSCCLPP_DEVICE_INLINE void storeWord(void* base, size_t i, const int4& val) {
+  if constexpr (Align == 16) {
+    reinterpret_cast<int4*>(base)[i] = val;
+  } else {
+    using W = AlignedWordT<Align>;
+    constexpr int kN = sizeof(int4) / sizeof(W);
+    W* dst = reinterpret_cast<W*>(base) + i * kN;
+    const W* src = reinterpret_cast<const W*>(&val);
+#pragma unroll
+    for (int k = 0; k < kN; ++k) dst[k] = src[k];
+  }
+}
+
+int commonAlignment(const void* a, const void* b) {
+  const uintptr_t bits = reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b);
+  for (int align : {16, 8, 4, 2}) {
+    if (bits % align == 0) return align;
+  }
+  return 1;
+}
 }  // namespace
 
-template <bool IsOutOfPlace>
+template <bool IsOutOfPlace, int Align>
 __global__ void __launch_bounds__(1024, 1)
     allgatherFullmesh(void* buff, void* scratch, void* resultBuff, DeviceHandle<MemoryChannel>* memoryChannels,
                       int rank, int nRanksPerIpcDomain, [[maybe_unused]] int worldSize, size_t nelems) {
@@ -23,12 +77,10 @@ __global__ void __launch_bounds__(1024, 1)
   const size_t nInt4 = nelems * sizeof(int) / sizeof(int4);
   auto memoryChans = memoryChannels + chanOffset;
 
-  int4* buff4 = reinterpret_cast<int4*>(buff);
   int4* scratch4 = reinterpret_cast<int4*>(scratch);
-  int4* resultBuff4 = reinterpret_cast<int4*>(resultBuff);
 
   const size_t unitNInt4 = blockDim.x * gridDim.x;  // The number of int4 transfers at once
-  const size_t nInt4PerChunk = unitNInt4 * 4;       // 4 instructions per thread to make it more efficient
+  const size_t nInt4PerChunk = unitNInt4 * kUnrollPerThread;
   const size_t nItrs = nInt4 / nInt4PerChunk;
   const size_t restNInt4 = nInt4 % nInt4PerChunk;
   const size_t scratchChunkRankOffset = nInt4PerChunk * rank;
@@ -50,13 +102,13 @@ __global__ void __launch_bounds__(1024, 1)
     __syncthreads();
     // Starts allgather
     for (size_t idx = tid; idx < nInt4PerChunk; idx += blockDim.x * gridDim.x) {
-      int4 val = buff4[itr * nInt4PerChunk + idx];
+      int4 val = loadWord<Align>(buff, itr * nInt4PerChunk + idx);
       for (int i = 0; i < nPeer; i++) {
         const int peerIdx = (i + rank) % nPeer;
         channels[peerIdx].write(idx + scratchChunkRankOffset, val);
       }
       if constexpr (IsOutOfPlace) {
-        resultBuff4[nInt4 * rank + idx + itr * nInt4PerChunk] = val;
+        storeWord<Align>(resultBuff, nInt4 * rank + idx + itr * nInt4PerChunk, val);
       }
     }
     // Ensure that all writes of this block have been issued before issuing the signal
@@ -71,7 +123,7 @@ __global__ void __launch_bounds__(1024, 1)
       const int resultOffset = nInt4 * remoteRank + itr * nInt4PerChunk;
       for (size_t idx = tid; idx < nInt4PerChunk; idx += blockDim.x * gridDim.x) {
         int4 val = scratch4[nInt4PerChunk * remoteRank + idx];
-        resultBuff4[resultOffset + idx] = val;
+        storeWord<Align>(resultBuff, resultOffset + idx, val);
       }
     }
   }
@@ -83,13 +135,13 @@ __global__ void __launch_bounds__(1024, 1)
     }
     __syncthreads();
     for (size_t idx = tid; idx < restNInt4; idx += blockDim.x * gridDim.x) {
-      int4 val = buff4[nItrs * nInt4PerChunk + idx];
+      int4 val = loadWord<Align>(buff, nItrs * nInt4PerChunk + idx);
       for (int i = 0; i < nPeer; i++) {
         const int peerIdx = (i + rank) % nPeer;
         channels[peerIdx].write(idx + scratchChunkRankOffset, val);
       }
       if constexpr (IsOutOfPlace) {
-        resultBuff4[nInt4 * rank + idx + nItrs * nInt4PerChunk] = val;
+        storeWord<Align>(resultBuff, nInt4 * rank + idx + nItrs * nInt4PerChunk, val);
       }
     }
     // Ensure that all writes of this block have been issued before issuing the signal
@@ -104,7 +156,7 @@ __global__ void __launch_bounds__(1024, 1)
       const int resultOffset = nInt4 * remoteRank + nItrs * nInt4PerChunk;
       for (size_t idx = tid; idx < restNInt4; idx += blockDim.x * gridDim.x) {
         int4 val = scratch4[nInt4PerChunk * remoteRank + idx];
-        resultBuff4[resultOffset + idx] = val;
+        storeWord<Align>(resultBuff, resultOffset + idx, val);
       }
     }
   }
@@ -112,6 +164,10 @@ __global__ void __launch_bounds__(1024, 1)
 
 void AllgatherFullmesh::initialize(std::shared_ptr<mscclpp::Communicator> comm) {
   this->conns_ = setupConnections(comm);
+  // Each rank's slot holds one pipeline step of the largest supported launch.
+  scratchBufferSize_ = kScratchBytesPerRank * comm->bootstrap()->getNranks();
+  scratch_ = mscclpp::GpuBuffer<char>(scratchBufferSize_).memory();
+  scratchBuffer_ = scratch_.get();
 }
 
 CommResult AllgatherFullmesh::allgatherKernelFunc(const std::shared_ptr<void> ctx_void, const void* input, void* output,
@@ -136,14 +192,37 @@ CommResult AllgatherFullmesh::allgatherKernelFunc(const std::shared_ptr<void> ct
     WARN("AllgatherFullmesh: threads per block must be a multiple of warp size %d", WARP_SIZE);
     return CommResult::CommInvalidArgument;
   }
-  if ((char*)input == (char*)output + rank * inputSize) {
-    allgatherFullmesh<false><<<numBlocksAndThreads.first, numBlocksAndThreads.second, 0, stream>>>(
+  const bool outOfPlace = (char*)input != (char*)output + rank * inputSize;
+  auto launch = [&](auto outOfPlaceTag, auto alignTag) {
+    constexpr bool kOutOfPlace = decltype(outOfPlaceTag)::value;
+    constexpr int kAlign = decltype(alignTag)::value;
+    allgatherFullmesh<kOutOfPlace, kAlign><<<numBlocksAndThreads.first, numBlocksAndThreads.second, 0, stream>>>(
         (void*)input, this->scratchBuffer_, (void*)output, ctx->memoryChannelDeviceHandles.get(), rank,
         ctx->nRanksPerIpcDomain, ctx->worldSize, nElem);
+  };
+  auto launchAligned = [&](auto outOfPlaceTag) {
+    switch (commonAlignment(input, output)) {
+      case 16:
+        launch(outOfPlaceTag, std::integral_constant<int, 16>{});
+        break;
+      case 8:
+        launch(outOfPlaceTag, std::integral_constant<int, 8>{});
+        break;
+      case 4:
+        launch(outOfPlaceTag, std::integral_constant<int, 4>{});
+        break;
+      case 2:
+        launch(outOfPlaceTag, std::integral_constant<int, 2>{});
+        break;
+      default:
+        launch(outOfPlaceTag, std::integral_constant<int, 1>{});
+        break;
+    }
+  };
+  if (outOfPlace) {
+    launchAligned(std::true_type{});
   } else {
-    allgatherFullmesh<true><<<numBlocksAndThreads.first, numBlocksAndThreads.second, 0, stream>>>(
-        (void*)input, this->scratchBuffer_, (void*)output, ctx->memoryChannelDeviceHandles.get(), rank,
-        ctx->nRanksPerIpcDomain, ctx->worldSize, nElem);
+    launchAligned(std::false_type{});
   }
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) {
