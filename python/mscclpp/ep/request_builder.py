@@ -53,7 +53,7 @@ class RequestBuilder:
     """Construct mode-specific requests using the communicator's config and runtime.
 
     Configuration and native storage are borrowed, not copied. The communicator
-    owns initialization, stream binding, handle validation, and native execution.
+    owns initialization, stream validation, handle validation, and native execution.
     Dispatch requests retain every tensor borrowed by the native operation.
     """
 
