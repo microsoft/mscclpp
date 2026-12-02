@@ -3,6 +3,7 @@
 
 #include "algorithm_selector.hpp"
 
+#include <cstdint>
 #include <mscclpp/env.hpp>
 #include <mscclpp/utils.hpp>
 
@@ -142,13 +143,23 @@ std::shared_ptr<Algorithm> selectSingleNodeAllreduce(
 #endif
 }
 
+static bool isAligned16(const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; }
+
 std::shared_ptr<Algorithm> selectSingleNodeAllgather(
     const std::unordered_map<std::string, std::shared_ptr<Algorithm>>& algoMap, const CollectiveRequest& request,
-    [[maybe_unused]] const AlgorithmSelectorConfig& config) {
+    const AlgorithmSelectorConfig& config) {
   const size_t messageSize = request.messageSize;
 
-  // For messages up to 32MB, use fullmesh2 algorithm
   if (messageSize <= 32 * (1 << 20)) {
+    // Without symmetric memory, fullmesh2 (zero-copy) registers the buffers and exchanges their handles with every
+    // peer on each call, which dominates small and medium messages. fullmesh stages the data through the
+    // pre-registered scratch buffer and keeps one context, so it skips that setup, at the cost of an extra copy that
+    // grows with the total size. Under CUDA graph capture the setup is paid once at capture time, so fullmesh2 stays
+    // faster there. The fullmesh kernel moves 16-byte words without a tail, so it also needs 16-byte alignment.
+    if (!config.symmetricMemory && !config.inCaptureMode && messageSize * request.worldSize <= (16 << 20) &&
+        isAligned16(request.inputBuffer) && isAligned16(request.outputBuffer) && messageSize % 16 == 0) {
+      return algoMap.at("default_allgather_fullmesh");
+    }
     return algoMap.at("default_allgather_fullmesh2");
   }
 
