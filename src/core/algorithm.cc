@@ -56,7 +56,7 @@ CommResult NativeAlgorithm::execute(std::shared_ptr<Communicator> comm, const vo
   // Querying events is not permitted while a stream is being captured.
   if (!capturing) releaseCompletedContexts();
   AlgorithmCtxKey ctxKey = contextKeyGenFunc_(input, output, inputSize, outputSize, dtype, symmetricMemory);
-  if (!ctxKey.cacheable) {
+  if (!ctxKey.cacheable()) {
     // The algorithm redoes its setup on every call, so the context is never looked up again. Keep it only as long
     // as the work launched below may use it; caching it would grow contexts_ (and the device memory and IPC
     // mappings each context holds) by one entry per call.
@@ -112,9 +112,12 @@ void NativeAlgorithm::holdUncachedContext(std::shared_ptr<void> ctx, cudaStream_
   }
   cudaEvent_t event;
   MSCCLPP_CUDATHROW(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-  std::shared_ptr<std::remove_pointer_t<cudaEvent_t>> eventPtr(event, [](cudaEvent_t e) { (void)cudaEventDestroy(e); });
-  MSCCLPP_CUDATHROW(cudaEventRecord(event, stream));
-  pendingContexts_.push_back({std::move(eventPtr), std::move(ctx)});
+  cudaError_t recordStatus = cudaEventRecord(event, stream);
+  if (recordStatus != cudaSuccess) {
+    (void)cudaEventDestroy(event);
+    MSCCLPP_CUDATHROW(recordStatus);
+  }
+  pendingReleaseContexts_.emplace_back(event, std::move(ctx));
 }
 
 void NativeAlgorithm::releaseCompletedContexts() {
@@ -122,24 +125,34 @@ void NativeAlgorithm::releaseCompletedContexts() {
   // host from running ahead of the GPU. Release in batches so that cost is paid once per kReleaseBatch calls.
   // Each pending context holds a few KB of device memory, so the batch bounds the growth.
   constexpr size_t kReleaseBatch = 256;
-  if (pendingContexts_.size() < kReleaseBatch) return;
-  auto done = [](const PendingContext& pending) {
-    cudaError_t status = cudaEventQuery(pending.event.get());
+  if (pendingReleaseContexts_.size() < kReleaseBatch) return;
+  auto done = [](const std::pair<cudaEvent_t, std::shared_ptr<void>>& pending) {
+    cudaError_t status = cudaEventQuery(pending.first);
     if (status == cudaErrorNotReady) return false;
     MSCCLPP_CUDATHROW(status);
+    MSCCLPP_CUDATHROW(cudaEventDestroy(pending.first));
     return true;
   };
-  pendingContexts_.erase(std::remove_if(pendingContexts_.begin(), pendingContexts_.end(), done),
-                         pendingContexts_.end());
+  pendingReleaseContexts_.erase(std::remove_if(pendingReleaseContexts_.begin(), pendingReleaseContexts_.end(), done),
+                                pendingReleaseContexts_.end());
 }
 
 void NativeAlgorithm::reset() {
-  for (auto& pending : pendingContexts_) {
-    MSCCLPP_CUDATHROW(cudaEventSynchronize(pending.event.get()));
+  for (auto& pending : pendingReleaseContexts_) {
+    MSCCLPP_CUDATHROW(cudaEventSynchronize(pending.first));
+    MSCCLPP_CUDATHROW(cudaEventDestroy(pending.first));
   }
-  pendingContexts_.clear();
+  pendingReleaseContexts_.clear();
   capturedContexts_.clear();
   contexts_.clear();
+}
+
+NativeAlgorithm::~NativeAlgorithm() {
+  // Do not throw from the destructor; the CUDA runtime may already be shutting down at process exit.
+  for (auto& pending : pendingReleaseContexts_) {
+    (void)cudaEventSynchronize(pending.first);
+    (void)cudaEventDestroy(pending.first);
+  }
 }
 
 void AlgorithmCollection::registerAlgorithm(const std::string collective, const std::string algoName,

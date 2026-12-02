@@ -237,7 +237,7 @@ mscclpp::AlgorithmCtxKey AllgatherFullmesh2::generateAllgatherContextKey(const v
   symmetricMemory_ = symmetricMemory;
   if (!symmetricMemory_) {
     // Without symmetric memory, peers' buffers may change between calls, so set up a new context every call.
-    return mscclpp::AlgorithmCtxKey{nullptr, nullptr, 0, 0, 0, /*cacheable=*/false};
+    return mscclpp::AlgorithmCtxKey::uncached();
   }
   size_t recvBytes;
   CUdeviceptr recvBasePtr;

@@ -4,13 +4,13 @@
 #ifndef MSCCLPP_ALGORITHM_HPP_
 #define MSCCLPP_ALGORITHM_HPP_
 
+#include <limits>
 #include <memory>
 #include <mscclpp/executor.hpp>
 #include <mscclpp/memory_channel.hpp>
 #include <mscclpp/port_channel.hpp>
 #include <mscclpp/switch_channel.hpp>
 #include <mscclpp/utils.hpp>
-#include <type_traits>
 #include <vector>
 
 namespace mscclpp {
@@ -141,11 +141,16 @@ struct AlgorithmCtxKey {
   size_t baseSendSize;
   size_t baseRecvSize;
   int tag;
-  /// Whether the context may be cached and reused by a later call with an equal key. An algorithm that has to
-  /// redo its setup on every call (for example, exchanging buffer handles when symmetric memory is disabled) sets
-  /// this to false. NativeAlgorithm then uses the context for that call only and releases it once the GPU work
-  /// that uses it has finished. This field is not part of the key's identity.
-  bool cacheable = true;
+  /// Tag reserved for keys whose context must not be cached (see uncached()).
+  static constexpr int kUncachedTag = std::numeric_limits<int>::min();
+
+  /// Whether a context created for this key may be cached and reused by a later call with an equal key.
+  bool cacheable() const { return tag != kUncachedTag; }
+
+  /// Key for an algorithm that has to redo its setup on every call (for example, exchanging buffer handles when
+  /// symmetric memory is disabled). NativeAlgorithm uses such a context for that call only and releases it once the
+  /// GPU work that uses it has finished.
+  static AlgorithmCtxKey uncached() { return {nullptr, nullptr, 0, 0, kUncachedTag}; }
 
   bool operator==(const AlgorithmCtxKey& other) const {
     return baseSendBuff == other.baseSendBuff && baseRecvBuff == other.baseRecvBuff &&
@@ -239,6 +244,10 @@ class NativeAlgorithm : public Algorithm {
                   size_t maxMessageSize = UINT64_MAX, CollectiveBufferMode bufferMode = CollectiveBufferMode::Any,
                   std::unordered_map<std::string, uint64_t> tags = {}, Constraint constraint = {});
 
+  ~NativeAlgorithm() override;
+  NativeAlgorithm(const NativeAlgorithm&) = delete;
+  NativeAlgorithm& operator=(const NativeAlgorithm&) = delete;
+
   CommResult execute(std::shared_ptr<Communicator> comm, const void* input, void* output, size_t inputSize,
                      size_t outputSize, DataType dtype, ReduceOp op, cudaStream_t stream,
                      std::shared_ptr<Executor> executor, int nBlocks = 0, int nThreadsPerBlock = 0,
@@ -268,13 +277,8 @@ class NativeAlgorithm : public Algorithm {
   Constraint constraint_;
   std::unordered_map<AlgorithmCtxKey, std::shared_ptr<void>> contexts_;
 
-  /// A context created for one call (non-cacheable key) together with an event recorded after that call.
-  struct PendingContext {
-    std::shared_ptr<std::remove_pointer_t<cudaEvent_t>> event;
-    std::shared_ptr<void> ctx;
-  };
-  /// Non-cacheable contexts whose GPU work may still be running.
-  std::vector<PendingContext> pendingContexts_;
+  /// Non-cacheable contexts whose GPU work may still be running, each with the event recorded after its call.
+  std::vector<std::pair<cudaEvent_t, std::shared_ptr<void>>> pendingReleaseContexts_;
   /// Non-cacheable contexts used during CUDA graph capture. The graph replays kernels that reference them, so they
   /// are kept until reset().
   std::vector<std::shared_ptr<void>> capturedContexts_;

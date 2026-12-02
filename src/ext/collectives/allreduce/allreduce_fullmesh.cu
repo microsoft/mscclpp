@@ -249,7 +249,7 @@ AlgorithmCtxKey AllreduceFullmesh::generateAllreduceContextKey(const void*, void
   symmetricMemory_ = symmetricMemory;
   if (!symmetricMemory_) {
     // Without symmetric memory, peers' buffers may change between calls, so set up a new context every call.
-    return AlgorithmCtxKey{nullptr, nullptr, 0, 0, 0, /*cacheable=*/false};
+    return AlgorithmCtxKey::uncached();
   }
   size_t recvBytes;
   CUdeviceptr recvBasePtr;
