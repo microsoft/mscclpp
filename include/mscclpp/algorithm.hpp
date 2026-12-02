@@ -283,8 +283,8 @@ class NativeAlgorithm : public Algorithm {
   /// are kept until reset().
   std::vector<std::shared_ptr<void>> capturedContexts_;
 
-  void holdUncachedContext(std::shared_ptr<void> ctx, cudaStream_t stream, bool capturing);
-  void releaseCompletedContexts();
+  cudaError_t holdUncachedContext(std::shared_ptr<void> ctx, cudaStream_t stream, bool capturing);
+  cudaError_t releaseCompletedContexts();
   void releaseUntracked(std::shared_ptr<void> ctx, cudaStream_t stream, bool capturing);
 
   bool initialized_ = false;

@@ -7,6 +7,7 @@
 #include <mscclpp/algorithm.hpp>
 #include <mscclpp/gpu_utils.hpp>
 #include <stdexcept>
+#include <vector>
 
 #include "../framework.hpp"
 
@@ -20,6 +21,7 @@ struct LifecycleTracker {
   std::atomic<int> created{0};
   std::atomic<int> destroyed{0};
   std::atomic<int> destroyedEarly{0};
+  std::vector<char> destroyedId = std::vector<char>(kMaxContexts, 0);
 };
 
 __global__ void kernelSpinThenMark(volatile int* flag, long long cycles) {
@@ -38,6 +40,7 @@ std::shared_ptr<mscclpp::NativeAlgorithm> makeUncachedAlgorithm(std::shared_ptr<
     tracker->done[id] = 0;
     return std::shared_ptr<int>(new int(id), [tracker](int* p) {
       if (tracker->done[*p] == 0) tracker->destroyedEarly++;
+      tracker->destroyedId[*p] = 1;
       tracker->destroyed++;
       delete p;
     });
@@ -119,21 +122,26 @@ TEST(NativeAlgorithmTest, CapturedContextsKeptUntilReset) {
   cudaStream_t stream;
   MSCCLPP_CUDATHROW(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   auto algo = makeUncachedAlgorithm(tracker, 20000);
+  constexpr int kCaptured = 3;
   cudaGraph_t graph;
   MSCCLPP_CUDATHROW(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-  for (int i = 0; i < 3; ++i) ASSERT_TRUE(run(*algo, stream) == mscclpp::CommResult::CommSuccess);
+  for (int i = 0; i < kCaptured; ++i) ASSERT_TRUE(run(*algo, stream) == mscclpp::CommResult::CommSuccess);
   MSCCLPP_CUDATHROW(cudaStreamEndCapture(stream, &graph));
   cudaGraphExec_t exec;
   MSCCLPP_CUDATHROW(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-  for (int i = 0; i < 4; ++i) {
-    // Non-captured calls in between must not release the contexts the graph uses.
+  // Enough non-captured calls to trigger several batched releases, interleaved with graph replays. The released
+  // contexts must be non-captured ones only.
+  for (int i = 0; i < 700; ++i) {
     ASSERT_TRUE(run(*algo, stream) == mscclpp::CommResult::CommSuccess);
-    MSCCLPP_CUDATHROW(cudaGraphLaunch(exec, stream));
+    if (i % 50 == 0) MSCCLPP_CUDATHROW(cudaGraphLaunch(exec, stream));
+    if (i % 100 == 99) MSCCLPP_CUDATHROW(cudaStreamSynchronize(stream));
   }
   MSCCLPP_CUDATHROW(cudaStreamSynchronize(stream));
-  EXPECT_EQ(tracker->destroyed.load(), 0);
+  EXPECT_GT(tracker->destroyed.load(), 0);
+  for (int id = 0; id < kCaptured; ++id) EXPECT_EQ(static_cast<int>(tracker->destroyedId[id]), 0);
   algo->reset();
   EXPECT_EQ(tracker->destroyed.load(), tracker->created.load());
+  for (int id = 0; id < kCaptured; ++id) EXPECT_EQ(static_cast<int>(tracker->destroyedId[id]), 1);
   EXPECT_EQ(tracker->destroyedEarly.load(), 0);
   MSCCLPP_CUDATHROW(cudaGraphExecDestroy(exec));
   MSCCLPP_CUDATHROW(cudaGraphDestroy(graph));
