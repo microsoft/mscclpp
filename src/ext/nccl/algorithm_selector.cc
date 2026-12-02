@@ -134,7 +134,21 @@ std::shared_ptr<Algorithm> selectSingleNodeAllreduce(
   // AMD platform: use fullmesh algorithm
   return algoMap.at("default_allreduce_fullmesh");
 #else
-  // NVIDIA without NVLS: use RSAG pipeline if no NCCL fallback
+  // NVIDIA without NVLS (e.g. A100): the same split as the Blackwell non-symmetric path. Measured on 2x A100 (NVLink)
+  // against NCCL 2.29: under CUDA graph capture, rsag_zero_copy (setup paid once at capture) is 1.2-2.6x faster for
+  // 1-256 MB; without capture, the scratch-based rsag (< 8 MB) and rsag_pipeline (8-32 MB) are 1.1-1.4x faster.
+  if (!config.symmetricMemory) {
+    if (config.inCaptureMode) {
+      return algoMap.at("default_allreduce_rsag_zero_copy");
+    }
+    if (messageSize < (1 << 23)) {  // < 8MB
+      return algoMap.at("default_allreduce_rsag");
+    }
+    if (messageSize <= (1 << 25)) {  // <= 32MB
+      return algoMap.at("default_allreduce_rsag_pipeline");
+    }
+  }
+  // Larger non-captured messages: NCCL is on par with these algorithms, so prefer it when it is available.
   if (!config.ncclDlopenSharedLib) {
     return algoMap.at("default_allreduce_fullmesh");
   }
