@@ -31,15 +31,15 @@ MSCCLPP_DEVICE_INLINE int warpInclusivePrefixSum(int value, int laneIdx) {
   return value;
 }
 
-MSCCLPP_DEVICE_INLINE void resolveExpertOwner(int expertId, int worldSize, int numLocalExperts, int& ownerRank,
-                                              int& localExpert) {
+MSCCLPP_DEVICE_INLINE void resolveRouteDestination(int expertId, int worldSize, int numLocalExperts, int& dstRank,
+                                                   int& localExpert) {
   if (expertId < 0) {
-    ownerRank = -1;
+    dstRank = -1;
     localExpert = -1;
     return;
   }
-  ownerRank = worldSize > 1 ? expertId / numLocalExperts : 0;
-  localExpert = expertId - ownerRank * numLocalExperts;
+  dstRank = worldSize > 1 ? expertId / numLocalExperts : 0;
+  localExpert = expertId - dstRank * numLocalExperts;
 }
 
 template <class KernelParams>
@@ -83,12 +83,12 @@ static_assert(sizeof(CachedRoute) == sizeof(uint2));
 
 struct RoutingScratch {
   int* numRoutesPerExpert;
-  int* numRoutesPerOwner;
+  int* numRoutesPerDstRank;
   int* numCachedRoutes;
   int* routeOffsetPerExpert;  // flat workspace index under uniform tiles; expert-local row under balanced tiles
   int* firstTileIdxPerExpert;
   int* numTokensPerTileByExpert;
-  int* numChunksPerSource;
+  int* numChunksPerSrcRank;
   int* segmentEntryEnds;
   uint32_t* segmentBaseRoutes;
   int* numTokenTiles;
@@ -105,13 +105,13 @@ MSCCLPP_DEVICE_INLINE RoutingScratch makeRoutingScratch(SharedStorage& sharedSto
   assert(numLocalExperts <= 0xffff && numHeaderInts <= NumScratchInts);
   RoutingScratch scratch;
   scratch.numRoutesPerExpert = sharedStorage.routing;
-  scratch.numRoutesPerOwner = scratch.numRoutesPerExpert + numLocalExperts;
-  scratch.numCachedRoutes = scratch.numRoutesPerOwner + worldSize;
+  scratch.numRoutesPerDstRank = scratch.numRoutesPerExpert + numLocalExperts;
+  scratch.numCachedRoutes = scratch.numRoutesPerDstRank + worldSize;
   scratch.routeOffsetPerExpert = scratch.numCachedRoutes + 1;
   scratch.firstTileIdxPerExpert = scratch.routeOffsetPerExpert + numLocalExperts;
   scratch.numTokensPerTileByExpert = scratch.firstTileIdxPerExpert + numLocalExperts;
-  scratch.numChunksPerSource = scratch.numTokensPerTileByExpert + numLocalExperts;
-  scratch.segmentEntryEnds = scratch.numChunksPerSource + worldSize;
+  scratch.numChunksPerSrcRank = scratch.numTokensPerTileByExpert + numLocalExperts;
+  scratch.segmentEntryEnds = scratch.numChunksPerSrcRank + worldSize;
   scratch.segmentBaseRoutes = reinterpret_cast<uint32_t*>(scratch.segmentEntryEnds + RouteSegmentBatch);
   scratch.numTokenTiles = reinterpret_cast<int*>(scratch.segmentBaseRoutes + RouteSegmentBatch);
   scratch.maxNumLiveChunks = scratch.numTokenTiles + 1;
@@ -134,7 +134,7 @@ MSCCLPP_DEVICE_INLINE RoutingScratch initRoutingScratch(const KernelParams& para
   }
   assert(params.config.worldSize <= KernelParams::ThreadCount);
   if (threadIdx.x < params.config.worldSize) {
-    scratch.numRoutesPerOwner[threadIdx.x] = 0;
+    scratch.numRoutesPerDstRank[threadIdx.x] = 0;
   }
   if (threadIdx.x == 0) {
     *scratch.numCachedRoutes = 0;
@@ -167,20 +167,20 @@ MSCCLPP_DEVICE_INLINE int prefetchFirstChunkRouteId(const KernelParams& params, 
 
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE void sendRemoteRoutePacket(const KernelParams& params, int chunkIdx, size_t numRoutesPerRank,
-                                                 int remoteOwnerRank, int localExpert, int* numRoutesPerOwner,
+                                                 int remoteDstRank, int localExpert, int* numRoutesPerDstRank,
                                                  uint64_t epoch, int laneIdx) {
-  const int packetEntry = reserveSharedSlotsByKey(numRoutesPerOwner, remoteOwnerRank, laneIdx);
-  if (remoteOwnerRank >= 0) {
-    auto* ownerPackets = peerAt<mscclpp::LL8Packet>(params, remoteOwnerRank, params.symmetric.routingPackets);
-    ownerPackets[params.config.rank * numRoutesPerRank + chunkIdx * RouteChunk + packetEntry].write(
+  const int packetEntry = reserveSharedSlotsByKey(numRoutesPerDstRank, remoteDstRank, laneIdx);
+  if (remoteDstRank >= 0) {
+    auto* dstPackets = peerAt<mscclpp::LL8Packet>(params, remoteDstRank, params.symmetric.routingPackets);
+    dstPackets[params.config.rank * numRoutesPerRank + chunkIdx * RouteChunk + packetEntry].write(
         packRouteEntry(localExpert, threadIdx.x), uint32_t(epoch));
   }
 }
 
-template <bool Publish, class KernelParams, class OwnedRouteHandler>
+template <bool Publish, class KernelParams, class LocalRouteHandler>
 __device__ void processSourceRouteChunks(const KernelParams& params, int numTokens, const int32_t* ids,
-                                         const float* scores, uint64_t epoch, int* numRoutesPerOwner,
-                                         int firstChunkExpertId, OwnedRouteHandler&& handleOwnedRoute) {
+                                         const float* scores, uint64_t epoch, int* numRoutesPerDstRank,
+                                         int firstChunkExpertId, LocalRouteHandler&& handleLocalRoute) {
   static_assert(KernelParams::ThreadCount == RouteChunk);
   const auto& config = params.config;
   const int laneIdx = threadIdx.x % WARP_SIZE;
@@ -189,7 +189,7 @@ __device__ void processSourceRouteChunks(const KernelParams& params, int numToke
   const size_t numRoutesPerRank = size_t(config.maxTokens) * config.topK;
   auto* localIds = at<int>(params.local, params.symmetric.topkIds);
   auto* localScores = at<float>(params.local, params.symmetric.topkWeights);
-  // A rank's own `routingPackets` slice is reused to publish LL8 route weights read by remote owners in dispatch.
+  // A rank's own `routingPackets` slice is reused to publish LL8 route weights read by remote dst ranks in dispatch.
   auto* selfWeightPackets =
       at<mscclpp::LL8Packet>(params.local, params.symmetric.routingPackets) + config.rank * numRoutesPerRank;
   const bool shouldStageIds = Publish && ids && ids != localIds;
@@ -213,12 +213,12 @@ __device__ void processSourceRouteChunks(const KernelParams& params, int numToke
       if (shouldStageIds) localIds[routeIdx] = expertId;
     }
 
-    int ownerRank = -1;
+    int dstRank = -1;
     int localExpert = -1;
-    resolveExpertOwner(expertId, config.worldSize, numLocalExperts, ownerRank, localExpert);
+    resolveRouteDestination(expertId, config.worldSize, numLocalExperts, dstRank, localExpert);
 
     if constexpr (Publish) {
-      const bool isRemote = ownerRank >= 0 && ownerRank != config.rank;
+      const bool isRemote = dstRank >= 0 && dstRank != config.rank;
       const bool sendRemoteWeight = isRemote && !config.combineRouteWeights;
       if (routeIdx < numRoutes && (shouldStageScores || sendRemoteWeight)) {
         const float weight = scores ? scores[routeIdx] : localScores[routeIdx];
@@ -226,19 +226,19 @@ __device__ void processSourceRouteChunks(const KernelParams& params, int numToke
         if (sendRemoteWeight) selfWeightPackets[routeIdx].write(mscclpp::bit_cast<uint32_t>(weight), uint32_t(epoch));
       }
       if (shouldSendHeaders) {
-        sendRemoteRoutePacket(params, chunkIdx, numRoutesPerRank, isRemote ? ownerRank : -1, localExpert,
-                              numRoutesPerOwner, epoch, laneIdx);
+        sendRemoteRoutePacket(params, chunkIdx, numRoutesPerRank, isRemote ? dstRank : -1, localExpert,
+                              numRoutesPerDstRank, epoch, laneIdx);
       }
     }
 
-    handleOwnedRoute(ownerRank == config.rank ? localExpert : -1, uint32_t(config.rank * numRoutesPerRank + routeIdx),
+    handleLocalRoute(dstRank == config.rank ? localExpert : -1, uint32_t(config.rank * numRoutesPerRank + routeIdx),
                      laneIdx);
 
     if (shouldSendHeaders) {
       __syncthreads();
       if (peerHeaders) {
-        peerHeaders[chunkIdx].write(uint32_t(numRoutesPerOwner[threadIdx.x]), uint32_t(epoch));
-        numRoutesPerOwner[threadIdx.x] = 0;
+        peerHeaders[chunkIdx].write(uint32_t(numRoutesPerDstRank[threadIdx.x]), uint32_t(epoch));
+        numRoutesPerDstRank[threadIdx.x] = 0;
       }
     }
   }
@@ -251,13 +251,13 @@ MSCCLPP_DEVICE_INLINE void readPeerChunkCounts(const KernelParams& params, uint6
   if (threadIdx.x >= WARP_SIZE) return;
   auto* tokenCounts = at<mscclpp::LL8Packet>(params.local, params.symmetric.tokenCount);
   int maxNumLiveChunks = 0;
-  for (int source = threadIdx.x; source < config.worldSize; source += WARP_SIZE) {
+  for (int srcRank = threadIdx.x; srcRank < config.worldSize; srcRank += WARP_SIZE) {
     int numLiveChunks = 0;
-    if (source != config.rank) {
-      const int numSourceTokens = int(tokenCounts[source].read(uint32_t(epoch), SpinLimit));
+    if (srcRank != config.rank) {
+      const int numSourceTokens = int(tokenCounts[srcRank].read(uint32_t(epoch), SpinLimit));
       numLiveChunks = numSourceTokens ? numRouteChunks(numSourceTokens * config.topK) : 0;
     }
-    scratch.numChunksPerSource[source] = numLiveChunks;
+    scratch.numChunksPerSrcRank[srcRank] = numLiveChunks;
     maxNumLiveChunks = max(maxNumLiveChunks, numLiveChunks);
   }
   maxNumLiveChunks = __reduce_max_sync(0xffffffff, maxNumLiveChunks);
@@ -280,23 +280,23 @@ MSCCLPP_DEVICE_INLINE void loadReceiveSegmentBatch(const KernelParams& params, c
                                                    const RoutingScratch& scratch, int laneIdx) {
   const auto& config = params.config;
   const int segment = batch + laneIdx * gridDim.x;
-  const int source = segment % config.worldSize;
+  const int srcRank = segment % config.worldSize;
   const int chunk = segment / config.worldSize;
   int numEntries = 0;
-  if (segment < numSegments && source != config.rank) {
-    if (FixedTokenCount || chunk < scratch.numChunksPerSource[source]) {
-      numEntries = int(headers[source * numChunksPerRank + chunk].read(uint32_t(epoch), SpinLimit));
+  if (segment < numSegments && srcRank != config.rank) {
+    if (FixedTokenCount || chunk < scratch.numChunksPerSrcRank[srcRank]) {
+      numEntries = int(headers[srcRank * numChunksPerRank + chunk].read(uint32_t(epoch), SpinLimit));
     }
   }
   assert(numEntries <= RouteChunk);
   scratch.segmentEntryEnds[laneIdx] = warpInclusivePrefixSum(numEntries, laneIdx);
-  scratch.segmentBaseRoutes[laneIdx] = uint32_t(source * numRoutesPerRank + size_t(chunk) * RouteChunk);
+  scratch.segmentBaseRoutes[laneIdx] = uint32_t(srcRank * numRoutesPerRank + size_t(chunk) * RouteChunk);
 }
 
-template <class KernelParams, class OwnedRouteHandler>
+template <class KernelParams, class LocalRouteHandler>
 MSCCLPP_DEVICE_INLINE void consumeReceiveSegmentBatch(const mscclpp::LL8Packet* packets, uint64_t epoch,
                                                       const RoutingScratch& scratch, int laneIdx,
-                                                      OwnedRouteHandler&& handleOwnedRoute) {
+                                                      LocalRouteHandler&& handleLocalRoute) {
   const int numBatchEntries = scratch.segmentEntryEnds[RouteSegmentBatch - 1];
   for (int first = threadIdx.x - laneIdx; first < numBatchEntries; first += KernelParams::ThreadCount) {
     const int item = first + laneIdx;
@@ -310,13 +310,13 @@ MSCCLPP_DEVICE_INLINE void consumeReceiveSegmentBatch(const mscclpp::LL8Packet* 
       expertIdx = unpackRouteExpert(packed);
       globalRouteIdx = chunkBaseRouteIdx + unpackRouteOffset(packed);
     }
-    handleOwnedRoute(expertIdx, globalRouteIdx, laneIdx);
+    handleLocalRoute(expertIdx, globalRouteIdx, laneIdx);
   }
 }
 
-template <bool FixedTokenCount, class KernelParams, class OwnedRouteHandler>
+template <bool FixedTokenCount, class KernelParams, class LocalRouteHandler>
 __device__ void processReceivedRouteChunks(const KernelParams& params, int numTokens, uint64_t epoch,
-                                           const RoutingScratch& scratch, OwnedRouteHandler&& handleOwnedRoute) {
+                                           const RoutingScratch& scratch, LocalRouteHandler&& handleLocalRoute) {
   static_assert(RouteSegmentBatch == WARP_SIZE);
   const auto& config = params.config;
   const int laneIdx = threadIdx.x % WARP_SIZE;
@@ -336,14 +336,14 @@ __device__ void processReceivedRouteChunks(const KernelParams& params, int numTo
                                                epoch, scratch, laneIdx);
     }
     __syncthreads();
-    consumeReceiveSegmentBatch<KernelParams>(packets, epoch, scratch, laneIdx, handleOwnedRoute);
+    consumeReceiveSegmentBatch<KernelParams>(packets, epoch, scratch, laneIdx, handleLocalRoute);
     __syncthreads();
   }
 }
 
-template <class KernelParams, class OwnedRouteHandler>
+template <class KernelParams, class LocalRouteHandler>
 MSCCLPP_DEVICE_INLINE void scanLocalGatherRoutes(const KernelParams& params, int numRoutes, const int32_t* ids,
-                                                 int firstChunkExpertId, OwnedRouteHandler&& handleOwnedRoute) {
+                                                 int firstChunkExpertId, LocalRouteHandler&& handleLocalRoute) {
   const int laneIdx = threadIdx.x % WARP_SIZE;
   const int numLocalExperts = params.config.numExperts / params.config.worldSize;
   const int firstLocalExpert = params.config.rank * numLocalExperts;
@@ -354,7 +354,7 @@ MSCCLPP_DEVICE_INLINE void scanLocalGatherRoutes(const KernelParams& params, int
     const int localExpert = (expertId >= firstLocalExpert && expertId < firstLocalExpert + numLocalExperts)
                                 ? (expertId - firstLocalExpert)
                                 : -1;
-    handleOwnedRoute(localExpert, uint32_t(routeIdx), laneIdx);
+    handleLocalRoute(localExpert, uint32_t(routeIdx), laneIdx);
   }
 }
 
@@ -581,17 +581,17 @@ template <bool FixedTokenCount, class KernelParams>
 MSCCLPP_DEVICE_INLINE void collectDistributedRoutes(const KernelParams& params, const RoutingScratch& scratch,
                                                     int numTokens, const int32_t* ids, const float* scores,
                                                     uint64_t epoch, int firstChunkExpertId) {
-  auto cacheOwnedRoute = [&](int expertIdx, uint32_t globalRouteIdx, int laneIdx) {
+  auto cacheLocalRoute = [&](int expertIdx, uint32_t globalRouteIdx, int laneIdx) {
     cacheRoute(scratch, expertIdx, globalRouteIdx, laneIdx);
   };
-  processSourceRouteChunks<true>(params, numTokens, ids, scores, epoch, scratch.numRoutesPerOwner, firstChunkExpertId,
-                                 cacheOwnedRoute);
+  processSourceRouteChunks<true>(params, numTokens, ids, scores, epoch, scratch.numRoutesPerDstRank, firstChunkExpertId,
+                                 cacheLocalRoute);
   if (params.config.worldSize > 1) {
     if constexpr (!FixedTokenCount) {
       readPeerChunkCounts(params, epoch, scratch);
       __syncthreads();
     }
-    processReceivedRouteChunks<FixedTokenCount>(params, numTokens, epoch, scratch, cacheOwnedRoute);
+    processReceivedRouteChunks<FixedTokenCount>(params, numTokens, epoch, scratch, cacheLocalRoute);
   }
   __syncthreads();
 }
@@ -605,13 +605,13 @@ MSCCLPP_DEVICE_INLINE void materializeDistributedRoutes(const KernelParams& para
     writeCachedRoutes(params, scratch, numCached);
     return;
   }
-  auto placeOwnedRoute = [&](int expertIdx, uint32_t globalRouteIdx, int laneIdx) {
+  auto placeLocalRoute = [&](int expertIdx, uint32_t globalRouteIdx, int laneIdx) {
     placeRoute(params, scratch, expertIdx, globalRouteIdx, laneIdx);
   };
-  processSourceRouteChunks<false>(params, numTokens, ids, scores, epoch, scratch.numRoutesPerOwner, firstChunkExpertId,
-                                  placeOwnedRoute);
+  processSourceRouteChunks<false>(params, numTokens, ids, scores, epoch, scratch.numRoutesPerDstRank,
+                                  firstChunkExpertId, placeLocalRoute);
   if (params.config.worldSize > 1) {
-    processReceivedRouteChunks<FixedTokenCount>(params, numTokens, epoch, scratch, placeOwnedRoute);
+    processReceivedRouteChunks<FixedTokenCount>(params, numTokens, epoch, scratch, placeLocalRoute);
   }
 }
 
