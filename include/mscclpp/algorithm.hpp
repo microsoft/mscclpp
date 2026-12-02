@@ -279,9 +279,9 @@ class NativeAlgorithm : public Algorithm {
 
   /// Non-cacheable contexts whose GPU work may still be running, each with the event recorded after its call.
   std::vector<std::pair<cudaEvent_t, std::shared_ptr<void>>> pendingReleaseContexts_;
-  /// Non-cacheable contexts used during CUDA graph capture. The graph replays kernels that reference them, so they
-  /// are kept until reset().
-  std::vector<std::shared_ptr<void>> capturedContexts_;
+  /// Non-cacheable contexts kept until reset(): those used during CUDA graph capture (graph replays still reference
+  /// them) and those whose launched work could not be tracked because the launch or the event recording failed.
+  std::vector<std::shared_ptr<void>> retainedContexts_;
 
   void holdUncachedContext(std::shared_ptr<void> ctx, cudaStream_t stream, bool capturing);
   void releaseCompletedContexts();

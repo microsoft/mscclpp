@@ -61,8 +61,15 @@ CommResult NativeAlgorithm::execute(std::shared_ptr<Communicator> comm, const vo
     // as the work launched below may use it; caching it would grow contexts_ (and the device memory and IPC
     // mappings each context holds) by one entry per call.
     auto ctx = contextInitFunc_(comm, input, output, inputSize, outputSize, dtype);
-    CommResult result = kernelLaunchFunc_(ctx, input, output, inputSize, outputSize, dtype, op, stream, nBlocks,
-                                          nThreadsPerBlock, extras, accumDtype);
+    CommResult result;
+    try {
+      result = kernelLaunchFunc_(ctx, input, output, inputSize, outputSize, dtype, op, stream, nBlocks,
+                                 nThreadsPerBlock, extras, accumDtype);
+    } catch (...) {
+      // The launch may have enqueued work before throwing, so keep the context alive until reset().
+      retainedContexts_.push_back(std::move(ctx));
+      throw;
+    }
     holdUncachedContext(std::move(ctx), stream, capturing);
     return result;
   }
@@ -107,15 +114,19 @@ Algorithm::Constraint NativeAlgorithm::constraint() const { return constraint_; 
 void NativeAlgorithm::holdUncachedContext(std::shared_ptr<void> ctx, cudaStream_t stream, bool capturing) {
   if (capturing) {
     // Every replay of the captured graph uses this context, and we cannot tell when the graph is destroyed.
-    capturedContexts_.push_back(std::move(ctx));
+    retainedContexts_.push_back(std::move(ctx));
     return;
   }
   cudaEvent_t event;
-  MSCCLPP_CUDATHROW(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-  cudaError_t recordStatus = cudaEventRecord(event, stream);
-  if (recordStatus != cudaSuccess) {
-    (void)cudaEventDestroy(event);
-    MSCCLPP_CUDATHROW(recordStatus);
+  cudaError_t status = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+  if (status == cudaSuccess) {
+    status = cudaEventRecord(event, stream);
+    if (status != cudaSuccess) (void)cudaEventDestroy(event);
+  }
+  if (status != cudaSuccess) {
+    // Without an event we cannot tell when the launched work finishes, so keep the context until reset().
+    retainedContexts_.push_back(std::move(ctx));
+    MSCCLPP_CUDATHROW(status);
   }
   pendingReleaseContexts_.emplace_back(event, std::move(ctx));
 }
@@ -143,7 +154,7 @@ void NativeAlgorithm::reset() {
     MSCCLPP_CUDATHROW(cudaEventDestroy(pending.first));
   }
   pendingReleaseContexts_.clear();
-  capturedContexts_.clear();
+  retainedContexts_.clear();
   contexts_.clear();
 }
 
