@@ -137,14 +137,18 @@ std::shared_ptr<Algorithm> selectSingleNodeAllreduce(
   // NVIDIA without NVLS (e.g. A100): the same split as the Blackwell non-symmetric path. Measured on 2x A100 (NVLink)
   // against NCCL 2.29: under CUDA graph capture, rsag_zero_copy (setup paid once at capture) is 1.2-2.6x faster for
   // 1-256 MB; without capture, the scratch-based rsag (< 8 MB) and rsag_pipeline (8-32 MB) are 1.1-1.4x faster.
-  if (!config.symmetricMemory) {
+  // All conditions are rank-uniform. These kernels move whole 16-byte vectors, so the size must split into whole
+  // vectors per rank; other sizes keep using the fallback.
+  const bool wholeVectorsPerRank = messageSize % (sizeof(int4) * static_cast<size_t>(request.worldSize)) == 0;
+  if (!config.symmetricMemory && wholeVectorsPerRank) {
     if (config.inCaptureMode) {
-      return algoMap.at("default_allreduce_rsag_zero_copy");
-    }
-    if (messageSize < (1 << 23)) {  // < 8MB
+      const int n = request.nRanksPerNode;
+      if (n == 2 || n == 4 || n == 8 || n == 16 || n == 32) {  // sizes rsag_zero_copy is instantiated for
+        return algoMap.at("default_allreduce_rsag_zero_copy");
+      }
+    } else if (messageSize < (1 << 23)) {  // < 8MB
       return algoMap.at("default_allreduce_rsag");
-    }
-    if (messageSize <= (1 << 25)) {  // <= 32MB
+    } else if (messageSize <= (1 << 25)) {  // <= 32MB
       return algoMap.at("default_allreduce_rsag_pipeline");
     }
   }
