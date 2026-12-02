@@ -161,7 +161,8 @@ void register_core(nb::module_& m) {
       .value("Default", EndpointConfig::Ib::Mode::Default)
       .value("Host", EndpointConfig::Ib::Mode::Host)
       .value("HostNoAtomic", EndpointConfig::Ib::Mode::HostNoAtomic)
-      .value("Device", EndpointConfig::Ib::Mode::Device);
+      .value("Device", EndpointConfig::Ib::Mode::Device)
+      .value("DocaMrc", EndpointConfig::Ib::Mode::DocaMrc);
 
   nb::class_<EndpointConfig::Ib>(m, "CppEndpointConfigIb")
       .def(nb::init<>())
@@ -320,10 +321,10 @@ NB_MODULE(_mscclpp, m) {
 #endif
   register_env(m);
   register_error(m);
+  register_semaphore(m);
   register_port_channel(m);
   register_memory_channel(m);
   register_fifo(m);
-  register_semaphore(m);
   register_utils(m);
   register_core(m);
   register_numa(m);

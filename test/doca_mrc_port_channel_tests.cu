@@ -9,12 +9,14 @@
 #include <mscclpp/core.hpp>
 #include <mscclpp/port_channel.hpp>
 #include <mscclpp/semaphore.hpp>
+#include <utility>
 
 #include "framework.hpp"
 
 namespace {
-using Channel = mscclpp::PortChannel<mscclpp::PortChannelBackend::Device>;
-using Handle = Channel::DeviceHandle;
+using Channel = mscclpp::PortChannel;
+constexpr auto deviceBackend = mscclpp::PortChannelBackend::Device;
+using Handle = Channel::DeviceHandle<deviceBackend>;
 constexpr auto exclusive = Handle::Concurrency::Exclusive;
 constexpr size_t regionBytes = 1024 * 1024 + 8192;
 constexpr size_t payloadOffset = 512;
@@ -51,7 +53,7 @@ std::shared_ptr<void> allocate(size_t bytes = 2 * 1024 * 1024) {
 }
 
 struct Fixture {
-  std::shared_ptr<mscclpp::Context> context = mscclpp::Context::create();
+  std::shared_ptr<mscclpp::Context> context;
   std::shared_ptr<void> sourceOwner;
   std::shared_ptr<void> destinationOwner;
   unsigned char* source = static_cast<unsigned char*>(sourceOwner.get()) + 512;
@@ -63,8 +65,10 @@ struct Fixture {
   std::unique_ptr<Channel> channel;
   Handle handle;
 
-  explicit Fixture(size_t bytes = regionBytes)
-      : sourceOwner(allocate(std::max(size_t{2 * 1024 * 1024}, bytes + 2 * 65536))),
+  explicit Fixture(size_t bytes = regionBytes,
+                   std::shared_ptr<mscclpp::Context> sharedContext = mscclpp::Context::create())
+      : context(std::move(sharedContext)),
+        sourceOwner(allocate(std::max(size_t{2 * 1024 * 1024}, bytes + 2 * 65536))),
         destinationOwner(allocate(std::max(size_t{2 * 1024 * 1024}, bytes + 2 * 65536))) {
     const char* hca = std::getenv("MSCCLPP_DOCA_HCA");
     if (!hca || !*hca) throw std::runtime_error("Specify the exact qualified MSCCLPP_DOCA_HCA");
@@ -87,7 +91,6 @@ struct Fixture {
     auto remoteStub = mscclpp::SemaphoreStub::deserialize(exchange(localStub.serialize()));
     semaphore = std::make_shared<mscclpp::PortDevice2DeviceSemaphore>(mscclpp::Semaphore(localStub, remoteStub));
     channel = std::make_unique<Channel>(semaphore, remoteMemory, sourceMemory);
-    handle = channel->deviceHandle();
   }
 };
 
@@ -249,6 +252,7 @@ void runPublic(int kind) {
   CUDA_CHECK(cudaSetDevice(0));
   const size_t registeredBytes = kind == 3 ? largeRegionBytes : regionBytes;
   Fixture fixture(registeredBytes);
+  fixture.handle = fixture.channel->deviceHandle<deviceBackend>();
   auto resultsOwner = allocate();
   auto* result = static_cast<int*>(resultsOwner.get());
   try {
@@ -327,7 +331,7 @@ void runPublic(int kind) {
         fixture.context->registerMemory(fixture.source + registeredBytes, 64, fixture.connection.transport());
     bool rejected = false;
     try {
-      fixture.channel->deviceHandle();
+      fixture.channel->deviceHandle<deviceBackend>();
     } catch (const mscclpp::Error&) {
       rejected = true;
     }
@@ -340,9 +344,52 @@ void runPublic(int kind) {
   }
 }
 
+void runDeferredPublication() {
+  ASSERT_EQ(mscclpp::test::utils::getMPISize(), 2);
+  CUDA_CHECK(cudaSetDevice(0));
+  Fixture first;
+  Fixture second(regionBytes, first.context);
+  first.handle = first.channel->deviceHandle<deviceBackend>();
+  second.handle = second.channel->deviceHandle<deviceBackend>();
+  auto resultsOwner = allocate();
+  auto* result = static_cast<int*>(resultsOwner.get());
+  try {
+    checkGpu(cudaMemset(result, 0, sizeof(int)));
+    const int rank = mscclpp::test::utils::getMPIRank();
+    for (auto* fixture : {&first, &second}) {
+      checkGpu(cudaMemset(fixture->destination, 0xa5, regionBytes));
+      for (int sender = 0; sender < 2; ++sender) {
+        uint64_t expected = 0;
+        checkGpu(cudaMemcpy(&expected, fixture->handle.semaphore_.expectedInboundToken, sizeof(expected),
+                            cudaMemcpyDeviceToHost));
+        mpiCheck(MPI_Barrier(MPI_COMM_WORLD));
+        payload<<<1, 64>>>(fixture->handle, fixture->source, fixture->destination, 64, rank, sender, expected + 1,
+                           result);
+        checkGpu(cudaGetLastError());
+        checkGpu(cudaDeviceSynchronize());
+        int actual = 0;
+        checkGpu(cudaMemcpy(&actual, result, sizeof(actual), cudaMemcpyDeviceToHost));
+        if (actual) {
+          std::cerr << "Deferred SDK publication payload validation failed: " << actual << "\n";
+          MPI_Abort(MPI_COMM_WORLD, 1);
+          std::terminate();
+        }
+        mpiCheck(MPI_Barrier(MPI_COMM_WORLD));
+      }
+    }
+  } catch (const std::exception& error) {
+    std::cerr << "Deferred SDK publication test failed with owners retained: " << error.what() << "\n";
+    MPI_Abort(MPI_COMM_WORLD, 1);
+    std::terminate();
+  }
+}
+
 void scoped(int kind) {
   try {
-    runPublic(kind);
+    if (kind == 4)
+      runDeferredPublication();
+    else
+      runPublic(kind);
   } catch (const std::exception& error) {
     std::cerr << "Public SDK setup failed: " << error.what() << "\n";
     MPI_Abort(MPI_COMM_WORLD, 1);
@@ -355,6 +402,7 @@ TEST(DocaMrcPortChannelTest, PutSignalWaitAndSourceReuse) { scoped(0); }
 TEST(DocaMrcPortChannelTest, WindowAndQueueWrap) { scoped(1); }
 TEST(DocaMrcPortChannelTest, FullWidthSignalAndSignedAccumulation) { scoped(2); }
 TEST(DocaMrcPortChannelTest, LargeWindowDmaVisibility) { scoped(3); }
+TEST(DocaMrcPortChannelTest, DeferredHandlePublicationAcrossChannels) { scoped(4); }
 
 int main(int argc, char* argv[]) {
   const int result = RUN_ALL_TESTS();
