@@ -116,6 +116,12 @@ void register_core(nb::module_& m) {
       .value("RDMA7", Transport::RDMA7)
       .value("NumTransports", Transport::NumTransports);
 
+  // Reuse the RDMA enum objects so aliases retain canonical names and identity.
+  for (int i = 0; i < 8; ++i) {
+    m.attr("CppTransport").attr(("IB" + std::to_string(i)).c_str()) =
+        m.attr("CppTransport").attr(("RDMA" + std::to_string(i)).c_str());
+  }
+
   nb::class_<TransportFlags>(m, "CppTransportFlags")
       .def(nb::init<>())
       .def(nb::init_implicit<Transport>(), nb::arg("transport"))

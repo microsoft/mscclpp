@@ -220,6 +220,14 @@ enum class Transport {
   RDMA5,          ///< RDMA device 5 transport type.
   RDMA6,          ///< RDMA device 6 transport type.
   RDMA7,          ///< RDMA device 7 transport type.
+  IB0 = RDMA0,    ///< Compatibility alias for RDMA0.
+  IB1 = RDMA1,    ///< Compatibility alias for RDMA1.
+  IB2 = RDMA2,    ///< Compatibility alias for RDMA2.
+  IB3 = RDMA3,    ///< Compatibility alias for RDMA3.
+  IB4 = RDMA4,    ///< Compatibility alias for RDMA4.
+  IB5 = RDMA5,    ///< Compatibility alias for RDMA5.
+  IB6 = RDMA6,    ///< Compatibility alias for RDMA6.
+  IB7 = RDMA7,    ///< Compatibility alias for RDMA7.
   Ethernet,       // Ethernet transport type.
   NumTransports,  // The number of transports.
 };
