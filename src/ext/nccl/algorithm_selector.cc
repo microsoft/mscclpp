@@ -148,7 +148,9 @@ std::shared_ptr<Algorithm> selectSingleNodeAllreduce(
       }
     } else if (messageSize < (1 << 23)) {  // < 8MB
       return algoMap.at("default_allreduce_rsag");
-    } else if (messageSize <= (1 << 25)) {  // <= 32MB
+    } else if (messageSize <= (1 << 25) && request.worldSize <= 16) {  // <= 32MB
+      // One pipeline stage of rsag_pipeline grows with the rank count; with the shim's 128 MB scratch buffer, at most
+      // 16 ranks leave room for at least one stage.
       return algoMap.at("default_allreduce_rsag_pipeline");
     }
   }
