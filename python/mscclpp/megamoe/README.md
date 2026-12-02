@@ -234,3 +234,11 @@ run W8A16 (`float8_e4m3fn` weights + `uint8` E8M0 K32 scales and BF16
 activations), or `--combine-route-weights` (`MegaMoEConfig(combine_route_weights=True)`)
 to apply routing weights during the combine step rather than in FC1/FC2.
 
+`--backend ep` replaces MegaMoE's fused communication with MSCCL++ EP
+(`mscclpp.ep`): latency `RANK_MAJOR` dispatch (NVLink within a CUDA IPC domain,
+GPUNetIO across domains), MegaMoE `compute_only` expert computation, and
+`DIRECT_SEND` combine. It implies `--compute-only` and can be tuned with
+`--ep-qps-per-peer`, `--ep-chunk-tokens`, `--ep-num-blocks`, and
+`--ep-combine-inter-domain-dtype`. With `--check`, it compares the combined
+output against the full MoE reference.
+

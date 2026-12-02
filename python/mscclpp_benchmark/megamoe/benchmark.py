@@ -1,7 +1,12 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Routed-only N128 native MegaMoE benchmark; launch with torchrun (see README)."""
+"""Routed-only N128 native MegaMoE benchmark; launch with torchrun (see README).
+
+``--backend megamoe`` times the fused MegaMoE kernel, which communicates over NVLink within a rack and over
+InfiniBand NIC rails across racks. ``--backend ep`` times MSCCL++ EP latency RANK_MAJOR dispatch (NVLink within a
+CUDA IPC domain, GPUNetIO across domains), MegaMoE ``compute_only`` expert computation, and EP DIRECT_SEND combine.
+"""
 
 import argparse
 from dataclasses import replace
@@ -449,10 +454,38 @@ def main():
         default=False,
         help="disable routing, dispatch, and combine communication; run GEMM and epilogue computation only",
     )
+    parser.add_argument(
+        "--backend",
+        choices=("megamoe", "ep"),
+        default="megamoe",
+        help="megamoe: fused MegaMoE communication (NVLink racks + IB rails); "
+        "ep: MSCCL++ EP dispatch/combine around MegaMoE compute_only (implies --compute-only)",
+    )
+    parser.add_argument("--ep-qps-per-peer", type=int, default=4, help="EP queue pairs per cross-domain peer")
+    parser.add_argument("--ep-chunk-tokens", type=int, default=8, help="EP tokens per cross-domain RDMA chunk")
+    parser.add_argument(
+        "--ep-num-blocks",
+        type=int,
+        nargs=2,
+        default=None,
+        metavar=("DISPATCH", "COMBINE"),
+        help="EP dispatch and combine grid sizes (default: EP mode defaults)",
+    )
+    parser.add_argument(
+        "--ep-combine-inter-domain-dtype",
+        choices=("fp32", "bf16"),
+        default="fp32",
+        help="EP combine partial-sum dtype across CUDA IPC domains",
+    )
     parser.add_argument("--json-output", default=None, help="optional output path")
     args = parser.parse_args()
     if min(args.tokens, args.graph_batch, args.warmup, args.iterations) < 1:
         parser.error("tokens, graph-batch, warmup, and iterations must be positive")
+    use_ep = args.backend == "ep"
+    if use_ep:
+        if args.input_mode != "staged":
+            parser.error("--backend ep requires --input-mode staged")
+        args.compute_only = True
     if (args.hidden, args.intermediate) not in (
         (4096, 4352),
         (4096, 4608),
@@ -550,6 +583,58 @@ def main():
     start = time.perf_counter()
     context = MegaMoE(config, communicator, *weights, kernel=kernel)
     initialization_ms = (time.perf_counter() - start) * 1000
+    ep = None
+    if use_ep:
+        from mscclpp import CommGroup
+        from mscclpp.ep import (
+            CombineMode,
+            DispatchDataType,
+            DispatchLayout,
+            MoECommunicator,
+            MoECommunicatorConfig,
+            MoEMode,
+            QuantConfig,
+        )
+
+        if config.is_w8a16:
+            ep_quant = None
+        elif config.is_static_fp8:
+            # EP stores E4M3(x * scale) while MegaMoE expects E4M3(x / activation_scale).
+            ep_quant = QuantConfig(
+                format=DispatchDataType.FP8_E4M3_STATIC,
+                scale=1.0 / config.activation_scale,
+                input_mode=QuantConfig.InputMode.QUANTIZE,
+            )
+        else:
+            ep_quant = QuantConfig(format=DispatchDataType.MXFP8_E4M3)
+        start = time.perf_counter()
+        ep_group = CommGroup(torch_group=dist.group.WORLD)
+        # Non-local routes become -1, which MegaMoE compute_only skips; local routes keep global expert IDs.
+        ep = MoECommunicator(
+            MoECommunicatorConfig(
+                comm=ep_group,
+                device=device,
+                num_experts=args.experts,
+                hidden_size=args.hidden,
+                topk=args.top_k,
+                max_tokens_per_rank=args.tokens,
+                mode=MoEMode.LATENCY,
+                output_layout=DispatchLayout.RANK_MAJOR,
+                combine_mode=CombineMode.DIRECT_SEND,
+                invalid_token_expert_id=-1,
+                quant=ep_quant,
+                num_blocks=None if args.ep_num_blocks is None else tuple(args.ep_num_blocks),
+                qps_per_peer=args.ep_qps_per_peer,
+                n_tokens_per_chunk=args.ep_chunk_tokens,
+                combine_inter_domain_dtype=(
+                    torch.bfloat16 if args.ep_combine_inter_domain_dtype == "bf16" else torch.float32
+                ),
+            )
+        )
+        if not ep.is_available():
+            parser.error("MSCCL++ EP is unavailable for this topology or build")
+        ep.initialize()
+        ep_initialization_ms = (time.perf_counter() - start) * 1000
     raw_inputs = torch.randn((args.tokens, args.hidden), device=device, dtype=torch.bfloat16)
     raw_ids, raw_scores = _generate_routing(
         config, args.routing_pattern, args.zipf_alpha, args.seed, device, lognormal_sigma=args.lognormal_sigma
@@ -557,7 +642,10 @@ def main():
     routing_summary = _routing_summary(config, raw_ids, kernel_config.tile_n)
     inputs, ids, scores = raw_inputs, raw_ids, raw_scores
     input_scales = None
-    if config.compute_only:
+    if use_ep:
+        ids = raw_ids.long()
+        output = torch.empty_like(raw_inputs)
+    elif config.compute_only:
         from mscclpp.megamoe._quantization import quantize_fp8_static, quantize_mxfp8
 
         gathered_inputs = [torch.empty_like(raw_inputs) for _ in range(world)]
@@ -589,6 +677,29 @@ def main():
     stream.wait_stream(torch.cuda.current_stream(device))
 
     def launch():
+        if use_ep:
+            # MegaMoE compute_only writes per-slot rows straight into EP's combine input; they are route-weighted
+            # unless combine_route_weights defers the weights to combine.
+            result, handle = ep.dispatch(inputs, ids, scores, stream=stream)
+            quant = result.quant
+            context(
+                result.tokens,
+                result.topk_ids,
+                result.weights,
+                input_scales=(
+                    quant.block_scales if quant is not None and quant.format == DispatchDataType.MXFP8_E4M3 else None
+                ),
+                output=result.combine_input_buffer,
+                stream=stream,
+            )
+            ep.combine(
+                result.combine_input_buffer,
+                handle,
+                out=output,
+                stream=stream,
+                apply_router_weights=config.combine_route_weights,
+            )
+            return
         context(inputs, ids, scores, input_scales=input_scales, output=output, stream=stream)
 
     for _ in range(args.warmup):
@@ -602,7 +713,9 @@ def main():
     )
     correctness = None
     if args.check:
-        reference = _reference(config, raw_inputs, raw_ids, raw_scores, weights)
+        # EP combine returns the final per-token sum, so check it against the full (non-compute-only) reference.
+        reference_config = replace(config, compute_only=False) if use_ep else config
+        reference = _reference(reference_config, raw_inputs, raw_ids, raw_scores, weights)
         error = (output.float() - reference.float()).abs()
         correctness = {"max_abs_error": error.max().item(), "mean_abs_error": error.mean().item()}
         torch.testing.assert_close(output, reference, rtol=rtol, atol=atol)
@@ -645,12 +758,23 @@ def main():
             "routing": routing_summary,
             "samples_us": samples,
             "correctness": correctness,
+            **(
+                {
+                    "ep_initialization_ms": ep_initialization_ms,
+                    "ep_ranks_per_ipc_domain": ep.num_ranks_per_ipc_domain,
+                    "ep_num_blocks": list(ep.num_blocks),
+                }
+                if use_ep
+                else {}
+            ),
         },
     )
     if rank == 0:
         slowest = [max(report["samples_us"][sample] for report in reports) for sample in range(args.iterations)]
         result = {
-            "implementation": "mscclpp-native-cuda-megamoe",
+            "implementation": (
+                "mscclpp-ep+native-cuda-megamoe-compute-only" if use_ep else "mscclpp-native-cuda-megamoe"
+            ),
             "scope": "routed_experts_only",
             "excluded": ["shared_expert", "squash", "unsquash", "router", "residual"],
             "configuration": {**vars(args), "world_size": world},
@@ -678,7 +802,7 @@ def main():
     # Release only after every GPU has completed every peer access.
     torch.cuda.synchronize(device)
     bootstrap.barrier()
-    del graph, context, inputs
+    del graph, context, inputs, ep
     dist.destroy_process_group()
 
 

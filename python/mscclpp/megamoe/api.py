@@ -25,6 +25,8 @@ class MegaMoEConfig:
     Ranks form contiguous racks of ``ranks_per_rack`` ranks sharing an NVLink fabric;
     peers in other racks are reached over InfiniBand. ``0`` detects racks from the
     NVLink fabric of each rank (a single rank when no fabric is available).
+    ``compute_only`` contexts never access peers, so they ignore ``ranks_per_rack``
+    and run in any topology with all ranks reported as one rack.
     """
 
     rank: int

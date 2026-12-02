@@ -299,6 +299,8 @@ int validatePeers(const std::shared_ptr<Communicator>& comm, const Config& c, co
       if (!std::strcmp(peer.gpuUuid, peers[previous].gpuUuid))
         throw std::invalid_argument("MegaMoE requires exactly one rank per GPU");
   }
+  // computeOnly kernels never access peers, so every rank forms one logical rack without NVLink or IB requirements.
+  if (c.computeOnly) return c.worldSize;
   auto sameFabric = [&](int a, int b) {
     const auto& x = peers[a];
     const auto& y = peers[b];
@@ -401,7 +403,7 @@ struct MegaMoeContext::Impl {
   // Network workspaces of the local rack's ranks by lane, mapped over CUDA IPC.
   std::shared_ptr<uint64_t> netRackBases;
   // Device-mode (GPUNetIO) port channels; they own the semaphores and keep the memories alive for their handles.
-  std::vector<PortChannel<PortChannelBackend::Device>> netPortChannels;
+  std::vector<PortChannel> netPortChannels;
   std::shared_ptr<NetChannel> netChannels;
 
   ~Impl() {
@@ -572,7 +574,7 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
     connectionFutures.resize(c.worldSize);
     peerPointers.resize(c.worldSize);
     for (int rank = 0; rank < c.worldSize; ++rank) {
-      if (rank == c.rank) continue;
+      if (rank == c.rank || c.computeOnly) continue;
       if (isNet(rank)) {
         if (!isRail(rank)) continue;
         EndpointConfig endpoint;
@@ -601,7 +603,7 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
   collectiveCheck(comm, "peer mapping", [&] {
     semaphoreFutures.resize(c.worldSize);
     for (int rank = 0; rank < c.worldSize; ++rank) {
-      if (isNet(rank) && !isRail(rank)) {
+      if ((isNet(rank) && !isRail(rank)) || (c.computeOnly && rank != c.rank)) {
         peerPointers[rank] = 0;
         continue;
       }
@@ -613,7 +615,8 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
         semaphoreFutures[rank] = p.communicator->buildSemaphore(p.netConnections.back(), rank, BootstrapTag + 4);
         for (int qp = 1; qp < p.netQps; ++qp) {
           p.netConnections.push_back(extraConnectionFutures[qp - 1][rank].get());
-          extraSemaphoreFutures[qp - 1][rank] = p.communicator->buildSemaphore(p.netConnections.back(), rank, BootstrapTag + 4);
+          extraSemaphoreFutures[qp - 1][rank] =
+              p.communicator->buildSemaphore(p.netConnections.back(), rank, BootstrapTag + 4);
         }
         peerPointers[rank] = 0;
         continue;
@@ -641,7 +644,8 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
           auto semaphore = std::make_shared<PortDevice2DeviceSemaphore>(
               (qp ? extraSemaphoreFutures[qp - 1][rank] : semaphoreFutures[rank]).get());
           p.netPortChannels.emplace_back(semaphore, p.netPeerMemories[rank], p.netMemory);
-          channels[size_t(qp) * nNet + rackIndex(rank)] = p.netPortChannels.back().deviceHandle();
+          channels[size_t(qp) * nNet + rackIndex(rank)] =
+              p.netPortChannels.back().deviceHandle<PortChannelBackend::Device>();
         }
       }
       p.netChannels = mscclpp::detail::gpuCallocShared<NetChannel>(channels.size());
