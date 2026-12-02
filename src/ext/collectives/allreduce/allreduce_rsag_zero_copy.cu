@@ -112,6 +112,22 @@ __global__ void __launch_bounds__(1024, 1)
   }
 }
 
+// The kernel synchronizes all of its blocks with a grid-wide barrier (globalSyncer), so every block must be resident at
+// the same time. Clamp the grid to what the device can hold for this kernel; otherwise the barrier never completes,
+// e.g. 128 blocks of 1024 threads with more than 32 registers per thread on a 108-SM A100.
+template <typename Kernel>
+static cudaError_t clampToResidentBlocks(Kernel kernel, int nThreadsPerBlock, int& nBlocks) {
+  int device = 0, numSms = 0, blocksPerSm = 0;
+  cudaError_t err = cudaGetDevice(&device);
+  if (err == cudaSuccess) err = cudaDeviceGetAttribute(&numSms, cudaDevAttrMultiProcessorCount, device);
+  if (err == cudaSuccess)
+    err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSm, kernel, nThreadsPerBlock, 0);
+  if (err != cudaSuccess) return err;
+  const int maxResident = blocksPerSm * numSms;
+  if (maxResident > 0 && nBlocks > maxResident) nBlocks = maxResident;
+  return cudaSuccess;
+}
+
 template <ReduceOp OpType, typename T, typename AccumT = T>
 struct AllreduceRsAgZeroCopyAdapter {
   static cudaError_t call(const void* input, void* scratch, void* output, void* memoryChannels, void* remoteMemories,
@@ -137,32 +153,29 @@ struct AllreduceRsAgZeroCopyAdapter {
       return cudaErrorInvalidValue;
     }
 
-    if (nRanksPerIpcDomain == 2) {
-      allreduceRsAgZeroCopy<2, OpType, T, AccumT>
-          <<<nBlocks, nThreadsPerBlock, 0, stream>>>((T*)input, (T*)scratch, (T*)output, (ChannelType*)memoryChannels,
-                                                     switchChannel, remoteMemories, rank, worldSize, nelems);
-    } else if (nRanksPerIpcDomain == 4) {
-      allreduceRsAgZeroCopy<4, OpType, T, AccumT>
-          <<<nBlocks, nThreadsPerBlock, 0, stream>>>((T*)input, (T*)scratch, (T*)output, (ChannelType*)memoryChannels,
-                                                     switchChannel, remoteMemories, rank, worldSize, nelems);
-    } else if (nRanksPerIpcDomain == 8) {
-      allreduceRsAgZeroCopy<8, OpType, T, AccumT>
-          <<<nBlocks, nThreadsPerBlock, 0, stream>>>((T*)input, (T*)scratch, (T*)output, (ChannelType*)memoryChannels,
-                                                     switchChannel, remoteMemories, rank, worldSize, nelems);
-    } else if (nRanksPerIpcDomain == 16) {
-      allreduceRsAgZeroCopy<16, OpType, T, AccumT>
-          <<<nBlocks, nThreadsPerBlock, 0, stream>>>((T*)input, (T*)scratch, (T*)output, (ChannelType*)memoryChannels,
-                                                     switchChannel, remoteMemories, rank, worldSize, nelems);
-    } else if (nRanksPerIpcDomain == 32) {
-      allreduceRsAgZeroCopy<32, OpType, T, AccumT>
-          <<<nBlocks, nThreadsPerBlock, 0, stream>>>((T*)input, (T*)scratch, (T*)output, (ChannelType*)memoryChannels,
-                                                     switchChannel, remoteMemories, rank, worldSize, nelems);
-    } else {
-      WARN(ALGO,
-           "AllreduceRsAgZeroCopy only supports nRanksPerIpcDomain of 2, 4, 8, 16, or 32, got: ", nRanksPerIpcDomain);
-      return cudaErrorInvalidValue;
+    auto launch = [&](auto kernel) -> cudaError_t {
+      cudaError_t err = clampToResidentBlocks(kernel, nThreadsPerBlock, nBlocks);
+      if (err != cudaSuccess) return err;
+      kernel<<<nBlocks, nThreadsPerBlock, 0, stream>>>((T*)input, (T*)scratch, (T*)output, (ChannelType*)memoryChannels,
+                                                       switchChannel, remoteMemories, rank, worldSize, nelems);
+      return cudaGetLastError();
+    };
+    switch (nRanksPerIpcDomain) {
+      case 2:
+        return launch(allreduceRsAgZeroCopy<2, OpType, T, AccumT>);
+      case 4:
+        return launch(allreduceRsAgZeroCopy<4, OpType, T, AccumT>);
+      case 8:
+        return launch(allreduceRsAgZeroCopy<8, OpType, T, AccumT>);
+      case 16:
+        return launch(allreduceRsAgZeroCopy<16, OpType, T, AccumT>);
+      case 32:
+        return launch(allreduceRsAgZeroCopy<32, OpType, T, AccumT>);
+      default:
+        WARN(ALGO,
+             "AllreduceRsAgZeroCopy only supports nRanksPerIpcDomain of 2, 4, 8, 16, or 32, got: ", nRanksPerIpcDomain);
+        return cudaErrorInvalidValue;
     }
-    return cudaGetLastError();
   }
 };
 
