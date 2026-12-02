@@ -137,25 +137,36 @@ void NativeAlgorithm::releaseCompletedContexts() {
   // Each pending context holds a few KB of device memory, so the batch bounds the growth.
   constexpr size_t kReleaseBatch = 256;
   if (pendingReleaseContexts_.size() < kReleaseBatch) return;
-  auto done = [](const std::pair<cudaEvent_t, std::shared_ptr<void>>& pending) {
+  // Never throw halfway through: each event is destroyed exactly once and removed in the same pass, and the first
+  // error is reported after the vector is consistent again.
+  cudaError_t firstError = cudaSuccess;
+  auto done = [&firstError](const std::pair<cudaEvent_t, std::shared_ptr<void>>& pending) {
     cudaError_t status = cudaEventQuery(pending.first);
     if (status == cudaErrorNotReady) return false;
-    MSCCLPP_CUDATHROW(status);
-    MSCCLPP_CUDATHROW(cudaEventDestroy(pending.first));
+    if (status != cudaSuccess) {
+      // Keep the entry: its work may still be running, and reset() or the destructor waits for it.
+      if (firstError == cudaSuccess) firstError = status;
+      return false;
+    }
+    (void)cudaEventDestroy(pending.first);
     return true;
   };
   pendingReleaseContexts_.erase(std::remove_if(pendingReleaseContexts_.begin(), pendingReleaseContexts_.end(), done),
                                 pendingReleaseContexts_.end());
+  MSCCLPP_CUDATHROW(firstError);
 }
 
 void NativeAlgorithm::reset() {
+  cudaError_t firstError = cudaSuccess;
   for (auto& pending : pendingReleaseContexts_) {
-    MSCCLPP_CUDATHROW(cudaEventSynchronize(pending.first));
-    MSCCLPP_CUDATHROW(cudaEventDestroy(pending.first));
+    cudaError_t status = cudaEventSynchronize(pending.first);
+    if (status != cudaSuccess && firstError == cudaSuccess) firstError = status;
+    (void)cudaEventDestroy(pending.first);
   }
   pendingReleaseContexts_.clear();
   retainedContexts_.clear();
   contexts_.clear();
+  MSCCLPP_CUDATHROW(firstError);
 }
 
 NativeAlgorithm::~NativeAlgorithm() {
