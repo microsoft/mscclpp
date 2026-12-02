@@ -40,6 +40,13 @@ NativeAlgorithm::NativeAlgorithm(std::string name, std::string collective, InitF
       tags_(tags),
       constraint_(constraint) {}
 
+namespace {
+template <typename Vec>
+void reserveOneMore(Vec& v) {
+  if (v.size() == v.capacity()) v.reserve(v.capacity() < 16 ? 16 : 2 * v.capacity());
+}
+}  // namespace
+
 CommResult NativeAlgorithm::execute(std::shared_ptr<Communicator> comm, const void* input, void* output,
                                     size_t inputSize, size_t outputSize, DataType dtype, ReduceOp op,
                                     cudaStream_t stream, std::shared_ptr<Executor>, int nBlocks, int nThreadsPerBlock,
@@ -61,6 +68,13 @@ CommResult NativeAlgorithm::execute(std::shared_ptr<Communicator> comm, const vo
     // as the work launched below may use it; caching it would grow contexts_ (and the device memory and IPC
     // mappings each context holds) by one entry per call.
     auto ctx = contextInitFunc_(comm, input, output, inputSize, outputSize, dtype);
+    // Make room before launching, so storing the context afterwards cannot fail with an allocation error and drop a
+    // context that queued work or a captured graph still uses.
+    if (capturing) {
+      reserveOneMore(capturedContexts_);
+    } else {
+      reserveOneMore(pendingReleaseContexts_);
+    }
     CommResult result;
     try {
       result = kernelLaunchFunc_(ctx, input, output, inputSize, outputSize, dtype, op, stream, nBlocks,
