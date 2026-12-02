@@ -34,17 +34,20 @@
 //     source's rows have arrived, chunk by chunk in token order (rowsReady). An owner's dispatch waits only for the
 //     chunk holding the row it copies, and copies it from f's recvRows over NVLink while later chunks are still on the
 //     wire. Owners order their tiles so that this overlaps: each local expert's rows of local-rack sources and of
-//     network sources form separate route segments (routeSegments), and the local-rack segments of every expert come
-//     first, so dispatch and FC1 start on rows that are present while the network rows arrive. An expert of at most
-//     two tiles whose segments together fill fewer tiles keeps them together in its network segment instead.
-//  4. Combine: FC2 starts at the network segments' tiles (taskAt). Its epilogue adds each weighted output row of a
+//     network sources form separate route segments (routeSegments). The local-rack segments of the first
+//     leadExperts experts (MSCCLPP_MEGAMOE_NET_LOCAL_LEAD percent) come first, so dispatch and FC1 start on rows that
+//     are present while the network rows arrive, then the network segments, then the remaining local-rack segments
+//     (routeSegmentAt). An expert of at most maxMergedTiles tiles (MSCCLPP_MEGAMOE_NET_MAX_MERGED_TILES) whose
+//     segments together fill fewer tiles keeps them together in its network segment instead.
+//  4. Combine: the network segments' tiles go through FC2 right after their FC1, before the FC1 of the remaining
+//     local-rack tiles (SequentialTaskSchedulePolicy). Its epilogue adds each weighted output row of a
 //     route of s into f's accum row of the token with a bulk BF16 reduction over NVLink, so f collects one rack-level
 //     partial sum per token. Once every CTA of an owner has moved past the network segments' FC2 tasks and drained
-//     those reductions, the owner signals each forwarder of its rack (combineDone), while the rest of FC2 runs. The
-//     agent warp of f, whose warpgroup keeps enough registers to post (W4NetAgentPosts), then puts the source's accum
-//     rows to s's combineIn chunk by chunk (Results), overlapping the local-rack FC2. The final combine of s skips its
-//     routes owned in other racks and adds the rack partials instead, waiting per token only for the chunk holding
-//     it.
+//     those reductions, the owner signals each forwarder of its rack (combineDone), while the rest of the GEMMs run.
+//     The agent warp of f, whose warpgroup keeps enough registers to post (W4NetAgentPosts), then puts the source's
+//     accum rows to s's combineIn chunk by chunk (Results), overlapping the local-rack FC2. The final combine of s
+//     skips its routes owned in other racks and adds the rack partials instead, waiting per token only for the chunk
+//     holding it.
 // So each token crosses IB at most once per remote rack in each direction.
 //
 // Each rail pair uses NetPlan::qps channels, each its own queue pair and semaphore. Routes travel on queue pair 0 and
@@ -58,9 +61,10 @@
 // the source's token count (the forwarder from the routes), hence the chunks. A forwarder's agent zeroes rowsArrived
 // after the rows of a launch arrived, before its results go back; a source zeroes resultsArrived at its next launch,
 // before it sends the routes the forwarder waits for. A source reuses its buffers only after every forwarder returned
-// the previous launch's results, which orders all buffer reuse without flushes. accum is double-buffered by launch parity: launch N zeroes the rows launch N - 2 used before
-// any owner may add to them (step 3 is published after routing's grid barriers), and the source received launch
-// N - 2's results before it sent launch N - 1's message, so the NIC no longer reads them.
+// the previous launch's results, which orders all buffer reuse without flushes. accum is double-buffered by launch
+// parity: launch N zeroes the rows launch N - 2 used before any owner may add to them (step 3 is published after
+// routing's grid barriers), and the source received launch N - 2's results before it sent launch N - 1's message, so
+// the NIC no longer reads them.
 //
 // Each queue pair is posted to by one thread at a time: by the source's sending CTAs before routing completes, and by
 // one lane per queue pair of the forwarder's agent warp after combineDone. Posts therefore use
@@ -74,13 +78,24 @@ constexpr int DefaultNetQps = 4;
 constexpr int MaxNetQps = 8;
 /// Smallest routing chunk of any kernel specialization; bounds the per-chunk count tables.
 constexpr int NetMinRouteChunk = 384;
+/// Largest routing chunk of any kernel specialization; bounds the per-chunk entry slots of a message.
+constexpr int NetMaxRouteChunk = 1024;
+/// Most CTAs relaying the routes of one remote rack.
+constexpr int NetMaxRelayCtas = 16;
+/// Event slots of the optional network timeline (MSCCLPP_MEGAMOE_NET_TRACE, megamoe_net.cuh).
+constexpr int NetTraceSlots = 32;
 /// Default tokens per pipelined row and result chunk (MSCCLPP_MEGAMOE_NET_CHUNK_TOKENS overrides it).
 constexpr int DefaultNetChunkTokens = 64;
+/// Default largest merged expert, in tiles (MSCCLPP_MEGAMOE_NET_MAX_MERGED_TILES overrides it; buildTokenTileMetadata).
+constexpr int DefaultNetMaxMergedTiles = 3;
+/// Default share, in percent of the local experts, of local-rack segments ahead of the network segments
+/// (MSCCLPP_MEGAMOE_NET_LOCAL_LEAD overrides it; routeSegmentAt).
+constexpr int DefaultNetLocalLeadPercent = 50;
 
 struct alignas(16) NetHeader {
   int32_t nTokens;   // source tokens in this launch
-  int32_t nEntries;  // source routes owned in the destination rack
-  int32_t nChunks;   // source routing chunks; counts holds nChunks * rackSize entries
+  int32_t nEntries;  // unused
+  int32_t nChunks;   // source routing chunks; counts holds nChunks * rackSize owner counts, then nChunks totals
   int32_t reserved;
 };
 
@@ -96,24 +111,26 @@ struct alignas(16) NetEntry {
 using NetChannel = PortChannelDeviceHandle<PortChannelBackend::Device>;
 
 struct NetLayout {
-  size_t bytes = 0;         // registered for IB and CUDA IPC as one memory region
-  size_t metaBytes = 0;     // message stride: header, counts, and up to maxTokens * topK entries
-  size_t countsBytes = 0;   // per-chunk owner counts of a message, padded to 16 bytes
-  size_t rowBytes = 0;      // token row: FP8 activations, then E8M0 scales
-  size_t outBytes = 0;      // BF16 output row
-  size_t sendMeta = 0;      // [nNet] outgoing messages, by destination rack network index
-  size_t recvMeta = 0;      // [nNet] incoming messages, by source rack network index
-  size_t sendRows = 0;      // [maxTokens] this rank's token rows
-  size_t recvRows = 0;      // [nNet][maxTokens] rail peers' token rows, read by the rack's owners
-  size_t accum = 0;         // [2][nNet][maxTokens] BF16 rack partial sums for rail peers, by launch parity
-  size_t combineIn = 0;     // [nNet][maxTokens] BF16 partial sums of the remote racks for this rank's tokens
-  size_t weights = 0;       // LL8 [worldSize - rackSize][maxTokens * topK] weights of network sources' routes
-  size_t rowsReady = 0;     // uint64 [worldSize - rackSize]: epoch << 32 | rows of each network source readable
-  size_t rowsArrived = 0;   // uint64 [nNet][MaxNetQps]: row chunks arrived per queue pair, RDMA-incremented
+  size_t bytes = 0;           // registered for IB and CUDA IPC as one memory region
+  size_t metaBytes = 0;       // message stride: header, counts, and a slot of RouteChunk entries per chunk
+  size_t countsBytes = 0;     // per-chunk owner counts and totals of a message, padded to 16 bytes
+  size_t rowBytes = 0;        // token row: FP8 activations, then E8M0 scales
+  size_t outBytes = 0;        // BF16 output row
+  size_t sendMeta = 0;        // [nNet] outgoing messages, by destination rack network index
+  size_t recvMeta = 0;        // [nNet] incoming messages, by source rack network index
+  size_t sendRows = 0;        // [maxTokens] this rank's token rows
+  size_t recvRows = 0;        // [nNet][maxTokens] rail peers' token rows, read by the rack's owners
+  size_t accum = 0;           // [2][nNet][maxTokens] BF16 rack partial sums for rail peers, by launch parity
+  size_t combineIn = 0;       // [nNet][maxTokens] BF16 partial sums of the remote racks for this rank's tokens
+  size_t weights = 0;         // LL8 [worldSize - rackSize][maxTokens * topK] weights of network sources' routes
+  size_t rowsReady = 0;       // uint64 [worldSize - rackSize]: epoch << 32 | rows of each network source readable
+  size_t rowsArrived = 0;     // uint64 [nNet][MaxNetQps]: row chunks arrived per queue pair, RDMA-incremented
   size_t resultsArrived = 0;  // uint64 [nNet][MaxNetQps]: result chunks arrived per queue pair, RDMA-incremented
-  size_t accumTokens = 0;   // int [2][nNet]: accum rows each parity used, zeroed at its next use
-  size_t combineDone = 0;   // uint64: rack owners whose epilogue drained, over all launches
-  size_t epilogueDone = 0;  // uint32: CTAs whose epilogue drained in this launch
+  size_t accumTokens = 0;     // int [2][nNet]: accum rows each parity used, zeroed at its next use
+  size_t combineDone = 0;     // uint64: rack owners whose epilogue drained, over all launches
+  size_t routesBuilt = 0;     // uint32 [nNet]: chunks of the outgoing message built in this launch
+  size_t epilogueDone = 0;    // uint32: CTAs whose epilogue drained in this launch
+  size_t trace = 0;  // uint64 [2][NetTraceSlots]: event timestamps by launch parity (MSCCLPP_MEGAMOE_NET_TRACE)
 };
 
 /// Host description of the network path, created by the runtime.
@@ -145,6 +162,10 @@ struct NetDevice {
   int maxTokens = 0;
   int qps = 1;
   int chunkTokens = DefaultNetChunkTokens;
+  /// Largest expert, in tiles, whose local-rack and network rows share tiles when that saves one.
+  int maxMergedTiles = DefaultNetMaxMergedTiles;
+  /// Local experts whose local-rack segments precede the network segments (routeSegmentAt).
+  int leadExperts = 0;
   NetLayout layout;
   uint8_t* base = nullptr;
   const uint64_t* rackBases = nullptr;
@@ -186,6 +207,28 @@ inline int netChunkTokensFromEnv() {
   return int(tokens);
 }
 
+/// Largest merged expert in tiles from MSCCLPP_MEGAMOE_NET_MAX_MERGED_TILES, or DefaultNetMaxMergedTiles.
+inline int netMaxMergedTilesFromEnv() {
+  const char* value = std::getenv("MSCCLPP_MEGAMOE_NET_MAX_MERGED_TILES");
+  if (!value || !*value) return DefaultNetMaxMergedTiles;
+  char* end = nullptr;
+  long tiles = std::strtol(value, &end, 10);
+  if (*end || tiles < 0 || tiles > (1 << 20))
+    throw std::invalid_argument("MSCCLPP_MEGAMOE_NET_MAX_MERGED_TILES must be a nonnegative integer");
+  return int(tiles);
+}
+
+/// Local-rack lead in percent of the local experts from MSCCLPP_MEGAMOE_NET_LOCAL_LEAD, or DefaultNetLocalLeadPercent.
+inline int netLocalLeadPercentFromEnv() {
+  const char* value = std::getenv("MSCCLPP_MEGAMOE_NET_LOCAL_LEAD");
+  if (!value || !*value) return DefaultNetLocalLeadPercent;
+  char* end = nullptr;
+  long percent = std::strtol(value, &end, 10);
+  if (*end || percent < 0 || percent > 100)
+    throw std::invalid_argument("MSCCLPP_MEGAMOE_NET_LOCAL_LEAD must be an integer percentage in [0, 100]");
+  return int(percent);
+}
+
 inline size_t netAligned(size_t n, size_t alignment = 256) { return (n + alignment - 1) / alignment * alignment; }
 
 inline NetLayout getNetLayout(const Config& c, int rackSize) {
@@ -195,8 +238,9 @@ inline NetLayout getNetLayout(const Config& c, int rackSize) {
   const size_t routes = size_t(c.maxTokens) * c.topK;
   const size_t chunks = (routes + NetMinRouteChunk - 1) / NetMinRouteChunk;
   const size_t scaleStride = (size_t(c.hidden) / 32 + 15) / 16 * 16;
-  layout.countsBytes = netAligned(chunks * rackSize * sizeof(int32_t), 16);
-  layout.metaBytes = netAligned(sizeof(NetHeader) + layout.countsBytes + routes * sizeof(NetEntry));
+  layout.countsBytes = netAligned(chunks * (rackSize + 1) * sizeof(int32_t), 16);
+  layout.metaBytes =
+      netAligned(sizeof(NetHeader) + layout.countsBytes + (routes + NetMaxRouteChunk) * sizeof(NetEntry));
   layout.rowBytes = size_t(c.hidden) + scaleStride;
   layout.outBytes = size_t(c.hidden) * 2;
   auto append = [&](size_t bytes) {
@@ -216,7 +260,9 @@ inline NetLayout getNetLayout(const Config& c, int rackSize) {
   layout.resultsArrived = append(nNet * MaxNetQps * sizeof(uint64_t));
   layout.accumTokens = append(2 * nNet * sizeof(int32_t));
   layout.combineDone = append(sizeof(uint64_t));
+  layout.routesBuilt = append(nNet * sizeof(uint32_t));
   layout.epilogueDone = append(sizeof(uint32_t));
+  layout.trace = append(2 * NetTraceSlots * sizeof(uint64_t));
   layout.bytes = netAligned(layout.bytes);
   return layout;
 }
@@ -251,6 +297,8 @@ inline NetDevice makeNetDevice(const Config& c, const NetPlan& plan) {
   net.rackBases = plan.rackBases;
   net.qps = plan.qps;
   net.chunkTokens = plan.chunkTokens ? plan.chunkTokens : netChunkTokensFromEnv();
+  net.maxMergedTiles = netMaxMergedTilesFromEnv();
+  net.leadExperts = c.numExperts / c.worldSize * netLocalLeadPercentFromEnv() / 100;
   return net;
 }
 
