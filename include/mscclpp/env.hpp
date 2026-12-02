@@ -54,6 +54,11 @@ class Env {
   /// default libibverbs library found in the system.
   const std::string ibvSo;
 
+  /// Env name: `MSCCLPP_GPUNETIO_SO`. The path to the DOCA GPUNetIO host library used by the IB Device mode
+  /// (`EndpointConfig::Ib::Mode::Device`). The library must provide the open-source DOCA GPUNetIO host API that
+  /// MSCCL++ is built against. If unset, it will use `libmscclpp_gpunetio.so` built and installed with MSCCL++.
+  const std::string gpunetioSo;
+
   /// Env name: `MSCCLPP_IBV_MODE`. Selects the IB stack implementation for PortChannel.
   /// Allowed values:
   /// - "host": use the host stack with RDMA atomics (default).

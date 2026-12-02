@@ -11,7 +11,8 @@ allocate their shared-memory WQE scratch internally.
 
 The backend is built automatically for CUDA builds with InfiniBand support (`MSCCLPP_USE_IB=ON`, the default); no
 extra CMake option is needed. ROCm builds and builds with `MSCCLPP_USE_IB=OFF` skip it. At configure time, CMake
-fetches the GPUNetIO sources (see `cmake/GpuNetIo.cmake`) and compiles them into `libmscclpp`.
+fetches the GPUNetIO sources (see `cmake/GpuNetIo.cmake`) and compiles them into a separate shared library,
+`libmscclpp_gpunetio.so`, which is installed next to `libmscclpp.so`.
 To build without network access, point CMake to a local checkout of the same revision:
 
 ```bash
@@ -19,6 +20,27 @@ cmake -DFETCHCONTENT_SOURCE_DIR_GPUNETIO=/path/to/gpunetio ..
 ```
 
 The GPUNetIO license is installed to `share/licenses/mscclpp/gpunetio`.
+
+## Runtime Library Loading
+
+`libmscclpp` does not link the GPUNetIO host library and does not export any `doca_*` symbol. The first
+`EndpointConfig::Ib::Mode::Device` endpoint loads it with `dlopen(RTLD_NOW | RTLD_LOCAL)`, in the same way
+`MSCCLPP_IBV_SO` selects libibverbs. The library is looked up in this order:
+
+1. The path in `MSCCLPP_GPUNETIO_SO`, if set. It must provide the open-source DOCA GPUNetIO host API that MSCCL++ is
+   built against (`doca_verbs_dev_open`, `doca_gpu_verbs_create_qp_hl`, ...).
+2. `libmscclpp_gpunetio.so.<SOVERSION>` in the directory that contains `libmscclpp.so`.
+3. `libmscclpp_gpunetio.so.<SOVERSION>`, then `libmscclpp_gpunetio.so`, through the dynamic loader search path.
+
+Applications that do not use the Device mode never load the library. `libmscclpp_gpunetio.so` exports only the public
+DOCA GPUNetIO and DOCA Verbs host API and is linked with `-Bsymbolic`; its internal ibverbs, mlx5dv, CUDA driver and
+DOCA SDK wrappers are local. Together with `RTLD_LOCAL`, this lets MSCCL++ coexist with another DOCA library in the
+same process, such as the DOCA SDK or MRC's `libdoca_verbs.so`: neither copy resolves the other's symbols, so no
+`LD_PRELOAD` is needed.
+
+The open-source GPUNetIO can also forward to an installed DOCA SDK (`libdoca_common`, `libdoca_verbs` and
+`libdoca_gpunetio`). Set `DOCA_SDK_LIB_PATH` to the SDK library directory to enable it. See the
+[GPUNetIO documentation](https://github.com/NVIDIA-DOCA/gpunetio) for details.
 
 ## Requirements
 

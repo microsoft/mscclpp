@@ -6,7 +6,9 @@
 #
 # Defines:
 #   mscclpp_gpunetio_headers  INTERFACE target with the GPUNetIO include directories.
-#   mscclpp_gpunetio_obj      OBJECT library with the GPUNetIO host sources, built with relaxed warnings.
+#   mscclpp_gpunetio          SHARED library (libmscclpp_gpunetio.so) with the GPUNetIO host sources, built with relaxed
+#                             warnings. libmscclpp does not link it; it is loaded at runtime with dlopen(RTLD_LOCAL)
+#                             (see src/core/gpunetio_wrapper.cc), so its symbols never enter the global symbol scope.
 
 include(FetchContent)
 FetchContent_Declare(gpunetio
@@ -22,7 +24,7 @@ target_include_directories(mscclpp_gpunetio_headers SYSTEM INTERFACE
     $<BUILD_INTERFACE:${GPUNETIO_HOME}/include>
     $<BUILD_INTERFACE:${GPUNETIO_HOME}/include/host>)
 
-add_library(mscclpp_gpunetio_obj OBJECT
+add_library(mscclpp_gpunetio SHARED
     ${GPUNETIO_HOME}/src/doca_verbs_dev.cpp
     ${GPUNETIO_HOME}/src/doca_verbs_qp.cpp
     ${GPUNETIO_HOME}/src/doca_verbs_cq.cpp
@@ -46,17 +48,57 @@ add_library(mscclpp_gpunetio_obj OBJECT
     ${GPUNETIO_HOME}/src/doca_verbs_cq_sdk_wrapper.cpp
     ${GPUNETIO_HOME}/src/doca_verbs_qp_sdk_wrapper.cpp
 )
-target_link_libraries(mscclpp_gpunetio_obj PUBLIC mscclpp_gpunetio_headers)
-target_include_directories(mscclpp_gpunetio_obj PRIVATE ${GPUNETIO_HOME}/src)
-target_include_directories(mscclpp_gpunetio_obj SYSTEM PRIVATE ${GPU_INCLUDE_DIRS} ${IBVERBS_INCLUDE_DIRS})
+target_link_libraries(mscclpp_gpunetio PUBLIC mscclpp_gpunetio_headers)
+target_link_libraries(mscclpp_gpunetio PRIVATE CUDA::cudart dl Threads::Threads)
+target_include_directories(mscclpp_gpunetio PRIVATE ${GPUNETIO_HOME}/src)
+target_include_directories(mscclpp_gpunetio SYSTEM PRIVATE ${GPU_INCLUDE_DIRS} ${IBVERBS_INCLUDE_DIRS})
 if(MLX5_FOUND)
-    target_include_directories(mscclpp_gpunetio_obj SYSTEM PRIVATE ${MLX5_INCLUDE_DIRS})
+    target_include_directories(mscclpp_gpunetio SYSTEM PRIVATE ${MLX5_INCLUDE_DIRS})
 endif()
 # Third-party code: do not enforce MSCCL++ warning flags.
-target_compile_options(mscclpp_gpunetio_obj PRIVATE -w)
-# Select the dlopen-based ibverbs/mlx5dv wrappers.
-target_compile_definitions(mscclpp_gpunetio_obj PRIVATE DOCA_VERBS_USE_NET_WRAPPER)
-set_target_properties(mscclpp_gpunetio_obj PROPERTIES LINKER_LANGUAGE CXX POSITION_INDEPENDENT_CODE 1)
+target_compile_options(mscclpp_gpunetio PRIVATE -w)
+# Select the dlopen-based ibverbs/mlx5dv and CUDA driver wrappers. Without DOCA_GPUNETIO_USE_CUDA_WRAPPER the CUDA
+# wrapper sources define the CUDA driver entry points themselves (e.g. cuCtxGetCurrent), shadowing libcuda.
+target_compile_definitions(mscclpp_gpunetio PRIVATE DOCA_VERBS_USE_NET_WRAPPER DOCA_GPUNETIO_USE_CUDA_WRAPPER)
+set_target_properties(mscclpp_gpunetio PROPERTIES
+    LINKER_LANGUAGE CXX
+    POSITION_INDEPENDENT_CODE 1
+    VERSION ${MSCCLPP_VERSION}
+    SOVERSION ${MSCCLPP_SOVERSION})
+
+# Export only the public DOCA GPUNetIO/Verbs host API declared in the GPUNetIO headers. Internal helpers (the
+# ibverbs/mlx5dv/CUDA/DOCA SDK wrappers, e.g. doca_verbs_wrapper_ibv_open_device or cuCtxGetCurrent) stay local, and
+# -Bsymbolic binds the library's own references to its own definitions, so the vendored copy can neither interpose
+# nor be interposed by another DOCA library loaded in the same process (e.g. the DOCA SDK or MRC's libdoca_verbs.so).
+file(GLOB _gpunetio_api_headers ${GPUNETIO_HOME}/include/*.h ${GPUNETIO_HOME}/include/host/*.h)
+set(_gpunetio_api_symbols "")
+foreach(_header ${_gpunetio_api_headers})
+    file(STRINGS ${_header} _lines REGEX "doca_[a-z0-9_]+[ \t]*\\(")
+    foreach(_line ${_lines})
+        string(REGEX MATCHALL "doca_[a-z0-9_]+[ \t]*\\(" _matches "${_line}")
+        foreach(_match ${_matches})
+            string(REGEX REPLACE "[ \t]*\\($" "" _symbol "${_match}")
+            list(APPEND _gpunetio_api_symbols ${_symbol})
+        endforeach()
+    endforeach()
+endforeach()
+list(REMOVE_DUPLICATES _gpunetio_api_symbols)
+list(SORT _gpunetio_api_symbols)
+list(LENGTH _gpunetio_api_symbols _gpunetio_api_count)
+if(_gpunetio_api_count EQUAL 0)
+    message(FATAL_ERROR "No DOCA GPUNetIO API symbols found in ${GPUNETIO_HOME}/include")
+endif()
+list(JOIN _gpunetio_api_symbols ";\n    " _gpunetio_api_list)
+set(_gpunetio_version_script ${CMAKE_CURRENT_BINARY_DIR}/mscclpp_gpunetio.map)
+file(CONFIGURE OUTPUT ${_gpunetio_version_script} CONTENT "{\n  global:\n    ${_gpunetio_api_list};\n  local:\n    *;\n};\n")
+include(CheckLinkerFlag)
+check_linker_flag(CXX "-Wl,--undefined-version" MSCCLPP_LINKER_SUPPORTS_UNDEFINED_VERSION)
+target_link_options(mscclpp_gpunetio PRIVATE
+    "-Wl,--version-script=${_gpunetio_version_script}"
+    "-Wl,-Bsymbolic"
+    "-Wl,--no-undefined"
+    $<$<BOOL:${MSCCLPP_LINKER_SUPPORTS_UNDEFINED_VERSION}>:-Wl,--undefined-version>)
+set_property(TARGET mscclpp_gpunetio APPEND PROPERTY LINK_DEPENDS ${_gpunetio_version_script})
 
 install(DIRECTORY ${GPUNETIO_HOME}/include/ DESTINATION include)
 install(FILES ${GPUNETIO_HOME}/LICENSE.txt DESTINATION share/licenses/mscclpp/gpunetio)
