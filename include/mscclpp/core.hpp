@@ -210,26 +210,26 @@ class TcpBootstrap : public Bootstrap {
 
 /// Enumerates the available transport types.
 enum class Transport {
-  Unknown,        // Unknown transport type.
-  CudaIpc,        // CUDA IPC transport type.
-  RDMA0,          ///< RDMA device 0 transport type.
-  RDMA1,          ///< RDMA device 1 transport type.
-  RDMA2,          ///< RDMA device 2 transport type.
-  RDMA3,          ///< RDMA device 3 transport type.
-  RDMA4,          ///< RDMA device 4 transport type.
-  RDMA5,          ///< RDMA device 5 transport type.
-  RDMA6,          ///< RDMA device 6 transport type.
-  RDMA7,          ///< RDMA device 7 transport type.
-  IB0 = RDMA0,    ///< Compatibility alias for RDMA0.
-  IB1 = RDMA1,    ///< Compatibility alias for RDMA1.
-  IB2 = RDMA2,    ///< Compatibility alias for RDMA2.
-  IB3 = RDMA3,    ///< Compatibility alias for RDMA3.
-  IB4 = RDMA4,    ///< Compatibility alias for RDMA4.
-  IB5 = RDMA5,    ///< Compatibility alias for RDMA5.
-  IB6 = RDMA6,    ///< Compatibility alias for RDMA6.
-  IB7 = RDMA7,    ///< Compatibility alias for RDMA7.
-  Ethernet,       // Ethernet transport type.
-  NumTransports,  // The number of transports.
+  Unknown,                                           // Unknown transport type.
+  CudaIpc,                                           // CUDA IPC transport type.
+  RDMA0,                                             ///< RDMA device 0 transport type.
+  RDMA1,                                             ///< RDMA device 1 transport type.
+  RDMA2,                                             ///< RDMA device 2 transport type.
+  RDMA3,                                             ///< RDMA device 3 transport type.
+  RDMA4,                                             ///< RDMA device 4 transport type.
+  RDMA5,                                             ///< RDMA device 5 transport type.
+  RDMA6,                                             ///< RDMA device 6 transport type.
+  RDMA7,                                             ///< RDMA device 7 transport type.
+  IB0 [[deprecated("Use RDMA0 instead.")]] = RDMA0,  ///< Deprecated compatibility alias for RDMA0.
+  IB1 [[deprecated("Use RDMA1 instead.")]] = RDMA1,  ///< Deprecated compatibility alias for RDMA1.
+  IB2 [[deprecated("Use RDMA2 instead.")]] = RDMA2,  ///< Deprecated compatibility alias for RDMA2.
+  IB3 [[deprecated("Use RDMA3 instead.")]] = RDMA3,  ///< Deprecated compatibility alias for RDMA3.
+  IB4 [[deprecated("Use RDMA4 instead.")]] = RDMA4,  ///< Deprecated compatibility alias for RDMA4.
+  IB5 [[deprecated("Use RDMA5 instead.")]] = RDMA5,  ///< Deprecated compatibility alias for RDMA5.
+  IB6 [[deprecated("Use RDMA6 instead.")]] = RDMA6,  ///< Deprecated compatibility alias for RDMA6.
+  IB7 [[deprecated("Use RDMA7 instead.")]] = RDMA7,  ///< Deprecated compatibility alias for RDMA7.
+  Ethernet,                                          // Ethernet transport type.
+  NumTransports,                                     // The number of transports.
 };
 
 namespace detail {

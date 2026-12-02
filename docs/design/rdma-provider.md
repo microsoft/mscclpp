@@ -34,7 +34,8 @@ own wrappers, avoiding ownership cycles. User backing buffers are not owned.
 
 `RDMA0`-`RDMA7` name the eight RDMA device slots, covered by
 `AllRDMATransports`. The `IB0`-`IB7` names remain compatibility aliases in C++
-and Python. Transport count, flag layout, and wire tags remain unchanged.
+and Python; C++ use is deprecated in favor of `RDMA0`-`RDMA7`.
+Transport count, flag layout, and wire tags remain unchanged.
 Diagnostics print `RDMA0`-`RDMA7`. The slots identify
 devices independently of the provider (IB or native MRC); they do not select
 a backend. Provider selection and compatible peer metadata are defined
