@@ -147,6 +147,11 @@ std::shared_ptr<Algorithm> selectSingleNodeAllgather(
     [[maybe_unused]] const AlgorithmSelectorConfig& config) {
   const size_t messageSize = request.messageSize;
 
+  // The native allgather kernels move 4-byte words and drop a shorter tail, so leave such sizes to the fallback.
+  if (messageSize % sizeof(int) != 0) {
+    return nullptr;
+  }
+
   // For messages up to 32MB, use fullmesh2 algorithm
   if (messageSize <= 32 * (1 << 20)) {
     return algoMap.at("default_allgather_fullmesh2");
