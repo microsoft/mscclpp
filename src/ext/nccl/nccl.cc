@@ -647,7 +647,9 @@ NCCL_API ncclResult_t ncclAllReduce(const void* sendbuff, void* recvbuff, size_t
                                         .dtype = dtype,
                                         .hints = {}};
 
-  auto algo = nativeDtype ? comm->algorithmCollection.selectAlgorithm(request) : nullptr;
+  // Reduction ops without a native implementation (only sum and min have one) also use the fallback.
+  const bool nativeOp = ncclRedOpToMscclpp(reductionOperation) != mscclpp::ReduceOp::NOP;
+  auto algo = (nativeDtype && nativeOp) ? comm->algorithmCollection.selectAlgorithm(request) : nullptr;
   if (algo != nullptr) {
     return static_cast<ncclResult_t>(algo->execute(comm->comm, sendbuff, recvbuff, bytes, bytes, dtype,
                                                    ncclRedOpToMscclpp(reductionOperation), stream, comm->executor, 0, 0,
@@ -705,7 +707,8 @@ NCCL_API ncclResult_t ncclReduceScatter(const void* sendbuff, void* recvbuff, si
                                         .collective = "reducescatter",
                                         .dtype = dtype,
                                         .hints = {}};
-  auto algo = nativeDtype ? comm->algorithmCollection.selectAlgorithm(request) : nullptr;
+  const bool nativeOp = ncclRedOpToMscclpp(op) != mscclpp::ReduceOp::NOP;
+  auto algo = (nativeDtype && nativeOp) ? comm->algorithmCollection.selectAlgorithm(request) : nullptr;
   if (algo != nullptr) {
     return static_cast<ncclResult_t>(algo->execute(comm->comm, sendbuff, recvbuff, bytes * nRank, bytes, dtype,
                                                    ncclRedOpToMscclpp(op), stream, comm->executor, 0, 0,
@@ -719,7 +722,7 @@ NCCL_API ncclResult_t ncclReduceScatter(const void* sendbuff, void* recvbuff, si
 
   WARN(MSCCLPP_NCCL, "No FallBack implementation for ReduceScatter");
   // A type without a native equivalent is a usage error, like in the other collectives.
-  return nativeDtype ? ncclInternalError : ncclInvalidUsage;
+  return (nativeDtype && nativeOp) ? ncclInternalError : ncclInvalidUsage;
 }
 
 NCCL_API ncclResult_t ncclAllGather(const void* sendbuff, void* recvbuff, size_t sendcount, ncclDataType_t datatype,
