@@ -718,7 +718,8 @@ NCCL_API ncclResult_t ncclReduceScatter(const void* sendbuff, void* recvbuff, si
   }
 
   WARN(MSCCLPP_NCCL, "No FallBack implementation for ReduceScatter");
-  return ncclInternalError;
+  // A type without a native equivalent is a usage error, like in the other collectives.
+  return nativeDtype ? ncclInternalError : ncclInvalidUsage;
 }
 
 NCCL_API ncclResult_t ncclAllGather(const void* sendbuff, void* recvbuff, size_t sendcount, ncclDataType_t datatype,
