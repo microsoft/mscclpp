@@ -95,6 +95,8 @@ __global__ void __launch_bounds__(1024, 1)
   const int tid = threadIdx.x + blockIdx.x * blockDim.x;
   // we can use double buffering to hide synchronization overhead
   for (size_t itr = 0; itr < nItrs; itr++) {
+    // All warps must finish reading the previous step's scratch before the signal lets peers overwrite it.
+    __syncthreads();
     if (threadIdx.x < static_cast<uint32_t>(nPeer)) {
       channels[threadIdx.x].signal();
       channels[threadIdx.x].wait();
@@ -129,6 +131,7 @@ __global__ void __launch_bounds__(1024, 1)
   }
 
   if (restNInt4 > 0) {
+    __syncthreads();  // as above: finish reading the last full step before peers reuse the slot
     if (threadIdx.x < static_cast<uint32_t>(nPeer)) {
       channels[threadIdx.x].signal();
       channels[threadIdx.x].wait();
