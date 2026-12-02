@@ -284,6 +284,8 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKern
 
   uint32_t nextMask = (task < tasks) ? loadRouteMask(task) : 0u;
   hal::waitProgrammaticLaunchDependency();
+  const uint64_t traceEpoch = netTraceEpoch(net);
+  if (threadIdx.x == 0) netTrace(net, NetTrace::CombineStart, traceEpoch);
   if constexpr (TriggerNext) {
     if (threadIdx.x == 0) hal::triggerProgrammaticLaunchCompletion();
   }
@@ -323,7 +325,11 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKern
     }
     if (net.nNet) {
       // Remote racks return their partial sums in chunks; wait only for the chunk holding this token.
-      if (lane == 0) netWaitResults(net, token, tokens);
+      if (lane == 0) {
+        netWaitResults(net, token, tokens);
+        netTrace(net, NetTrace::ResultsFirst, traceEpoch);
+        netTrace(net, NetTrace::ResultsLast, traceEpoch);
+      }
       __syncwarp();
       for (int index = 0; index < net.nNet; ++index) {
         if (!validVec) continue;
@@ -336,6 +342,7 @@ __global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKern
       storeCombined(output + (size_t(token) * vectors + first) * Elements, sum, aligned);
     }
   }
+  if (lane == 0) netTrace(net, NetTrace::CombineEnd, traceEpoch);
 }
 
 }  // namespace mscclpp::megamoe

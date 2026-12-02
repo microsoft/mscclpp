@@ -16,8 +16,8 @@
 #include "hal/primitives.cuh"
 #include "hal/tcgen05.cuh"
 #include "megamoe_kernel.hpp"
-#include "megamoe_trace.cuh"
 #include "megamoe_net.cuh"
+#include "megamoe_trace.cuh"
 
 namespace mscclpp::megamoe {
 
@@ -74,15 +74,27 @@ struct Control {
   uint64_t epoch;
   int numTokenTiles;
   uint32_t residentGridSyncState;
-  // First token tile of network sources' rows; FC2 starts there (taskAt). numTokenTiles without a network path.
+  // Token tiles [netFirstTileIdx, netEndTileIdx) hold the network segments (routeSegmentAt); both are numTokenTiles
+  // without a network path.
   int netFirstTileIdx;
+  int netEndTileIdx;
 };
 
 // With an inter-rack path, each local expert's rows form two segments: rows of sources in the local rack, then rows of
-// network sources. Segment s holds local expert s % nLocalExperts, and the local-rack segments of every expert come
-// first, so dispatch and FC1 start on rows that are already present while network rows still arrive, and FC2 starts
-// on the network rows so their rack partial sums can leave early (megamoe_net.hpp).
-__host__ __device__ constexpr int routeSegments(int nLocalExperts, bool net) { return net ? 2 * nLocalExperts : nLocalExperts; }
+// network sources. Segment s holds local expert s % nLocalExperts (megamoe_net.hpp).
+__host__ __device__ constexpr int routeSegments(int nLocalExperts, bool net) {
+  return net ? 2 * nLocalExperts : nLocalExperts;
+}
+
+// Route segment at layout position `position`: tiles and dispatch take the local-rack segments of the first
+// `leadExperts` experts, then every network segment, then the remaining local-rack segments. The lead covers the
+// arrival of the network rows, after which the network rows go through FC1 and FC2 first, so their rack partial sums
+// leave while the local-rack rows run (SequentialTaskSchedulePolicy). `netExperts` is 0 without a network path.
+__host__ __device__ constexpr int routeSegmentAt(int position, int leadExperts, int netExperts) {
+  if (!netExperts || position < leadExperts) return position;
+  if (position < leadExperts + netExperts) return netExperts + position - leadExperts;
+  return position - netExperts;
+}
 
 // Routing exchanges a rank's routes in chunks of one route per kernel thread; even an empty batch has one chunk.
 constexpr int RouteChunk = KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads;
