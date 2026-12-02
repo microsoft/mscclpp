@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <type_traits>
+#include <vector>
 
 #include "allreduce/allreduce_rsag_zero_copy.hpp"
 #include "allreduce/common.hpp"
@@ -113,17 +115,19 @@ __global__ void __launch_bounds__(1024, 1)
 }
 
 // The kernel synchronizes all of its blocks with a grid-wide barrier (globalSyncer), so every block must be resident at
-// the same time. Clamp the grid to what the device can hold for this kernel; otherwise the barrier never completes,
-// e.g. 128 blocks of 1024 threads with more than 32 registers per thread on a 108-SM A100.
+// the same time; otherwise the barrier never completes (e.g. 128 blocks of 1024 threads with more than 32 registers per
+// thread on a 108-SM A100). Each block also pairs with the same block index on every peer, so the cap must be the same
+// on all ranks: it uses the smallest SM count across ranks, and the kernel's per-SM occupancy only when all ranks have
+// the same architecture. Otherwise it assumes one block per SM, which __launch_bounds__(1024, 1) guarantees.
 template <typename Kernel>
-static cudaError_t clampToResidentBlocks(Kernel kernel, int nThreadsPerBlock, int& nBlocks) {
-  int device = 0, numSms = 0, blocksPerSm = 0;
-  cudaError_t err = cudaGetDevice(&device);
-  if (err == cudaSuccess) err = cudaDeviceGetAttribute(&numSms, cudaDevAttrMultiProcessorCount, device);
-  if (err == cudaSuccess)
-    err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSm, kernel, nThreadsPerBlock, 0);
-  if (err != cudaSuccess) return err;
-  const int maxResident = blocksPerSm * numSms;
+static cudaError_t clampToResidentBlocks(Kernel kernel, int nThreadsPerBlock, uint32_t minNumSms, bool uniformArch,
+                                         int& nBlocks) {
+  int blocksPerSm = 1;
+  if (uniformArch) {
+    cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSm, kernel, nThreadsPerBlock, 0);
+    if (err != cudaSuccess) return err;
+  }
+  const int maxResident = blocksPerSm * static_cast<int>(minNumSms);
   if (maxResident > 0 && nBlocks > maxResident) nBlocks = maxResident;
   return cudaSuccess;
 }
@@ -133,7 +137,8 @@ struct AllreduceRsAgZeroCopyAdapter {
   static cudaError_t call(const void* input, void* scratch, void* output, void* memoryChannels, void* remoteMemories,
                           DeviceHandle<SwitchChannel>* switchChannel, DeviceHandle<SwitchChannel>*, size_t, size_t,
                           size_t, int rank, int nRanksPerIpcDomain, int worldSize, size_t inputSize,
-                          cudaStream_t stream, void*, uint32_t, uint32_t, int nBlocks, int nThreadsPerBlock) {
+                          cudaStream_t stream, void*, uint32_t minNumSms, uint32_t uniformArch, int nBlocks,
+                          int nThreadsPerBlock) {
     using ChannelType = DeviceHandle<BaseMemoryChannel>;
     size_t nelems = inputSize / sizeof(T);
     if (nBlocks == 0 || nThreadsPerBlock == 0) {
@@ -154,7 +159,7 @@ struct AllreduceRsAgZeroCopyAdapter {
     }
 
     auto launch = [&](auto kernel) -> cudaError_t {
-      cudaError_t err = clampToResidentBlocks(kernel, nThreadsPerBlock, nBlocks);
+      cudaError_t err = clampToResidentBlocks(kernel, nThreadsPerBlock, minNumSms, uniformArch != 0, nBlocks);
       if (err != cudaSuccess) return err;
       kernel<<<nBlocks, nThreadsPerBlock, 0, stream>>>((T*)input, (T*)scratch, (T*)output, (ChannelType*)memoryChannels,
                                                        switchChannel, remoteMemories, rank, worldSize, nelems);
@@ -187,6 +192,29 @@ void AllreduceRsAgZeroCopy::initialize(std::shared_ptr<Communicator> comm) {
   this->semaphores_ = setupMemorySemaphores(comm, this->conns_, nChannelsPerConnection_);
   this->baseChannels_ = setupBaseMemoryChannels(this->conns_, this->semaphores_, nChannelsPerConnection_);
   this->baseMemoryChannelHandles_ = setupBaseMemoryChannelDeviceHandles(baseChannels_);
+
+  // Agree on the inputs of the resident-block cap (see clampToResidentBlocks) so every rank launches the same grid.
+  struct DeviceInfo {
+    int numSms;
+    int ccMajor;
+    int ccMinor;
+  };
+  int device;
+  MSCCLPP_CUDATHROW(cudaGetDevice(&device));
+  auto bootstrap = comm->bootstrap();
+  std::vector<DeviceInfo> infos(bootstrap->getNranks());
+  DeviceInfo& mine = infos[bootstrap->getRank()];
+  MSCCLPP_CUDATHROW(cudaDeviceGetAttribute(&mine.numSms, cudaDevAttrMultiProcessorCount, device));
+  MSCCLPP_CUDATHROW(cudaDeviceGetAttribute(&mine.ccMajor, cudaDevAttrComputeCapabilityMajor, device));
+  MSCCLPP_CUDATHROW(cudaDeviceGetAttribute(&mine.ccMinor, cudaDevAttrComputeCapabilityMinor, device));
+  bootstrap->allGather(infos.data(), sizeof(DeviceInfo));
+  int minNumSms = infos[0].numSms;
+  uniformArch_ = true;
+  for (const auto& info : infos) {
+    minNumSms = std::min(minNumSms, info.numSms);
+    uniformArch_ = uniformArch_ && info.ccMajor == infos[0].ccMajor && info.ccMinor == infos[0].ccMinor;
+  }
+  minNumSms_ = static_cast<uint32_t>(minNumSms);
 }
 
 CommResult AllreduceRsAgZeroCopy::allreduceKernelFunc(const std::shared_ptr<void> ctx, const void* input, void* output,
@@ -206,10 +234,10 @@ CommResult AllreduceRsAgZeroCopy::allreduceKernelFunc(const std::shared_ptr<void
     WARN(ALGO, "Block number ", numBlocksAndThreads.first, " exceeds the maximum limit ", nChannelsPerConnection_);
     return CommResult::CommInvalidArgument;
   }
-  cudaError_t error =
-      allreduce(input, nullptr, output, this->baseMemoryChannelHandles_.get(), algoCtx->remoteMemoryHandles.get(),
-                nullptr, nullptr, 0, 0, 0, algoCtx->rank, algoCtx->nRanksPerIpcDomain, algoCtx->worldSize, inputSize,
-                stream, nullptr, 0, 0, numBlocksAndThreads.first, numBlocksAndThreads.second);
+  cudaError_t error = allreduce(input, nullptr, output, this->baseMemoryChannelHandles_.get(),
+                                algoCtx->remoteMemoryHandles.get(), nullptr, nullptr, 0, 0, 0, algoCtx->rank,
+                                algoCtx->nRanksPerIpcDomain, algoCtx->worldSize, inputSize, stream, nullptr, minNumSms_,
+                                uniformArch_ ? 1 : 0, numBlocksAndThreads.first, numBlocksAndThreads.second);
   if (error != cudaSuccess) {
     if (error == cudaErrorInvalidValue) {
       WARN(ALGO, "AllreduceRsAgZeroCopy received invalid launch arguments: ", cudaGetErrorString(error));
