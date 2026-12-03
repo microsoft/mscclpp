@@ -297,12 +297,10 @@ MSCCLPP_DEVICE_INLINE void dispatchControl(const int64_t* routes, const Workload
   if (warpIdx < nQps && laneIdx == 0) {
     const bool isControlQueue = warpIdx == HierarchicalDispatchControlQueueIdx;
     if (isControlQueue) {
-      gateway.sendPacket(warpIdx, state->recvHeader.packets(), state->sendHeader.packets(),
-                         InterDomainDispatchHeader::nPackets(nRanks));
+      gateway.postPackets(warpIdx, state->recvHeader.packets(), state->sendHeader.packets(),
+                          InterDomainDispatchHeader::nPackets(nRanks));
     }
-    const int nTokensPerChunk = gateway.nTokensPerChunk();
-    gateway.send(warpIdx, warpIdx * nTokensPerChunk, nQps * nTokensPerChunk, nRemoteTokens,
-                 /*flushQueue=*/!isControlQueue);
+    gateway.postChunks(warpIdx, nRemoteTokens, /*flushQueue=*/!isControlQueue);
     if (isControlQueue) {
       gateway.waitForward();
       gateway.signalForwardComplete(warpIdx);

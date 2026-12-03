@@ -55,7 +55,6 @@ class Gateway {
         forwardComplete_(forwardComplete) {}
 
   MSCCLPP_DEVICE_INLINE int peerRank() const { return peerRank_; }
-  MSCCLPP_DEVICE_INLINE int nTokensPerChunk() const { return nTokensPerChunk_; }
   MSCCLPP_DEVICE_INLINE size_t tokenBytes() const { return tokenBytes_; }
 
   // ---------------------------------------------------------------------------
@@ -64,7 +63,7 @@ class Gateway {
 
   // Post an unmediated RDMA write for self-validating packets (LL8Packet / LL16Packet) without qpSignals_.
   template <Scope Mode = Scope::Thread, typename Packet>
-  MSCCLPP_DEVICE_INLINE void sendPacket(int queueIdx, Packet* dst, const Packet* src, size_t nPackets = 1) {
+  MSCCLPP_DEVICE_INLINE void postPackets(int queueIdx, Packet* dst, const Packet* src, size_t nPackets = 1) {
     static_assert(Mode == Scope::Thread);
     static_assert(std::is_same_v<Packet, mscclpp::LL8Packet> || std::is_same_v<Packet, mscclpp::LL16Packet>);
     auto& channel = getChannel(queueIdx);
@@ -73,24 +72,25 @@ class Gateway {
                                            nPackets * sizeof(Packet), queueIdx);
   }
 
-  // Stream ready chunk-aligned tokens starting at tokenIdx with step tokenStride up to nTokens on queueIdx.
+  // Post this QP's ready chunks from [0, nTokens) in order: queueIdx, queueIdx + nQps, ... (the order poll expects).
   // When flushQueue is true, drain prior-round SQ completions before waiting for the first chunk.
   template <Scope Mode = Scope::Thread>
-  MSCCLPP_DEVICE_INLINE void send(int queueIdx, int tokenIdx, int tokenStride, int nTokens, bool flushQueue = false) {
+  MSCCLPP_DEVICE_INLINE void postChunks(int queueIdx, int nTokens, bool flushQueue = false) {
     static_assert(Mode == Scope::Thread);
-    EP_DEVICE_ASSERT(queueIdx >= 0 && tokenIdx >= 0 && tokenStride > 0 && nTokens >= 0);
-    EP_DEVICE_ASSERT(tokenIdx % nTokensPerChunk_ == 0 && tokenStride % nTokensPerChunk_ == 0);
+    const int nQps = transport_.portChannelCtx_->numQpsPerPeer;
+    EP_DEVICE_ASSERT(queueIdx >= 0 && queueIdx < nQps && nTokensPerChunk_ > 0 && nTokens >= 0);
+    const int firstTokenIdx = queueIdx * nTokensPerChunk_;
+    const int tokenStride = nQps * nTokensPerChunk_;
     auto& channel = getChannel(queueIdx);
     constexpr auto kExclusive = PortChannelDeviceHandle::Concurrency::Exclusive;
     const uint64_t dstOffset = transport_.symmetricOffset(recvBuffer_);
     const uint64_t srcOffset = transport_.symmetricOffset(sendBuffer_);
     const uint64_t flagOffset = transport_.symmetricOffset(qpSignals_ + queueIdx);
-    if (flushQueue && tokenIdx < nTokens) {
+    if (flushQueue && firstTokenIdx < nTokens) {
       channel.flush<kExclusive>(-1);
     }
-    const int chunkStride = tokenStride / nTokensPerChunk_;
-    for (int chunkIdx = tokenIdx / nTokensPerChunk_, tokenBegin = tokenIdx; tokenBegin < nTokens;
-         chunkIdx += chunkStride, tokenBegin += tokenStride) {
+    for (int chunkIdx = queueIdx, tokenBegin = firstTokenIdx; tokenBegin < nTokens;
+         chunkIdx += nQps, tokenBegin += tokenStride) {
       const int nChunkTokens = min(nTokensPerChunk_, nTokens - tokenBegin);
       const uint64_t byteOffset = static_cast<uint64_t>(tokenBegin) * tokenBytes_;
       putWithAccumulateAfter<MaxQpsPerPeer>(

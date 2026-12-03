@@ -319,7 +319,7 @@ in the other domain:
 - **Control block (block 0).** Counts routes, writes a self-validating `LL8Packet`
   header (`nRemoteTokens` and per-rank counts), publishes local intra-domain counts and
   completion signals, and posts RDMA transfers. QP 0 sends the header
-  (`Gateway::sendPacket`), all QPs stream ready chunks (`Gateway::send`), and
+  (`Gateway::postPackets`), all QPs post their ready chunks (`Gateway::postChunks`), and
   QP 0 signals the peer (`Gateway::signalForwardComplete`) once local forwarding finishes.
 - **Forwarder blocks (`1 .. min((gridBlocks - 1) // 2, 16)`).** Read the peer
   header (forwarder 0 relays per-rank counts to intra-domain peers), wait for
@@ -349,7 +349,7 @@ contributions in FP32, adds the returned remote-domain partial sum, and casts to
 BF16 once (**FP32 addition grouping differs** from single-domain combine):
 
 - **Control block (block 0).** Exchanges intra-domain start signals, streams
-  ready reduced chunks over RDMA (`Gateway::send`), resets dispatch
+  ready reduced chunks over RDMA (`Gateway::postChunks`), resets dispatch
   send counters, and waits for the peer's Dispatch completion.
 - **Worker blocks.** Split into two 16-warp groups. Gateway reductions run first
   (`Gateway::reduce`: chunk 0 launches uncontested, later chunks pace
