@@ -444,6 +444,11 @@ def main():
         help="disable routing, dispatch, and combine communication; run GEMM and epilogue computation only",
     )
     parser.add_argument("--json-output", default=None, help="optional output path")
+    parser.add_argument(
+        "--trace-out",
+        default=None,
+        help="export Perfetto flame-graph trace (.json or .json.gz); requires -DMSCCLPP_MEGAMOE_TRACE=1/2 build",
+    )
     args = parser.parse_args()
     if min(args.tokens, args.graph_batch, args.warmup, args.iterations) < 1:
         parser.error("tokens, graph-batch, warmup, and iterations must be positive")
@@ -666,6 +671,34 @@ def main():
         if args.json_output:
             with open(args.json_output, "w") as output_file:
                 output_file.write(text + "\n")
+    if args.trace_out:
+        from .trace import TraceRecorder, merge_perfetto_traces, to_perfetto_events, write_perfetto_trace
+
+        recorder = TraceRecorder(
+            lib_path=None if kernel is None or not kernel.path else kernel.path,
+            kernel_kind="w8" if config.is_w8a16 else "w4",
+        )
+        eff = context.effective_kernel_config
+        recorder.reset()
+        dist.barrier()
+        with torch.cuda.stream(stream):
+            graph.replay() if graph else launch()
+        stream.synchronize()
+        events, counts = recorder.read()
+        local_trace = to_perfetto_events(
+            events,
+            counts,
+            rank=rank,
+            kernel_kind="w8" if config.is_w8a16 else "w4",
+            epilogue_warps=eff["epilogue_warps"],
+            load_warps=eff["load_warps"],
+            dispatch_warps=eff["dispatch_warps"],
+            num_warps=eff["num_warps"],
+        )
+        all_traces = [None] * world if rank == 0 else None
+        dist.gather_object(local_trace, all_traces, dst=0)
+        if rank == 0:
+            write_perfetto_trace(merge_perfetto_traces(all_traces), args.trace_out)
     # Release only after every GPU has completed every peer access.
     torch.cuda.synchronize(device)
     bootstrap.barrier()

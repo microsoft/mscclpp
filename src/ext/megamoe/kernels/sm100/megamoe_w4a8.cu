@@ -13,14 +13,16 @@
 
 namespace mscclpp::megamoe {
 
-#if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
 #if MSCCLPP_MEGAMOE_TRACE
-extern "C" int mscclpp_megamoe_w4_trace_reset() { return int(resetKernelTrace()); }
+extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_w4_trace_reset() {
+  return int(resetKernelTrace());
+}
 
-extern "C" int mscclpp_megamoe_w4_trace_copy(void* events, size_t bytes, uint32_t* counts, size_t countBytes) {
+extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_w4_trace_copy(void* events, size_t bytes,
+                                                                                    uint32_t* counts,
+                                                                                    size_t countBytes) {
   return int(copyKernelTrace(events, bytes, counts, countBytes));
 }
-#endif
 #endif
 
 template <int Hidden, int Intermediate, bool FixedTokenCount = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8>

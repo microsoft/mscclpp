@@ -160,5 +160,8 @@ distributions. Use `--activation-dtype fp8_static` with optional
 and FP8 combine, `--weight-dtype mxfp8` (with `activation_dtype='bf16'`) to
 run W8A16 (`float8_e4m3fn` weights + `uint8` E8M0 K32 scales and BF16
 activations), or `--combine-route-weights` (`MegaMoEConfig(combine_route_weights=True)`)
-to apply routing weights during the combine step rather than in FC1/FC2.
+to apply routing weights during the combine step rather than in FC1/FC2. To
+export a per-warp Perfetto flame graph (`.json` or `.json.gz` for
+`ui.perfetto.dev`), compile with `NVCC_APPEND_FLAGS=-DMSCCLPP_MEGAMOE_TRACE=1`
+(with any JIT policy) and pass `--trace-out trace.json.gz`.
 

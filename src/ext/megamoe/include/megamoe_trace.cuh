@@ -66,7 +66,6 @@ static __device__ bool kernelTraceEnabled = false;
 static __device__ uint32_t kernelTraceCounts[KernelTraceTracks];
 static __device__ KernelTraceEvent kernelTraceEvents[KernelTraceTracks * KernelTraceCapacity];
 
-#if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
 static inline cudaError_t resetKernelTrace() {
   void* counts = nullptr;
   auto result = cudaGetSymbolAddress(&counts, kernelTraceCounts);
@@ -87,7 +86,6 @@ static inline cudaError_t copyKernelTrace(void* events, size_t bytes, uint32_t* 
   if (result != cudaSuccess) return result;
   return cudaMemcpyFromSymbol(events, kernelTraceEvents, sizeof(kernelTraceEvents));
 }
-#endif
 #endif
 
 MSCCLPP_DEVICE_INLINE void traceKernel(KernelTracePhase phase, bool begin, int32_t payload = 0) {

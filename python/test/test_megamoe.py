@@ -676,3 +676,133 @@ def test_native_weight_views_in_place_migration_and_cuda_graph(weight_dtype):
     del graph, context, views
     assert slice_ref.numel() == expected_cols[0]
     _ = int(slice_ref[:16].sum().item())
+
+
+def test_perfetto_trace_export_and_phase_enum_parity(tmp_path):
+    import gzip
+    import json
+    from pathlib import Path
+    import re
+    import numpy as np
+
+    from mscclpp_benchmark.megamoe.trace import (
+        COUNT_FLAG,
+        EVENT_DTYPE,
+        TOTAL_FLAG,
+        TRACE_PHASES,
+        TRACE_TRACKS,
+        to_perfetto_trace,
+        write_perfetto_trace,
+    )
+
+    header = Path(__file__).parents[2] / "src/ext/megamoe/include/megamoe_trace.cuh"
+    if header.is_file():
+        match = re.search(r"enum class KernelTracePhase\s*:\s*uint32_t\s*\{([^}]+)\}", header.read_text())
+        assert match is not None
+        cpp_phases = tuple(item.strip() for item in match.group(1).split(",") if item.strip())
+        assert TRACE_PHASES == cpp_phases
+
+    events = np.zeros((TRACE_TRACKS, 16), dtype=EVENT_DTYPE)
+    counts = np.zeros((TRACE_TRACKS,), dtype=np.uint32)
+    # Track 4 (CTA 0, Warp 4 = MMA): MmaFc1 containing nested AccumulatorFree + two LoadAcquire-style totals + count.
+    mma_idx = TRACE_PHASES.index("MmaFc1")
+    acc_idx = TRACE_PHASES.index("AccumulatorFree")
+    wait_idx = TRACE_PHASES.index("MmaInputWait")
+    ready_idx = TRACE_PHASES.index("InputReadyAtEntry")
+    events[4, 0] = (1_000_000, mma_idx * 2, 7)
+    events[4, 1] = (1_001_000, acc_idx * 2, 0)
+    events[4, 2] = (1_002_500, acc_idx * 2 + 1, 0)
+    events[4, 3] = (400, TOTAL_FLAG | wait_idx, 4)
+    events[4, 4] = (600, TOTAL_FLAG | wait_idx, 4)
+    events[4, 5] = (6, COUNT_FLAG | ready_idx, 8)
+    events[4, 6] = (1_010_000, mma_idx * 2 + 1, 0)
+    counts[4] = 7
+
+    trace = to_perfetto_trace(events, counts, rank=0)
+    slices = [e for e in trace["traceEvents"] if e["ph"] == "X"]
+    assert [e["name"] for e in slices] == ["AccumulatorFree", "MmaFc1"]
+    mma = slices[1]
+    assert mma["ts"] == 0.0 and mma["dur"] == 10.0
+    assert mma["args"]["payload"] == 7
+    assert mma["args"]["MmaInputWait_us"] == 1.0
+    assert mma["args"]["MmaInputWait_count"] == 8
+    assert mma["args"]["InputReadyAtEntry"] == "6/8"
+    assert mma["args"]["InputReadyAtEntry_pct"] == 75.0
+
+    gz_path = write_perfetto_trace(trace, tmp_path / "trace.json.gz")
+    with gzip.open(gz_path, "rt", encoding="utf-8") as fh:
+        assert json.load(fh) == trace
+
+
+def test_native_w4a8_jit_perfetto_trace(tmp_path, monkeypatch):
+    import json
+    from mscclpp import Communicator, TcpBootstrap
+    from mscclpp.megamoe import MegaMoE, is_available
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
+    from mscclpp_benchmark.megamoe.benchmark import _weights
+    from mscclpp_benchmark.megamoe.trace import TraceRecorder, to_perfetto_trace, write_perfetto_trace
+
+    torch = pytest.importorskip("torch")
+    if (
+        not is_available()
+        or not torch.cuda.is_available()
+        or torch.version.hip
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))
+    ):
+        pytest.skip("requires SM100-family CUDA GPU with native MegaMoE")
+
+    monkeypatch.setenv("NVCC_APPEND_FLAGS", "-DMSCCLPP_MEGAMOE_TRACE=1")
+    policy = W4A8KernelConfig(load_stages=7)
+    try:
+        kernel = compile_kernel(policy, cache_dir=tmp_path)
+    except FileNotFoundError as exc:
+        pytest.skip(f"requires JIT toolchain: {exc}")
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    config = MegaMoEConfig(
+        rank=0,
+        world_size=1,
+        max_tokens=64,
+        hidden=4096,
+        intermediate=4608,
+        num_experts=4,
+        top_k=2,
+        sm_margin=sm_count - 4,
+    )
+    bootstrap = TcpBootstrap.create(0, 1)
+    bootstrap.initialize(TcpBootstrap.create_unique_id())
+    torch.manual_seed(9101)
+    weights = _weights(config, device)
+    context = MegaMoE(config, Communicator(bootstrap), *weights, kernel=kernel)
+    inputs = torch.randn((64, 4096), device=device, dtype=torch.bfloat16).mul_(0.125)
+    ids = torch.arange(64, device=device, dtype=torch.int32).remainder(4)
+    ids = torch.stack((ids, (ids + 1).remainder(4)), dim=1).contiguous()
+    scores = torch.full((64, 2), 0.5, device=device, dtype=torch.float32)
+    output = torch.empty_like(inputs)
+    stream = torch.cuda.Stream(device=device)
+
+    recorder = TraceRecorder(kernel.path, kernel_kind="w4")
+    recorder.reset()
+    context(inputs, ids, scores, output=output, stream=stream)
+    stream.synchronize()
+    events, counts = recorder.read()
+
+    eff = context.effective_kernel_config
+    trace = to_perfetto_trace(
+        events,
+        counts,
+        rank=0,
+        kernel_kind="w4",
+        epilogue_warps=eff["epilogue_warps"],
+        load_warps=eff["load_warps"],
+        dispatch_warps=eff["dispatch_warps"],
+        num_warps=eff["num_warps"],
+    )
+    out_path = write_perfetto_trace(trace, tmp_path / "w4_trace.json")
+    loaded = json.loads(out_path.read_text(encoding="utf-8"))
+    slices = [e for e in loaded["traceEvents"] if e["ph"] == "X"]
+    names = {e["name"] for e in slices}
+    assert {"Routing", "Dispatch", "LoadFc1", "MmaFc1", "MmaFc2", "EpilogueReady"} <= names
+    mma_slices = [e for e in slices if e["name"] == "MmaFc1"]
+    assert any("MmaInputWait_us" in e["args"] and "InputReadyAtEntry_pct" in e["args"] for e in mma_slices)
