@@ -63,39 +63,39 @@ class Gateway {
 
   // Post an unmediated RDMA write for self-validating packets (LL8Packet / LL16Packet) without qpSignals_.
   template <Scope Mode = Scope::Thread, typename Packet>
-  MSCCLPP_DEVICE_INLINE void postPackets(int queueIdx, Packet* dst, const Packet* src, size_t nPackets = 1) {
+  MSCCLPP_DEVICE_INLINE void postPackets(int chanId, Packet* dst, const Packet* src, size_t nPackets = 1) {
     static_assert(Mode == Scope::Thread);
     static_assert(std::is_same_v<Packet, mscclpp::LL8Packet> || std::is_same_v<Packet, mscclpp::LL16Packet>);
-    auto& channel = getChannel(queueIdx);
+    auto& channel = getChannel(chanId);
     constexpr auto kExclusive = PortChannelDeviceHandle::Concurrency::Exclusive;
     channel.put<kExclusive, MaxQpsPerPeer>(transport_.symmetricOffset(dst), transport_.symmetricOffset(src),
-                                           nPackets * sizeof(Packet), queueIdx);
+                                           nPackets * sizeof(Packet), chanId);
   }
 
-  // Post this QP's ready chunks from [0, nTokens) in order: queueIdx, queueIdx + nQps, ... (the order poll expects).
-  // When flushQueue is true, drain prior-round SQ completions before waiting for the first chunk.
+  // Post this channel's ready chunks from [0, nTokens) in order: chanId, chanId + nQps, ... (the order poll expects).
+  // When flushChannel is true, drain prior-round SQ completions before waiting for the first chunk.
   template <Scope Mode = Scope::Thread>
-  MSCCLPP_DEVICE_INLINE void postChunks(int queueIdx, int nTokens, bool flushQueue = false) {
+  MSCCLPP_DEVICE_INLINE void postChunks(int chanId, int nTokens, bool flushChannel = false) {
     static_assert(Mode == Scope::Thread);
     const int nQps = transport_.portChannelCtx_->numQpsPerPeer;
-    EP_DEVICE_ASSERT(queueIdx >= 0 && queueIdx < nQps && nTokensPerChunk_ > 0 && nTokens >= 0);
-    const int firstTokenIdx = queueIdx * nTokensPerChunk_;
+    EP_DEVICE_ASSERT(chanId >= 0 && chanId < nQps && nTokensPerChunk_ > 0 && nTokens >= 0);
+    const int firstTokenIdx = chanId * nTokensPerChunk_;
     const int tokenStride = nQps * nTokensPerChunk_;
-    auto& channel = getChannel(queueIdx);
+    auto& channel = getChannel(chanId);
     constexpr auto kExclusive = PortChannelDeviceHandle::Concurrency::Exclusive;
     const uint64_t dstOffset = transport_.symmetricOffset(recvBuffer_);
     const uint64_t srcOffset = transport_.symmetricOffset(sendBuffer_);
-    const uint64_t flagOffset = transport_.symmetricOffset(qpSignals_ + queueIdx);
-    if (flushQueue && firstTokenIdx < nTokens) {
+    const uint64_t flagOffset = transport_.symmetricOffset(qpSignals_ + chanId);
+    if (flushChannel && firstTokenIdx < nTokens) {
       channel.flush<kExclusive>(-1);
     }
-    for (int chunkIdx = queueIdx, tokenBegin = firstTokenIdx; tokenBegin < nTokens;
+    for (int chunkIdx = chanId, tokenBegin = firstTokenIdx; tokenBegin < nTokens;
          chunkIdx += nQps, tokenBegin += tokenStride) {
       const int nChunkTokens = min(nTokensPerChunk_, nTokens - tokenBegin);
       const uint64_t byteOffset = static_cast<uint64_t>(tokenBegin) * tokenBytes_;
       putWithAccumulateAfter<MaxQpsPerPeer>(
           channel, dstOffset + byteOffset, srcOffset + byteOffset, static_cast<uint64_t>(nChunkTokens) * tokenBytes_,
-          flagOffset, 1, queueIdx,
+          flagOffset, 1, chanId,
           [&] { waitAtLeast<mscclpp::scopeDevice>(chunkReadySignals_ + chunkIdx, nChunkTokens); });
     }
   }
@@ -110,13 +110,13 @@ class Gateway {
 
   // Notify the peer that local forwarding is complete so the next round can reuse recvBuffer_.
   template <Scope Mode = Scope::Thread>
-  MSCCLPP_DEVICE_INLINE void signalForwardComplete(int queueIdx) {
+  MSCCLPP_DEVICE_INLINE void signalForwardComplete(int chanId) {
     static_assert(Mode == Scope::Thread);
     EP_DEVICE_ASSERT(completionSignal_ != nullptr);
-    auto& channel = getChannel(queueIdx);
+    auto& channel = getChannel(chanId);
     const uint64_t signalOffset = transport_.symmetricOffset(completionSignal_);
     constexpr auto kExclusive = PortChannelDeviceHandle::Concurrency::Exclusive;
-    channel.accumulate<kExclusive, MaxQpsPerPeer>(signalOffset, 1, queueIdx);
+    channel.accumulate<kExclusive, MaxQpsPerPeer>(signalOffset, 1, chanId);
   }
 
   // Wait for and consume the peer's forward-completion signal before starting the next round.
@@ -134,8 +134,8 @@ class Gateway {
     static_assert(Mode == Scope::Thread);
     const int nQps = transport_.portChannelCtx_->numQpsPerPeer;
     const int chunkIdx = tokenIdx / nTokensPerChunk_;
-    const int queueIdx = chunkIdx % nQps;
-    return pollAtLeast<mscclpp::scopeSystem>(qpSignals_ + queueIdx, chunkIdx / nQps + 1);
+    const int chanId = chunkIdx % nQps;
+    return pollAtLeast<mscclpp::scopeSystem>(qpSignals_ + chanId, chunkIdx / nQps + 1);
   }
 
   template <Scope Mode = Scope::Thread>
@@ -240,7 +240,7 @@ class Gateway {
           mscclpp::atomicFetchAdd<int, mscclpp::scopeDevice>(nCompletedForwarders, 1, mscclpp::memoryOrderAcqRel);
       isLast = nCompleted == nForwarders - 1;
       if (isLast) {
-        for (int queueIdx = 0; queueIdx < nQps; ++queueIdx) qpSignals_[queueIdx] = 0;
+        for (int chanId = 0; chanId < nQps; ++chanId) qpSignals_[chanId] = 0;
         mscclpp::atomicStore<int, mscclpp::scopeDevice>(forwardComplete_, 1, mscclpp::memoryOrderRelease);
       }
     }
@@ -335,18 +335,18 @@ class Gateway {
   }
 
  private:
-  MSCCLPP_DEVICE_INLINE PortChannelDeviceHandle& getChannel(int queueIdx) {
-    if (cachedQueueIdx_ != queueIdx) {
-      cachedChannel_ = transport_.portChannelCtx_->channel(peerRank_, queueIdx);
-      cachedQueueIdx_ = queueIdx;
+  MSCCLPP_DEVICE_INLINE PortChannelDeviceHandle& getChannel(int chanId) {
+    if (cachedChanId_ != chanId) {
+      cachedChannel_ = transport_.portChannelCtx_->channel(peerRank_, chanId);
+      cachedChanId_ = chanId;
     }
     return cachedChannel_;
   }
 
   MSCCLPP_DEVICE_INLINE void resetRecvSignals(int tid, int nThreads) const {
     const int nQps = transport_.portChannelCtx_->numQpsPerPeer;
-    for (int queueIdx = tid; queueIdx < nQps; queueIdx += nThreads) {
-      qpSignals_[queueIdx] = 0;
+    for (int chanId = tid; chanId < nQps; chanId += nThreads) {
+      qpSignals_[chanId] = 0;
     }
   }
 
@@ -376,7 +376,7 @@ class Gateway {
   int* chunkLoadReadySignals_;
   int* forwardComplete_;
   PortChannelDeviceHandle cachedChannel_{};
-  int cachedQueueIdx_ = -1;
+  int cachedChanId_ = -1;
 };
 
 #endif  // defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && MSCCLPP_BULK_AVAILABLE

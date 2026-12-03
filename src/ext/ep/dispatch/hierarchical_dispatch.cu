@@ -295,15 +295,16 @@ MSCCLPP_DEVICE_INLINE void dispatchControl(const int64_t* routes, const Workload
 
   dispatchPublishIntraDomain(recvBuffer, rankTokenCounts, transport, workspace, nQps, flag);
   if (warpIdx < nQps && laneIdx == 0) {
-    const bool isControlQueue = warpIdx == HierarchicalDispatchControlQueueIdx;
-    if (isControlQueue) {
-      gateway.postPackets(warpIdx, state->recvHeader.packets(), state->sendHeader.packets(),
+    const int chanId = warpIdx;
+    const bool isControlChan = chanId == HierarchicalDispatchControlChanId;
+    if (isControlChan) {
+      gateway.postPackets(chanId, state->recvHeader.packets(), state->sendHeader.packets(),
                           InterDomainDispatchHeader::nPackets(nRanks));
     }
-    gateway.postChunks(warpIdx, nRemoteTokens, /*flushQueue=*/!isControlQueue);
-    if (isControlQueue) {
+    gateway.postChunks(chanId, nRemoteTokens, /*flushChannel=*/!isControlChan);
+    if (isControlChan) {
       gateway.waitForward();
-      gateway.signalForwardComplete(warpIdx);
+      gateway.signalForwardComplete(chanId);
     }
   }
 }

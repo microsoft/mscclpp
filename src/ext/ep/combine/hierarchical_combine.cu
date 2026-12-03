@@ -439,10 +439,10 @@ __global__ __launch_bounds__(CombineNThreads, 1) void hierarchicalCombineKernel(
 
     if (blockIdx.x == 0) {
       combineControl(context, transport, workspace, flag);
-      const int queueIdx = warpIdx - configCellDiv(context->numRanks_, WARP_SIZE);
+      const int chanId = warpIdx - configCellDiv(context->numRanks_, WARP_SIZE);
       const int nQps = transport.portChannelCtx_->numQpsPerPeer;
-      if (queueIdx >= 0 && queueIdx < nQps && getLaneId() == 0) {
-        gateway.postChunks(queueIdx, *hierarchicalCtx.nIncomingTokens_, /*flushQueue=*/true);
+      if (chanId >= 0 && chanId < nQps && getLaneId() == 0) {
+        gateway.postChunks(chanId, *hierarchicalCtx.nIncomingTokens_, /*flushChannel=*/true);
       }
       __syncthreads();
     } else {

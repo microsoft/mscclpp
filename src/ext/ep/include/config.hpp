@@ -110,7 +110,7 @@ struct HierarchicalDispatchScratch {
   }
 };
 
-constexpr int HierarchicalDispatchControlQueueIdx = 0;
+constexpr int HierarchicalDispatchControlChanId = 0;
 
 struct alignas(BufferAlignmentBytes) HierarchicalDispatchControl {
   uint64_t qpSignals[MaxQpsPerPeer];
