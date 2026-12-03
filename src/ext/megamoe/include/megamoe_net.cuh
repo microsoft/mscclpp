@@ -19,6 +19,97 @@ namespace mscclpp::megamoe {
 
 constexpr int64_t NetSpinLimit = 1000000000;
 
+// Optional per-rank timeline of the network path for profiling: build with -DMSCCLPP_MEGAMOE_NET_TRACE=N to print,
+// every Nth launch, globaltimer stamps of these events relative to the earliest routing start. "First" events keep the
+// minimum over the recording threads and the others the maximum.
+#ifndef MSCCLPP_MEGAMOE_NET_TRACE
+#define MSCCLPP_MEGAMOE_NET_TRACE 0
+#endif
+enum class NetTrace : int {
+  Start,            // first: a CTA starts routing
+  RoutesSent,       // source posted its routes
+  RowsPosted,       // source posted its row chunks
+  RoutesArrived,    // forwarder received the routes
+  RoutingEnd,       // routing finished (grid barrier passed)
+  RowsFirst,        // forwarder: first row chunk arrived (first)
+  RowsLast,         // forwarder: last row chunk arrived
+  NetRowWaitLast,   // owner: last dispatch wait for a network row returned
+  Fc2ReportFirst,   // owner: first CTA passed the network FC2 tasks (first)
+  Fc2ReportLast,    // owner: last CTA passed the network FC2 tasks
+  CombineDoneSeen,  // forwarder: every owner of the rack reported
+  ResultsPosted,    // forwarder: posted the result chunks
+  EpilogueEnd,      // owner: last epilogue warp finished its tasks
+  KernelEnd,        // last CTA finished the routed kernel
+  CombineStart,     // first combine CTA started (first)
+  ResultsFirst,     // source: first wait for a result chunk returned (first)
+  ResultsLast,      // source: last wait for a result chunk returned
+  CombineEnd,       // last combine CTA finished
+  Count,
+  Epoch = 31,  // current launch epoch, for the combine kernel
+};
+static_assert(int(NetTrace::Count) <= NetTraceSlots);
+
+MSCCLPP_DEVICE_INLINE bool netTraceIsFirst(NetTrace event) {
+  return event == NetTrace::Start || event == NetTrace::RowsFirst || event == NetTrace::Fc2ReportFirst ||
+         event == NetTrace::CombineStart || event == NetTrace::ResultsFirst;
+}
+
+MSCCLPP_DEVICE_INLINE unsigned long long* netTraceSlots(const NetDevice& net, uint64_t epoch) {
+  return reinterpret_cast<unsigned long long*>(net.base + net.layout.trace) + (epoch & 1) * NetTraceSlots;
+}
+
+MSCCLPP_DEVICE_INLINE uint64_t netTraceEpoch([[maybe_unused]] const NetDevice& net) {
+#if MSCCLPP_MEGAMOE_NET_TRACE
+  return *reinterpret_cast<volatile uint64_t*>(net.base + net.layout.trace + int(NetTrace::Epoch) * sizeof(uint64_t));
+#else
+  return 0;
+#endif
+}
+
+MSCCLPP_DEVICE_INLINE void netTrace([[maybe_unused]] const NetDevice& net, [[maybe_unused]] NetTrace event,
+                                    [[maybe_unused]] uint64_t epoch) {
+#if MSCCLPP_MEGAMOE_NET_TRACE
+  if (!net.nNet) return;
+  uint64_t now;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now)::"memory");
+  auto* slot = netTraceSlots(net, epoch) + int(event);
+  if (netTraceIsFirst(event))
+    atomicMin(slot, (unsigned long long)now);
+  else
+    atomicMax(slot, (unsigned long long)now);
+#endif
+}
+
+// Called by one thread at the start of launch `epoch`: print the timeline of launch epoch - 1 every
+// MSCCLPP_MEGAMOE_NET_TRACE launches, then rearm its slots for launch epoch + 1.
+MSCCLPP_DEVICE_INLINE void netTraceBegin([[maybe_unused]] const NetDevice& net, [[maybe_unused]] uint64_t epoch,
+                                         [[maybe_unused]] int rank, [[maybe_unused]] int nTokens) {
+#if MSCCLPP_MEGAMOE_NET_TRACE
+  if (!net.nNet) return;
+  *reinterpret_cast<volatile uint64_t*>(net.base + net.layout.trace + int(NetTrace::Epoch) * sizeof(uint64_t)) = epoch;
+  auto* previous = netTraceSlots(net, epoch - 1);
+  if (epoch > 4 && (epoch - 1) % MSCCLPP_MEGAMOE_NET_TRACE == 0) {
+    const uint64_t t0 = previous[int(NetTrace::Start)];
+    auto at = [&](NetTrace event) {
+      const uint64_t t = previous[int(event)];
+      return (t == 0 || t == ~0ull) ? -1.0 : double(int64_t(t - t0)) * 1e-3;
+    };
+    printf(
+        "NETTRACE rank=%d epoch=%llu tokens=%d routesSent=%.1f rowsPosted=%.1f routesArrived=%.1f routingEnd=%.1f "
+        "rowsFirst=%.1f rowsLast=%.1f netRowWaitLast=%.1f fc2ReportFirst=%.1f fc2ReportLast=%.1f combineDone=%.1f "
+        "resultsPosted=%.1f epilogueEnd=%.1f kernelEnd=%.1f combineStart=%.1f resultsFirst=%.1f resultsLast=%.1f "
+        "combineEnd=%.1f\n",
+        rank, (unsigned long long)(epoch - 1), nTokens, at(NetTrace::RoutesSent), at(NetTrace::RowsPosted),
+        at(NetTrace::RoutesArrived), at(NetTrace::RoutingEnd), at(NetTrace::RowsFirst), at(NetTrace::RowsLast),
+        at(NetTrace::NetRowWaitLast), at(NetTrace::Fc2ReportFirst), at(NetTrace::Fc2ReportLast),
+        at(NetTrace::CombineDoneSeen), at(NetTrace::ResultsPosted), at(NetTrace::EpilogueEnd), at(NetTrace::KernelEnd),
+        at(NetTrace::CombineStart), at(NetTrace::ResultsFirst), at(NetTrace::ResultsLast), at(NetTrace::CombineEnd));
+  }
+  for (int event = 0; event < int(NetTrace::Count); ++event)
+    previous[event] = netTraceIsFirst(NetTrace(event)) ? ~0ull : 0ull;
+#endif
+}
+
 /// First queue pair carrying rows.
 MSCCLPP_HOST_DEVICE_INLINE int netFirstRowQp(int qps) { return qps > 1 ? 1 : 0; }
 
@@ -33,7 +124,8 @@ MSCCLPP_DEVICE_INLINE uint64_t* netCounter(const NetDevice& net, size_t counters
   return reinterpret_cast<uint64_t*>(net.base + counters) + size_t(index) * MaxNetQps + qp;
 }
 
-/// Whether chunk `chunk` of a transfer over the `carriers` queue pairs from `firstQp` on has arrived (ep::Gateway::poll).
+/// Whether chunk `chunk` of a transfer over the `carriers` queue pairs from `firstQp` on has arrived
+/// (ep::Gateway::poll).
 MSCCLPP_DEVICE_INLINE bool netChunkArrived(const NetDevice& net, size_t counters, int index, int chunk, int firstQp,
                                            int carriers) {
   return atomicLoad<uint64_t, scopeSystem>(netCounter(net, counters, index, firstQp + chunk % carriers),
@@ -48,13 +140,15 @@ MSCCLPP_DEVICE_INLINE void netWaitChunk(const NetDevice& net, size_t counters, i
 /// Wait until the rail peer of remote rack `index` has sent the routes of launch `epoch`. Routes are the only signal of
 /// queue pair 0's semaphore, once per launch. Waiting does not consume it, so any number of threads may wait.
 MSCCLPP_DEVICE_INLINE void netWaitRoutes(const NetDevice& net, int index, uint64_t epoch) {
-  POLL_MAYBE_JAILBREAK((atomicLoad<uint64_t, scopeSystem>(net.channel(0, index).semaphore_.inboundToken,
-                                                          memoryOrderAcquire) < epoch),
-                       NetSpinLimit);
+  POLL_MAYBE_JAILBREAK(
+      (atomicLoad<uint64_t, scopeSystem>(net.channel(0, index).semaphore_.inboundToken, memoryOrderAcquire) < epoch),
+      NetSpinLimit);
 }
 
+// A message holds the header, every chunk's owner counts, every chunk's total, then a slot of RouteChunk entries per
+// chunk, so CTAs build and relay chunks independently.
 MSCCLPP_DEVICE_INLINE size_t netEntriesOffset(int nChunks, int rackSize) {
-  return sizeof(NetHeader) + (size_t(nChunks) * rackSize * sizeof(int32_t) + 15) / 16 * 16;
+  return sizeof(NetHeader) + (size_t(nChunks) * (rackSize + 1) * sizeof(int32_t) + 15) / 16 * 16;
 }
 
 // Exclusive prefix over a block of Threads threads; `sums` is shared scratch of Threads / 32 ints.
@@ -145,62 +239,71 @@ struct NetSource {
   const float* weights;
 };
 
-/// Called by every thread of a CTA of Threads == RouteChunk threads at the start of routing: build this rank's message
-/// for the remote rack of network index `index`, put it to the rail peer there and signal (Routes); with a single queue
-/// pair, then put every token row and signal (Rows). `scratch` is shared memory of at least rackSize + Threads / 32
-/// ints. Messages are sent every launch, including empty ones, since peers count signals per launch.
+/// Post this rank's built message for the remote rack of network index `index` to the rail peer there and signal
+/// (Routes); with a single queue pair, then put every token row (Rows). Called by one thread once every chunk is built.
+MSCCLPP_DEVICE_INLINE void netPostRoutes(const NetDevice& net, int index, int nTokens, int nChunks, int chunkSlots) {
+  uint8_t* message = net.base + net.layout.sendMeta + size_t(index) * net.layout.metaBytes;
+  *reinterpret_cast<NetHeader*>(message) = NetHeader{nTokens, 0, nChunks, 0};
+  const int at = net.indexAt(index);
+  // The previous launch's results from this rack were combined before this launch; the forwarder returns this
+  // launch's results only after it received these routes.
+  for (int qp = 0; qp < net.qps; ++qp) *netCounter(net, net.layout.resultsArrived, index, qp) = 0;
+  // The NIC reads the message written by every building CTA, which each fenced before counting its chunk.
+  __threadfence_system();
+  NetChannel channel = net.channel(0, index);
+  netPutWithSignal(channel, net.layout.recvMeta + size_t(at) * net.layout.metaBytes,
+                   net.layout.sendMeta + size_t(index) * net.layout.metaBytes,
+                   netEntriesOffset(nChunks, net.rackSize) + size_t(nChunks) * chunkSlots * sizeof(NetEntry), 0);
+  // With a single queue pair, the rows follow the routes on it.
+  if (!netFirstRowQp(net.qps))
+    netPutChunks(net, index, 0, 0, net.layout.recvRows + size_t(at) * net.maxTokens * net.layout.rowBytes,
+                 net.layout.sendRows, nTokens, net.layout.rowBytes, net.layout.rowsArrived, at);
+}
+
+/// Called by every thread of a CTA of Threads == RouteChunk threads at the start of routing: build chunk `chunk` of
+/// this rank's message for the remote rack of network index `index`: the chunk's routes owned in that rack, each with
+/// its position among the chunk's routes of the same owner, and the per-owner counts. The CTA building the last chunk
+/// posts the message (netPostRoutes); without routes, the caller posts it directly. `scratch` is shared memory of at
+/// least rackSize + Threads / 32 + 1 ints.
 template <int Threads>
-MSCCLPP_DEVICE_INLINE void netSendRoutes(const NetDevice& net, int index, const NetSource& a, int* scratch) {
+MSCCLPP_DEVICE_INLINE void netBuildRoutesChunk(const NetDevice& net, int index, const NetSource& a, int chunk,
+                                               int* scratch) {
   const int rackSize = net.rackSize;
   const int remoteRack = net.rackOfIndex(index);
   const int lane = threadIdx.x % 32;
   int* ownerCounts = scratch;
   int* sums = scratch + rackSize;
+  int* last = sums + Threads / 32;
   uint8_t* message = net.base + net.layout.sendMeta + size_t(index) * net.layout.metaBytes;
-  auto* header = reinterpret_cast<NetHeader*>(message);
-  auto* counts = reinterpret_cast<int32_t*>(header + 1);
   const int nRoutes = a.nTokens * a.topK;
-  const int nChunks = nRoutes ? (nRoutes + Threads - 1) / Threads : 0;
-  auto* entries = reinterpret_cast<NetEntry*>(message + netEntriesOffset(nChunks, rackSize));
-  const int at = net.indexAt(index);
-  const int firstRowQp = netFirstRowQp(net.qps);
+  const int nChunks = (nRoutes + Threads - 1) / Threads;
+  auto* counts = reinterpret_cast<int32_t*>(message + sizeof(NetHeader));
+  auto* entries = reinterpret_cast<NetEntry*>(message + netEntriesOffset(nChunks, rackSize)) + size_t(chunk) * Threads;
   for (int i = threadIdx.x; i < rackSize; i += Threads) ownerCounts[i] = 0;
   __syncthreads();
-  int nEntries = 0;
-  for (int chunk = 0; chunk < nChunks; ++chunk) {
-    const int route = chunk * Threads + threadIdx.x;
-    const int id = route < nRoutes ? a.ids[route] : -1;
-    const int owner = id >= 0 ? id / a.localExperts : -1;
-    const int ownerLane = owner >= 0 && owner / rackSize == remoteRack ? owner % rackSize : -1;
-    const int position = netReserveGroup(ownerCounts, ownerLane, lane);
-    int total;
-    const int entry = nEntries + netBlockExclusiveScan<Threads>(ownerLane >= 0, total, sums);
-    if (ownerLane >= 0)
-      entries[entry] =
-          NetEntry{route, uint16_t(id - owner * a.localExperts), uint16_t(position), a.weights[route], ownerLane};
-    for (int i = threadIdx.x; i < rackSize; i += Threads) {
-      counts[chunk * rackSize + i] = ownerCounts[i];
-      ownerCounts[i] = 0;
-    }
-    nEntries += total;
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) *header = NetHeader{a.nTokens, nEntries, nChunks, 0};
+  const int route = chunk * Threads + threadIdx.x;
+  const int id = route < nRoutes ? a.ids[route] : -1;
+  const int owner = id >= 0 ? id / a.localExperts : -1;
+  const int ownerLane = owner >= 0 && owner / rackSize == remoteRack ? owner % rackSize : -1;
+  const int position = netReserveGroup(ownerCounts, ownerLane, lane);
+  int total;
+  const int entry = netBlockExclusiveScan<Threads>(ownerLane >= 0, total, sums);
+  if (ownerLane >= 0)
+    entries[entry] =
+        NetEntry{route, uint16_t(id - owner * a.localExperts), uint16_t(position), a.weights[route], ownerLane};
+  for (int i = threadIdx.x; i < rackSize; i += Threads) counts[chunk * rackSize + i] = ownerCounts[i];
+  if (threadIdx.x == 0) counts[nChunks * rackSize + chunk] = total;
   __syncthreads();
   if (threadIdx.x == 0) {
-    // The previous launch's results from this rack were combined before this launch; the forwarder returns this
-    // launch's results only after it received these routes.
-    for (int qp = 0; qp < net.qps; ++qp) *netCounter(net, net.layout.resultsArrived, index, qp) = 0;
-    // The NIC reads the message written by every thread of this CTA.
+    // Publish this chunk to the NIC and to the CTA that posts the message.
     __threadfence_system();
-    NetChannel channel = net.channel(0, index);
-    netPutWithSignal(channel, net.layout.recvMeta + size_t(at) * net.layout.metaBytes,
-                     net.layout.sendMeta + size_t(index) * net.layout.metaBytes,
-                     netEntriesOffset(nChunks, rackSize) + size_t(nEntries) * sizeof(NetEntry), 0);
-    // With a single queue pair, the rows follow the routes on it.
-    if (!firstRowQp)
-      netPutChunks(net, index, 0, 0, net.layout.recvRows + size_t(at) * net.maxTokens * net.layout.rowBytes,
-                   net.layout.sendRows, a.nTokens, net.layout.rowBytes, net.layout.rowsArrived, at);
+    auto* built = reinterpret_cast<uint32_t*>(net.base + net.layout.routesBuilt) + index;
+    *last = atomicFetchAdd<uint32_t, scopeDevice>(built, 1u, memoryOrderAcqRel) == uint32_t(nChunks - 1);
+    if (*last) {
+      // Every builder of this launch has counted; the next launch's builders start after this kernel.
+      atomicStore<uint32_t, scopeDevice>(built, 0u, memoryOrderRelaxed);
+      netPostRoutes(net, index, a.nTokens, nChunks, Threads);
+    }
   }
   __syncthreads();
 }
@@ -232,45 +335,49 @@ MSCCLPP_DEVICE_INLINE mscclpp::LL8Packet* netPeerPackets(const NetRouting& r, in
   return reinterpret_cast<mscclpp::LL8Packet*>(r.peers[rank] + offset);
 }
 
-/// Called by every thread of a CTA: wait for the routes of the rail peer in the remote rack of network index `index`
-/// and republish them over NVLink to every owner of this rack as the current-epoch LL8 token count, chunk headers, and
-/// route packets the source would have written itself, plus the weight of each route. The rows travel beside the
-/// routes; dispatch waits for them per chunk.
+/// Called by every thread of `nSlots` CTAs, of slots 0 to nSlots - 1, per remote rack: wait for the routes of the rail
+/// peer in the remote rack of network index `index` and republish chunks slot, slot + nSlots, ... over NVLink to every
+/// owner of this rack as the current-epoch chunk headers and route packets the source would have written itself, plus
+/// the weight of each route; slot 0 also republishes the LL8 token count. The rows travel beside the routes; dispatch
+/// waits for them per chunk.
 template <int RouteChunk>
-MSCCLPP_DEVICE_INLINE void netRelaySource(const NetDevice& net, const NetRouting& r, int index, uint64_t epoch) {
+MSCCLPP_DEVICE_INLINE void netRelaySource(const NetDevice& net, const NetRouting& r, int index, int slot, int nSlots,
+                                          uint64_t epoch) {
   const int source = net.railPeer(index);
   const int rackSize = net.rackSize;
-  if (threadIdx.x == 0) netWaitRoutes(net, index, epoch);
+  if (threadIdx.x == 0) {
+    netWaitRoutes(net, index, epoch);
+    netTrace(net, NetTrace::RoutesArrived, epoch);
+  }
   __syncthreads();
   const uint8_t* message = net.base + net.layout.recvMeta + size_t(index) * net.layout.metaBytes;
   const auto* header = reinterpret_cast<const NetHeader*>(message);
   const int nTokens = __ldcg(&header->nTokens);
-  const int nEntries = __ldcg(&header->nEntries);
   const int nChunks = __ldcg(&header->nChunks);
   const auto* counts = reinterpret_cast<const int32_t*>(header + 1);
   const auto* entries = reinterpret_cast<const int4*>(message + netEntriesOffset(nChunks, rackSize));
-  if (r.tokenCount) {
+  if (r.tokenCount && slot == 0) {
     for (int lane = threadIdx.x; lane < rackSize; lane += blockDim.x)
       netPeerPackets(r, net.rackBegin + lane, r.tokenCount)[source].write(uint32_t(nTokens), uint32_t(epoch));
   }
   const size_t weightBase = size_t(net.sourceIndex(source)) * r.routesPerRank;
-  for (int entry = threadIdx.x; entry < nEntries; entry += blockDim.x) {
-    const int4 raw = __ldcg(entries + entry);
-    const int route = raw.x;
-    const uint32_t expert = uint32_t(raw.y) & 0xffffu;
-    const int position = int(uint32_t(raw.y) >> 16);
-    const int ownerLane = raw.w;
-    auto* weights = reinterpret_cast<mscclpp::LL8Packet*>(net.rackBase(ownerLane) + net.layout.weights);
-    weights[weightBase + route].write(uint32_t(raw.z), uint32_t(epoch));
-    netPeerPackets(r, net.rackBegin + ownerLane,
-                   r.packets)[size_t(source) * r.routesPerRank + route / RouteChunk * RouteChunk + position]
-        .write(expert << 16 | uint32_t(route % RouteChunk), uint32_t(epoch));
-  }
-  for (int item = threadIdx.x; item < nChunks * rackSize; item += blockDim.x) {
-    const int chunk = item / rackSize;
-    const int ownerLane = item % rackSize;
-    netPeerPackets(r, net.rackBegin + ownerLane, r.headers)[size_t(source) * r.chunksPerRank + chunk].write(
-        uint32_t(__ldcg(counts + item)), uint32_t(epoch));
+  for (int chunk = slot; chunk < nChunks; chunk += nSlots) {
+    const int nEntries = __ldcg(counts + nChunks * rackSize + chunk);
+    for (int entry = threadIdx.x; entry < nEntries; entry += blockDim.x) {
+      const int4 raw = __ldcg(entries + size_t(chunk) * RouteChunk + entry);
+      const int route = raw.x;
+      const uint32_t expert = uint32_t(raw.y) & 0xffffu;
+      const int position = int(uint32_t(raw.y) >> 16);
+      const int ownerLane = raw.w;
+      auto* weights = reinterpret_cast<mscclpp::LL8Packet*>(net.rackBase(ownerLane) + net.layout.weights);
+      weights[weightBase + route].write(uint32_t(raw.z), uint32_t(epoch));
+      netPeerPackets(r, net.rackBegin + ownerLane,
+                     r.packets)[size_t(source) * r.routesPerRank + route / RouteChunk * RouteChunk + position]
+          .write(expert << 16 | uint32_t(route % RouteChunk), uint32_t(epoch));
+    }
+    for (int ownerLane = threadIdx.x; ownerLane < rackSize; ownerLane += blockDim.x)
+      netPeerPackets(r, net.rackBegin + ownerLane, r.headers)[size_t(source) * r.chunksPerRank + chunk].write(
+          uint32_t(__ldcg(counts + chunk * rackSize + ownerLane)), uint32_t(epoch));
   }
 }
 
@@ -296,6 +403,7 @@ MSCCLPP_DEVICE_INLINE void netWaitRows(const NetDevice& net, int source, int tok
   auto* ready = reinterpret_cast<uint64_t*>(net.base + net.layout.rowsReady) + net.sourceIndex(source);
   const uint64_t needed = epoch << 32 | uint64_t(token + 1);
   POLL_MAYBE_JAILBREAK((atomicLoad<uint64_t, scopeSystem>(ready, memoryOrderAcquire) < needed), NetSpinLimit);
+  netTrace(net, NetTrace::NetRowWaitLast, epoch);
   // Bulk copies read the rows through the async proxy.
   asm volatile("fence.proxy.async.global;" ::: "memory");
 }
@@ -346,8 +454,8 @@ MSCCLPP_DEVICE_INLINE void netEpilogueDone(const NetDevice& net) {
                                           uint64_t(1), memoryOrderRelaxed);
 }
 
-/// Called by one thread per queue pair `qp` of the CTA serving the rail peer of remote rack `index`, at a register count
-/// that fits GPUNetIO posting: once every owner of the rack has drained its FC2 reductions of the source's routes
+/// Called by one thread per queue pair `qp` of the CTA serving the rail peer of remote rack `index`, at a register
+/// count that fits GPUNetIO posting: once every owner of the rack has drained its FC2 reductions of the source's routes
 /// (netEpilogueDone), return the source's rack partials in chunks on `qp`. Each queue pair has its own thread and
 /// BlueFlame slot, so their doorbells overlap. An empty source still gets one chunk: it orders the source's next launch
 /// after this one.
@@ -355,6 +463,7 @@ MSCCLPP_DEVICE_INLINE void netReturnResults(const NetDevice& net, int index, uin
   auto* done = reinterpret_cast<uint64_t*>(net.base + net.layout.combineDone);
   POLL_MAYBE_JAILBREAK((atomicLoad<uint64_t, scopeSystem>(done, memoryOrderAcquire) < epoch * net.rackSize),
                        NetSpinLimit);
+  netTrace(net, NetTrace::CombineDoneSeen, epoch);
   const auto* header =
       reinterpret_cast<const NetHeader*>(net.base + net.layout.recvMeta + size_t(index) * net.layout.metaBytes);
   // Read before returning the results: the source overwrites the message once it has them. Routing relayed it.
@@ -365,6 +474,7 @@ MSCCLPP_DEVICE_INLINE void netReturnResults(const NetDevice& net, int index, uin
   netPutChunks(net, index, qp, 0, net.layout.combineIn + size_t(at) * net.maxTokens * net.layout.outBytes,
                net.layout.accum + (size_t(parity) * net.nNet + index) * net.maxTokens * net.layout.outBytes, nTokens,
                net.layout.outBytes, net.layout.resultsArrived, at, true);
+  netTrace(net, NetTrace::ResultsPosted, epoch);
 }
 
 /// The network agent of the rail peer in the remote rack of network index `index`, run by one warp that is otherwise
@@ -392,6 +502,8 @@ MSCCLPP_DEVICE_INLINE void netAgent(const NetDevice& net, int index, uint64_t ep
       // Publish every chunk that has arrived meanwhile at once.
       do ++arrived;
       while (arrived < nChunks && netChunkArrived(net, net.layout.rowsArrived, index, arrived, firstQp, carriers));
+      netTrace(net, NetTrace::RowsFirst, epoch);
+      if (arrived == nChunks) netTrace(net, NetTrace::RowsLast, epoch);
     }
     arrived = __shfl_sync(0xffffffff, arrived, 0);
     // Rearm before the last publication: results leave only after the owners copied every row.
