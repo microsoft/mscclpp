@@ -16,6 +16,44 @@ extern "C" {
 
 namespace mscclpp {
 
+// The DOCA GPUNetIO host API used by MSCCL++. Every function listed here must be exported by the loaded library.
+#define MSCCLPP_GPUNETIO_FUNCS(X)              \
+  X(doca_gpu_create)                           \
+  X(doca_gpu_destroy)                          \
+  X(doca_verbs_dev_open)                       \
+  X(doca_verbs_dev_close)                      \
+  X(doca_gpu_verbs_create_qp_hl)               \
+  X(doca_gpu_verbs_destroy_qp_hl)              \
+  X(doca_gpu_verbs_get_qp_dev)                 \
+  X(doca_verbs_qp_get_qpn)                     \
+  X(doca_verbs_qp_modify)                      \
+  X(doca_verbs_ah_attr_create)                 \
+  X(doca_verbs_ah_attr_destroy)                \
+  X(doca_verbs_ah_attr_set_gid)                \
+  X(doca_verbs_ah_attr_set_dlid)               \
+  X(doca_verbs_ah_attr_set_sl)                 \
+  X(doca_verbs_ah_attr_set_sgid_index)         \
+  X(doca_verbs_ah_attr_set_hop_limit)          \
+  X(doca_verbs_ah_attr_set_addr_type)          \
+  X(doca_verbs_qp_attr_create)                 \
+  X(doca_verbs_qp_attr_destroy)                \
+  X(doca_verbs_qp_attr_set_next_state)         \
+  X(doca_verbs_qp_attr_set_port_num)           \
+  X(doca_verbs_qp_attr_set_allow_remote_write) \
+  X(doca_verbs_qp_attr_set_allow_remote_read)  \
+  X(doca_verbs_qp_attr_set_atomic_mode)        \
+  X(doca_verbs_qp_attr_set_rq_psn)             \
+  X(doca_verbs_qp_attr_set_sq_psn)             \
+  X(doca_verbs_qp_attr_set_dest_qp_num)        \
+  X(doca_verbs_qp_attr_set_path_mtu)           \
+  X(doca_verbs_qp_attr_set_ah_attr)            \
+  X(doca_verbs_qp_attr_set_min_rnr_timer)      \
+  X(doca_verbs_qp_attr_set_max_dest_rd_atomic) \
+  X(doca_verbs_qp_attr_set_ack_timeout)        \
+  X(doca_verbs_qp_attr_set_retry_cnt)          \
+  X(doca_verbs_qp_attr_set_rnr_retry)          \
+  X(doca_verbs_qp_attr_set_max_rd_atomic)
+
 /// Runtime-loaded DOCA GPUNetIO host API.
 ///
 /// libmscclpp does not link the DOCA GPUNetIO host library. It is loaded with `dlopen(RTLD_NOW | RTLD_LOCAL)` on the
@@ -24,56 +62,29 @@ namespace mscclpp {
 ///   1. `MSCCLPP_GPUNETIO_SO`, if set.
 ///   2. `libmscclpp_gpunetio.so.<SOVERSION>` in the directory containing libmscclpp.
 ///   3. `libmscclpp_gpunetio.so.<SOVERSION>` and `libmscclpp_gpunetio.so` through the dynamic loader search path.
+///   4. `libmscclpp_gpunetio.so.<SOVERSION>` in the library directory of the configured install prefix.
 struct GpuNetIo {
- private:
-  static void* dlsym(const char* symbol);
+  /// Function pointers to the loaded library, one per entry of MSCCLPP_GPUNETIO_FUNCS.
+  struct Table {
+#define MSCCLPP_GPUNETIO_DECLARE_PTR(func__) decltype(&::func__) func__ = nullptr;
+    MSCCLPP_GPUNETIO_FUNCS(MSCCLPP_GPUNETIO_DECLARE_PTR)
+#undef MSCCLPP_GPUNETIO_DECLARE_PTR
+  };
 
- public:
-#define REGISTER_GPUNETIO_FUNC(func__)                                                        \
-  template <typename... Args>                                                                 \
-  static inline auto(func__)(Args && ... args) {                                              \
-    static_assert(sizeof(&::func__) > 0, #func__ " is expected be a function, not a macro");  \
-    static const auto impl = reinterpret_cast<decltype(&::func__)>(GpuNetIo::dlsym(#func__)); \
-    return impl(std::forward<Args>(args)...);                                                 \
+  /// Loads the library and resolves the whole table on the first call, i.e. before any DOCA object is created. Throws
+  /// a catchable mscclpp::Error if the library cannot be loaded or misses any required symbol, so an incompatible
+  /// library is rejected up front instead of failing later (e.g. in a destructor). A failed call is retried by the
+  /// next one. Once it has succeeded, it never throws.
+  static const Table& table();
+
+#define MSCCLPP_GPUNETIO_DEFINE_WRAPPER(func__)                                              \
+  template <typename... Args>                                                                \
+  static inline auto(func__)(Args && ... args) {                                             \
+    static_assert(sizeof(&::func__) > 0, #func__ " is expected be a function, not a macro"); \
+    return table().func__(std::forward<Args>(args)...);                                      \
   }
-
-  REGISTER_GPUNETIO_FUNC(doca_gpu_create)
-  REGISTER_GPUNETIO_FUNC(doca_gpu_destroy)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_dev_open)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_dev_close)
-  REGISTER_GPUNETIO_FUNC(doca_gpu_verbs_create_qp_hl)
-  REGISTER_GPUNETIO_FUNC(doca_gpu_verbs_destroy_qp_hl)
-  REGISTER_GPUNETIO_FUNC(doca_gpu_verbs_get_qp_dev)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_get_qpn)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_modify)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_ah_attr_create)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_ah_attr_destroy)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_ah_attr_set_gid)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_ah_attr_set_dlid)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_ah_attr_set_sl)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_ah_attr_set_sgid_index)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_ah_attr_set_hop_limit)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_ah_attr_set_addr_type)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_create)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_destroy)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_next_state)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_port_num)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_allow_remote_write)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_allow_remote_read)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_atomic_mode)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_rq_psn)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_sq_psn)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_dest_qp_num)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_path_mtu)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_ah_attr)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_min_rnr_timer)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_max_dest_rd_atomic)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_ack_timeout)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_retry_cnt)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_rnr_retry)
-  REGISTER_GPUNETIO_FUNC(doca_verbs_qp_attr_set_max_rd_atomic)
-
-#undef REGISTER_GPUNETIO_FUNC
+  MSCCLPP_GPUNETIO_FUNCS(MSCCLPP_GPUNETIO_DEFINE_WRAPPER)
+#undef MSCCLPP_GPUNETIO_DEFINE_WRAPPER
 };
 
 }  // namespace mscclpp

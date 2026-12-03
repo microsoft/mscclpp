@@ -74,23 +74,28 @@ void* openGpuNetIoLibrary() {
         MSCCLPP_GPUNETIO_LIB_NAME, " next to libmscclpp or set MSCCLPP_GPUNETIO_SO. Tried:", errors);
 }
 
-void* gpuNetIoHandle() {
-  static std::once_flag once;
-  static void* handle = nullptr;
-  std::call_once(once, [] { handle = openGpuNetIoLibrary(); });
-  return handle;
-}
-
 }  // namespace
 
-void* GpuNetIo::dlsym(const char* symbol) {
-  void* handle = gpuNetIoHandle();
-  ::dlerror();
-  void* ptr = ::dlsym(handle, symbol);
-  if (!ptr) {
-    THROW(NET, Error, ErrorCode::SystemError, "Failed to load DOCA GPUNetIO symbol ", symbol, ": ", dlerrorString());
-  }
-  return ptr;
+const GpuNetIo::Table& GpuNetIo::table() {
+  static std::once_flag once;
+  static Table table;
+  std::call_once(once, [] {
+    void* handle = openGpuNetIoLibrary();
+    Table resolved;
+    std::string missing;
+#define MSCCLPP_GPUNETIO_RESOLVE(func__)                                             \
+  resolved.func__ = reinterpret_cast<decltype(&::func__)>(::dlsym(handle, #func__)); \
+  if (!resolved.func__) missing += std::string(missing.empty() ? "" : ", ") + #func__;
+    MSCCLPP_GPUNETIO_FUNCS(MSCCLPP_GPUNETIO_RESOLVE)
+#undef MSCCLPP_GPUNETIO_RESOLVE
+    if (!missing.empty()) {
+      ::dlclose(handle);
+      THROW(NET, Error, ErrorCode::SystemError,
+            "The DOCA GPUNetIO library does not provide the API that MSCCL++ requires. Missing symbols: ", missing);
+    }
+    table = resolved;
+  });
+  return table;
 }
 
 }  // namespace mscclpp
