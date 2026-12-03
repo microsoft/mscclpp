@@ -1,0 +1,583 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+"""CPU unit tests for the unified MoE benchmark (no GPU, MPI, or torch required)."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+import pytest
+
+from mscclpp_benchmark.moe_bench import (
+    CommBackend,
+    ComputeBackend,
+    MoEBenchConfig,
+    MoELayerBackend,
+    build_parser,
+    config_from_args,
+    create_layer_backend,
+    list_backends,
+    register_backend,
+    run_benchmark,
+)
+from mscclpp_benchmark.moe_bench.backends.compute_flashinfer import _parse_version
+from mscclpp_benchmark.moe_bench.backends.megamoe import MegaMoELayer, is_megamoe_available
+from mscclpp_benchmark.moe_bench.backends.unfused import UnfusedMoELayer
+from mscclpp_benchmark.moe_bench.config import ROUTING_PRESETS
+from mscclpp_benchmark.moe_bench.plot import load_summaries, render_plots
+from mscclpp_benchmark.moe_bench.reference import CHECK_ATOL, CHECK_RTOL, ROUNDING_SLACK, compare_outputs
+from mscclpp_benchmark.moe_bench.results import stability_diagnostics
+from mscclpp_benchmark.moe_bench.routing import generate_routing
+from mscclpp_benchmark.moe_bench.runner import detect_distributed_env, execute_timed_loop
+from mscclpp_benchmark.moe_bench.traffic import send_counts, traffic_summary
+
+
+class _FakeEvent:
+    def __init__(self, clock: list[float]) -> None:
+        self._clock, self.ts = clock, 0.0
+
+    def record(self, stream=None) -> None:
+        self.ts = self._clock[0]
+
+    def elapsed_time(self, other: _FakeEvent) -> float:
+        return other.ts - self.ts
+
+
+class _SpyEventFactory:
+    def __init__(self, clock: list[float]) -> None:
+        self.clock, self.stream, self.sync_calls = clock, SimpleNamespace(name="fake"), 0
+
+    def make_event(self) -> _FakeEvent:
+        return _FakeEvent(self.clock)
+
+    def synchronize(self) -> None:
+        self.sync_calls += 1
+
+
+class _SpyDistOps:
+    def __init__(self, world_size: int = 1) -> None:
+        self.world_size, self.barrier_calls = world_size, 0
+
+    def barrier(self) -> None:
+        self.barrier_calls += 1
+
+    def all_gather_object(self, obj):
+        return [obj for _ in range(self.world_size)]
+
+
+class _SpyArray:
+    def __init__(self, data: np.ndarray) -> None:
+        self.data, self.zero_calls = data, 0
+
+    def zero_(self):
+        self.zero_calls += 1
+        self.data.fill(0)
+        return self
+
+    def fill(self, value):
+        if value == 0:
+            self.zero_calls += 1
+        self.data.fill(value)
+
+    def reshape(self, *shape):
+        return self.data.reshape(*shape)
+
+
+class _MockRoutedComm(CommBackend):
+    def __init__(self, clock: list[float] | None = None, *, combine_mode: str = "rank_local_reduce") -> None:
+        self.adapt_layout, self.route_id_base = True, 0
+        self.clock, self._combine_mode = clock or [0.0], combine_mode
+        self.received_recv_arg = self.received_expert_out_arg = "unset"
+        self.closed = False
+
+    def setup(self, config, rank, inputs, topk_ids, topk_weights, recv, expert_output, output) -> None:
+        self.received_recv_arg, self.received_expert_out_arg = recv, expert_output
+        self.inputs, self.output = inputs, output
+        self.route_ids, self.route_weights = topk_ids.copy(), topk_weights.copy()
+        self.route_valid_rows = np.ones(inputs.shape[0], dtype=bool)
+        self.combine_buffer = _SpyArray(np.full_like(inputs, -999.0))
+        self.native_tokens = np.empty_like(inputs)
+
+    def dispatch(self):
+        self.clock[0] += 0.015
+        np.copyto(self.native_tokens, self.inputs)
+        return self.native_tokens, None
+
+    def combine(self) -> None:
+        self.clock[0] += 0.012
+        np.copyto(self.output, self.combine_buffer.data)
+
+    def metadata(self):
+        return {"communication_backend": "mock-mscclpp-ep", "combine_mode": self._combine_mode}
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _MockRoutedCompute(ComputeBackend):
+    def __init__(self, clock: list[float] | None = None) -> None:
+        self.clock, self.routed_calls, self.expert_major_calls = clock or [0.0], 0, 0
+
+    def setup(self, config, rank, counts, device) -> None:
+        self.counts, self.rows = list(counts), sum(counts)
+
+    def compute(self, tokens, out):
+        self.expert_major_calls += 1
+        np.copyto(out, tokens)
+        return out
+
+    def compute_routed(self, tokens, routes, weights, out):
+        self.routed_calls += 1
+        self.clock[0] += 0.030
+        if not self.rows:
+            return out
+        out.fill(0.0)
+        topk, cursor = weights.shape[1], 0
+        for e, c in enumerate(self.counts):
+            for idx in routes[cursor : cursor + c]:
+                tok, slot = int(idx) // topk, int(idx) % topk
+                out[tok] += tokens[tok] * float(e + 1) * float(weights[tok, slot])
+            cursor += c
+        return out
+
+    def metadata(self, *, routed: bool = False):
+        return {
+            "compute_backend": "flashinfer",
+            "compute_output_layout": "bf16_native_routed_weighted" if routed else "bf16_expert_major_unweighted",
+            "compute_routing": "fc2_fused_finalize_bf16_atomic" if routed else "topk1_unit_weights",
+        }
+
+
+class _MockLayer(MoELayerBackend):
+    def __init__(self, config, rank, device, *, clock: list[float], scale: float = 2.0, stale_bug: bool = False):
+        super().__init__(config, rank, device)
+        self.clock, self.scale, self.stale_bug = clock, scale, stale_bug
+        self.run_calls = self.replay_calls = 0
+        self.batch_size, self.has_graph, self._snap = 1, False, None
+
+    def setup(self, inputs, topk_ids, topk_weights, *, active_tokens=None, local_counts=None) -> None:
+        self.inputs, self.output = inputs, np.empty_like(inputs)
+
+    def _once(self) -> np.ndarray:
+        src = self._snap if (self.stale_bug and self._snap is not None) else self.inputs
+        return np.multiply(src, self.scale, out=self.output)
+
+    def run_layer(self, inputs, topk_ids, topk_weights, *, events=None):
+        self.run_calls += 1
+        if events is not None:
+            events[0].record()
+            self.clock[0] += 0.010
+            events[1].record()
+            self._once()
+            self.clock[0] += 0.025
+            events[2].record()
+            self.clock[0] += 0.015
+            events[3].record()
+        else:
+            self._once()
+            self.clock[0] += 0.050
+        return self.output
+
+    def capture_graph(self, mode: str, batch_size: int) -> bool:
+        if mode == "none":
+            return False
+        self.has_graph, self.batch_size, self._snap = mode == "layer", batch_size, self.inputs.copy()
+        return self.has_graph
+
+    def replay_graph(self):
+        self.replay_calls += 1
+        for _ in range(self.batch_size):
+            self._once()
+            self.clock[0] += 0.040
+        return self.output
+
+    def supports_phases(self) -> bool:
+        return not self.has_graph
+
+    def reference_output(self, inputs, topk_ids, topk_weights):
+        return inputs * self.scale, np.abs(inputs * self.scale)
+
+    def metadata(self):
+        return {"layer_backend": "mock-layer"}
+
+    def close(self) -> None:
+        pass
+
+
+def test_registry_and_config_validation(tmp_path):
+    assert {"unfused", "megamoe"} <= set(list_backends())
+    register_backend("test-custom-moe", lambda c, r, d: _MockLayer(c, r, d, clock=[0.0]))
+    cfg = MoEBenchConfig(backend="test-custom-moe", graph="none")
+    assert isinstance(create_layer_backend("test-custom-moe", cfg, 0, None), _MockLayer)
+    with pytest.raises(ValueError, match="Unknown MoE backend"):
+        create_layer_backend("missing", cfg, 0, None)
+
+    parser = build_parser()
+    base = config_from_args(parser.parse_args([]), world_size=8, gpus_per_node=8)
+    assert (base.experts_per_rank, base.num_experts, base.top_k, base.combine_mode) == (16, 128, 8, "rank_local_reduce")
+    ov = config_from_args(
+        parser.parse_args(["--num-experts", "64", "--combine-mode", "direct_send", "--routing", "weak-uneven"]),
+        world_size=8,
+        gpus_per_node=8,
+    )
+    assert (ov.experts_per_rank, ov.combine_mode, ov.routing) == (8, "direct_send", "weak_uneven")
+
+    with pytest.raises(ValueError, match="direct_send"):
+        MoEBenchConfig(world_size=4, gpus_per_node=4, layout="rank_major", combine_mode="direct_send").validate()
+    with pytest.raises(ValueError, match="nccl-ep throughput"):
+        MoEBenchConfig(world_size=4, gpus_per_node=4, comm="nccl-ep", comm_mode="throughput", graph="layer").validate()
+    with pytest.raises(ValueError, match="megamoe"):
+        MoEBenchConfig(backend="megamoe", world_size=4, gpus_per_node=4, graph="mlp").validate()
+
+    yml = tmp_path / "bench.yaml"
+    yml.write_text("hidden: 4096\nintermediate: 6656\nrouting: strong-uneven\n", encoding="utf-8")
+    assert (
+        config_from_args(
+            parser.parse_args(["--config", str(yml), "--tokens", "64"]), world_size=4, gpus_per_node=4
+        ).tokens_per_rank
+        == 64
+    )
+    assert _parse_version("0.7.2+cu130") >= (0, 7, 1) and _parse_version("4.8.1.dev0") >= (4, 8, 0)
+
+
+def test_detect_distributed_env(monkeypatch):
+    for k in (
+        "RANK",
+        "WORLD_SIZE",
+        "LOCAL_RANK",
+        "LOCAL_WORLD_SIZE",
+        "OMPI_COMM_WORLD_RANK",
+        "OMPI_COMM_WORLD_SIZE",
+        "SLURM_PROCID",
+        "SLURM_NTASKS",
+        "PMI_RANK",
+        "PMI_SIZE",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    assert detect_distributed_env() == (0, 1, 0, 1)
+    monkeypatch.setenv("RANK", "3")
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.setenv("LOCAL_RANK", "3")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    assert detect_distributed_env() == (3, 8, 3, 4)
+    monkeypatch.delenv("RANK")
+    monkeypatch.setenv("OMPI_COMM_WORLD_RANK", "2")
+    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "4")
+    assert detect_distributed_env()[:2] == (2, 4)
+
+
+@pytest.mark.parametrize("preset", ROUTING_PRESETS)
+def test_routing_presets_and_traffic_matrix(preset):
+    cfg = MoEBenchConfig(
+        world_size=8, gpus_per_node=4, tokens_per_rank=32, experts_per_rank=4, top_k=4, routing=preset, seed=123
+    )
+    route_m, tok_m = [], []
+    for r in range(8):
+        p = generate_routing(cfg, r)
+        assert p.topk_ids.shape == (32, 4) and (p.topk_ids >= 0).all() and (p.topk_ids < cfg.num_experts).all()
+        assert (np.diff(np.sort(p.topk_ids, axis=1), axis=1) > 0).all() and np.allclose(
+            p.topk_weights.sum(axis=1), 1.0, atol=1e-6
+        )
+        assert np.array_equal(p.topk_ids, generate_routing(cfg, r).topk_ids)
+        rc, tc = send_counts(p.topk_ids, cfg.experts_per_rank, 8)
+        route_m.append(rc)
+        tok_m.append(tc)
+    tr = traffic_summary(route_m, tok_m, 4)
+    assert sum(sum(row) for row in route_m) == 8 * 32 * 4
+    if preset == "idle_half":
+        assert tr["idle_receivers"] == 4
+    if preset == "hot_last_rank":
+        assert tr["busiest_receiver"] == 7
+    if preset == "local_heavy":
+        assert tr["same_gpu_route_fraction"] > 0.65
+    if preset == "remote_heavy":
+        assert tr["same_gpu_route_fraction"] < 0.35
+    if preset == "intra_node_heavy":
+        assert tr["same_node_route_fraction"] > 0.65
+    if preset == "cross_node_heavy":
+        assert tr["same_node_route_fraction"] < 0.35
+
+
+def test_ragged_volume_and_padding():
+    c0 = MoEBenchConfig(
+        world_size=8,
+        gpus_per_node=4,
+        tokens_per_rank=32,
+        experts_per_rank=4,
+        top_k=4,
+        routing="strong_uneven",
+        volume="ragged",
+        frame=0,
+        seed=77,
+    )
+    c1 = MoEBenchConfig(
+        world_size=8,
+        gpus_per_node=4,
+        tokens_per_rank=32,
+        experts_per_rank=4,
+        top_k=4,
+        routing="strong_uneven",
+        volume="ragged",
+        frame=1,
+        seed=77,
+    )
+    p0, p1 = generate_routing(c0, 0), generate_routing(c1, 0)
+    assert sum(p0.active_tokens_per_rank) == 256 and p0.capacity_tokens == 40
+    assert p0.active_tokens_per_rank != p1.active_tokens_per_rank and sorted(p0.active_tokens_per_rank) == sorted(
+        p1.active_tokens_per_rank
+    )
+    for r in range(8):
+        pr = generate_routing(c0, r)
+        pids, pw = pr.padded_ids(), pr.padded_weights()
+        assert (pids[pr.active_tokens :] == -1).all() and (pw[pr.active_tokens :] == 0.0).all()
+        assert sum(send_counts(pids, 4, 8)[0]) == pr.active_tokens * 4
+
+
+def test_compare_outputs_zero_tolerance_and_rounding_slack():
+    zeros = np.zeros((4, 8), dtype=np.float32)
+    stats, first = compare_outputs(zeros, zeros, rtol=0.0, atol=0.0)
+    assert first is None and stats["mismatched_elements"] == 0 and stats["max_tolerance_fraction"] == 0.0
+    assert "NaN" not in json.dumps(stats, allow_nan=False)
+
+    bad = zeros.copy()
+    bad[1, 2] = 0.25
+    s_bad, f_bad = compare_outputs(bad, zeros, rtol=0.0, atol=0.0)
+    assert s_bad["mismatched_elements"] == 1 and s_bad["max_tolerance_fraction"] is None and f_bad["index"] == [1, 2]
+    json.dumps({"stats": s_bad, "first": f_bad}, allow_nan=False)
+
+    nan_arr = zeros.copy()
+    nan_arr[0, 0] = np.nan
+    s_nan, f_nan = compare_outputs(nan_arr, zeros, rtol=CHECK_RTOL, atol=CHECK_ATOL)
+    assert s_nan["non_finite_elements"] == 1 and s_nan["relative_l2"] is None and f_nan["actual"] is None
+    json.dumps({"stats": s_nan, "first": f_nan}, allow_nan=False)
+
+    # Nearly cancelling sum passes with BF16 rounding slack, fails without it.
+    act, mag = np.full((2, 4), 0.10, dtype=np.float32), np.full((2, 4), 10.0, dtype=np.float32)
+    assert compare_outputs(act, np.zeros((2, 4), dtype=np.float32), 0.05, 0.01)[0]["mismatched_elements"] == 8
+    assert (
+        compare_outputs(act, np.zeros((2, 4), dtype=np.float32), 0.05, 0.01, magnitude=mag)[0]["mismatched_elements"]
+        == 0
+    )
+    assert ROUNDING_SLACK == 2.0**-6
+
+
+def test_unfused_routed_fixes_and_idle_receiver():
+    cfg = MoEBenchConfig(
+        backend="unfused",
+        tokens_per_rank=4,
+        hidden=128,
+        intermediate=128,
+        experts_per_rank=2,
+        top_k=2,
+        layout="rank_major",
+        graph="none",
+    )
+    comm, compute = _MockRoutedComm(), _MockRoutedCompute()
+    layer = UnfusedMoELayer(cfg, 0, "cpu", comm=comm, compute=compute)
+    x = np.random.default_rng(0).standard_normal((4, 128)).astype(np.float32)
+    ids = np.array([[0, 1], [1, 0], [0, 1], [1, 0]], dtype=np.int64)
+    w = np.array([[0.3, 0.7], [0.6, 0.4], [0.25, 0.75], [0.8, 0.2]], dtype=np.float32)
+    layer.setup(x, ids, w, local_counts=[4, 4])
+
+    # Unused expert-major recv/expert_output NOT allocated; metadata accurate; actual combine_buffer verified!
+    assert layer.recv is None and layer.expert_output is None and comm.received_recv_arg is None
+    meta = layer.metadata()
+    assert not meta["expert_major_buffers_allocated"] and meta["routed_compute_path"]
+    assert (
+        meta["compute_output_layout"] == "bf16_native_routed_weighted"
+        and meta["compute_routing"] == "fc2_fused_finalize_bf16_atomic"
+    )
+
+    out = layer.run_layer(x, ids, w)
+    expected = sum(x * (ids[:, s : s + 1] + 1).astype(np.float32) * w[:, s : s + 1] for s in range(2))
+    assert np.allclose(comm.combine_buffer.data, expected, atol=1e-5) and np.allclose(out, expected, atol=1e-5)
+    assert compute.routed_calls >= 2 and compute.expert_major_calls == 0
+    layer.close()
+    assert comm.closed
+
+    # Idle receiver: zeroed once at setup, NEVER during timed iterations!
+    comm_i, comp_i = _MockRoutedComm(), _MockRoutedCompute()
+    idle = UnfusedMoELayer(
+        MoEBenchConfig(
+            backend="unfused",
+            tokens_per_rank=4,
+            hidden=128,
+            intermediate=128,
+            experts_per_rank=2,
+            top_k=1,
+            layout="rank_major",
+            graph="none",
+        ),
+        0,
+        "cpu",
+        comm=comm_i,
+        compute=comp_i,
+    )
+    idle.setup(
+        np.ones((4, 128), dtype=np.float32),
+        np.full((4, 1), -1, dtype=np.int64),
+        np.zeros((4, 1), dtype=np.float32),
+        local_counts=[0, 0],
+    )
+    assert comm_i.combine_buffer.zero_calls == 1
+    for _ in range(5):
+        idle.run_layer(
+            np.ones((4, 128), dtype=np.float32), np.full((4, 1), -1, dtype=np.int64), np.zeros((4, 1), dtype=np.float32)
+        )
+    assert comm_i.combine_buffer.zero_calls == 1 and comp_i.routed_calls == 0
+
+
+def test_megamoe_optional_import_and_mocked_execution():
+    cfg = MoEBenchConfig(
+        backend="megamoe",
+        tokens_per_rank=6,
+        hidden=16,
+        intermediate=16,
+        experts_per_rank=2,
+        top_k=2,
+        input_mode="direct",
+        graph="none",
+    )
+    with mock.patch("importlib.util.find_spec", return_value=None):
+        assert is_megamoe_available() is False
+    layer = MegaMoELayer(cfg, 0, "cpu")
+    assert layer.supports_phases() is False and layer.phase_events() is None
+    with mock.patch.object(layer, "_import_megamoe", side_effect=RuntimeError("MSCCLPP_BUILD_EXT_MEGAMOE=ON")):
+        with pytest.raises(RuntimeError, match="MSCCLPP_BUILD_EXT_MEGAMOE=ON"):
+            layer.setup(np.zeros((6, 16), dtype=np.float32), np.zeros((6, 2), dtype=np.int64), np.ones((6, 2)))
+
+    calls, barriers = [], []
+    layer.context = lambda x, ids, sc, output=None, stream=None: (
+        calls.append(x.shape[0]),
+        np.multiply(x, 3.0, out=output),
+    )
+    layer.bootstrap = SimpleNamespace(barrier=lambda: barriers.append(1))
+    layer._active_tokens = 4
+    layer.inputs, layer.output = np.zeros((4, 16), dtype=np.float32), np.empty((4, 16), dtype=np.float32)
+    layer.ids, layer.scores = np.zeros((4, 2), dtype=np.int32), np.full((4, 2), 0.5, dtype=np.float32)
+    out = layer.run_layer(np.ones((6, 16), dtype=np.float32), layer.ids, layer.scores)
+    assert calls == [4] and np.all(out == 3.0)
+    layer.close()
+    assert len(barriers) == 1 and layer.context is None
+
+
+def test_timed_loop_no_per_iter_barriers_graph_batch_and_end_to_end(tmp_path):
+    # Eager mode: zero per-iter barriers/syncs, exact phase breakdown.
+    clock = [0.0]
+    cfg = MoEBenchConfig(
+        tokens_per_rank=8,
+        hidden=128,
+        intermediate=128,
+        experts_per_rank=2,
+        top_k=2,
+        graph="none",
+        warmup=3,
+        iterations=12,
+    )
+    b = _MockLayer(cfg, 0, "cpu", clock=clock)
+    x, ids, w = (
+        np.ones((8, 128), dtype=np.float32),
+        np.zeros((8, 2), dtype=np.int64),
+        np.full((8, 2), 0.5, dtype=np.float32),
+    )
+    b.setup(x, ids, w)
+    ev, dist = _SpyEventFactory(clock), _SpyDistOps(1)
+    totals, phases, _ = execute_timed_loop(b, x, ids, w, cfg, event_factory=ev, dist_ops=dist, has_layer_graph=False)
+    assert dist.barrier_calls == 1 and ev.sync_calls == 3 and len(totals) == 12
+    assert all(pytest.approx(50.0) == t for t in totals) and all(pytest.approx(25.0) == p["compute_us"] for p in phases)
+
+    # Layer graph with --graph-batch 10 + steady-state priming.
+    clock_g = [0.0]
+    cfg_g = MoEBenchConfig(
+        backend="megamoe",
+        tokens_per_rank=8,
+        hidden=128,
+        intermediate=128,
+        experts_per_rank=2,
+        top_k=2,
+        graph="layer",
+        graph_batch=10,
+        graph_timing="steady-state",
+        warmup=2,
+        iterations=6,
+    )
+    bg = _MockLayer(cfg_g, 0, "cpu", clock=clock_g)
+    bg.setup(x, ids, w)
+    assert bg.capture_graph("layer", 10) is True
+    ev_g, dist_g = _SpyEventFactory(clock_g), _SpyDistOps(1)
+    totals_g, phases_g, _ = execute_timed_loop(
+        bg, x, ids, w, cfg_g, event_factory=ev_g, dist_ops=dist_g, has_layer_graph=True
+    )
+    assert bg.replay_calls == 9 and dist_g.barrier_calls == 1 and ev_g.sync_calls == 3 and phases_g is None
+    assert all(pytest.approx(40.0) == t for t in totals_g)
+
+    # End-to-end --check (initial + changed_input + after_timing), JSON, stability, plotting.
+    paths = []
+    for name, graph, fname in (("unfused", "none", "a.json"), ("megamoe", "layer", "b.json")):
+        clk = [0.0]
+        c = MoEBenchConfig(
+            backend=name,
+            tokens_per_rank=16,
+            hidden=128,
+            intermediate=128,
+            experts_per_rank=4,
+            top_k=2,
+            graph=graph,
+            graph_batch=5,
+            warmup=2,
+            iterations=10,
+            check=True,
+            json_output=str(tmp_path / fname),
+        )
+        s = run_benchmark(
+            c,
+            rank=0,
+            device="cpu",
+            backend=_MockLayer(c, 0, "cpu", clock=clk),
+            inputs=np.random.default_rng(7).standard_normal((16, 128)).astype(np.float32),
+            event_factory=_SpyEventFactory(clk),
+            dist_ops=_SpyDistOps(1),
+        )
+        assert s["correctness"]["status"] == "passed" and set(s["correctness"]["checks"]) == {
+            "initial",
+            "changed_input",
+            "after_timing",
+        }
+        assert (
+            s["stability"]["split_prefix_pass"] is True and not s["metadata"]["timing_methodology"]["per_iter_barrier"]
+        )
+        assert json.loads((tmp_path / fname).read_text(encoding="utf-8"))["schema_version"] == 1
+        paths.append(tmp_path / fname)
+
+    # Changed-input check must catch stale graph buffers!
+    stale_c = MoEBenchConfig(
+        backend="megamoe",
+        tokens_per_rank=8,
+        hidden=128,
+        intermediate=128,
+        experts_per_rank=2,
+        top_k=2,
+        graph="layer",
+        graph_batch=2,
+        warmup=1,
+        iterations=4,
+        check=True,
+    )
+    with pytest.raises(RuntimeError, match="changed_input"):
+        run_benchmark(
+            stale_c,
+            rank=0,
+            device="cpu",
+            backend=_MockLayer(stale_c, 0, "cpu", clock=[0.0], stale_bug=True),
+            inputs=x.copy(),
+            event_factory=_SpyEventFactory([0.0]),
+            dist_ops=_SpyDistOps(1),
+        )
+
+    assert stability_diagnostics([100.0] * 10 + [140.0] * 10)["split_prefix_pass"] is False
+    figs = render_plots(load_summaries(paths), tmp_path / "figs")
+    assert len(figs) == 6 and all(p.exists() and p.stat().st_size > 0 for p in figs)

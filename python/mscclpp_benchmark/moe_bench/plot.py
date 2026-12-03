@@ -1,0 +1,113 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+"""Optional CLI to plot latency and relative delta across moe_bench JSON summaries."""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import json
+from pathlib import Path
+
+PALETTE = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9")
+MARKERS = ("o", "s", "^", "D", "v", "P")
+
+
+def _series_label(summary: dict) -> str:
+    cfg = summary["config"]
+    if cfg["backend"] == "unfused":
+        return f"{cfg['comm']}/{cfg['comm_mode']}/{cfg['effective_layout']} ({cfg['compute']})"
+    return f"{cfg['backend']} ({cfg['weight_dtype']}/{cfg['activation_dtype']}, {cfg['graph']})"
+
+
+def load_summaries(paths: list[Path]) -> list[dict]:
+    records = [json.loads(p.read_text(encoding="utf-8")) for p in paths]
+    if any("latency" not in r or "config" not in r for r in records):
+        raise ValueError("Input JSON is not a moe_bench summary")
+    return records
+
+
+def render_plots(records: list[dict], out_dir: Path, *, title: str | None = None) -> list[Path]:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    grouped: dict[str, dict[str, list[tuple[int, float, float, bool]]]] = defaultdict(lambda: defaultdict(list))
+    for rec in records:
+        lat = rec["latency"]["slowest_rank"]
+        stable = rec.get("stability", {}).get("split_prefix_pass") is not False
+        grouped[rec["config"]["routing"]][_series_label(rec)].append(
+            (int(rec["config"]["tokens_per_rank"]), float(lat["median_us"]), float(lat["p95_us"]), stable)
+        )
+
+    routings = sorted(grouped)
+    labels = sorted({lbl for by_lbl in grouped.values() for lbl in by_lbl})
+    outputs: list[Path] = []
+
+    for idx_m, (metric, ylabel) in enumerate((("median", "Median latency (us)"), ("p95", "P95 latency (us)"))):
+        fig, axes = plt.subplots(1, len(routings), figsize=(4.5 * len(routings), 4.0), sharey=True, squeeze=False)
+        fig.suptitle(title or f"Unified MoE Benchmark — {metric} latency", fontsize=11)
+        for ax, routing in zip(axes[0], routings):
+            ax.set(title=routing, xscale="log", yscale="log", xlabel="Tokens / rank")
+            ax.set_xscale("log", base=2)
+            ax.set_yscale("log", base=2)
+            ax.grid(True, axis="y", alpha=0.35)
+            for i, lbl in enumerate(labels):
+                pts = sorted(grouped[routing].get(lbl, []))
+                if not pts:
+                    continue
+                xs, ys = [p[0] for p in pts], [p[1 + idx_m] for p in pts]
+                col, mk = PALETTE[i % len(PALETTE)], MARKERS[i % len(MARKERS)]
+                ax.plot(xs, ys, color=col, lw=1.3, alpha=0.85, label=lbl)
+                for x, y, (_, _, _, st) in zip(xs, ys, pts):
+                    ax.plot(x, y, color=col, marker=mk, ms=5.5, mfc=col if st else "white", mew=1.2)
+        axes[0][0].set_ylabel(ylabel)
+        handles, leg = axes[0][0].get_legend_handles_labels()
+        if handles:
+            fig.legend(handles, leg, loc="lower center", ncol=min(len(handles), 3), frameon=False, fontsize=8.5)
+        fig.tight_layout(rect=(0, 0.08, 1, 0.93))
+        for ext in ("png", "svg"):
+            p = out_dir / f"latency_{metric}.{ext}"
+            fig.savefig(p, dpi=180)
+            outputs.append(p)
+        plt.close(fig)
+
+    if len(labels) == 2:
+        b_lbl, c_lbl = labels
+        fig, axes = plt.subplots(1, len(routings), figsize=(4.5 * len(routings), 3.6), sharey=True, squeeze=False)
+        fig.suptitle(title or f"Relative median delta: ({c_lbl} - {b_lbl}) / {b_lbl} (%)", fontsize=10)
+        for ax, routing in zip(axes[0], routings):
+            ax.set(title=routing, xlabel="Tokens / rank")
+            ax.set_xscale("log", base=2)
+            ax.axhline(0.0, color="#666666", lw=0.9)
+            ax.grid(True, axis="y", alpha=0.35)
+            bm = {t: m for t, m, _, _ in grouped[routing].get(b_lbl, [])}
+            cm = {t: m for t, m, _, _ in grouped[routing].get(c_lbl, [])}
+            xs = sorted(set(bm) & set(cm))
+            if xs:
+                ax.plot(xs, [100.0 * (cm[t] - bm[t]) / bm[t] for t in xs], color="#253447", marker="o", lw=1.3)
+        axes[0][0].set_ylabel("Median delta (%)")
+        fig.tight_layout(rect=(0, 0, 1, 0.92))
+        for ext in ("png", "svg"):
+            p = out_dir / f"delta_median.{ext}"
+            fig.savefig(p, dpi=180)
+            outputs.append(p)
+        plt.close(fig)
+    return outputs
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--inputs", nargs="+", type=Path, required=True)
+    p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--title", default=None)
+    args = p.parse_args(argv)
+    for out in render_plots(load_summaries(args.inputs), args.out_dir, title=args.title):
+        print(out)
+
+
+if __name__ == "__main__":
+    main()
