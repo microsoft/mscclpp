@@ -1,5 +1,5 @@
 // Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
+// Licensed under the MIT License.
 
 #include "registered_memory.hpp"
 
@@ -163,17 +163,28 @@ RegisteredMemory::Impl::Impl(const std::vector<char>::const_iterator& begin,
   } else if (transports.has(Transport::CudaIpc)) {
     // When transports include both CudaIpc and IB (e.g., CudaIpc | IB0),
     // try CudaIpc first and fall back to IB on failure.
-    auto entry = getTransportInfo(Transport::CudaIpc);
-    bool hasIB = (transports & AllIBTransports).any();
+    auto handle = getTransportInfo(Transport::CudaIpc).gpuIpcMemHandle;
+    const bool hasIB = (transports & AllIBTransports).any();
+    const bool isSameHost = getHostHash() == this->hostHash;
+    if (!isSameHost) {
+      // Runtime IPC handles and POSIX file descriptors are local to the exporting host.
+      handle.typeFlags &= GpuIpcMemHandle::Type::Fabric;
+      if (handle.typeFlags == GpuIpcMemHandle::Type::None) {
+        if (!hasIB) {
+          THROW(GPU, Error, ErrorCode::InvalidUsage, "Cross-host CudaIpc requires a CUDA Fabric handle");
+        }
+        INFO(GPU, "No CUDA Fabric handle from remote host; using IB transport");
+        return;
+      }
+    }
     try {
-      auto gpuIpcMem = GpuIpcMem::create(entry.gpuIpcMemHandle);
+      auto gpuIpcMem = GpuIpcMem::create(handle);
       this->remoteMemMap = gpuIpcMem->map();
       this->data = this->remoteMemMap.get();
     } catch (const BaseError& e) {
       if (!hasIB) {
         throw;
       }
-      bool isSameHost = (getHostHash() == this->hostHash);
       if (isSameHost) {
         WARN(GPU, "CudaIpc import failed on same host, falling back to IB transport: ", e.what());
       } else {
