@@ -13,8 +13,8 @@
 
 #include "logger.hpp"
 
-#if !defined(MSCCLPP_GPUNETIO_LIB_NAME)
-#error "MSCCLPP_GPUNETIO_LIB_NAME must be defined by the build system"
+#if !defined(MSCCLPP_GPUNETIO_LIB_NAME) || !defined(MSCCLPP_GPUNETIO_INSTALL_LIBDIR)
+#error "MSCCLPP_GPUNETIO_LIB_NAME and MSCCLPP_GPUNETIO_INSTALL_LIBDIR must be defined by the build system"
 #endif
 
 namespace mscclpp {
@@ -52,7 +52,7 @@ void* openGpuNetIoLibrary() {
   }
 
   // Prefer the copy installed next to libmscclpp, so a GPUNetIO library elsewhere in the loader path is not used by
-  // accident.
+  // accident. When libmscclpp is linked statically, this is the directory of the consumer binary instead.
   Dl_info info;
   if (::dladdr(reinterpret_cast<void*>(&openGpuNetIoLibrary), &info) && info.dli_fname) {
     std::string self(info.dli_fname);
@@ -66,6 +66,9 @@ void* openGpuNetIoLibrary() {
     void* handle = tryOpen(name, errors);
     if (handle) return handle;
   }
+  // Last resort: the library directory of the configured install prefix.
+  void* handle = tryOpen(std::string(MSCCLPP_GPUNETIO_INSTALL_LIBDIR "/") + MSCCLPP_GPUNETIO_LIB_NAME, errors);
+  if (handle) return handle;
   THROW(NET, Error, ErrorCode::SystemError,
         "IB Device mode requires the DOCA GPUNetIO host library, which could not be loaded. Install ",
         MSCCLPP_GPUNETIO_LIB_NAME, " next to libmscclpp or set MSCCLPP_GPUNETIO_SO. Tried:", errors);

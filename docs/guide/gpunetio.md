@@ -29,8 +29,15 @@ The GPUNetIO license is installed to `share/licenses/mscclpp/gpunetio`.
 
 1. The path in `MSCCLPP_GPUNETIO_SO`, if set. It must provide the open-source DOCA GPUNetIO host API that MSCCL++ is
    built against (`doca_verbs_dev_open`, `doca_gpu_verbs_create_qp_hl`, ...).
-2. `libmscclpp_gpunetio.so.<SOVERSION>` in the directory that contains `libmscclpp.so`.
+2. `libmscclpp_gpunetio.so.<SOVERSION>` in the directory that contains `libmscclpp.so`. With the static
+   `libmscclpp.a`, this is the directory of the binary that links it.
 3. `libmscclpp_gpunetio.so.<SOVERSION>`, then `libmscclpp_gpunetio.so`, through the dynamic loader search path.
+4. `libmscclpp_gpunetio.so.<SOVERSION>` in the `lib` directory of the install prefix configured at build time.
+
+Binaries that link the static `libmscclpp.a` from the build tree get the build-tree library directory in their
+runtime search path automatically. Installed static consumers find the library through step 4, provided it is
+installed to the configured prefix. Otherwise, add its directory to the binary's `RPATH` or `LD_LIBRARY_PATH`, or set
+`MSCCLPP_GPUNETIO_SO`.
 
 Applications that do not use the Device mode never load the library. `libmscclpp_gpunetio.so` exports only the public
 DOCA GPUNetIO and DOCA Verbs host API and is linked with `-Bsymbolic`; its internal ibverbs, mlx5dv, CUDA driver and
