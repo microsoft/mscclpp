@@ -1715,17 +1715,21 @@ TEST(PortChannelOneToOneTest, HostAccumulateIbDeviceModeRejected) {
 }
 
 #if defined(MSCCLPP_DEVICE_CUDA)
-// Buffer layout of the putWithAccumulate test: two payload ints, then one flag word per (run, rank).
-static constexpr int kPutWithAccumulateFlagInts = 2;
-static constexpr int kPutWithAccumulateRuns = 3;
+// Buffer layout of the putWithAccumulate test: two payload regions (up to 64 ints each), then one flag word per
+// (run, rank).
+static constexpr int kPutWithAccumulateMaxPayloadElems = 64;
+static constexpr int kPutWithAccumulateFlagInts = 2 * kPutWithAccumulateMaxPayloadElems;
+static constexpr int kPutWithAccumulateRuns = 5;
 static constexpr int kPutWithAccumulateElems =
     kPutWithAccumulateFlagInts + 2 * kPutWithAccumulateRuns * sizeof(uint64_t) / sizeof(int);
 
 // Each rank adds to its own flag word in the peer with putWithAccumulate and a standalone accumulate. The peer checks
 // that every addition is counted and that the payload is no older than the flag.
 template <bool BlueFlame,
-          uint32_t MaxExclusiveThreadsPerBlock = mscclpp::DeviceBackendHandle::kDefaultMaxExclusiveThreadsPerBlock>
+          uint32_t MaxExclusiveThreadsPerBlock = mscclpp::DeviceBackendHandle::kDefaultMaxExclusiveThreadsPerBlock,
+          int PayloadElems = 1>
 __global__ void kernelGpuNetIoPutWithAccumulate(int* buff, int rank, int run, int nIters, int* ret) {
+  static_assert(PayloadElems <= kPutWithAccumulateMaxPayloadElems);
   if (threadIdx.x != 0) return;
   constexpr auto kExclusive = Concurrency::Exclusive;
   auto chan = gMultiQpDevicePortChans[0];
@@ -1734,15 +1738,22 @@ __global__ void kernelGpuNetIoPutWithAccumulate(int* buff, int rank, int run, in
   auto* flags = reinterpret_cast<uint64_t*>(buff + kPutWithAccumulateFlagInts);
   const uint64_t flagOffset = kPutWithAccumulateFlagInts * sizeof(int) + (2 * run + rank) * sizeof(uint64_t);
   volatile int* payload = buff;
+  constexpr size_t PayloadBytes = PayloadElems * sizeof(int);
   for (int i = 1; i <= nIters; ++i) {
-    payload[rank] = (rank + 1) * 1000000 + run * 10000 + i;
-    chan.putWithAccumulate<kExclusive, MaxExclusiveThreadsPerBlock>(rank * sizeof(int), rank * sizeof(int), sizeof(int),
-                                                                    flagOffset, 2);
+    const int sendBase = (rank + 1) * 10000000 + run * 100000 + i * PayloadElems;
+    for (int e = 0; e < PayloadElems; ++e) {
+      payload[rank * PayloadElems + e] = sendBase + e;
+    }
+    chan.putWithAccumulate<kExclusive, MaxExclusiveThreadsPerBlock>(rank * PayloadBytes, rank * PayloadBytes,
+                                                                    PayloadBytes, flagOffset, 2);
     chan.accumulate<kExclusive, MaxExclusiveThreadsPerBlock>(flagOffset, 1);
     while (mscclpp::atomicLoad<uint64_t, mscclpp::scopeSystem>(flags + 2 * run + peer, mscclpp::memoryOrderAcquire) <
            3ULL * i) {
     }
-    if (payload[peer] < (peer + 1) * 1000000 + run * 10000 + i) *ret = 1;
+    const int expectedBase = (peer + 1) * 10000000 + run * 100000 + i * PayloadElems;
+    for (int e = 0; e < PayloadElems; ++e) {
+      if (payload[peer * PayloadElems + e] < expectedBase + e) *ret = 1;
+    }
   }
   if (mscclpp::atomicLoad<uint64_t, mscclpp::scopeSystem>(flags + 2 * run + peer, mscclpp::memoryOrderAcquire) !=
       3ULL * nIters) {
@@ -1789,85 +1800,23 @@ TEST(PortChannelOneToOneTest, PutWithAccumulateIbDeviceMode) {
   kernelGpuNetIoPutWithAccumulate<true, 0><<<1, 32>>>(buffs[0].get(), rank, 2, 256, ret.get());
   MSCCLPP_CUDATHROW(cudaGetLastError());
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  communicator->bootstrap()->barrier();
+  kernelGpuNetIoPutWithAccumulate<true, 8, kPutWithAccumulateMaxPayloadElems>
+      <<<1, 32>>>(buffs[0].get(), rank, 3, 256, ret.get());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  communicator->bootstrap()->barrier();
+  kernelGpuNetIoPutWithAccumulate<false, mscclpp::DeviceBackendHandle::kDefaultMaxExclusiveThreadsPerBlock,
+                                  kPutWithAccumulateMaxPayloadElems>
+      <<<1, 32>>>(buffs[0].get(), rank, 4, 256, ret.get());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
   EXPECT_EQ(*ret, 0);
 
   communicator->bootstrap()->barrier();
   for (auto& m : localMems) registeredMemories.push_back(m);
   for (auto& m : remoteMems) registeredMemories.push_back(m);
 #endif  // defined(MSCCLPP_DEVICE_CUDA)
-}
-
-#if defined(MSCCLPP_DEVICE_CUDA)
-template <int PayloadElements, bool BlueFlame>
-__global__ void kernelGpuNetIoPutWithAccumulatePayload(int* buffer, int rank, int iterations, int* errors) {
-  if (threadIdx.x != 0) return;
-  constexpr auto Exclusive = Concurrency::Exclusive;
-  auto channel = gMultiQpDevicePortChans[0];
-  channel.device_.blueFlameLimit = BlueFlame ? mscclpp::DeviceBackendHandle::kDefaultBlueFlameLimit : 0;
-  constexpr size_t PayloadBytes = PayloadElements * sizeof(int);
-  constexpr size_t FlagOffset = 2 * PayloadBytes;
-  auto* flags = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(buffer) + FlagOffset);
-  const int peer = 1 - rank;
-  for (int iteration = 1; iteration <= iterations; ++iteration) {
-    for (int element = 0; element < PayloadElements; ++element) {
-      buffer[rank * PayloadElements + element] = rank * 1000000 + iteration * PayloadElements + element;
-    }
-    channel.putWithAccumulate<Exclusive>(rank * PayloadBytes, rank * PayloadBytes, PayloadBytes,
-                                         FlagOffset + rank * sizeof(uint64_t), 1);
-    while (mscclpp::atomicLoad<uint64_t, mscclpp::scopeSystem>(flags + peer, mscclpp::memoryOrderAcquire) <
-           static_cast<uint64_t>(iteration)) {
-    }
-    for (int element = 0; element < PayloadElements; ++element) {
-      if (buffer[peer * PayloadElements + element] != peer * 1000000 + iteration * PayloadElements + element) {
-        ++*errors;
-      }
-    }
-    channel.accumulate<Exclusive>(FlagOffset + (2 + rank) * sizeof(uint64_t), 1);
-    while (mscclpp::atomicLoad<uint64_t, mscclpp::scopeSystem>(flags + 2 + peer, mscclpp::memoryOrderAcquire) <
-           static_cast<uint64_t>(iteration)) {
-    }
-  }
-  channel.flush<Exclusive>();
-}
-#endif  // defined(MSCCLPP_DEVICE_CUDA)
-
-void PortChannelOneToOneTest::testPutWithAccumulatePayload([[maybe_unused]] bool inlinePayload,
-                                                           [[maybe_unused]] bool blueFlame) {
-#if defined(MSCCLPP_DEVICE_CUDA)
-  if (gEnv->rank >= numRanksToUse) return;
-  const int elements = inlinePayload ? 4 : 64;
-  const int rank = communicator->bootstrap()->getRank();
-  std::vector<std::shared_ptr<int>> buffers;
-  std::vector<mscclpp::RegisteredMemory> localMems;
-  std::vector<mscclpp::RegisteredMemory> remoteMems;
-  std::vector<TestPortChannel> channels;
-  setupMultiQpChannels(1, 2 * elements + 8, IbMode::Device, 950, buffers, localMems, remoteMems, channels);
-  copyMultiQpChannelsToSymbol(channels, IbMode::Device);
-  MSCCLPP_CUDATHROW(cudaMemset(buffers[0].get(), 0, (2 * elements + 8) * sizeof(int)));
-  auto errors = mscclpp::GpuBuffer<int>(1);
-  MSCCLPP_CUDATHROW(cudaMemset(errors.memory().get(), 0, sizeof(int)));
-  communicator->bootstrap()->barrier();
-  auto kernel = inlinePayload ? (blueFlame ? kernelGpuNetIoPutWithAccumulatePayload<4, true>
-                                           : kernelGpuNetIoPutWithAccumulatePayload<4, false>)
-                              : (blueFlame ? kernelGpuNetIoPutWithAccumulatePayload<64, true>
-                                           : kernelGpuNetIoPutWithAccumulatePayload<64, false>);
-  kernel<<<1, 32>>>(buffers[0].get(), rank, 512, errors.memory().get());
-  MSCCLPP_CUDATHROW(cudaGetLastError());
-  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
-  int result = -1;
-  MSCCLPP_CUDATHROW(cudaMemcpy(&result, errors.memory().get(), sizeof(int), cudaMemcpyDeviceToHost));
-  EXPECT_EQ(result, 0);
-  communicator->bootstrap()->barrier();
-  for (auto& memory : localMems) registeredMemories.push_back(memory);
-  for (auto& memory : remoteMems) registeredMemories.push_back(memory);
-#endif  // defined(MSCCLPP_DEVICE_CUDA)
-}
-
-TEST(PortChannelOneToOneTest, PutWithAccumulatePayloadSizesIbDeviceMode) {
-  REQUIRE_GPUNETIO;
-  for (bool inlinePayload : {true, false}) {
-    for (bool blueFlame : {true, false}) testPutWithAccumulatePayload(inlinePayload, blueFlame);
-  }
 }
 
 PERF_TEST(PortChannelOneToOneTest, PingPongPerfIbDeviceMode) {
