@@ -105,7 +105,7 @@ def test_builtin_requires_neither_compiler_nor_gpu(monkeypatch):
 
 @pytest.fixture
 def compiler_fixture(tmp_path, monkeypatch):
-    package, source, cutlass, cuda = [tmp_path / name for name in ("package", "source", "cutlass", "cuda")]
+    package, source, cuda = [tmp_path / name for name in ("package", "source", "cuda")]
     for path in (
         package / "include/mscclpp/version.hpp",
         package / "lib/libmscclpp.so.0",
@@ -113,13 +113,12 @@ def compiler_fixture(tmp_path, monkeypatch):
         source / "megamoe_launch.cu",
         source / "megamoe_jit.cu",
         source / "include/megamoe_kernel.hpp",
-        cutlass / "include/cutlass/gemm/collective/sm100_blockscaled_mma_warpspecialized.hpp",
+        source / "include/korpa/sm100/umma.hpp",
         cuda / "lib64/libcudart.so",
     ):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("fixture")
     monkeypatch.setenv("CUDA_HOME", str(cuda))
-    monkeypatch.setenv("MSCCLPP_MEGAMOE_CUTLASS_ROOT", str(cutlass))
     monkeypatch.setenv("MSCCLPP_MEGAMOE_CUDA_INCLUDE_DIRS", "")
     monkeypatch.setattr(jit, "_package_root", lambda: package)
     monkeypatch.setattr(jit, "_source_root", lambda: source)
@@ -133,7 +132,7 @@ def compiler_fixture(tmp_path, monkeypatch):
         Path(command[command.index("-o") + 1]).write_bytes(b"compiled_fixture")
 
     monkeypatch.setattr(jit, "_run", run)
-    return tmp_path / "cache", commands, cutlass
+    return tmp_path / "cache", commands, package
 
 
 def _tuned(**overrides):
@@ -316,14 +315,17 @@ def test_cache_only_loading_does_not_invoke_compiler(compiler_fixture, monkeypat
 
 
 def test_changed_headers_or_config_get_new_cache_key(compiler_fixture):
-    cache, commands, cutlass = compiler_fixture
+    cache, commands, package = compiler_fixture
     first = jit.compile_kernel(_tuned(), cache_dir=cache)
-    header = cutlass / "include/cutlass/gemm/collective/sm100_blockscaled_mma_warpspecialized.hpp"
+    header = package / "include/mscclpp/version.hpp"
     header.write_text("changed header")
     second = jit.compile_kernel(_tuned(), cache_dir=cache)
-    third = jit.compile_kernel(_tuned(load_stages=6), cache_dir=cache)
-    assert len({first.key, second.key, third.key}) == 3
-    assert len(commands) == 12
+    korpa_header = jit._source_root() / "include/korpa/sm100/umma.hpp"
+    korpa_header.write_text("changed korpa header")
+    third = jit.compile_kernel(_tuned(), cache_dir=cache)
+    fourth = jit.compile_kernel(_tuned(load_stages=6), cache_dir=cache)
+    assert len({first.key, second.key, third.key, fourth.key}) == 4
+    assert len(commands) == 16
 
 
 def test_corrupt_or_stale_cache_is_rejected(compiler_fixture, monkeypatch):

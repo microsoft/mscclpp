@@ -258,7 +258,7 @@ __device__ void joinAndCombineOutputs(const KernelParams& params, int nTokens, _
 template <int Threads, bool CombineRouteWeights, bool TriggerNext = false>
 __global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKernel(
     const uint4* __restrict__ partial, const int32_t* __restrict__ routeIds, const float* __restrict__ routeWeights,
-    __bfloat16* __restrict__ output, int tokens, int vectors, cutlass::FastDivmod tokenTasks, int topK) {
+    __bfloat16* __restrict__ output, int tokens, int vectors, hal::TaskDivmod tokenTasks, int topK) {
   constexpr int Elements = mscclpp::bf16x8::Size;
   constexpr int WarpsPerCta = Threads / WARP_SIZE;
   constexpr int SlotBatch = 4;

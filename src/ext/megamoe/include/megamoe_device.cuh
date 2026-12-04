@@ -4,8 +4,6 @@
 #ifndef MSCCLPP_EXT_MEGAMOE_DEVICE_CUH_
 #define MSCCLPP_EXT_MEGAMOE_DEVICE_CUH_
 
-#include <cutlass/fast_math.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <mscclpp/bulk_device.hpp>
@@ -367,8 +365,8 @@ struct KernelParameters {
   Resource<Workspace> workspace;
   void* local;
   const uint64_t* peers;
-  Resource<cutlass::FastDivmod> fc1TaskDivisor;
-  Resource<cutlass::FastDivmod> fc2TaskDivisor;
+  Resource<hal::TaskDivmod> fc1TaskDivisor;
+  Resource<hal::TaskDivmod> fc2TaskDivisor;
   Resource<typename Types::Mainloop::Params> fc1;
   Resource<typename Types::Mainloop::Params> fc2;
 };

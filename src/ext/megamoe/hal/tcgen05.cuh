@@ -4,112 +4,94 @@
 #ifndef MSCCLPP_EXT_MEGAMOE_HAL_TCGEN05_CUH_
 #define MSCCLPP_EXT_MEGAMOE_HAL_TCGEN05_CUH_
 
-#include <cutlass/arch/barrier.h>
-#include <cutlass/arch/reg_reconfig.h>
-
 #include <cstdint>
-#include <cute/arch/tmem_allocator_sm100.hpp>
-#include <cute/tensor.hpp>
+#include <korpa/sm100/sync.hpp>
+#include <korpa/sm100/tmem.hpp>
+#include <korpa/sm100/umma.hpp>
+#include <mscclpp/device.hpp>
 
 #include "hal/arch.cuh"
 
 namespace mscclpp::megamoe::hal {
 
-using ClusterBarrier = cutlass::arch::ClusterBarrier;
-using ReservedBarrier = cutlass::arch::ReservedNamedBarriers;
+using ClusterBarrier = uint64_t;
 
-inline constexpr ReservedBarrier EpilogueBarrierId = ReservedBarrier::EpilogueBarrier;
-inline constexpr ReservedBarrier TransformBarrierId = ReservedBarrier::TransformBarrier;
+// Hardware named-barrier IDs.
+inline constexpr uint32_t EpilogueBarrierId = korpa::sm100::kEpilogueBarrierId;
+inline constexpr uint32_t TransformBarrierId = korpa::sm100::kTransformBarrierId;
+inline constexpr uint32_t FirstUserBarrierId = korpa::sm100::kFirstUserBarrierId;
 
-template <int ClusterSize>
-using TmemAllocator = cute::conditional_t<ClusterSize == 1, cute::TMEM::Allocator1Sm, cute::TMEM::Allocator2Sm>;
+template <int TileN = 128>
+__host__ __device__ constexpr uint32_t accumulatorStage(uint32_t base, int stage) {
+  return base + uint32_t(TileN * stage);
+}
 
-MSCCLPP_DEVICE_INLINE void clusterSync() { cute::cluster_sync(); }
+#if defined(__CUDACC__)
 
-MSCCLPP_DEVICE_INLINE dim3 blockIdInCluster() { return cute::block_id_in_cluster(); }
+MSCCLPP_DEVICE_INLINE void clusterSync() { korpa::sm100::cluster_sync(); }
 
-MSCCLPP_DEVICE_INLINE bool electOneSync() { return cute::elect_one_sync(); }
+MSCCLPP_DEVICE_INLINE dim3 blockIdInCluster() {
+  return {korpa::sm100::cluster_id_x(), korpa::sm100::cluster_id_y(), korpa::sm100::cluster_id_z()};
+}
 
-MSCCLPP_DEVICE_INLINE void fenceBarrierInit() { cutlass::arch::fence_barrier_init(); }
+MSCCLPP_DEVICE_INLINE bool electOneSync() { return korpa::sm100::warp_elect(); }
 
-MSCCLPP_DEVICE_INLINE void fenceAsyncShared() { cutlass::arch::fence_view_async_shared(); }
+MSCCLPP_DEVICE_INLINE void fenceBarrierInit() { korpa::sm100::fence_mbar_init_cluster(); }
 
-MSCCLPP_DEVICE_INLINE void fenceTmemLoad() { cutlass::arch::fence_view_async_tmem_load(); }
-
-MSCCLPP_DEVICE_INLINE void fenceTmemStore() { cutlass::arch::fence_view_async_tmem_store(); }
+MSCCLPP_DEVICE_INLINE void fenceTmemLoad() { korpa::sm100::tmem_wait_load(); }
 
 template <uint32_t RegCount>
 MSCCLPP_DEVICE_INLINE void regAlloc() {
-  cutlass::arch::warpgroup_reg_alloc<RegCount>();
+#if !defined(CUDA_CTA_RECONFIG_ACTIVATED) || CUDA_CTA_RECONFIG_ACTIVATED
+  korpa::sm100::reg_inc_wg<RegCount>();
+#endif
 }
 
 template <uint32_t RegCount>
 MSCCLPP_DEVICE_INLINE void regDealloc() {
-  cutlass::arch::warpgroup_reg_dealloc<RegCount>();
+#if !defined(CUDA_CTA_RECONFIG_ACTIVATED) || CUDA_CTA_RECONFIG_ACTIVATED
+  korpa::sm100::reg_dec_wg<RegCount>();
+#endif
 }
 
-template <class BarrierId>
-MSCCLPP_DEVICE_INLINE void namedBarrierSync(int numThreads, BarrierId barrierId) {
-  cutlass::arch::NamedBarrier::sync(numThreads, barrierId);
+MSCCLPP_DEVICE_INLINE void namedBarrierSync(int numThreads, uint32_t barrierId) {
+  korpa::sm100::bar_sync_cta(barrierId, static_cast<uint32_t>(numThreads));
 }
 
-template <class BarrierId>
-MSCCLPP_DEVICE_INLINE void namedBarrierArrive(int numThreads, BarrierId barrierId) {
-  cutlass::arch::NamedBarrier::arrive(numThreads, barrierId);
+MSCCLPP_DEVICE_INLINE void namedBarrierArrive(int numThreads, uint32_t barrierId) {
+  korpa::sm100::bar_arrive_cta(barrierId, static_cast<uint32_t>(numThreads));
 }
 
-template <class BarrierPtr>
-MSCCLPP_DEVICE_INLINE uint32_t testClusterBarrierWait(BarrierPtr barrier, uint32_t phase, uint32_t pred) {
-  return cutlass::arch::ClusterBarrier::test_wait(barrier, phase, pred);
+MSCCLPP_DEVICE_INLINE uint32_t testClusterBarrierWait(const uint64_t* barrier, uint32_t phase, uint32_t pred = 1u) {
+  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(barrier));
+  return korpa::sm100::mbar_test_wait_parity_cta(addr, phase, pred) ? 1u : 0u;
 }
 
-template <class BarrierPtr>
-MSCCLPP_DEVICE_INLINE void arriveAndExpectTx(BarrierPtr barrier, uint32_t txBytes) {
-  cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(barrier, txBytes);
+MSCCLPP_DEVICE_INLINE void arriveAndExpectTx(const uint64_t* barrier, uint32_t txBytes) {
+  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(barrier));
+  korpa::sm100::mbar_arrive_tx_cta(addr, txBytes);
 }
 
-template <int Stages, class FullBarrier, class EmptyBarrier>
-MSCCLPP_DEVICE_INLINE void initBarrierArrayPairAligned(FullBarrier& fullBarriers, EmptyBarrier& emptyBarriers,
-                                                       int producerCount, int consumerCount) {
-  cutlass::arch::detail::initialize_barrier_array_pair_aligned<FullBarrier, EmptyBarrier, Stages>(
-      fullBarriers, emptyBarriers, producerCount, consumerCount);
-}
+template <int ClusterSize>
+struct TmemAllocator {
+  static_assert(ClusterSize == 1 || ClusterSize == 2);
 
-template <class TiledMma>
-MSCCLPP_DEVICE_INLINE void setMmaRuntimeN(TiledMma& tiledMma, int validRows) {
-  tiledMma.idesc_.n_dim_ = ((validRows + 15) / 16 * 16) >> 3;
-}
+  MSCCLPP_DEVICE_INLINE void allocate(int columns, uint32_t* dst) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+    korpa::sm100::tmem_alloc<ClusterSize>(addr, static_cast<uint32_t>(columns));
+  }
 
-template <class TiledMma>
-MSCCLPP_DEVICE_INLINE void resetMmaAccumulate(TiledMma& tiledMma) {
-  tiledMma.accumulate_ = cute::UMMA::ScaleOut::Zero;
-}
+  MSCCLPP_DEVICE_INLINE void free(uint32_t tmem, int columns) {
+    korpa::sm100::tmem_dealloc<ClusterSize>(tmem, static_cast<uint32_t>(columns));
+  }
 
-template <class TiledMma>
-MSCCLPP_DEVICE_INLINE void enableMmaAccumulate(TiledMma& tiledMma) {
-  tiledMma.accumulate_ = cute::UMMA::ScaleOut::One;
-}
-
-template <class TiledMma>
-MSCCLPP_DEVICE_INLINE uint32_t makeMmaInstrDesc(const TiledMma& tiledMma) {
-  return uint32_t(cute::UMMA::make_runtime_instr_desc<>(tiledMma.idesc_) >> 32);
-}
-
-template <class TiledMma>
-MSCCLPP_DEVICE_INLINE uint32_t makeMmaInstrDesc(const TiledMma& tiledMma, uint32_t scaleA, uint32_t scaleB) {
-  return uint32_t(cute::UMMA::make_runtime_instr_desc_block_scaled<>(tiledMma.idesc_, scaleA, scaleB) >> 32);
-}
+  MSCCLPP_DEVICE_INLINE void release_allocation_lock() { korpa::sm100::tmem_relinquish<ClusterSize>(); }
+};
 
 template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE void issueMmaF16(uint32_t destination, uint32_t weightAddress, uint64_t activationDescriptor,
                                        uint32_t instruction, uint32_t accumulate) {
-  asm volatile(
-      "{ .reg .pred p; setp.ne.b32 p, %4, 0;"
-      "tcgen05.mma.cta_group::2.kind::f16 [%0], [%1], %2, %3,"
-      "{%5,%5,%5,%5,%5,%5,%5,%5}, p; }"
-      :
-      : "r"(destination), "r"(weightAddress), "l"(activationDescriptor), "r"(instruction), "r"(accumulate),
-        "r"(uint32_t(0)));
+  korpa::sm100::umma_mma_bf16_ts<2>(destination, weightAddress, activationDescriptor, instruction, accumulate);
 }
 
 template <int ClusterSize, class Arch = ActiveArch>
@@ -117,62 +99,44 @@ MSCCLPP_DEVICE_INLINE void issueMmaBlockScaled(uint32_t destination, uint64_t de
                                                uint32_t instruction, uint32_t scaleA, uint32_t scaleB,
                                                uint32_t accumulate) {
   static_assert(ClusterSize == 1 || ClusterSize == 2);
-  if constexpr (ClusterSize == 1) {
-    asm volatile(
-        "{ .reg .pred p; setp.ne.b32 p, %6, 0;"
-        "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0], %1, %2, %3, [%4], [%5], p; }"
-        :
-        : "r"(destination), "l"(descriptorA), "l"(descriptorB), "r"(instruction), "r"(scaleA), "r"(scaleB),
-          "r"(accumulate));
-  } else {
-    asm volatile(
-        "{ .reg .pred p; setp.ne.b32 p, %6, 0;"
-        "tcgen05.mma.cta_group::2.kind::mxf8f6f4.block_scale [%0], %1, %2, %3, [%4], [%5], p; }"
-        :
-        : "r"(destination), "l"(descriptorA), "l"(descriptorB), "r"(instruction), "r"(scaleA), "r"(scaleB),
-          "r"(accumulate));
-  }
+  korpa::sm100::umma_mma_mxfp4_mxfp8<ClusterSize>(destination, descriptorA, descriptorB, instruction, scaleA, scaleB,
+                                                  accumulate);
 }
 
-template <int CtaTileM, int ChunkTokens, int ReadTokens, class Arch = ActiveArch, class Matrix>
-MSCCLPP_DEVICE_INLINE auto loadFc1Accumulators(const Matrix& matrix, int tokenOffset, int readerGroup, int readerThread,
-                                               int validRows) {
-  using namespace cute;
-  auto acc = local_tile(matrix, make_shape(Int<CtaTileM>{}, Int<ReadTokens>{}),
-                        make_coord(0, tokenOffset / ReadTokens + readerGroup));
-  auto copyOp = make_tmem_copy(SM100_TMEM_LOAD_32dp32b8x{}, acc);
-  auto threadCopy = copyOp.get_slice(readerThread);
-  auto source = threadCopy.partition_S(acc);
-  auto identity = make_identity_tensor(make_shape(Int<CtaTileM>{}, Int<ChunkTokens>{}));
-  auto readIdentity = local_tile(identity, make_shape(Int<CtaTileM>{}, Int<ReadTokens>{}), make_coord(0, readerGroup));
-  auto coordinates = threadCopy.partition_D(readIdentity);
-  auto values = make_tensor<float>(shape(coordinates));
-  if (readerGroup * ReadTokens < validRows) copy(copyOp, source, values);
-  fenceTmemLoad();
-  return values;
+template <int ClusterSize, class Arch = ActiveArch>
+MSCCLPP_DEVICE_INLINE void copyScaleAtomToTmem(uint32_t tmemAddress, uint64_t smemDescriptor) {
+  static_assert(ClusterSize == 1 || ClusterSize == 2);
+  korpa::sm100::utccp_cp_32x128b<ClusterSize>(tmemAddress, smemDescriptor);
+}
+
+template <int ReadTokens, class Arch = ActiveArch>
+MSCCLPP_DEVICE_INLINE void loadFc1Accumulators(uint32_t address, uint32_t (&values)[ReadTokens]) {
+  static_assert(ReadTokens == 8 || ReadTokens == 16 || ReadTokens == 32);
+#pragma unroll
+  for (int token = 0; token < ReadTokens; token += 8) {
+    uint32_t chunk[8];
+    korpa::sm100::tmem_load_32x32b<8>(address + uint32_t(token), chunk);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) values[token + i] = chunk[i];
+  }
 }
 
 // 16-datapath TMEM loads return stmatrix fragments: for each 8-column group, thread t receives lanes t/4 and
 // t/4 + 8 at columns 2(t%4) and 2(t%4) + 1.
 template <int Groups, class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE void loadFc2Accumulators(uint32_t address, uint32_t (&data)[4 * Groups]) {
-  using namespace cute;
-  if constexpr (Groups == 4) {
-    SM100_TMEM_LOAD_16dp256b4x::copy(address, data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-                                     data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15]);
-  } else if constexpr (Groups == 2) {
-    SM100_TMEM_LOAD_16dp256b2x::copy(address, data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]);
-  } else {
-    static_assert(Groups == 1);
-    SM100_TMEM_LOAD_16dp256b1x::copy(address, data[0], data[1], data[2], data[3]);
-  }
+  static_assert(Groups == 1 || Groups == 2 || Groups == 4);
+  korpa::sm100::tmem_load_16x256b<Groups>(address, data);
 }
 
 template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE void storeMatrixTileTranspose(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
                                                     void* dstShared16B) {
-  cute::SM90_U16x8_STSM_T::copy(w0, w1, w2, w3, *reinterpret_cast<cute::uint128_t*>(dstShared16B));
+  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(dstShared16B));
+  korpa::sm100::stmatrix_store_x4_trans_b16(addr, w0, w1, w2, w3);
 }
+
+#endif  // defined(__CUDACC__)
 
 }  // namespace mscclpp::megamoe::hal
 

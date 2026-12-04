@@ -171,7 +171,7 @@ struct Fc1Activation<ActivationDtype::Mxfp8> {
       int column = 0;
       computeFc1HiddenCoord<Tiles>(task, tokenOffset, tokenInChunk, featureOffset, storageRow, column);
       if (threadIdx.x % ThreadsPerScale == 0) {
-        params.workspace.hiddenScales[params.fc2.layout_SFB(cute::make_coord(storageRow, column, 0))] = scale;
+        params.workspace.hiddenScales[params.fc2.layout_SFB(storageRow, column, 0)] = scale;
       }
       *reinterpret_cast<decltype(quantized)*>(params.workspace.hiddenActivations + size_t(storageRow) * intermediate +
                                               column) = quantized;
@@ -411,8 +411,8 @@ constexpr bool UseOutputOffload =
     (KernelParams::Collective::DispatchWarps >= 4) && (KernelParams::Collective::EpilogueTokens == 32) &&
     ((Schedule::EpilogueEnd - Schedule::EpilogueBegin) == 4) && ((Schedule::NumWarps - Schedule::DispatchEnd) >= 4);
 
-constexpr uint32_t OutputOffloadSlotEmptyBarrier = 0u;
-constexpr uint32_t OutputOffloadSlotFullBarrier = 1u;
+constexpr uint32_t OutputOffloadSlotEmptyBarrier = hal::FirstUserBarrierId + 0u;
+constexpr uint32_t OutputOffloadSlotFullBarrier = hal::FirstUserBarrierId + 1u;
 constexpr int OutputOffloadThreads = 256;
 
 template <class Schedule, class KernelParams, class Storage>
@@ -479,13 +479,12 @@ MSCCLPP_DEVICE_INLINE void runOutputStoreOffloadRole(const KernelParams& params,
 #endif
 }
 
-template <class Schedule, int LocalMode = 0, class KernelParams, class Storage, class Pipeline, class Accumulators>
+template <class Schedule, int LocalMode = 0, class KernelParams, class Storage, class Pipeline>
 MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task, Storage& sharedStorage,
-                                    Pipeline& pipeline, typename Pipeline::PipelineState& state,
-                                    Accumulators accumulators, int hidden, int intermediate,
-                                    __bfloat16* finalOutput = nullptr, int nTokens = 0, bool interleaved = false) {
+                                    Pipeline& pipeline, typename Pipeline::PipelineState& state, uint32_t accumulators,
+                                    int hidden, int intermediate, __bfloat16* finalOutput = nullptr, int nTokens = 0,
+                                    bool interleaved = false) {
 #if MSCCLPP_BULK_AVAILABLE
-  using namespace cute;
   using Tiles = typename KernelParams::Tiles;
   constexpr int KernelTileN = Tiles::N;
   constexpr int CtaTileM = Tiles::CtaM;
@@ -497,21 +496,23 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
   constexpr bool OffloadOutput = UseOutputOffload<Schedule, LocalMode, KernelParams>;
   int warpIdx = threadIdx.x / WARP_SIZE;
   int laneIdx = threadIdx.x % WARP_SIZE;
-  auto matrix = accumulators(make_coord(_, _), _0{}, _0{}, state.index());
-  CUTE_STATIC_ASSERT_V(size<0>(matrix) == Int<CtaTileM>{});
-  CUTE_STATIC_ASSERT_V(size<1>(matrix) == Int<KernelTileN>{});
+  static_assert(CtaTileM == 128 && (KernelTileN == 128 || KernelTileN == 192 || KernelTileN == 256));
+  const uint32_t matrix = hal::accumulatorStage<KernelTileN>(accumulators, state.index());
   traceKernel(KernelTracePhase::EpilogueReady, true, int(task.isFc1));
-  pipeline.consumer_wait(state);
+  pipeline.consumerWait(state);
   traceKernel(KernelTracePhase::EpilogueReady, false, int(task.isFc1));
   for (int tokenOffset = 0; tokenOffset < task.tokenTile.numTokens; tokenOffset += ChunkTokens) {
     int validRows = min(int(ChunkTokens), task.tokenTile.numTokens - tokenOffset);
     bool lastChunk = tokenOffset + ChunkTokens >= task.tokenTile.numTokens;
     int readerGroup = threadIdx.x / CtaTileM;
     if (task.isFc1) {
-      int readerThread = threadIdx.x % CtaTileM;
-      auto values = hal::loadFc1Accumulators<CtaTileM, ChunkTokens, ReadTokens>(matrix, tokenOffset, readerGroup,
-                                                                                readerThread, validRows);
-      if (lastChunk) pipeline.consumer_release(state);
+      uint32_t values[ReadTokens];
+      if (readerGroup * ReadTokens < validRows) {
+        const uint32_t address = matrix + tokenOffset + readerGroup * ReadTokens + uint32_t((warpIdx % 4 * 32) << 16);
+        hal::loadFc1Accumulators<ReadTokens>(address, values);
+      }
+      hal::fenceTmemLoad();
+      if (lastChunk) pipeline.consumerRelease(state);
       traceKernel(KernelTracePhase::ActivationQuantize, true, tokenOffset);
       activateFc1Chunk<EpilogueThreads, ChunkTokens, LocalMode>(params, task, sharedStorage, values, tokenOffset,
                                                                 validRows, intermediate, lastChunk,
@@ -522,14 +523,14 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
     // FC2 reads both 16-lane halves of the warp's TMEM lane quarter as stmatrix fragments.
     uint32_t accumulator[2][ReadTokens / 2];
     if (readerGroup * ReadTokens < validRows) {
-      uint32_t address = raw_pointer_cast(matrix.data()) + tokenOffset + readerGroup * ReadTokens;
+      uint32_t address = matrix + tokenOffset + readerGroup * ReadTokens;
 #pragma unroll
       for (int half = 0; half < 2; ++half)
         hal::loadFc2Accumulators<ReadTokens / 8>(address + uint32_t((warpIdx % 4 * 32 + half * 16) << 16),
                                                  accumulator[half]);
     }
     hal::fenceTmemLoad();
-    if (lastChunk) pipeline.consumer_release(state);
+    if (lastChunk) pipeline.consumerRelease(state);
     if constexpr (OffloadOutput) {
       hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
       if (readerGroup * ReadTokens < validRows)
@@ -561,9 +562,9 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
 #endif
 }
 
-template <class Schedule, int LocalMode = 0, class KernelParams, class Storage, class Accumulate, class Accumulators>
+template <class Schedule, int LocalMode = 0, class KernelParams, class Storage, class Accumulate>
 MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& sharedStorage, Accumulate& pipeline,
-                                           Accumulators accumulators, int hidden, int intermediate, int clusterIdx,
+                                           uint32_t accumulators, int hidden, int intermediate, int clusterIdx,
                                            int nTasks, __bfloat16* finalOutput = nullptr, int nTokens = 0) {
   hal::regAlloc<KernelParams::Collective::EpilogueRegisters>();
   typename Accumulate::PipelineState state;

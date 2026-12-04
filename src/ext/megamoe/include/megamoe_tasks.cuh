@@ -189,11 +189,17 @@ MSCCLPP_DEVICE_INLINE int numTaskKTiles(const KernelParams&, const Task& task, i
   return ((task.isFc1 ? hidden : intermediate) + KernelTileK - 1) / KernelTileK;
 }
 
+struct TaskCoord {
+  int m;
+  int n;
+  int expert;
+};
+
 template <class KernelParams>
-MSCCLPP_DEVICE_INLINE auto taskCoord(const KernelParams&, const Task& task, int ctaIdx) {
+MSCCLPP_DEVICE_INLINE TaskCoord taskCoord(const KernelParams&, const Task& task, int ctaIdx) {
   constexpr int BlockStride = KernelParams::Tiles::TokenStride / KernelParams::Tiles::N;
-  return cute::make_coord(task.mTileIdx * KernelParams::Tiles::ClusterSize + ctaIdx, task.tileIdx * BlockStride, 0,
-                          task.tokenTile.expertIdx);
+  return TaskCoord{task.mTileIdx * KernelParams::Tiles::ClusterSize + ctaIdx, task.tileIdx * BlockStride,
+                   task.tokenTile.expertIdx};
 }
 
 }  // namespace mscclpp::megamoe
