@@ -75,6 +75,8 @@ MSCCLPP_DEVICE_INLINE void copyHelper(void* dst, void* src, uint64_t bytes, uint
   T* dstElem = reinterpret_cast<T*>((dstPtr + sizeof(T) - 1) / sizeof(T) * sizeof(T));
   T* srcElem = reinterpret_cast<T*>((srcPtr + sizeof(T) - 1) / sizeof(T) * sizeof(T));
   uint64_t nFirstInt = (reinterpret_cast<uintptr_t>(dstElem) - dstPtr) / sizeof(int);
+  // A copy shorter than the distance to the next aligned address must not copy more than numInt integers.
+  if (nFirstInt > numInt) nFirstInt = numInt;
   if constexpr (CopyRemainder) {
     // Copy the remainder integers at the beginning.
     detail::copy<int>(dstInt, srcInt, nFirstInt, threadId, numThreads);
