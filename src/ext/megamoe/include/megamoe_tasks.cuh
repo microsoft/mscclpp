@@ -36,15 +36,17 @@ MSCCLPP_DEVICE_INLINE TokenTile resolveTokenTile(const KernelParams& params, int
     return TokenTile::make(0, min(int(KernelParams::Tiles::N), nTokens - tileIdx * KernelParams::Tiles::N));
   }
   TokenTile tokenTile = params.workspace.tokenTiles[tileIdx];
-  int groupSizeLog2 = tokenTile.tileGroupSizeLog2();
-  if (groupSizeLog2 > 0) {
-    int inGroup = int(tokenTile.tileIdxInGroup) * nLayerTiles + mTileIdx;
-    int newTileIdx = tileIdx + (inGroup & ((1 << groupSizeLog2) - 1)) - int(tokenTile.tileIdxInGroup);
-    mTileIdx = inGroup >> groupSizeLog2;
-    if (newTileIdx != tileIdx) {
-      tileIdx = newTileIdx;
-      if constexpr (!SelectTokenTilePolicy<KernelParams>::HasUniformFullTiles) {
-        tokenTile = params.workspace.tokenTiles[tileIdx];
+  if constexpr (KernelParams::Collective::ExpertMajorTasks) {
+    int groupSizeLog2 = tokenTile.tileGroupSizeLog2();
+    if (groupSizeLog2 > 0) {
+      int inGroup = int(tokenTile.tileIdxInGroup) * nLayerTiles + mTileIdx;
+      int newTileIdx = tileIdx + (inGroup & ((1 << groupSizeLog2) - 1)) - int(tokenTile.tileIdxInGroup);
+      mTileIdx = inGroup >> groupSizeLog2;
+      if (newTileIdx != tileIdx) {
+        tileIdx = newTileIdx;
+        if constexpr (!SelectTokenTilePolicy<KernelParams>::HasUniformFullTiles) {
+          tokenTile = params.workspace.tokenTiles[tileIdx];
+        }
       }
     }
   }

@@ -359,11 +359,11 @@ MSCCLPP_DEVICE_INLINE void scanLocalGatherRoutes(const KernelParams& params, int
 }
 
 template <int MaxGroupTiles, int MaxTileGroupSizeLog2>
-MSCCLPP_DEVICE_INLINE void computeTileGroupInfo(int tileInExpert, int numFullTiles, bool enableGrouping,
-                                                int& tileGroupSizeLog2, int& tileIdxInGroup) {
+MSCCLPP_DEVICE_INLINE void computeTileGroupInfo(int tileInExpert, int numFullTiles, int& tileGroupSizeLog2,
+                                                int& tileIdxInGroup) {
   tileGroupSizeLog2 = 0;
   tileIdxInGroup = 0;
-  if (enableGrouping && tileInExpert < numFullTiles) {
+  if (tileInExpert < numFullTiles) {
     // Largest aligned power-of-two block within `[0, numFullTiles)` containing `tileInExpert`.
     const int xorBits = numFullTiles ^ tileInExpert;
     tileGroupSizeLog2 = xorBits >= MaxGroupTiles ? MaxTileGroupSizeLog2 : (31 - __clz(xorBits));
@@ -376,9 +376,6 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingS
   using PartitionPolicy = SelectTokenTilePolicy<KernelParams>;
   constexpr int RoutingTileN = PartitionPolicy::TileN;
   constexpr bool ExpertMajor = KernelParams::Collective::ExpertMajorTasks;
-  constexpr int DefaultMaxGroupTiles = 512 / RoutingTileN > 1 ? 512 / RoutingTileN : 1;
-  constexpr int MaxGroupTiles = ExpertMajor && DefaultMaxGroupTiles < 4 ? 4 : DefaultMaxGroupTiles;
-  constexpr int MaxTileGroupSizeLog2 = floorLog2(MaxGroupTiles);
 
   const auto& workspace = params.workspace;
   const int laneIdx = threadIdx.x % WARP_SIZE;
@@ -389,13 +386,11 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingS
     const int expertIdx = baseExpertIdx + laneIdx;
     const int numExpertTokens = expertIdx < numLocalExperts ? workspace.routingCountsPerExpert[expertIdx] : 0;
     const int numExpertTiles = PartitionPolicy::numTiles(numExpertTokens);
-    const int numFullTiles = numExpertTokens / RoutingTileN;
     const int maxTokensPerTile = PartitionPolicy::numTokensPerTile(numExpertTokens);
 
     const int inclusiveTileEnd = warpInclusivePrefixSum(numExpertTiles, laneIdx);
     const int firstTileIdx = numPrecedingTiles + inclusiveTileEnd - numExpertTiles;
     const int numWarpTiles = __shfl_sync(0xffffffff, inclusiveTileEnd, WARP_SIZE - 1);
-    const int numWarpExperts = min(WARP_SIZE, numLocalExperts - baseExpertIdx);
 
     if (expertIdx < numLocalExperts && blockIdx.x == 0) {
       workspace.firstRouteIdxPerExpert[expertIdx] = firstTileIdx * RoutingTileN;
@@ -411,12 +406,15 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingS
     }
 
     const bool weightEvictNormal = numExpertTokens > RoutingTileN;
-    const bool enableGrouping = ExpertMajor || numWarpTiles < 2 * numWarpExperts;
     for (int tileInExpert = blockIdx.x; tileInExpert < numExpertTiles; tileInExpert += gridDim.x) {
       int tileGroupSizeLog2 = 0;
       int tileIdxInGroup = 0;
-      computeTileGroupInfo<MaxGroupTiles, MaxTileGroupSizeLog2>(tileInExpert, numFullTiles, enableGrouping,
-                                                                tileGroupSizeLog2, tileIdxInGroup);
+      if constexpr (ExpertMajor) {
+        constexpr int MaxGroupTiles = 512 / RoutingTileN > 4 ? 512 / RoutingTileN : 4;
+        constexpr int MaxTileGroupSizeLog2 = floorLog2(MaxGroupTiles);
+        computeTileGroupInfo<MaxGroupTiles, MaxTileGroupSizeLog2>(tileInExpert, numExpertTokens / RoutingTileN,
+                                                                  tileGroupSizeLog2, tileIdxInGroup);
+      }
       const int numTokensInTile = PartitionPolicy::numTokensInTile(numExpertTokens, tileInExpert, maxTokensPerTile);
       workspace.tokenTiles[firstTileIdx + tileInExpert] =
           TokenTile::make(expertIdx, numTokensInTile, tileIdxInGroup, tileGroupSizeLog2, weightEvictNormal);
