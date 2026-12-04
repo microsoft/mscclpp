@@ -20,7 +20,7 @@ import time
 
 _ARCHITECTURES = {(10, 0): "sm_100f", (10, 3): "sm_100f", (10, 7): "sm_100f"}
 _CACHE_FORMAT_VERSION = 3
-_BUILD_FORMAT_VERSION = 3
+_BUILD_FORMAT_VERSION = 4
 
 
 @dataclass(frozen=True)
@@ -356,7 +356,7 @@ def _load_cached(key, cache_dir, environment):
 
 
 def load_cached_kernel(key, *, cache_dir=None):
-    """Load a prepared module without nvcc or CUTLASS; reject stale/corrupt entries."""
+    """Load a prepared module without nvcc; reject stale/corrupt entries."""
     if key == "builtin":
         return CompiledKernel(W4A8KernelConfig(), "", "builtin", True)
     return _load_cached(key, cache_dir, runtime_fingerprint())
@@ -408,11 +408,12 @@ def _run(command, log, timeout):
 def compile_kernel(config, *, cache_dir=None, nvcc=None, cutlass_root=None, timeout=600):
     """Compile one specialization once per host/cache, outside collective construction.
 
-    Set ``MSCCLPP_MEGAMOE_NVCC`` (nvcc >=13.0),
-    ``MSCCLPP_MEGAMOE_CUTLASS_ROOT``, and optionally ``CUDA_HOME``.
+    Set ``MSCCLPP_MEGAMOE_NVCC`` (nvcc >=13.0) or ``CUDA_HOME`` if needed.
     ``MSCCLPP_MEGAMOE_CUDA_INCLUDE_DIRS`` supplies path-separated matching runtime
     include directories when compiler and runtime packages are installed separately.
+    ``cutlass_root`` is accepted for compatibility and ignored.
     """
+    del cutlass_root
     if not isinstance(config, W4A8KernelConfig):
         raise TypeError("config must be W4A8KernelConfig")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float("inf"):
@@ -427,6 +428,12 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, cutlass_root=None, time
             raise FileNotFoundError(f"Required MegaMoE JIT source not found: {source}")
     installed_include = _package_root() / "include"
     checkout_include = source_root.parents[2] / "include"
+    checkout_korpa_include = source_root.parents[2] / "third_party/korpa/include"
+    korpa_include = (
+        checkout_korpa_include
+        if not (source_root / "include/korpa").is_dir() and (checkout_korpa_include / "korpa").is_dir()
+        else None
+    )
     build_include = _library("mscclpp").parent.parent / "include"
     include_root = next(
         (path for path in (installed_include, build_include) if (path / "mscclpp/version.hpp").is_file()),
@@ -434,12 +441,6 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, cutlass_root=None, time
     )
     if not (include_root / "mscclpp/version.hpp").is_file():
         raise FileNotFoundError(f"MSCCL++ development headers are required: {include_root}")
-    cutlass_value = cutlass_root or os.environ.get("MSCCLPP_MEGAMOE_CUTLASS_ROOT")
-    if cutlass_value is None:
-        raise ValueError("Set MSCCLPP_MEGAMOE_CUTLASS_ROOT to the compatible CUTLASS checkout")
-    cutlass = Path(cutlass_value).expanduser().resolve() / "include"
-    if not (cutlass / "cutlass/gemm/collective/sm100_blockscaled_mma_warpspecialized.hpp").is_file():
-        raise FileNotFoundError(f"SM100-family block-scaled CUTLASS headers not found: {cutlass}")
     cuda_root = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda")).expanduser().resolve()
     compiler = _tool(nvcc or os.environ.get("MSCCLPP_MEGAMOE_NVCC", str(cuda_root / "bin/nvcc")), "nvcc")
     cxx = _tool(os.environ.get("CXX", "c++"), "C++ compiler")
@@ -470,7 +471,10 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, cutlass_root=None, time
         "environment": environment,
         "compiler": compiler_version,
         "cxx": _version(cxx),
-        "cutlass_headers_sha256": _tree_hash(cutlass, {".h", ".hpp", ".cuh", ".inl"}),
+        "megamoe_sources_sha256": _tree_hash(source_root, {".h", ".hpp", ".cuh", ".inl", ".cu"}),
+        "korpa_headers_sha256": (
+            _tree_hash(korpa_include, {".h", ".hpp", ".cuh", ".inl"}) if korpa_include is not None else ""
+        ),
         "mscclpp_headers_sha256": _tree_hash(include_root, {".h", ".hpp", ".cuh", ".inl"}),
         "extra_cuda_headers_sha256": [_tree_hash(path, {".h", ".hpp", ".cuh", ".inl"}) for path in extra_includes],
         "ambient_headers_sha256": [_tree_hash(path, {".h", ".hpp", ".cuh", ".inl"}) for path in ambient_includes],
@@ -515,7 +519,7 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, cutlass_root=None, time
                 include_root,
                 source_root,
                 source_root / "include",
-                cutlass,
+                *((korpa_include,) if korpa_include is not None else ()),
             ):
                 command.extend(["-I", str(include)])
             commands = [

@@ -5,6 +5,7 @@
 #define MSCCLPP_EXT_MEGAMOE_HAL_MATH_CUH_
 
 #include <cstdint>
+#include <korpa/sm100/alu.hpp>
 #include <mscclpp/device.hpp>
 #include <mscclpp/gpu_data_types.hpp>
 
@@ -14,16 +15,12 @@ namespace mscclpp::megamoe::hal {
 
 template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE float approxEx2F32(float x) {
-  float out;
-  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
-  return out;
+  return korpa::sm100::math_ex2_f32_approx(x);
 }
 
 template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE float approxRcpF32(float x) {
-  float out;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
-  return out;
+  return korpa::sm100::math_rcp_f32_approx(x);
 }
 
 template <class Arch = ActiveArch>
@@ -38,16 +35,18 @@ MSCCLPP_DEVICE_INLINE float2 swigluPair(float2 gate, float2 up) {
 
 // Exchanges half of the gate (lanes 0..15) and up (lanes 16..31) values intra-warp across WARP_SIZE / 2 so each
 // half-warp holds complete (gate, up) pairs for HalfTokens tokens.
-template <int HalfTokens, class Values>
-MSCCLPP_DEVICE_INLINE void exchangeGateUpHalfIntraWarp(const Values& values, bool isUpHalf, float (&gate)[HalfTokens],
-                                                       float (&up)[HalfTokens]) {
+template <int HalfTokens>
+MSCCLPP_DEVICE_INLINE void exchangeGateUpHalfIntraWarp(const uint32_t (&values)[2 * HalfTokens], bool isUpHalf,
+                                                       float (&gate)[HalfTokens], float (&up)[HalfTokens]) {
   static_assert(WARP_SIZE == 32);
 #pragma unroll
   for (int i = 0; i < HalfTokens; ++i) {
-    float sentValue = isUpHalf ? values(i) : values(i + HalfTokens);
+    const float first = __uint_as_float(values[i]);
+    const float second = __uint_as_float(values[i + HalfTokens]);
+    float sentValue = isUpHalf ? first : second;
     float peerValue = __shfl_xor_sync(0xffffffff, sentValue, WARP_SIZE / 2);
-    gate[i] = isUpHalf ? peerValue : values(i);
-    up[i] = isUpHalf ? values(i + HalfTokens) : peerValue;
+    gate[i] = isUpHalf ? peerValue : first;
+    up[i] = isUpHalf ? second : peerValue;
   }
 }
 

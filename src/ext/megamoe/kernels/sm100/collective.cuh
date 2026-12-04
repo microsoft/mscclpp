@@ -4,29 +4,39 @@
 #ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_COLLECTIVE_CUH_
 #define MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_COLLECTIVE_CUH_
 
-#include <cute/tensor.hpp>
-#include <cutlass/detail/sm100_blockscaled_layout.hpp>
-#include <cutlass/detail/sm100_mixed_dtype_blockwise_layout.hpp>
-#include <cutlass/gemm/collective/collective_builder.hpp>
-#include <cutlass/gemm/collective/sm100_blockscaled_mma_warpspecialized.hpp>
-#include <cutlass/gemm/collective/sm100_mma_warpspecialized_mixed_input.hpp>
 #include <mscclpp/device.hpp>
+#include <type_traits>
 
 #include "hal/arch.cuh"
+#include "hal/pipeline.cuh"
 #include "megamoe_device.cuh"
 #include "megamoe_kernel.hpp"
 #include "megamoe_specialization.hpp"
 
 namespace mscclpp::megamoe {
-using ProblemShape = cute::Shape<int, int, int, int>;
+
+struct ProblemShape {
+  int m;
+  int n;
+  int k;
+  int l;
+};
+
+// SM10x SMs provide 512 TMEM columns per SM; reserve 64 columns for block-scaled SFA/SFB staging so accumulator stages
+// scale uniformly across TileN in {128, 192, 256} (3 stages for N128, 2 for N192, 1 for N256).
+constexpr int numAccumStages(int tileN) {
+  constexpr int TmemColumns = hal::ActiveArch::TmemColumns;
+  constexpr int ScaleFactorReserveCols = 64;
+  const int stages = (TmemColumns - ScaleFactorReserveCols) / tileN;
+  return stages < 1 ? 1 : (stages > 3 ? 3 : stages);
+}
+
 }  // namespace mscclpp::megamoe
 
 #include "kernels/sm100/w4a8_mainloop.cuh"
 #include "kernels/sm100/w8a16_mainloop.cuh"
 
 namespace mscclpp::megamoe {
-
-using W8ScaleConfig = cutlass::detail::Sm100MixedInputBlockwiseScaleConfig<1, 32>;
 
 template <bool Local = false>
 struct W8A16CollectiveTypesT {
@@ -47,43 +57,14 @@ struct W8A16CollectiveTypesT {
   static constexpr bool SpreadClusterScheduling = false;
   static constexpr bool WeightMxfp4 = false;
   static constexpr bool LocalExpert = Local;
-  using ClusterShape = cute::Shape<cute::_2, cute::_1, cute::_1>;
   using WarpSchedule = W8A16WarpSchedule<Local>;
   using Tiles = TileConfig<128, 128>;
-  using KernelTile = cute::Shape<cute::_256, cute::_128, cute::_128>;
-  using Weight = cutlass::float_e4m3_t;
-  using Scale = cutlass::float_ue8m0_t;
-  using Activation = cutlass::bfloat16_t;
-  using Builder = typename cutlass::gemm::collective::CollectiveBuilder<
-      cutlass::arch::Sm100, cutlass::arch::OpClassTensorOp, cute::tuple<Weight, Scale>,
-      cute::tuple<cutlass::layout::RowMajor, W8ScaleConfig::LayoutScale>, 16, Activation, cutlass::layout::ColumnMajor,
-      8, float, KernelTile, ClusterShape, cutlass::gemm::collective::StageCountAutoCarveout<65536>,
-      cutlass::gemm::KernelTmaWarpSpecialized2SmMixedInputSm100>::CollectiveOp;
-  using Policy =
-      cutlass::gemm::MainloopSm100TmaUmmaWarpSpecializedMixedInput<W8LoadStages, W8TransformStages, 2, W8AccumStages,
-                                                                   ClusterShape, cutlass::arch::Sm100>;
-  using CollectiveBase = cutlass::gemm::collective::CollectiveMma<
-      Policy, KernelTile, typename Builder::ElementAOptionalTuple,
-      cute::tuple<typename Builder::StrideA, typename Builder::LayoutScale>, typename Builder::ElementBOptionalTuple,
-      typename Builder::StrideB, typename Builder::TiledMma, typename Builder::GmemTiledCopyA,
-      typename Builder::SmemLayoutAtomsA, typename Builder::CopyAtomsA, typename Builder::TransformA,
-      typename Builder::GmemTiledCopyB, typename Builder::SmemLayoutAtomsB, typename Builder::CopyAtomsB,
-      typename Builder::TransformB>;
-  using Mainloop = W8A16Mainloop<CollectiveBase, 128, 128, W8LoadStages>;
+  using Mainloop = W8A16Mainloop;
   using LoadA = typename Mainloop::Load2TransformPipeline;
   using LoadB = typename Mainloop::Load2MmaPipeline;
   using Transform = typename Mainloop::Transform2MmaPipeline;
   using Accumulate = typename Mainloop::Mma2AccumPipeline;
 };
-
-// SM10x SMs provide 512 TMEM columns per SM; reserve 64 columns for block-scaled SFA/SFB staging so accumulator stages
-// scale uniformly across TileN in {128, 192, 256} (3 stages for N128, 2 for N192, 1 for N256).
-constexpr int numAccumStages(int tileN) {
-  constexpr int TmemColumns = hal::ActiveArch::TmemColumns;
-  constexpr int ScaleFactorReserveCols = 64;
-  const int stages = (TmemColumns - ScaleFactorReserveCols) / tileN;
-  return stages < 1 ? 1 : (stages > 3 ? 3 : stages);
-}
 
 template <int TileN_, int TileK_, int LoadStages_, int NumWarps_, int TransferRegisters_, int LoadWarps_,
           int EpilogueTokens_, int EpilogueWarps_, int EpilogueRegisters_, int DispatchChunk_, int DispatchWarps_,
@@ -108,32 +89,11 @@ struct W4A8CollectiveTypesT {
   static constexpr bool LocalExpert = false;
   static constexpr int ClusterSize = W4ClusterSize;
   static constexpr int AccumStages = numAccumStages(TileN_);
-  using ClusterShape = cute::Shape<cute::Int<W4ClusterSize>, cute::_1, cute::_1>;
   using WarpSchedule = W4A8WarpScheduleT<NumWarps, EpilogueWarps, DispatchWarps>;
   using Tiles = TileConfig<TileN_, TileK_>;
-  using W4TileShape = cute::Shape<cute::Int<W4TileM>, cute::Int<(TileN_ < 64 ? 64 : TileN_)>, cute::Int<TileK_>>;
-  using Weight = cutlass::mx_float4_t<cutlass::float_e2m1_t>;
-  using Activation = cutlass::mx_float8_t<cutlass::float_e4m3_t>;
-  using Scale = cutlass::float_ue8m0_t;
-  using KernelSchedule =
-      cute::conditional_t<W4ClusterSize == 1, cutlass::gemm::KernelTmaWarpSpecialized1SmMxf8f6f4Sm100,
-                          cutlass::gemm::KernelTmaWarpSpecialized2SmMxf8f6f4Sm100>;
-  using Builder = typename cutlass::gemm::collective::CollectiveBuilder<
-      cutlass::arch::Sm100, cutlass::arch::OpClassBlockScaledTensorOp, Weight, cutlass::layout::RowMajor, 128,
-      Activation, cutlass::layout::ColumnMajor, 16, float, W4TileShape, ClusterShape,
-      cutlass::gemm::collective::StageCount<LoadStages_>, KernelSchedule>::CollectiveOp;
-  using Policy = cutlass::gemm::MainloopSm100TmaUmmaWarpSpecializedBlockScaled<LoadStages_, 2, AccumStages,
-                                                                               ClusterShape, cutlass::arch::Sm100>;
-  using CollectiveBase = cutlass::gemm::collective::CollectiveMma<
-      Policy, W4TileShape, typename Builder::ElementPairA, typename Builder::StridePairA,
-      typename Builder::ElementPairB, typename Builder::StridePairB, typename Builder::TiledMma,
-      typename Builder::GmemTiledCopyPairA, typename Builder::SmemLayoutAtomPairA, typename Builder::SmemCopyAtomA,
-      typename Builder::TransformA, typename Builder::GmemTiledCopyPairB, typename Builder::SmemLayoutAtomPairB,
-      typename Builder::SmemCopyAtomB, typename Builder::TransformB>;
-  using Mainloop = W4A8Mainloop<CollectiveBase, TileN_, TileK_, LoadStages_, W4ClusterSize, BalancedTokenTiles>;
+  using Mainloop = W4A8Mainloop<TileN_, TileK_, LoadStages_, W4ClusterSize, BalancedTokenTiles>;
   using Load = typename Mainloop::MainloopPipeline;
-  using Accumulate = cutlass::PipelineUmmaAsync<AccumStages, typename Mainloop::AtomThrShapeMNK>;
-  using ScaleConfig = typename Mainloop::Sm1xxBlkScaledConfig;
+  using Accumulate = hal::AccumulatorPipeline<AccumStages, W4ClusterSize>;
   static_assert(NumWarps == 12 || NumWarps == 16);
   static_assert(LoadWarps == 1 || LoadWarps == 2);
   static_assert(EpilogueTokens == 16 || EpilogueTokens == 32);

@@ -1,202 +1,256 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//
-// The scale-layout and pipeline operations adapt CUTLASS's SM100 collective:
-// Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-// 1. Redistributions of source code must retain the above copyright notice, this
-//    list of conditions and the following disclaimer.
-// 2. Redistributions in binary form must reproduce the above copyright notice,
-//    this list of conditions and the following disclaimer in the documentation
-//    and/or other materials provided with the distribution.
-// 3. Neither the name of the copyright holder nor the names of its contributors
-//    may be used to endorse or promote products derived from the distribution
-//    without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
-// GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
-// HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-// LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
-// OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W4A8_MAINLOOP_CUH_
 #define MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W4A8_MAINLOOP_CUH_
 
-#include <cute/tensor.hpp>
-#include <cutlass/gemm/collective/collective_builder.hpp>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
 
+#include "hal/pipeline.cuh"
 #include "hal/tcgen05.cuh"
+#include "hal/tma.cuh"
+#include "megamoe_tasks.cuh"
 #include "megamoe_trace.cuh"
 
 namespace mscclpp::megamoe {
 
-// Extends CUTLASS's SM100-family block-scaled CollectiveMma (`Base`) with a reusable sub-tile activation TMA selector,
-// general SFB TMEM sub-atom slicing, split weight/activation load warps (`Operands`), and static-FP8 scale bypass.
-template <class Base, int TileN, int TileK, int LoadStages, int ClusterSize, bool BalancedTokenTiles = false>
-struct W4A8Mainloop : Base {
+// Blocked 128x128 scale-factor layout: four K32 scales per row, K blocks precede row blocks.
+struct W4ScaleLayout {
+  int rows;
+  int kBlocks;
+  int experts;
+  int rowStride;
+  int expertStride;
+
+  static constexpr W4ScaleLayout make(int rows, int k, int experts, bool broadcast) {
+    const int rowBlocks = (rows + 127) / 128;
+    const int kBlocks = (k + 127) / 128;
+    const int rowStride = kBlocks * 512;
+    return {rowBlocks, kBlocks, experts, rowStride, broadcast ? 0 : rowBlocks * rowStride};
+  }
+
+  __host__ __device__ constexpr int operator()(int row, int k, int expert) const {
+    return expert * expertStride + (row / 128) * rowStride + (k / 128) * 512 + (row % 32) * 16 + ((row / 32) % 4) * 4 +
+           (k / 32) % 4;
+  }
+
+  constexpr size_t bytes() const { return size_t(experts - 1) * expertStride + size_t(rows) * rowStride; }
+};
+static_assert(sizeof(W4ScaleLayout) == 20 && alignof(W4ScaleLayout) == 4);
+
+// SM100f Major-K SMEM descriptor formed in 16-byte units via Korpa's 32-bit low-word helpers.
+// Offsets are non-negative, 16-byte aligned, and within 256 KB SMEM, so they cannot carry out of the low 32 bits.
+__host__ __device__ constexpr uint64_t w4SmemDescriptor16(uint32_t base, uint32_t offset16, bool scale) {
+  const uint32_t baseLo = korpa::sm100::desc_base_lo_smem(base);
+  return scale ? korpa::sm100::desc_smem_scale_u16(baseLo, offset16)
+               : korpa::sm100::desc_smem_sw128_u16(baseLo, offset16);
+}
+
+template <int TileK, int CtaRows>
+__host__ __device__ constexpr uint64_t w4MmaData(uint32_t base, int stage, int k32) {
+  const uint32_t offset16 =
+      (uint32_t(stage) * (TileK / 128) + uint32_t(k32) / 4) * CtaRows * 8 + (uint32_t(k32) % 4) * 2;
+  return w4SmemDescriptor16(base, offset16, false);
+}
+
+template <int TileK, int NumRowAtoms = 1>
+__host__ __device__ constexpr uint64_t w4UtccpSource(uint32_t base, int stage, int atomInStage) {
+  return w4SmemDescriptor16(base, (uint32_t(stage) * (NumRowAtoms * (TileK / 128)) + uint32_t(atomInStage)) * 32, true);
+}
+
+template <int NumRowAtoms = 1>
+__host__ __device__ constexpr uint32_t w4MmaScale(uint32_t base, int k32) {
+  return base + uint32_t((k32 / 4) * (4 * NumRowAtoms)) + (uint32_t(k32 % 4) << 30);
+}
+
+template <int ClusterSize>
+__host__ __device__ constexpr uint32_t w4Instruction(int rows, uint32_t scaleA, uint32_t scaleB) {
+  return korpa::sm100::desc_idesc_mxfp4_mxfp8(uint32_t(ClusterSize), uint32_t(rows), scaleA, scaleB);
+}
+
+template <int TileN, int TileK, int LoadStages, int ClusterSize, bool BalancedTokenTiles = false>
+struct W4A8Mainloop {
   static_assert(ClusterSize == 1 || ClusterSize == 2);
   static_assert(TileN == 128 || TileN == 192 || TileN == 256);
+  static_assert(TileK == 128 || TileK == 256 || TileK == 512);
 
-  using ClusterShape = cute::Shape<cute::Int<ClusterSize>, cute::_1, cute::_1>;
-  using CacheHint = cute::conditional_t<ClusterSize == 1, cute::TMA::CacheHintSm90, cute::TMA::CacheHintSm100>;
-  using typename Base::Arguments;
-  using typename Base::ElementA;
-  using typename Base::ElementB;
-  using typename Base::ElementSF;
-  using typename Base::MainloopPipeline;
-  using typename Base::MainloopPipelineState;
-  using typename Base::SmemLayoutA;
-  using typename Base::SmemLayoutB;
-  using typename Base::SmemLayoutSFA;
-  using typename Base::SmemLayoutSFB;
-  using typename Base::TensorStorage;
-  using typename Base::TiledMma;
+  static constexpr int CtaTileN = TileN / ClusterSize;
+  static constexpr int NumSfbRowAtoms = (TileN + 127) / 128;
+  static constexpr int AccumStages = numAccumStages(TileN);
+  // FP4 expands to one byte per element in SMEM.
+  static constexpr int WeightStageBytes = 128 * TileK;
+  static constexpr int ActivationStageBytes = CtaTileN * TileK;
+  static constexpr int SfaStageBytes = 512 * (TileK / 128);
+  static constexpr int SfbStageBytes = 512 * NumSfbRowAtoms * (TileK / 128);
 
-  static constexpr uint32_t WeightTransactionBytes =
-      ClusterSize *
-      (cute::cosize(cute::take<0, 3>(SmemLayoutA{})) * cute::sizeof_bits_v<ElementA> +
-       cute::cosize(cute::take<0, 3>(SmemLayoutSFA{})) * cute::sizeof_bits_v<ElementSF>) /
-      8;
-  static constexpr uint32_t SfbTransactionBytes =
-      ClusterSize * cute::cosize(cute::take<0, 3>(SmemLayoutSFB{})) * cute::sizeof_bits_v<ElementSF> / 8;
-  static constexpr uint32_t ActivationTransactionBytes = Base::TmaTransactionBytes - WeightTransactionBytes;
+  using LayoutSFA = W4ScaleLayout;
+  using LayoutSFB = W4ScaleLayout;
+  using MainloopPipeline = hal::TmaUmmaPipeline<LoadStages, ClusterSize>;
+  using MainloopPipelineState = typename MainloopPipeline::PipelineState;
+  using CacheHint = hal::TmaCacheHint;
 
-  template <int SubTileN>
-  struct SubtileActivationTma {
-    using SubTileShape = cute::Shape<cute::Int<128 * ClusterSize>, cute::Int<SubTileN>, cute::Int<TileK>>;
-    using SubMmaOp = cute::conditional_t<
-        ClusterSize == 1,
-        cute::SM100_MMA_MXF8F6F4_SS<typename Base::ElementAMma, typename Base::ElementBMma, float, ElementSF, 128,
-                                    SubTileN, cute::UMMA::Major::K, cute::UMMA::Major::K>,
-        cute::SM100_MMA_MXF8F6F4_2x1SM_SS<typename Base::ElementAMma, typename Base::ElementBMma, float, ElementSF, 256,
-                                          SubTileN, cute::UMMA::Major::K, cute::UMMA::Major::K>>;
-    using SubTiledMma = decltype(cute::make_tiled_mma(SubMmaOp{}));
-    using SubSmemLayoutB = decltype(cute::UMMA::tile_to_mma_shape(
-        typename Base::SmemLayoutAtomB{},
-        cute::append(
-            cute::partition_shape_B(SubTiledMma{}, cute::make_shape(cute::Int<SubTileN>{}, cute::Int<TileK>{})),
-            cute::Int<LoadStages>{}),
-        cute::Step<cute::_1, cute::_2, cute::_3>{}));
-    static constexpr uint32_t TransactionBytes =
-        ClusterSize * cute::cosize(cute::take<0, 3>(SubSmemLayoutB{})) * cute::sizeof_bits_v<ElementB> / 8 +
-        SfbTransactionBytes;
-
-    static cute::TmaDescriptor makeDescriptor(const ProblemShape& shape, const Arguments& args) {
-      using namespace cute;
-      auto [m, n, k, l] = shape;
-      (void)m;
-      auto tensorB = make_tensor(recast_ptr<typename Base::TmaInternalElementB>(args.ptr_B),
-                                 make_layout(make_shape(n, k, l), args.dB));
-      auto cluster = tiled_divide(make_layout(ClusterShape{}), make_tile(typename TiledMma::AtomThrID{}));
-      auto tmaB = make_tma_atom_B_sm100<typename Base::TmaInternalElementB>(typename Base::GmemTiledCopyB{}, tensorB,
-                                                                            SubSmemLayoutB{}(_, _, _, _0{}),
-                                                                            SubTileShape{}, SubTiledMma{}, cluster);
-      return *tmaB.get_tma_descriptor();
-    }
+  struct Arguments {
+    const void* ptr_A = nullptr;
+    const void* ptr_B = nullptr;
+    const void* ptr_SFA = nullptr;
+    W4ScaleLayout layout_SFA{};
+    const void* ptr_SFB = nullptr;
+    W4ScaleLayout layout_SFB{};
   };
+
+  struct alignas(128) TensorStorage {
+    uint8_t smem_A[WeightStageBytes * LoadStages];
+    uint8_t smem_B[ActivationStageBytes * LoadStages];
+    uint8_t smem_SFA[SfaStageBytes * LoadStages];
+    uint8_t smem_SFB[SfbStageBytes * LoadStages];
+  };
+
+  struct MmaParams {
+    uint32_t dataA;
+    uint32_t dataB;
+    uint32_t sharedScaleA;
+    uint32_t sharedScaleB;
+    uint32_t scaleA;
+    uint32_t scaleB;
+  };
+
+  static constexpr uint32_t WeightTransactionBytes = ClusterSize * (WeightStageBytes / 2 + SfaStageBytes);
+  static constexpr uint32_t SfbTransactionBytes = ClusterSize * SfbStageBytes;
+  static constexpr uint32_t ActivationTransactionBytes = TileN * TileK + SfbTransactionBytes;
+  static constexpr uint32_t TmaTransactionBytes = WeightTransactionBytes + ActivationTransactionBytes;
 
   template <int... SubTileNs>
   struct SubtileActivationTmaSet {
     static constexpr int Count = int(sizeof...(SubTileNs));
-    cute::TmaDescriptor descriptors[Count];
+    static constexpr int Values[Count] = {SubTileNs...};
+    CUtensorMap descriptors[Count];
 
     static SubtileActivationTmaSet make(const ProblemShape& shape, const Arguments& args) {
-      return SubtileActivationTmaSet{{SubtileActivationTma<SubTileNs>::makeDescriptor(shape, args)...}};
+      return SubtileActivationTmaSet{
+          {hal::makeActivationSubtileMap<1, ClusterSize, SubTileNs>(args.ptr_B, shape.n, shape.k, shape.l)...}};
     }
 
+#if defined(__CUDACC__)
     MSCCLPP_DEVICE_INLINE void prefetch() const {
 #pragma unroll
       for (int i = 0; i < Count; ++i) {
-        cute::prefetch_tma_descriptor(&descriptors[i]);
+        hal::prefetchTmaDescriptor(&descriptors[i]);
       }
     }
 
-    template <size_t I = 0>
-    MSCCLPP_DEVICE_INLINE void select(int validRows, const cute::TmaDescriptor*& desc, uint32_t& txBytes) const {
+    template <int I = 0>
+    MSCCLPP_DEVICE_INLINE void select(int validRows, const CUtensorMap*& desc, uint32_t& txBytes) const {
       if constexpr (I < Count) {
-        constexpr int SubN = cute::get<I>(cute::make_tuple(SubTileNs...));
+        constexpr int SubN = Values[I];
         if (validRows <= SubN) {
           desc = &descriptors[I];
-          txBytes = SubtileActivationTma<SubN>::TransactionBytes;
+          txBytes = uint32_t(SubN * TileK) + SfbTransactionBytes;
           return;
         }
         select<I + 1>(validRows, desc, txBytes);
       }
     }
+#endif
   };
 
-  using SubtileTmaB = cute::conditional_t<
-      TileN == 256, SubtileActivationTmaSet<32, 64, 96, 128, 160, 192>,
-      cute::conditional_t<TileN == 192, SubtileActivationTmaSet<32, 64, 96, 128, 160>,
-                          cute::conditional_t<BalancedTokenTiles, SubtileActivationTmaSet<32, 64, 96>,
-                                              SubtileActivationTmaSet<32, 64>>>>;
+  using SubtileTmaB =
+      std::conditional_t<TileN == 256, SubtileActivationTmaSet<32, 64, 96, 128, 160, 192>,
+                         std::conditional_t<TileN == 192, SubtileActivationTmaSet<32, 64, 96, 128, 160>,
+                                            std::conditional_t<BalancedTokenTiles, SubtileActivationTmaSet<32, 64, 96>,
+                                                               SubtileActivationTmaSet<32, 64>>>>;
 
-  struct Params : Base::Params {
-    SubtileTmaB subtile_tma_b;
+  struct alignas(128) Params {
+    CUtensorMap tmaLoadA;
+    CUtensorMap tmaLoadB;
+    CUtensorMap tmaLoadSFA;
+    CUtensorMap tmaLoadSFB;
+    SubtileTmaB subtileTmaB;
+    W4ScaleLayout layout_SFA;
+    W4ScaleLayout layout_SFB;
   };
 
   const Params& params_;
+  uint32_t ctaRank_;
 
-  MSCCLPP_DEVICE_INLINE W4A8Mainloop(const Params& params, ClusterShape cluster, uint32_t ctaRank)
-      : Base(params, cluster, ctaRank), params_(params) {}
+  MSCCLPP_DEVICE_INLINE W4A8Mainloop(const Params& params, uint32_t ctaRank) : params_(params), ctaRank_(ctaRank) {}
 
   __host__ __device__ static constexpr int mmaRows(int validRows) { return (validRows + 15) / 16 * 16; }
 
   // Aligns the TMEM SFB base column to tile `tileBlock`'s starting row within its first 128-row scale-factor atom.
-  template <class SfbTensor>
-  MSCCLPP_DEVICE_INLINE static auto sliceScaleFactorB(SfbTensor sfb, int tileBlock) {
-    constexpr int ScaleAtomRows = cute::size(typename Base::Sm1xxBlkScaledConfig::Blk_MN{});
-    constexpr int ScaleAtomTmemCols = 4;
-    constexpr int RowsPerScaleCol = ScaleAtomRows / ScaleAtomTmemCols;
+  __host__ __device__ static constexpr uint32_t sliceScaleFactorB(uint32_t scaleB, int tileBlock) {
+    constexpr uint32_t ScaleAtomRows = 128u;
+    constexpr uint32_t RowsPerScaleCol = 32u;
     if constexpr (TileN % ScaleAtomRows != 0) {
-      const int rowOffsetInAtom = (tileBlock * TileN) % ScaleAtomRows;
-      sfb.data() = sfb.data().get() + (rowOffsetInAtom / RowsPerScaleCol);
+      const uint32_t rowOffsetInAtom = (uint32_t(tileBlock) * uint32_t(TileN)) % ScaleAtomRows;
+      return scaleB + rowOffsetInAtom / RowsPerScaleCol;
     }
-    return sfb;
+    return scaleB;
   }
 
-  static Params to_underlying_arguments(const ProblemShape& shape, const Arguments& args, void* workspace) {
-    return Params{Base::to_underlying_arguments(shape, args, workspace), SubtileTmaB::make(shape, args)};
+  static bool can_implement(const ProblemShape& shape, const Arguments& args) {
+    auto [m, n, k, experts] = shape;
+    auto samePlane = [](W4ScaleLayout a, W4ScaleLayout b) {
+      return a.rows == b.rows && a.kBlocks == b.kBlocks && a.rowStride == b.rowStride;
+    };
+    return k % 128 == 0 && samePlane(W4ScaleLayout::make(m, k, experts, false), args.layout_SFA) &&
+           samePlane(W4ScaleLayout::make(n, k, experts, true), args.layout_SFB);
   }
 
-  MSCCLPP_DEVICE_INLINE auto load_init(const ProblemShape& shape, TensorStorage& sharedTensors) {
+  static Params to_underlying_arguments(const ProblemShape& shape, const Arguments& args, void*) {
+    auto [m, n, k, experts] = shape;
+    Params params{};
+    params.tmaLoadA = hal::makeDataMap<4, true, 128>(args.ptr_A, m, k, experts);
+    params.tmaLoadB = hal::makeActivationSubtileMap<1, ClusterSize, TileN>(args.ptr_B, n, k, experts);
+    params.tmaLoadSFA = hal::makeW4ScaleMap<TileK, ClusterSize, true, 1>(args.ptr_SFA, m, k, experts);
+    params.tmaLoadSFB = hal::makeW4ScaleMap<TileK, ClusterSize, false, NumSfbRowAtoms>(args.ptr_SFB, n, k, experts);
+    params.subtileTmaB = SubtileTmaB::make(shape, args);
+    params.layout_SFA = args.layout_SFA;
+    params.layout_SFB = args.layout_SFB;
+    return params;
+  }
+
+#if defined(__CUDACC__)
+  // Accumulator slots precede both scale fragments in TMEM.
+  MSCCLPP_DEVICE_INLINE static MmaParams mmaInit(uint32_t accumulators, TensorStorage& shared) {
+    const uint32_t scaleA = hal::accumulatorStage<TileN>(accumulators, AccumStages);
+    return {uint32_t(__cvta_generic_to_shared(shared.smem_A)),
+            uint32_t(__cvta_generic_to_shared(shared.smem_B)),
+            uint32_t(__cvta_generic_to_shared(shared.smem_SFA)),
+            uint32_t(__cvta_generic_to_shared(shared.smem_SFB)),
+            scaleA,
+            scaleA + uint32_t(TileK / 32)};
+  }
+
+  MSCCLPP_DEVICE_INLINE static void loadTail(MainloopPipeline pipeline, MainloopPipelineState state) {
+    pipeline.producerTail(state);
+  }
+
+  MSCCLPP_DEVICE_INLINE void prefetch() const {
     if (hal::electOneSync()) {
-      this->prefetch_tma_descriptors();
-      params_.subtile_tma_b.prefetch();
+      hal::prefetchTmaDescriptor(&params_.tmaLoadA);
+      hal::prefetchTmaDescriptor(&params_.tmaLoadB);
+      hal::prefetchTmaDescriptor(&params_.tmaLoadSFA);
+      hal::prefetchTmaDescriptor(&params_.tmaLoadSFB);
+      params_.subtileTmaB.prefetch();
     }
-    return Base::load_init(shape, sharedTensors);
   }
 
-  template <int Operands = 0, ActivationDtype ActDtype = ActivationDtype::Mxfp8, class Inputs, class Coord,
-            class Iterator>
-  MSCCLPP_DEVICE_INLINE auto load(MainloopPipeline pipe, MainloopPipelineState state, const Inputs& inputs, Coord coord,
-                                  Iterator iterator, int kTiles, int validRows, bool weightEvictNormal) const {
-    using namespace cute;
-    const int m = get<0>(coord) / ClusterSize;
-    const int n = get<1>(coord);
-    const int expert = get<3>(coord);
-    const int ctaIdx = int(this->block_rank_in_cluster_);
-    auto a = inputs.tAgA_mkl(_, m, _, expert);
-    auto originalB = inputs.tBgB_nkl(_, n, _, expert);
-    // A two-CTA MMA splits activation rows at its runtime N/2, not the allocated tile's N/2.
-    auto rowLayout = this->observed_tma_load_b_->get_tma_tensor(make_shape(1, 1, 1)).layout();
-    auto rowOffset = rowLayout(make_coord(ctaIdx * (mmaRows(validRows) - TileN) / ClusterSize, 0, 0));
-    auto b = make_tensor(originalB.data() + rowOffset, originalB.layout());
-    auto sfa = inputs.tAgSFA_mkl(_, m, _, expert);
-    auto sfb = inputs.tBgSFB_nkl(_, n, _, expert);
-
-    const auto weightHint = weightEvictNormal ? CacheHint::EVICT_NORMAL : CacheHint::EVICT_FIRST;
-    const cute::TmaDescriptor* bDesc = this->observed_tma_load_b_->get_tma_descriptor();
+  template <int Operands = 0, ActivationDtype ActDtype = ActivationDtype::Mxfp8>
+  MSCCLPP_DEVICE_INLINE MainloopPipelineState load(MainloopPipeline pipe, MainloopPipelineState state,
+                                                   TensorStorage& shared, TaskCoord coord, int kFirst, int kTiles,
+                                                   int validRows, bool weightEvictNormal) const {
+    const int m = coord.m / ClusterSize;
+    const int n = coord.n;
+    const int expert = coord.expert;
+    const int ctaIdx = int(ctaRank_);
+    const int weightRow = (m * ClusterSize + ctaIdx) * 128;
+    const int activationRow = hal::activationTmaRow<TileN, ClusterSize>(n, ctaIdx, validRows);
+    const auto weightHint = weightEvictNormal ? CacheHint::EvictNormal : CacheHint::EvictFirst;
+    const CUtensorMap* bDesc = &params_.tmaLoadB;
     uint32_t actTxBytes = ActivationTransactionBytes;
-    params_.subtile_tma_b.select(validRows, bDesc, actTxBytes);
+    params_.subtileTmaB.select(validRows, bDesc, actTxBytes);
     if constexpr (ActDtype == ActivationDtype::Fp8Static) actTxBytes -= SfbTransactionBytes;
     const uint32_t txBytes =
         Operands == 1 ? WeightTransactionBytes : (Operands == 2 ? actTxBytes : WeightTransactionBytes + actTxBytes);
@@ -204,27 +258,38 @@ struct W4A8Mainloop : Base {
     uint64_t waitNs = 0;
     uint64_t issueNs = 0;
     const int iterations = kTiles;
-    for (; kTiles > 0; --kTiles, ++iterator) {
+    for (; kTiles > 0; --kTiles, ++kFirst) {
       auto start = traceKernelClock();
-      pipe.producer_acquire(state);
+      pipe.producerAcquire(state);
       waitNs += traceKernelClock() - start;
-      auto* barrier = pipe.producer_get_barrier(state);
-      int stage = state.index();
+      auto* barrier = pipe.producerGetBarrier(state);
+      const int stage = state.index();
       start = traceKernelClock();
       if (hal::electOneSync()) {
         if (ctaIdx == 0) hal::arriveAndExpectTx(barrier, txBytes);
         if constexpr (Operands != 2) {
-          copy(this->observed_tma_load_a_->with(*barrier, inputs.mcast_mask_a, weightHint), a(_, *iterator),
-               inputs.tAsA(_, stage));
-          copy(this->observed_tma_load_sfa_->with(*barrier, inputs.mcast_mask_sfa, weightHint), sfa(_, *iterator),
-               inputs.tAsSFA(_, stage));
+#pragma unroll
+          for (int box = 0; box < TileK / 128; ++box) {
+            hal::issueTma<ClusterSize>(&params_.tmaLoadA, barrier, shared.smem_A,
+                                       hal::dataTmaTile<TileK, 128>(stage, box, weightRow, kFirst, expert), weightHint);
+          }
+          hal::issueTma<ClusterSize>(&params_.tmaLoadSFA, barrier, shared.smem_SFA,
+                                     hal::w4ScaleTmaTile<TileK, ClusterSize, true>(stage, ctaIdx, m, kFirst, expert),
+                                     weightHint);
         }
         if constexpr (Operands != 1) {
-          copy(this->observed_tma_load_b_->with(bDesc, *barrier, inputs.mcast_mask_b, CacheHint::EVICT_LAST),
-               b(_, *iterator), inputs.tBsB(_, stage));
-          if constexpr (ActDtype == ActivationDtype::Mxfp8)
-            copy(this->observed_tma_load_sfb_->with(*barrier, inputs.mcast_mask_sfb, CacheHint::EVICT_LAST),
-                 sfb(_, *iterator), inputs.tBsSFB(_, stage));
+#pragma unroll
+          for (int box = 0; box < TileK / 128; ++box) {
+            hal::issueTma<ClusterSize>(bDesc, barrier, shared.smem_B,
+                                       hal::dataTmaTile<TileK, CtaTileN>(stage, box, activationRow, kFirst, expert),
+                                       CacheHint::EvictLast);
+          }
+          if constexpr (ActDtype == ActivationDtype::Mxfp8) {
+            hal::issueTma<ClusterSize, ClusterSize == 2>(
+                &params_.tmaLoadSFB, barrier, shared.smem_SFB,
+                hal::w4ScaleTmaTile<TileK, ClusterSize, false, TileN>(stage, ctaIdx, n, kFirst, expert),
+                CacheHint::EvictLast, uint16_t((1u << ClusterSize) - 1u));
+          }
         }
       }
       issueNs += traceKernelClock() - start;
@@ -232,8 +297,9 @@ struct W4A8Mainloop : Base {
     }
     traceKernelTotal(KernelTracePhase::LoadAcquire, waitNs, iterations);
     traceKernelTotal(KernelTracePhase::TmaIssue, issueNs, iterations);
-    return make_tuple(state, iterator);
+    return state;
   }
+#endif
 };
 
 }  // namespace mscclpp::megamoe
