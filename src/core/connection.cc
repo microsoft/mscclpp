@@ -38,7 +38,12 @@ static bool isSameProcess(const Endpoint& a, const Endpoint& b) {
 
 const Endpoint::Impl& BaseConnection::getImpl(const Endpoint& endpoint) { return *(endpoint.pimpl_); }
 
-const RegisteredMemory::Impl& BaseConnection::getImpl(const RegisteredMemory& memory) { return *(memory.pimpl_); }
+const RegisteredMemory::Impl& BaseConnection::getImpl(const RegisteredMemory& memory) {
+  if (!memory.pimpl_) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "RegisteredMemory is not initialized");
+  }
+  return *(memory.pimpl_);
+}
 
 Context::Impl& BaseConnection::getImpl(Context& context) { return *(context.pimpl_); }
 
@@ -68,8 +73,8 @@ MSCCLPP_API_CPP void Connection::updateAndSync(RegisteredMemory dst, uint64_t ds
   impl_->updateAndSync(dst, dstOffset, src, newValue);
 }
 
-MSCCLPP_API_CPP void Connection::atomicAdd(RegisteredMemory dst, uint64_t dstOffset, int64_t value) {
-  impl_->atomicAdd(dst, dstOffset, value);
+MSCCLPP_API_CPP void Connection::accumulate(RegisteredMemory dst, uint64_t dstOffset, int64_t value) {
+  impl_->accumulate(dst, dstOffset, value);
 }
 
 MSCCLPP_API_CPP void Connection::flush(int64_t timeoutUsec) { impl_->flush(timeoutUsec); }
@@ -198,11 +203,27 @@ void CudaIpcConnection::flush(int64_t timeoutUsec) {
 #endif
 }
 
-void CudaIpcConnection::atomicAdd(RegisteredMemory dst, uint64_t dstOffset, int64_t value) {
+void CudaIpcConnection::accumulate(RegisteredMemory dst, uint64_t dstOffset, [[maybe_unused]] int64_t value) {
   validateTransport(dst, remoteTransport());
+  if (dstOffset > dst.size() || sizeof(uint64_t) > dst.size() - dstOffset) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "RegisteredMemory out of bounds for 64-bit accumulate");
+  }
+  uintptr_t targetAlignment =
+      (reinterpret_cast<uintptr_t>(dst.data()) % alignof(uint64_t) + dstOffset % alignof(uint64_t)) % alignof(uint64_t);
+  if (targetAlignment != 0) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "accumulate destination must be naturally 8-byte aligned");
+  }
+#if defined(MSCCLPP_USE_ROCM)
   uint64_t* dstPtr = reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(dst.data()) + dstOffset);
-  stream_->atomicAdd(dstPtr, value);
-  INFO(CONN, "CudaIpcConnection atomicAdd: dst ", dstPtr, ", value ", value);
+  stream_->accumulate(dstPtr, static_cast<uint64_t>(value));
+  INFO(CONN, "CudaIpcConnection accumulate: dst ", dstPtr, ", value ", value);
+#else
+  THROW(CONN, Error, ErrorCode::InvalidUsage,
+        "accumulate is not supported over CudaIpc on CUDA: the host cannot atomically "
+        "read-modify-write device memory, and a proxy-launched kernel cannot run while the "
+        "caller's kernel waits. Use a device-side atomic on peer memory reached through a "
+        "MemoryChannel instead");
+#endif
 }
 
 // IBConnection
@@ -503,22 +524,30 @@ void IBConnection::flush(int64_t timeoutUsec) {
 #endif
 }
 
-void IBConnection::atomicAdd(RegisteredMemory dst, uint64_t dstOffset, int64_t value) {
+void IBConnection::accumulate(RegisteredMemory dst, uint64_t dstOffset, int64_t value) {
   validateTransport(dst, remoteTransport());
+  if (dstOffset > dst.size() || sizeof(uint64_t) > dst.size() - dstOffset) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "RegisteredMemory out of bounds for 64-bit accumulate");
+  }
   auto dstTransportInfo = getImpl(dst).getTransportInfo(remoteTransport());
   if (dstTransportInfo.ibLocal) {
     THROW(CONN, Error, ErrorCode::InvalidUsage, "dst is local, which is not supported");
   }
   auto dstMrInfo = dstTransportInfo.ibMrInfo;
+  uintptr_t targetAlignment =
+      (static_cast<uintptr_t>(dstMrInfo.addr) % alignof(uint64_t) + dstOffset % alignof(uint64_t)) % alignof(uint64_t);
+  if (targetAlignment != 0) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "accumulate destination must be naturally 8-byte aligned");
+  }
 
   if (ibNoAtomic_) {
-    THROW(CONN, Error, ErrorCode::InvalidUsage, "atomicAdd is not supported in IB no-atomic mode");
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "accumulate is not supported in IB no-atomic mode");
   }
 
   qp_.lock()->stageSendAtomicAdd(atomicSrcTransportInfo_.ibMr, dstMrInfo, /*wrId=*/0, dstOffset,
                                  static_cast<uint64_t>(value), /*signaled=*/true);
   qp_.lock()->postSend();
-  INFO(CONN, "IBConnection atomicAdd: dst ", (uint8_t*)dstMrInfo.addr + dstOffset, ", value ", value);
+  INFO(CONN, "IBConnection accumulate: dst ", (uint8_t*)dstMrInfo.addr + dstOffset, ", value ", value);
 }
 
 void IBConnection::requestFlush() {
@@ -695,12 +724,15 @@ void EthernetConnection::flush(int64_t) {
 #endif
 }
 
-void EthernetConnection::atomicAdd(RegisteredMemory dst, uint64_t dstOffset, int64_t value) {
+void EthernetConnection::accumulate(RegisteredMemory dst, uint64_t dstOffset, int64_t value) {
   validateTransport(dst, remoteTransport());
-
-  // Use the same wire format as write(): [dstPtr(8B)] [size(8B)] [data(size B)]
-  // Set the MSB of size to signal atomicAdd to the receiver.
+  if (dstOffset > dst.size() || sizeof(uint64_t) > dst.size() - dstOffset) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "RegisteredMemory out of bounds for 64-bit accumulate");
+  }
   uint64_t* dstPtr = reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(dst.originalDataPtr()) + dstOffset);
+  if (reinterpret_cast<uintptr_t>(dstPtr) % alignof(uint64_t) != 0) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "accumulate destination must be naturally 8-byte aligned");
+  }
   constexpr uint64_t atomicAddFlag = uint64_t{1} << uint64_t{63};
   uint64_t dataSize = sizeof(uint64_t) | atomicAddFlag;
   uint64_t messageSize = 0;
@@ -713,13 +745,14 @@ void EthernetConnection::atomicAdd(RegisteredMemory dst, uint64_t dstOffset, int
   std::copy(sizeBytes, sizeBytes + sizeof(dataSize), sendBuffer_.data() + messageSize);
   messageSize += sizeof(dataSize);
 
-  char* valueBytes = reinterpret_cast<char*>(&value);
-  std::copy(valueBytes, valueBytes + sizeof(value), sendBuffer_.data() + messageSize);
-  messageSize += sizeof(value);
+  uint64_t addValue = static_cast<uint64_t>(value);
+  char* valueBytes = reinterpret_cast<char*>(&addValue);
+  std::copy(valueBytes, valueBytes + sizeof(addValue), sendBuffer_.data() + messageSize);
+  messageSize += sizeof(addValue);
 
   sendSocket_->send(sendBuffer_.data(), messageSize);
 
-  INFO(CONN, "EthernetConnection atomicAdd: dst ", dstPtr, ", value ", value);
+  INFO(CONN, "EthernetConnection accumulate: dst ", dstPtr, ", value ", value);
 }
 
 void EthernetConnection::recvMessages() {

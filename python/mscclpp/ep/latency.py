@@ -23,13 +23,15 @@ from mscclpp.ep.types import (
 )
 from mscclpp.ep.utils import (
     DevicePointerArray,
+    build_native_quant_config,
     cuda_stream_ptr,
     dispatch_scale_block_size,
     dispatch_scale_dtype,
     resolve_expert_placement,
-    resolve_dispatch_data_type,
     resolve_num_blocks,
     tensor_from_pointer,
+    torch_dtype_to_mscclpp,
+    unpack_scale,
 )
 
 
@@ -43,17 +45,20 @@ class LatencyContext(Context):
         output_layout = config.output_layout
         if output_layout is None:
             output_layout = DispatchLayout.EXPERT_MAJOR
-        dispatch_blocks, combine_blocks = resolve_num_blocks(
-            config.num_blocks,
-            default=(130, 128),
-            scalar_combine_offset=-2,
-        )
 
         self.comm = comm
         self.rank = comm.my_rank
         self.world_size = comm.nranks
         self.local_rank = torch.cuda.current_device()
         self.device = torch.device("cuda", self.local_rank)
+        num_sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+        dispatch_blocks, combine_blocks = resolve_num_blocks(
+            config.num_blocks,
+            default=(min(130, num_sms), min(128, num_sms)),
+            scalar_combine_offset=-2,
+        )
+        cross_domain = comm.nranks_per_ipc_domain < comm.nranks
+
         self.initialized = False
         self.mode = MoEMode.LATENCY
         self.output_layout = output_layout
@@ -65,8 +70,15 @@ class LatencyContext(Context):
         self.dispatch_blocks = dispatch_blocks
         self.combine_blocks = combine_blocks
         self.combine_mode = config.combine_mode
+        self.emit_local_expert_ids = config.emit_local_expert_ids
+        self.qps_per_peer = config.qps_per_peer
+        self.n_tokens_per_chunk = config.n_tokens_per_chunk
+        self.combine_inter_domain_dtype = config.combine_inter_domain_dtype
+        if type(self.emit_local_expert_ids) is not bool:
+            raise TypeError("emit_local_expert_ids must be a bool")
+        default_invalid_id = -1 if self.emit_local_expert_ids else self.num_experts
         self.invalid_token_expert_id = (
-            self.num_experts if config.invalid_token_expert_id is None else config.invalid_token_expert_id
+            default_invalid_id if config.invalid_token_expert_id is None else config.invalid_token_expert_id
         )
         self.enable_overlap = config.enable_overlap
 
@@ -75,11 +87,25 @@ class LatencyContext(Context):
             DispatchLayout.RANK_MAJOR,
         ):
             raise NotImplementedError("unsupported latency output layout")
+        if cross_domain and self.output_layout != DispatchLayout.RANK_MAJOR:
+            raise ValueError("EP across multiple CUDA IPC domains requires LATENCY mode with RANK_MAJOR layout")
+        if self.emit_local_expert_ids and self.output_layout != DispatchLayout.RANK_MAJOR:
+            raise ValueError("emit_local_expert_ids requires latency RANK_MAJOR dispatch")
+        if type(self.qps_per_peer) is not int or not 1 <= self.qps_per_peer <= 4:
+            raise ValueError("qps_per_peer must be in [1, 4]")
+        if type(self.n_tokens_per_chunk) is not int or not 1 <= self.n_tokens_per_chunk <= 128:
+            raise ValueError("n_tokens_per_chunk must be in [1, 128]")
+        torch_dtype_to_mscclpp(self.combine_inter_domain_dtype)
+        max_ranks = 128 if cross_domain else 64
+        if not 1 <= self.world_size <= max_ranks:
+            raise ValueError(f"EP requires 1-{max_ranks} ranks")
         if self.num_experts % self.world_size != 0:
             raise ValueError("latency mode requires num_experts divisible by world_size")
         if not self.world_size + 2 <= dispatch_blocks <= 130:
             raise ValueError("dispatch block count must be between world_size + 2 and 130 in latency mode")
-        min_combine_blocks = 2 if self.output_layout == DispatchLayout.RANK_MAJOR else 1
+        min_combine_blocks = (
+            self.world_size if cross_domain else (2 if self.output_layout == DispatchLayout.RANK_MAJOR else 1)
+        )
         if not min_combine_blocks <= combine_blocks <= 128:
             raise ValueError(f"combine block count must be between {min_combine_blocks} and 128 in latency mode")
         if not isinstance(self.combine_mode, CombineMode):
@@ -107,9 +133,17 @@ class LatencyContext(Context):
             local_expert_start=config.local_expert_start,
         )
 
-        self.dispatch_data_type = resolve_dispatch_data_type(config.quant)
-        if self.output_layout == DispatchLayout.RANK_MAJOR and self.dispatch_data_type != DispatchDataType.BF16:
-            raise NotImplementedError("RANK_MAJOR output currently supports BF16 dispatch only")
+        self.quant = config.quant
+        self.native_quant = build_native_quant_config(config.quant)
+        self.dispatch_data_type = self.native_quant.dispatch_data_type
+        self.combine_data_type = self.native_quant.combine_data_type
+        if self.output_layout == DispatchLayout.RANK_MAJOR:
+            if self.dispatch_data_type == DispatchDataType.FP8_E4M3:
+                raise ValueError("block-scaled FP8 is unsupported for RANK_MAJOR; use FP8_E4M3_STATIC or MXFP8_E4M3")
+            if self.dispatch_data_type == DispatchDataType.MXFP8_E4M3 and self.hidden_size % 32 != 0:
+                raise ValueError("MXFP8_E4M3 requires hidden_size divisible by 32")
+        elif self.dispatch_data_type not in (DispatchDataType.BF16, DispatchDataType.FP8_E4M3):
+            raise ValueError(f"{self.dispatch_data_type} is supported only by latency RANK_MAJOR dispatch")
 
         self._dispatch_scales: Optional[torch.Tensor] = None
         self._dispatch_src_info: Optional[torch.Tensor] = None
@@ -122,8 +156,10 @@ class LatencyContext(Context):
         self._combine_input_owner: Optional[DevicePointerArray] = None
         self._output_topk_ids_owner: Optional[DevicePointerArray] = None
         self._output_topk_weights_owner: Optional[DevicePointerArray] = None
+        self._output_scales_owner: Optional[DevicePointerArray] = None
         self._output_topk_ids: Optional[torch.Tensor] = None
         self._output_topk_weights: Optional[torch.Tensor] = None
+        self._output_scales: Optional[torch.Tensor] = None
         self.dispatch_output_buffer: Optional[torch.Tensor] = None
         self.combine_input_buffer: Optional[torch.Tensor] = None
 
@@ -143,6 +179,9 @@ class LatencyRuntime(Runtime):
             num_topk=context.topk,
             output_layout=context.output_layout,
             combine_mode=context.combine_mode,
+            qps_per_peer=context.qps_per_peer,
+            n_tokens_per_chunk=context.n_tokens_per_chunk,
+            combine_inter_domain_dtype=torch_dtype_to_mscclpp(context.combine_inter_domain_dtype),
         )
         super().__init__(context, cpp_runtime)
 
@@ -177,7 +216,7 @@ class LatencyRuntime(Runtime):
         out_buf, scales, src_info, recv_topk_ids, recv_weights, layout_range, count = self._dispatch_outputs(
             output_buffer
         )
-        self.cpp_runtime.dispatch(
+        native_handle = self.cpp_runtime.dispatch_latency(
             input.data_ptr(),
             topk_ids.data_ptr(),
             0 if weights is None else weights.data_ptr(),
@@ -189,24 +228,45 @@ class LatencyRuntime(Runtime):
             0 if layout_range is None else layout_range.data_ptr(),
             count.data_ptr(),
             input.size(0),
-            mode_context.hidden_size,
-            mode_context.topk,
             active_capacity,
-            mode_context.num_experts,
             mode_context.invalid_token_expert_id,
-            mode_context.output_layout,
-            mode_context.dispatch_data_type,
+            mode_context.native_quant,
             mode_context.dispatch_blocks,
             cuda_stream_ptr(stream),
+            mode_context.emit_local_expert_ids,
         )
-        output_quant = (
-            None
-            if scales is None
-            else QuantConfig(
+        active_rows = mode_context.world_size * active_capacity
+        if (
+            mode_context.output_layout == DispatchLayout.RANK_MAJOR
+            and active_capacity < mode_context.max_tokens_per_rank
+        ):
+            out_buf = out_buf[:active_rows]
+            if recv_topk_ids is not None:
+                recv_topk_ids = recv_topk_ids[:active_rows]
+            if recv_weights is not None:
+                recv_weights = recv_weights[:active_rows]
+            if scales is not None:
+                scales = scales[:active_rows]
+        if mode_context.dispatch_data_type == DispatchDataType.BF16:
+            output_quant = None
+        elif mode_context.dispatch_data_type == DispatchDataType.FP8_E4M3_STATIC:
+            d_scale, c_scale = unpack_scale(mode_context.quant.scale if mode_context.quant is not None else None)
+            resolved_scale: Any = (
+                (d_scale, d_scale if c_scale is None else c_scale)
+                if mode_context.combine_data_type == DispatchDataType.FP8_E4M3_STATIC
+                else d_scale
+            )
+            output_quant = QuantConfig(
+                format=mode_context.dispatch_data_type,
+                scale=resolved_scale,
+                input_mode=mode_context.native_quant.input_mode,
+                combine_format=mode_context.combine_data_type,
+            )
+        else:
+            output_quant = QuantConfig(
                 format=mode_context.dispatch_data_type,
                 block_scales=scales,
             )
-        )
         if mode_context.output_layout == DispatchLayout.EXPERT_MAJOR:
             layout_info = DispatchLayoutInfo(kind=mode_context.output_layout, num_tokens_per_expert=count)
         elif mode_context.output_layout == DispatchLayout.RANK_MAJOR:
@@ -227,9 +287,7 @@ class LatencyRuntime(Runtime):
             topk_ids=recv_topk_ids,
             weights=recv_weights,
             combine_input_buffer=(
-                combine_input_buffer[: mode_context.world_size * active_capacity]
-                if mode_context.output_layout == DispatchLayout.RANK_MAJOR
-                else None
+                combine_input_buffer[:active_rows] if mode_context.output_layout == DispatchLayout.RANK_MAJOR else None
             ),
         )
         if mode_context.output_layout == DispatchLayout.EXPERT_MAJOR:
@@ -245,6 +303,7 @@ class LatencyRuntime(Runtime):
                     hidden_size=mode_context.hidden_size,
                     src_info=src_info,
                     layout_range=layout_range,
+                    native_handle=native_handle,
                 ),
             )
         elif mode_context.output_layout == DispatchLayout.RANK_MAJOR:
@@ -257,6 +316,7 @@ class LatencyRuntime(Runtime):
                     num_tokens=input.size(0),
                     hidden_size=mode_context.hidden_size,
                     max_tokens_per_rank=active_capacity,
+                    native_handle=native_handle,
                 ),
             )
         else:
@@ -277,17 +337,10 @@ class LatencyRuntime(Runtime):
         self._validate_combine(expert_output, handle, out)
         context = handle._context
         apply_router_weights = kwargs.pop("apply_router_weights", mode_context.combine_mode == CombineMode.DIRECT_SEND)
-        if isinstance(context, _ExpertMajorCombineContext):
-            topk_weights = context.weights if apply_router_weights else None
-            src_info = context.src_info
-            layout_range = context.layout_range
-            active_capacity = mode_context.max_tokens_per_rank
-        elif isinstance(context, _RankMajorCombineContext):
-            active_capacity = context.max_tokens_per_rank
-            topk_weights = context.weights if apply_router_weights else None
-            src_info = None
-            layout_range = None
-        else:
+        if (
+            not isinstance(context, (_ExpertMajorCombineContext, _RankMajorCombineContext))
+            or context.native_handle is None
+        ):
             raise ValueError("DispatchHandle does not contain latency combine context")
         if out is None:
             out = torch.empty(
@@ -295,23 +348,26 @@ class LatencyRuntime(Runtime):
                 dtype=torch.bfloat16,
                 device=expert_output.device,
             )
-        self.cpp_runtime.combine(
-            expert_output.data_ptr(),
-            context.topk_ids.data_ptr(),
-            0 if topk_weights is None else topk_weights.data_ptr(),
-            0 if src_info is None else src_info.data_ptr(),
-            0 if layout_range is None else layout_range.data_ptr(),
+        combine_ptr = expert_output.data_ptr()
+        if (
+            mode_context.output_layout == DispatchLayout.RANK_MAJOR
+            and mode_context.combine_input_buffer is not None
+            and combine_ptr != mode_context.combine_input_buffer.data_ptr()
+        ):
+            target = mode_context.combine_input_buffer[: expert_output.size(0)]
+            if stream is not None:
+                with torch.cuda.stream(stream):
+                    target.copy_(expert_output)
+            else:
+                target.copy_(expert_output)
+            combine_ptr = target.data_ptr()
+        self.cpp_runtime.combine_latency(
+            combine_ptr,
             out.data_ptr(),
-            context.num_tokens,
-            mode_context.hidden_size,
-            mode_context.topk,
-            active_capacity,
-            context.num_experts,
-            mode_context.output_layout,
-            mode_context.dispatch_data_type,
-            mode_context.combine_mode,
+            context.native_handle,
             mode_context.combine_blocks,
             cuda_stream_ptr(stream),
+            bool(apply_router_weights),
         )
         return out
 
@@ -362,21 +418,29 @@ class LatencyRuntime(Runtime):
             context.device,
             self.cpp_runtime,
         )
-        if context.combine_mode == CombineMode.RANK_LOCAL_REDUCE:
-            context._combine_input_owner = context._dispatch_output_owner
-            context.combine_input_buffer = context.dispatch_output_buffer
-        else:
-            context._combine_input_owner, context.combine_input_buffer = tensor_from_pointer(
-                self.cpp_runtime.combine_input_buffer_ptr(),
-                (
-                    context.world_size * context.max_tokens_per_rank,
-                    context.topk,
-                    context.hidden_size,
-                ),
-                torch.bfloat16,
+        if context.dispatch_data_type == DispatchDataType.MXFP8_E4M3:
+            context._output_scales_owner, context._output_scales = tensor_from_pointer(
+                self.cpp_runtime.output_scales_buffer_ptr(),
+                (context.world_size * context.max_tokens_per_rank, context.hidden_size // 32),
+                torch.uint8,
                 context.device,
                 self.cpp_runtime,
             )
+        combine_dtype = (
+            torch.float8_e4m3fn if context.combine_data_type == DispatchDataType.FP8_E4M3_STATIC else torch.bfloat16
+        )
+        combine_shape = (
+            (context.world_size * context.max_tokens_per_rank, context.topk, context.hidden_size)
+            if context.combine_mode == CombineMode.DIRECT_SEND
+            else (context.world_size * context.max_tokens_per_rank, context.hidden_size)
+        )
+        context._combine_input_owner, context.combine_input_buffer = tensor_from_pointer(
+            self.cpp_runtime.combine_input_buffer_ptr(),
+            combine_shape,
+            combine_dtype,
+            context.device,
+            self.cpp_runtime,
+        )
 
     def _resolve_capacity(self, runtime_max_tokens_per_rank: Optional[int]) -> int:
         mode_context = self.context
@@ -424,6 +488,7 @@ class LatencyRuntime(Runtime):
                 mode_context._dispatch_src_info = None
                 assert mode_context._output_topk_ids is not None
                 assert mode_context._output_topk_weights is not None
+                mode_context._dispatch_scales = mode_context._output_scales
                 mode_context._dispatch_topk_ids = mode_context._output_topk_ids
                 mode_context._dispatch_weights = mode_context._output_topk_weights
                 mode_context._dispatch_layout_range = None
@@ -449,8 +514,16 @@ class LatencyRuntime(Runtime):
             )
         if input.dim() != 2 or not input.is_contiguous():
             raise ValueError("input must be a contiguous [num_tokens, hidden_size] tensor")
-        if input.device.type != "cuda" or input.dtype != torch.bfloat16:
-            raise ValueError("latency dispatch input must be a CUDA BF16 tensor")
+        expected_input_dtype = (
+            torch.float8_e4m3fn
+            if (
+                mode_context.dispatch_data_type == DispatchDataType.FP8_E4M3_STATIC
+                and mode_context.native_quant.input_mode == QuantConfig.InputMode.PREQUANTIZED
+            )
+            else torch.bfloat16
+        )
+        if input.device.type != "cuda" or input.dtype != expected_input_dtype:
+            raise ValueError(f"latency dispatch input must be a CUDA {expected_input_dtype} tensor")
         if input.size(1) != mode_context.hidden_size:
             raise ValueError(f"input hidden size {input.size(1)} does not match configured {mode_context.hidden_size}")
         if input.size(0) > active_capacity:
@@ -544,11 +617,23 @@ class LatencyRuntime(Runtime):
             raise ValueError("expert_output must keep dispatch output's contiguous layout")
         if tuple(expert_output.shape) != expected_shape:
             raise ValueError(f"expert_output shape must be {expected_shape}")
-        if expert_output.dtype != torch.bfloat16:
-            raise ValueError("expert_output must be BF16")
+        expected_combine_dtype = (
+            torch.float8_e4m3fn
+            if mode_context.combine_data_type == DispatchDataType.FP8_E4M3_STATIC
+            else torch.bfloat16
+        )
+        if expert_output.dtype != expected_combine_dtype:
+            raise ValueError(f"expert_output must be {expected_combine_dtype}")
         if handle.output_info.layout.kind == DispatchLayout.RANK_MAJOR:
             assert mode_context.combine_input_buffer is not None
-            if expert_output.data_ptr() != mode_context.combine_input_buffer.data_ptr():
+            valid_ptrs = {mode_context.combine_input_buffer.data_ptr()}
+            if (
+                mode_context.combine_mode == CombineMode.RANK_LOCAL_REDUCE
+                and mode_context.dispatch_data_type == DispatchDataType.BF16
+                and mode_context.dispatch_output_buffer is not None
+            ):
+                valid_ptrs.add(mode_context.dispatch_output_buffer.data_ptr())
+            if expert_output.data_ptr() not in valid_ptrs:
                 raise ValueError("RANK_MAJOR combine requires the runtime-owned combine input buffer")
         if out is not None:
             expected_out_shape = (context.num_tokens, mode_context.hidden_size)

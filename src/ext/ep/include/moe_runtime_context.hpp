@@ -11,26 +11,94 @@
 #include <mscclpp/ext/ep/moe_runtime.hpp>
 #include <mscclpp/gpu_utils.hpp>
 #include <mscclpp/memory_channel.hpp>
+#include <mscclpp/port_channel.hpp>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "config.hpp"
 #include "device_context.hpp"
-#include "recv_pool.hpp"
 
 namespace mscclpp {
 namespace ep {
 
+struct Workload;
+
+struct PrepareHandle::Impl {
+  Impl(std::weak_ptr<ThroughputRuntimeContext> owner, uint64_t routingEpoch, const PrepareRequest& request)
+      : owner_(std::move(owner)),
+        routingEpoch_(routingEpoch),
+        topkIdx_(request.topkIdx),
+        numTokens_(request.numTokens),
+        maxTokensPerRank_(request.maxTokensPerRank),
+        numBlocks_(request.numBlocks),
+        stream_(request.stream) {}
+
+  std::weak_ptr<ThroughputRuntimeContext> owner_;
+  // Snapshot of the routing workspace epoch; a new prepare invalidates this handle.
+  uint64_t routingEpoch_;
+  const int64_t* topkIdx_;
+  int numTokens_;
+  int maxTokensPerRank_;
+  int numBlocks_;
+  cudaStream_t stream_;
+};
+
+struct DispatchHandle::Impl {
+  struct LatencyMetadata {
+    const int64_t* topkIdx_;
+    const float* topkWeights_;
+    const int* srcInfo_;
+    const int64_t* layoutRange_;
+  };
+
+  struct ThroughputMetadata {
+    uint64_t routingEpoch_;
+  };
+
+  Impl(std::weak_ptr<void> owner, uint32_t epoch, const LatencyDispatchRequest& request)
+      : owner_(std::move(owner)),
+        epoch_(epoch),
+        numTokens_(request.numTokens),
+        maxTokensPerRank_(request.maxTokensPerRank),
+        dispatchDataType_(request.quant.dispatchDataType),
+        combineDataType_(request.quant.combineDataType),
+        scale_{request.quant.scale.first, request.quant.scale.second.value_or(request.quant.scale.first)},
+        metadata_(
+            LatencyMetadata{request.topkIdx, request.topkWeights, request.outputSrcInfo, request.outputLayoutRange}) {}
+
+  Impl(std::weak_ptr<void> owner, uint64_t routingEpoch, const ThroughputDispatchRequest& request)
+      : owner_(std::move(owner)),
+        numTokens_(request.numTokens),
+        maxTokensPerRank_(request.maxTokensPerRank),
+        dispatchDataType_(request.dispatchDataType),
+        metadata_(ThroughputMetadata{routingEpoch}) {}
+
+  std::weak_ptr<void> owner_;
+  // Latency handle epoch; packet flags are maintained on the device.
+  uint32_t epoch_ = 0;
+  int numTokens_;
+  int maxTokensPerRank_;
+  DispatchDataType dispatchDataType_;
+  DispatchDataType combineDataType_ = DispatchDataType::BF16;
+  std::pair<float, float> scale_ = {1.0f, 1.0f};
+  // Latency borrows caller metadata; throughput's inverse routing lives in its workspace.
+  std::variant<LatencyMetadata, ThroughputMetadata> metadata_;
+};
+
 // Mode-specific contexts owned by MoERuntime.
-struct LatencyContext {
-  LatencyContext(mscclpp::Communicator& communicator, int rank, int numRanks, int numNvlRanks, int numRanksPerIpcDomain,
-                 int maxTokensPerRank, int hidden, int numExperts, int numTopk, DispatchLayout outputLayout,
-                 CombineMode combineMode);
-  ~LatencyContext() noexcept(false);
+struct LatencyRuntimeContext {
+  LatencyRuntimeContext(mscclpp::Communicator& communicator, int rank, int numRanks, int numRanksPerIpcDomain,
+                        int maxTokensPerRank, int hidden, int numExperts, int numTopk, DispatchLayout outputLayout,
+                        CombineMode combineMode, int qpsPerPeer = 4, int nTokensPerChunk = 8,
+                        mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32);
+  ~LatencyRuntimeContext() noexcept(false);
 
  private:
   friend class MoERuntime;
 
   void initialize();
+  LatencyStorageLayout storageLayout() const;
 
   int rank_;
   int numRanks_;
@@ -43,65 +111,70 @@ struct LatencyContext {
   int numTopk_;
   DispatchLayout outputLayout_;
   CombineMode combineMode_;
+  int qpsPerPeer_ = 4;
+  int nTokensPerChunk_ = 8;
+  mscclpp::DataType combineInterDomainDtype_ = mscclpp::DataType::FLOAT32;
+  bool isHierarchical_ = false;
   int64_t symmetricBufferBytes_;
   size_t workspaceBytes_;
-  uint32_t epoch_ = 0;
-  void* symmetricBuffer_ = nullptr;
+  uint32_t epoch_ = 1;
+  mscclpp::detail::UniqueGpuPhysicalPtr<uint8_t> symmetricBuffer_;
   void* workspace_ = nullptr;
   DeviceContext deviceContext_{};
-  mscclpp::Communicator* communicator_ = nullptr;
+  mscclpp::Communicator& communicator_;
   std::vector<void*> peerMappedBufferBases_;
   std::vector<mscclpp::RegisteredMemory> peerBufferMemories_;
+  mscclpp::RegisteredMemory rdmaLocalMemory_;
   void** peerMappedBufferBasesGpu_ = nullptr;
   std::vector<mscclpp::BaseMemoryChannel> baseMemoryChannels_;
   std::shared_ptr<mscclpp::BaseMemoryChannelDeviceHandle> baseMemoryChannelHandles_;
+  std::vector<mscclpp::PortChannel> portChannels_;
+  std::shared_ptr<PortChannelDeviceHandle> portChannelHandles_;
+  std::shared_ptr<ChannelCtx> portChannelCtx_;
+  std::shared_ptr<int> hierarchicalDispatchScratch_;
+  std::shared_ptr<int> hierarchicalCombineMetadata_;
+  std::shared_ptr<float> hierarchicalCombineLocal_;
+  std::shared_ptr<int> hierarchicalCombineChunkReady_;
 };
 
-struct ThroughputContext {
-  ThroughputContext(mscclpp::Communicator& communicator, int rank, int numRanks, int numNvlRanks,
-                    int numRanksPerIpcDomain, int maxTokensPerRank, int64_t maxHiddenBytes,
-                    DispatchLayout outputLayout);
-  ~ThroughputContext() noexcept(false);
+struct ThroughputRuntimeContext {
+  ThroughputRuntimeContext(mscclpp::Communicator& communicator, int rank, int numRanks, int numRanksPerIpcDomain,
+                           int maxTokensPerRank, int hidden, int numExperts, int numTopk, DispatchLayout outputLayout);
+  ~ThroughputRuntimeContext() noexcept(false);
 
  private:
   friend class MoERuntime;
 
   void initialize();
-  bool canUseDirectRecvPool(int numTokens, int numRecvTokens, int hidden, int xElementSize) const;
+  bool fitsReceiveBuffer(int maxTokensPerRank) const;
+  ThroughputStorageLayout storageLayout() const;
+  void validatePrepareRequest(const PrepareRequest& request) const;
+  Workload makeWorkload(int numTokens, int maxTokensPerRank, DispatchDataType dataType = DispatchDataType::BF16) const;
 
   int rank_;
   int numRanks_;
-  int numNvlRanks_;
   int numRanksPerIpcDomain_;
   bool available_ = false;
-  std::shared_ptr<mscclpp::Bootstrap> bootstrap_;
+  int deviceId_ = -1;
   int maxTokensPerRank_;
-  int64_t maxHiddenBytes_;
+  int hidden_;
+  int numExperts_;
+  int numTopk_;
   DispatchLayout outputLayout_;
-  size_t controlBufferBytes_ = 0;
   size_t symmetricBufferBytes_ = 0;
-  size_t recvPoolBytes_ = 0;
-  bool physicalControlBuffer_ = false;
-  bool dispatchReady_ = false;
-  bool dispatchMetadataReady_ = false;
-  bool collectiveDirectReady_ = false;
-  mscclpp::Communicator* communicator_ = nullptr;
-  void* symmetricBuffer_ = nullptr;
-  void* recvPool_ = nullptr;
-  std::vector<void*> bufferPtrs_;
-  std::vector<void*> recvPoolPtrs_;
-  std::vector<mscclpp::BaseMemoryChannel> barrierChannels_;
-  std::vector<mscclpp::RegisteredMemory> peerMemories_;
-  std::vector<mscclpp::RegisteredMemory> recvPoolMemories_;
-  void** bufferPtrsGpu_ = nullptr;
-  void** recvPoolPtrsGpu_ = nullptr;
-  std::shared_ptr<mscclpp::BaseMemoryChannelDeviceHandle> barrierChannelHandles_;
-  int* combineRecvIdxGpu_ = nullptr;
-  const float* recvTopkWeights_ = nullptr;
-  volatile int* moeRecvCounter_ = nullptr;
-  int* moeRecvCounterMapped_ = nullptr;
-  volatile int* moeRecvExpertCounter_ = nullptr;
-  int* moeRecvExpertCounterMapped_ = nullptr;
+  size_t workspaceBytes_ = 0;
+  mscclpp::Communicator& communicator_;
+  // Epoch zero means no routing has been prepared; prepared routing remains reusable
+  // across dispatch/combine pairs until the next preparation.
+  uint64_t routingEpoch_ = 0;
+  mscclpp::detail::UniqueGpuPhysicalPtr<uint8_t> symmetricBuffer_;
+  void* workspace_ = nullptr;
+  std::vector<void*> peerMappedBufferBases_;
+  std::vector<mscclpp::RegisteredMemory> peerBufferMemories_;
+  // Device copy of the peer pointer table, not another payload allocation.
+  void** peerMappedBufferBasesGpu_ = nullptr;
+  std::vector<mscclpp::BaseMemoryChannel> baseMemoryChannels_;
+  std::shared_ptr<mscclpp::BaseMemoryChannelDeviceHandle> baseMemoryChannelHandles_;
   DeviceContext deviceContext_{};
 };
 

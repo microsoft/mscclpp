@@ -12,7 +12,7 @@ from typing import Any, List, Optional
 
 import torch
 
-from mscclpp.ep._cpp import DispatchLayout, MoEMode, create_moe_runtime
+from mscclpp.ep._cpp import DispatchDataType, DispatchLayout, MoEMode, create_moe_runtime
 from mscclpp.ep.context import Context
 from mscclpp.ep.runtime import Runtime, requires_initialized
 from mscclpp.ep.types import (
@@ -25,6 +25,7 @@ from mscclpp.ep.types import (
     _ThroughputCombineContext,
 )
 from mscclpp.ep.utils import (
+    DevicePointerArray,
     current_stream_ptr as _stream_ptr,
     ptr as _ptr,
     resolve_expert_placement,
@@ -90,6 +91,14 @@ class ThroughputContext(Context):
             raise NotImplementedError("throughput quantized dispatch (scales) is not implemented yet")
 
         self.expert_alignment = config.expert_alignment
+        self._dispatch_output_owner: Optional[DevicePointerArray] = None
+        self._combine_input_owner: Optional[DevicePointerArray] = None
+        self._output_topk_ids_owner: Optional[DevicePointerArray] = None
+        self._output_topk_weights_owner: Optional[DevicePointerArray] = None
+        self.dispatch_output_buffer: Optional[torch.Tensor] = None
+        self.combine_input_buffer: Optional[torch.Tensor] = None
+        self._output_topk_ids: Optional[torch.Tensor] = None
+        self._output_topk_weights: Optional[torch.Tensor] = None
 
 
 class ThroughputRuntime(Runtime):
@@ -102,10 +111,51 @@ class ThroughputRuntime(Runtime):
             context.comm.communicator,
             context.mode,
             max_tokens_per_rank=context.max_tokens_per_rank,
-            max_hidden_bytes=context.max_hidden_bytes,
+            hidden=context.hidden_size,
+            num_experts=context.num_experts,
+            num_topk=context.topk,
             output_layout=context.output_layout,
         )
         super().__init__(context, cpp_runtime)
+
+    def initialize(self) -> None:
+        super().initialize()
+        if self.context.dispatch_output_buffer is None:
+            self._bind_buffers()
+
+    def _bind_buffers(self) -> None:
+        context = self.context
+        if context.dispatch_output_buffer is not None:
+            return
+        max_rows = context.world_size * context.max_tokens_per_rank
+        context._dispatch_output_owner, context.dispatch_output_buffer = tensor_from_pointer(
+            self.cpp_runtime.dispatch_output_buffer_ptr(),
+            (max_rows, context.hidden_size),
+            torch.bfloat16,
+            context.device,
+            self.cpp_runtime,
+        )
+        context._combine_input_owner, context.combine_input_buffer = tensor_from_pointer(
+            self.cpp_runtime.combine_input_buffer_ptr(),
+            (max_rows, context.hidden_size),
+            torch.bfloat16,
+            context.device,
+            self.cpp_runtime,
+        )
+        context._output_topk_ids_owner, context._output_topk_ids = tensor_from_pointer(
+            self.cpp_runtime.output_topk_ids_buffer_ptr(),
+            (max_rows, context.topk),
+            torch.int32,
+            context.device,
+            self.cpp_runtime,
+        )
+        context._output_topk_weights_owner, context._output_topk_weights = tensor_from_pointer(
+            self.cpp_runtime.output_topk_weights_buffer_ptr(),
+            (max_rows, context.topk),
+            torch.float32,
+            context.device,
+            self.cpp_runtime,
+        )
 
     @requires_initialized
     def dispatch(
@@ -130,111 +180,91 @@ class ThroughputRuntime(Runtime):
             implicit_weights = weights is None
             if weights is None:
                 weights = torch.ones(topk_ids.shape, dtype=torch.float32, device=topk_ids.device)
+            stream_ptr = _stream_ptr()
+            num_tokens = int(input.size(0))
             cache = previous_handle._dispatch_cache if previous_handle is not None else None
-            if cache is not None and not self._cache_matches(cache, input, topk_ids, weights, implicit_weights):
+            if cache is not None and not self._cache_matches(
+                cache, input, topk_ids, weights, implicit_weights, stream_ptr
+            ):
                 cache = None
             if cache is not None:
-                num_tokens_per_rank = cache["num_tokens_per_rank"]
-                num_tokens_per_expert = cache["num_tokens_per_expert"]
-                is_token_in_rank = cache["is_token_in_rank"]
+                prepare_handle = cache["prepare_handle"]
+                output_count = cache["output_count"]
             else:
-                (
-                    num_tokens_per_rank,
-                    num_tokens_per_expert,
-                    is_token_in_rank,
-                ) = self._compute_counts(topk_ids, mode_context.num_experts)
-            if cache is not None:
-                (
-                    recv_x,
-                    _,
-                    _runtime_recv_topk_idx,
-                    _runtime_recv_topk_weights,
-                    _runtime_num_recv_tokens_per_expert_list,
-                    rank_prefix_matrix,
-                    _,
-                    send_head,
-                ) = self._dispatch_throughput(
-                    input,
-                    None,
-                    None,
-                    None,
-                    None,
-                    is_token_in_rank,
-                    None,
-                    cache["num_recv_tokens"],
-                    cache["rank_prefix_matrix"],
-                    cache["channel_prefix_matrix"],
-                    mode_context.expert_alignment,
+                count_len = (
+                    mode_context.world_size
+                    if mode_context.output_layout == DispatchLayout.RANK_MAJOR
+                    else mode_context.num_local_experts
                 )
-                del (
-                    _runtime_recv_topk_idx,
-                    _runtime_recv_topk_weights,
-                    _runtime_num_recv_tokens_per_expert_list,
+                output_count = torch.empty((count_len,), dtype=torch.int32, device=input.device)
+                prepare_handle = self.cpp_runtime.prepare(
+                    _ptr(topk_ids),
+                    num_tokens,
+                    mode_context.max_tokens_per_rank,
+                    mode_context.dispatch_blocks,
+                    stream_ptr,
+                    _ptr(output_count),
                 )
-                recv_topk_idx = cache["recv_topk_idx"]
-                recv_topk_weights = cache["recv_topk_weights"]
-                num_recv_tokens_per_expert_list = cache["num_recv_tokens_per_expert_list"]
-                combine_context = _ThroughputCombineContext(
-                    recv_topk_weights=recv_topk_weights,
-                    send_head=send_head,
-                )
-                dispatch_cache = cache
-            else:
-                (
-                    recv_x,
-                    _,
-                    recv_topk_idx,
-                    recv_topk_weights,
-                    num_recv_tokens_per_expert_list,
-                    rank_prefix_matrix,
-                    channel_prefix_matrix,
-                    send_head,
-                ) = self._dispatch_throughput(
-                    input,
-                    None,
-                    topk_ids,
-                    weights,
-                    num_tokens_per_rank,
-                    is_token_in_rank,
-                    num_tokens_per_expert,
-                    0,
-                    None,
-                    None,
-                    mode_context.expert_alignment,
-                )
-                combine_context = _ThroughputCombineContext(
-                    recv_topk_weights=recv_topk_weights,
-                    send_head=send_head,
-                )
-                dispatch_cache = {
-                    "num_tokens_per_rank": num_tokens_per_rank,
-                    "num_tokens_per_expert": num_tokens_per_expert,
-                    "is_token_in_rank": is_token_in_rank,
-                    "rank_prefix_matrix": rank_prefix_matrix,
-                    "channel_prefix_matrix": channel_prefix_matrix,
-                    "num_recv_tokens": int(recv_x.size(0)),
-                    "recv_topk_idx": recv_topk_idx,
-                    "recv_topk_weights": recv_topk_weights,
-                    "num_recv_tokens_per_expert_list": num_recv_tokens_per_expert_list,
-                    "context_id": id(mode_context),
-                    "num_tokens": int(input.size(0)),
-                    "device": input.device,
-                    "topk_ids_ptr": topk_ids.data_ptr(),
-                    "topk_ids_version": topk_ids._version,
-                    "implicit_weights": implicit_weights,
-                    "weights_ptr": 0 if implicit_weights else weights.data_ptr(),
-                    "weights_version": 0 if implicit_weights else weights._version,
-                }
-            recv_tokens_per_rank = None
+            native_handle = self.cpp_runtime.dispatch_throughput(
+                _ptr(input),
+                0,
+                _ptr(topk_ids),
+                _ptr(weights),
+                num_tokens,
+                mode_context.max_tokens_per_rank,
+                DispatchDataType.BF16,
+                mode_context.dispatch_blocks,
+                stream_ptr,
+                prepare_handle,
+            )
+            assert mode_context.dispatch_output_buffer is not None
+            assert mode_context.combine_input_buffer is not None
+            assert mode_context._output_topk_ids is not None
+            assert mode_context._output_topk_weights is not None
+            recv_x = mode_context.dispatch_output_buffer
+            recv_topk_idx = mode_context._output_topk_ids
+            recv_topk_weights = mode_context._output_topk_weights
             if mode_context.output_layout == DispatchLayout.RANK_MAJOR:
-                recv_prefix = rank_prefix_matrix[:, mode_context.rank]
-                recv_tokens_per_rank = torch.diff(
-                    recv_prefix, prepend=torch.zeros((1,), dtype=recv_prefix.dtype, device=recv_prefix.device)
+                recv_tokens_per_rank = output_count
+                valid_rows = (
+                    torch.arange(mode_context.max_tokens_per_rank, device=input.device)[None, :] < output_count[:, None]
+                ).reshape(-1, 1)
+                masked_ids = torch.where(
+                    valid_rows & (recv_topk_idx >= 0), recv_topk_idx, mode_context.num_local_experts
+                ).to(torch.int64)
+                num_tokens_per_expert = torch.zeros(
+                    mode_context.num_local_experts + 1, dtype=torch.int32, device=input.device
                 )
+                num_tokens_per_expert.scatter_add_(
+                    0, masked_ids.reshape(-1), torch.ones(masked_ids.numel(), dtype=torch.int32, device=input.device)
+                )
+                num_tokens_per_expert = num_tokens_per_expert[: mode_context.num_local_experts]
+            else:
+                recv_tokens_per_rank = None
+                num_tokens_per_expert = output_count
+
+            dispatch_cache = {
+                "prepare_handle": prepare_handle,
+                "output_count": output_count,
+                "context_id": id(mode_context),
+                "num_tokens": num_tokens,
+                "device": input.device,
+                "stream_ptr": stream_ptr,
+                "topk_ids_ptr": topk_ids.data_ptr(),
+                "topk_ids_version": topk_ids._version,
+                "implicit_weights": implicit_weights,
+                "weights_ptr": 0 if implicit_weights else weights.data_ptr(),
+                "weights_version": 0 if implicit_weights else weights._version,
+            }
+            combine_context = _ThroughputCombineContext(
+                recv_topk_weights=recv_topk_weights,
+                num_tokens=num_tokens,
+                native_handle=native_handle,
+            )
             output_info = DispatchOutputInfo(
                 layout=DispatchLayoutInfo(
                     kind=mode_context.output_layout,
-                    num_tokens_per_expert=num_recv_tokens_per_expert_list,
+                    num_tokens_per_expert=num_tokens_per_expert,
                     num_tokens_per_rank=recv_tokens_per_rank,
                 ),
                 quant=None,
@@ -245,6 +275,7 @@ class ThroughputRuntime(Runtime):
                 layout=output_info.layout,
                 topk_ids=recv_topk_idx,
                 weights=recv_topk_weights,
+                combine_input_buffer=mode_context.combine_input_buffer,
             )
             handle = DispatchHandle(output_info=output_info, _context=combine_context, _dispatch_cache=dispatch_cache)
             return dispatch_out, handle
@@ -264,202 +295,31 @@ class ThroughputRuntime(Runtime):
         with stream_scope:
             self._validate_combine(expert_output, handle)
             context = handle._context
-            topk_weights = context.recv_topk_weights
-            send_head = context.send_head
-            num_input_tokens, hidden = int(expert_output.size(0)), int(expert_output.size(1))
-            num_output_tokens = int(send_head.size(0))
-            num_topk = int(topk_weights.size(1)) if topk_weights is not None else 0
-            combined_x = torch.empty((num_output_tokens, hidden), dtype=torch.bfloat16, device="cuda")
-            combined_topk_weights = (
-                torch.empty((num_output_tokens, num_topk), dtype=torch.float32, device="cuda")
-                if topk_weights is not None
-                else None
-            )
-            self.cpp_runtime.combine(
-                _ptr(combined_x),
-                _ptr(combined_topk_weights),
-                _ptr(expert_output),
-                _ptr(topk_weights),
-                _ptr(send_head),
-                num_input_tokens,
-                num_output_tokens,
-                hidden,
-                num_topk,
-                expert_output.element_size(),
+            assert isinstance(context, _ThroughputCombineContext) and context.native_handle is not None
+            assert mode_context.combine_input_buffer is not None
+            if expert_output.data_ptr() != mode_context.combine_input_buffer.data_ptr():
+                mode_context.combine_input_buffer[: expert_output.size(0)].copy_(expert_output)
+            if out is None:
+                out = torch.empty(
+                    (context.num_tokens, mode_context.hidden_size),
+                    dtype=torch.bfloat16,
+                    device=expert_output.device,
+                )
+            self.cpp_runtime.combine_throughput(
+                _ptr(out),
+                context.native_handle,
                 mode_context.combine_blocks,
                 _stream_ptr(),
             )
-            if out is not None:
-                out.copy_(combined_x)
-                return out
-            return combined_x
+            return out
 
-    def _compute_counts(self, topk_idx: torch.Tensor, num_experts: int):
-        """Return per-rank, per-expert, and token-membership routing metadata.
-
-        This is routing metadata consumed by dispatch; it is unrelated to
-        ``DispatchLayout`` (the memory layout of the dispatch output).
-        """
-        mode_context = self.context
-        assert topk_idx.dim() == 2 and topk_idx.is_contiguous()
-        num_tokens, num_topk = int(topk_idx.size(0)), int(topk_idx.size(1))
-
-        num_tokens_per_rank = torch.empty((mode_context.group_size,), dtype=torch.int32, device="cuda")
-        num_tokens_per_expert = torch.empty((num_experts,), dtype=torch.int32, device="cuda")
-        is_token_in_rank = torch.empty((num_tokens, mode_context.group_size), dtype=torch.bool, device="cuda")
-
-        self.cpp_runtime.prepare(
-            _ptr(num_tokens_per_rank),
-            _ptr(num_tokens_per_expert),
-            _ptr(is_token_in_rank),
-            _ptr(topk_idx),
-            num_tokens,
-            num_topk,
-            num_experts,
-            _stream_ptr(),
-        )
-        return num_tokens_per_rank, num_tokens_per_expert, is_token_in_rank
-
-    def _dispatch_throughput(
-        self,
-        x: torch.Tensor,
-        x_scales: Optional[torch.Tensor],
-        topk_idx: Optional[torch.Tensor],
-        topk_weights: Optional[torch.Tensor],
-        num_tokens_per_rank: Optional[torch.Tensor],
-        is_token_in_rank: torch.Tensor,
-        num_tokens_per_expert: Optional[torch.Tensor],
-        cached_num_recv_tokens: int,
-        cached_rank_prefix_matrix: Optional[torch.Tensor],
-        cached_channel_prefix_matrix: Optional[torch.Tensor],
-        expert_alignment: int,
-    ):
-        """Run throughput dispatch and return combine metadata."""
-        mode_context = self.context
-        assert x.dim() == 2 and x.is_contiguous()
-        cached_mode = cached_rank_prefix_matrix is not None
-        num_tokens, hidden = int(x.size(0)), int(x.size(1))
-        x_element_size = x.element_size()
-        num_channels = mode_context.dispatch_blocks
-
-        num_topk = int(topk_idx.size(1)) if topk_idx is not None else 0
-        num_scales = 0
-        if x_scales is not None:
-            num_scales = 1 if x_scales.dim() == 1 else int(x_scales.size(1))
-
-        # ----- Phase A: notify (non-cached) or reuse cached layout -----
-        if cached_mode:
-            num_recv_tokens = cached_num_recv_tokens
-            rank_prefix_matrix = cached_rank_prefix_matrix
-            channel_prefix_matrix = cached_channel_prefix_matrix
-            num_recv_tokens_per_expert_list: List[int] = []
-            num_experts = 0
-        else:
-            assert num_tokens_per_rank is not None and num_tokens_per_expert is not None
-            num_experts = int(num_tokens_per_expert.size(0))
-            num_local_experts = num_experts // mode_context.group_size
-            rank_prefix_matrix = torch.empty(
-                (mode_context.group_size, mode_context.group_size), dtype=torch.int32, device="cuda"
-            )
-            channel_prefix_matrix = torch.empty(
-                (mode_context.group_size, num_channels), dtype=torch.int32, device="cuda"
-            )
-            num_recv_per_expert_host = torch.empty((num_local_experts,), dtype=torch.int32, device="cpu")
-            num_recv_tokens = self.cpp_runtime.notify(
-                _ptr(rank_prefix_matrix),
-                _ptr(channel_prefix_matrix),
-                _ptr(num_recv_per_expert_host),
-                _ptr(num_tokens_per_rank),
-                _ptr(num_tokens_per_expert),
-                _ptr(is_token_in_rank),
-                num_tokens,
-                num_experts,
-                expert_alignment,
-                mode_context.dispatch_blocks,
-                _stream_ptr(),
-            )
-            num_recv_tokens_per_expert_list = num_recv_per_expert_host.tolist()
-
-        if mode_context.output_layout == DispatchLayout.RANK_MAJOR:
-            num_recv_tokens = mode_context.group_size * mode_context.max_tokens_per_rank
-
-        # ----- Phase B: allocate recv outputs (or view the recv pool) -----
-        recv_x = self._allocate_recv(num_recv_tokens, hidden)
-        send_head = torch.empty((num_tokens, mode_context.group_size), dtype=torch.int32, device="cuda")
-        recv_topk_idx = (
-            torch.empty((num_recv_tokens, num_topk), dtype=torch.int64, device="cuda") if topk_idx is not None else None
-        )
-        recv_topk_weights = (
-            torch.empty((num_recv_tokens, num_topk), dtype=torch.float32, device="cuda")
-            if topk_weights is not None
-            else None
-        )
-        recv_x_scales = (
-            torch.empty((num_recv_tokens, num_scales), dtype=torch.float32, device="cuda")
-            if x_scales is not None
-            else None
-        )
-
-        self.cpp_runtime.dispatch(
-            _ptr(recv_x),
-            _ptr(recv_x_scales),
-            _ptr(recv_topk_idx),
-            _ptr(recv_topk_weights),
-            _ptr(send_head),
-            _ptr(x),
-            _ptr(x_scales),
-            _ptr(topk_idx),
-            _ptr(topk_weights),
-            _ptr(is_token_in_rank),
-            _ptr(rank_prefix_matrix),
-            _ptr(channel_prefix_matrix),
-            num_tokens,
-            hidden,
-            num_topk,
-            num_scales,
-            num_experts,
-            x_element_size,
-            num_recv_tokens,
-            cached_mode,
-            mode_context.dispatch_blocks,
-            _stream_ptr(),
-        )
-        return (
-            recv_x,
-            recv_x_scales,
-            recv_topk_idx,
-            recv_topk_weights,
-            num_recv_tokens_per_expert_list,
-            rank_prefix_matrix,
-            channel_prefix_matrix,
-            send_head,
-        )
-
-    def _allocate_recv(
-        self,
-        num_recv_tokens: int,
-        hidden: int,
-    ) -> torch.Tensor:
-        """Return this rank's direct receive-pool view."""
-        mode_context = self.context
-        pool_ptr = self.cpp_runtime.dispatch_output_buffer_ptr()
-        if pool_ptr == 0:
-            raise RuntimeError("throughput receive-pool capacity exceeded")
-        _, recv_x = tensor_from_pointer(
-            pool_ptr,
-            (num_recv_tokens, hidden),
-            torch.bfloat16,
-            mode_context.device,
-            self.cpp_runtime,
-        )
-        return recv_x
-
-    def _cache_matches(self, cache, input, topk_ids, weights, implicit_weights) -> bool:
+    def _cache_matches(self, cache, input, topk_ids, weights, implicit_weights, stream_ptr: int) -> bool:
         mode_context = self.context
         return (
             cache.get("context_id") == id(mode_context)
             and cache.get("num_tokens") == int(input.size(0))
             and cache.get("device") == input.device
+            and cache.get("stream_ptr") == stream_ptr
             and cache.get("topk_ids_ptr") == topk_ids.data_ptr()
             and cache.get("topk_ids_version") == topk_ids._version
             and cache.get("implicit_weights") == implicit_weights

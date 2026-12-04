@@ -2,14 +2,13 @@
 // Licensed under the MIT License.
 //
 // Portions adapted from DeepEP (https://github.com/deepseek-ai/DeepEP)
-// branch `chhwang/dev-atomic-add-cleanup`. Licensed under the MIT License.
 
-#include <algorithm>
-#include <chrono>
+#include <cuda.h>
+
 #include <future>
+#include <limits>
 #include <mscclpp/ext/ep/moe_runtime.hpp>
 #include <mscclpp/gpu_utils.hpp>
-#include <stdexcept>
 
 #include "exception.hpp"
 #include "kernels.hpp"
@@ -17,325 +16,266 @@
 
 namespace mscclpp {
 namespace ep {
-namespace {
 
-constexpr auto ReceiveCountTimeout = std::chrono::seconds(100);
-
-}  // namespace
-
-ThroughputContext::ThroughputContext(mscclpp::Communicator& communicator, int rank, int numRanks, int numNvlRanks,
-                                     int numRanksPerIpcDomain, int maxTokensPerRank, int64_t maxHiddenBytes,
-                                     DispatchLayout outputLayout)
+ThroughputRuntimeContext::ThroughputRuntimeContext(mscclpp::Communicator& communicator, int rank, int numRanks,
+                                                   int numRanksPerIpcDomain, int maxTokensPerRank, int hidden,
+                                                   int numExperts, int numTopk, DispatchLayout outputLayout)
     : rank_(rank),
       numRanks_(numRanks),
-      numNvlRanks_(numNvlRanks),
       numRanksPerIpcDomain_(numRanksPerIpcDomain),
-      bootstrap_(communicator.bootstrap()),
       maxTokensPerRank_(maxTokensPerRank),
-      maxHiddenBytes_(maxHiddenBytes),
+      hidden_(hidden),
+      numExperts_(numExperts),
+      numTopk_(numTopk),
       outputLayout_(outputLayout),
-      communicator_(&communicator) {
-  EP_HOST_ASSERT(maxHiddenBytes_ > 0);
+      communicator_(communicator) {
+  EP_HOST_ASSERT(hidden_ > 0);
+  EP_HOST_ASSERT(numExperts_ > 0 && numExperts_ % numRanks_ == 0);
+  EP_HOST_ASSERT(numTopk_ > 0 && numTopk_ <= MaxNumTopk);
   EP_HOST_ASSERT(outputLayout_ == DispatchLayout::TOKEN_MAJOR || outputLayout_ == DispatchLayout::RANK_MAJOR);
-  if (outputLayout_ == DispatchLayout::RANK_MAJOR) EP_HOST_ASSERT(maxTokensPerRank_ > 0);
+  EP_HOST_ASSERT(maxTokensPerRank_ > 0);
+  EP_HOST_ASSERT(static_cast<int64_t>(hidden_) * sizeof(Bf16) % sizeof(int4) == 0);
 
-  if ((numRanks_ != 2 && numRanks_ != 4 && numRanks_ != 8 && numRanks_ != 16) || numRanksPerIpcDomain_ < numRanks_)
+  if (!isSupportedRanks(numRanks_) || numRanksPerIpcDomain_ < numRanks_) {
     return;
+  }
 
-  controlBufferBytes_ = RecvPoolConfig::controlBufferBytes(numRanks_);
-  symmetricBufferBytes_ = configAlign<size_t>(controlBufferBytes_, BufferAlignmentBytes);
-  physicalControlBuffer_ = numRanks_ > numNvlRanks_;
-  recvPoolBytes_ = RecvPoolConfig::recvPoolBytes(numRanks_);
-  available_ = true;
+  available_ = fitsReceiveBuffer(maxTokensPerRank_);
+  if (!available_) return;
+  symmetricBufferBytes_ = storageLayout().totalBytes_;
+  workspaceBytes_ = throughputWorkspaceSize(maxTokensPerRank_, numRanks_, numExperts_, numTopk_);
 }
 
-ThroughputContext::~ThroughputContext() noexcept(false) {
-  if (deviceContext_.devicePtr_ == nullptr) return;
+ThroughputRuntimeContext::~ThroughputRuntimeContext() noexcept(false) {
+  CudaDeviceGuard deviceGuard(deviceId_);
+  if (deviceContext_.devicePtr_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(deviceContext_.devicePtr_));
+  if (peerMappedBufferBasesGpu_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(peerMappedBufferBasesGpu_));
+  if (workspace_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(workspace_));
 
-  CUDA_CHECK(cudaDeviceSynchronize());
-  bootstrap_->barrier();
-
-  CUDA_CHECK(cudaFree(deviceContext_.devicePtr_));
-  CUDA_CHECK(cudaFree(combineRecvIdxGpu_));
-  CUDA_CHECK(cudaFree(recvPoolPtrsGpu_));
-  CUDA_CHECK(cudaFree(bufferPtrsGpu_));
-  CUDA_CHECK(cudaFreeHost(const_cast<int*>(moeRecvExpertCounter_)));
-  CUDA_CHECK(cudaFreeHost(const_cast<int*>(moeRecvCounter_)));
-
-  recvPoolMemories_.clear();
-  peerMemories_.clear();
-  mscclpp::detail::gpuFreePhysical(recvPool_);
-  if (physicalControlBuffer_)
-    mscclpp::detail::gpuFreePhysical(symmetricBuffer_);
-  else
-    CUDA_CHECK(cudaFree(symmetricBuffer_));
+  baseMemoryChannelHandles_.reset();
+  baseMemoryChannels_.clear();
+  peerBufferMemories_.clear();
+  symmetricBuffer_.reset();
 }
 
-void ThroughputContext::initialize() {
+void ThroughputRuntimeContext::initialize() {
   EP_HOST_ASSERT(available_);
   EP_HOST_ASSERT(symmetricBuffer_ == nullptr);
-  EP_HOST_ASSERT(communicator_ != nullptr);
   AvoidCudaGraphCaptureGuard captureGuard;
-  auto& communicator = *communicator_;
-  if (physicalControlBuffer_) {
-    symmetricBuffer_ = mscclpp::detail::gpuCallocPhysical(symmetricBufferBytes_);
-  } else {
-    symmetricBuffer_ = mscclpp::detail::gpuCalloc(symmetricBufferBytes_);
-  }
-  recvPool_ = mscclpp::detail::gpuCallocPhysical(recvPoolBytes_);
 
-  constexpr int ControlBufferTag = 17;
-  constexpr int RecvPoolTag = 18;
-  constexpr int BarrierConnectionTag = 19;
+  MSCCLPP_CUDATHROW(cudaGetDevice(&deviceId_));
+  workspace_ = mscclpp::detail::gpuCalloc(workspaceBytes_);
+  const size_t allocationGranularity = mscclpp::detail::getCuAllocationGranularity(CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+  symmetricBuffer_ = mscclpp::detail::gpuCallocPhysicalUnique<uint8_t>(symmetricBufferBytes_, allocationGranularity,
+                                                                       allocationGranularity);
+
+  constexpr int BufferTag = 17;
+  constexpr int ConnectionTag = 19;
   const auto transport = mscclpp::Transport::CudaIpc;
   const mscclpp::EndpointConfig ipcConfig(transport);
-  peerMemories_.resize(numRanks_);
-  peerMemories_[rank_] = communicator.registerMemory(symmetricBuffer_, symmetricBufferBytes_, transport);
+  peerBufferMemories_.resize(numRanks_);
+  peerBufferMemories_[rank_] = communicator_.registerMemory(symmetricBuffer_.get(), symmetricBufferBytes_, transport);
   std::vector<std::shared_future<mscclpp::RegisteredMemory>> remoteMemories(numRanks_);
-  recvPoolMemories_.resize(numRanks_);
-  recvPoolMemories_[rank_] = communicator.registerMemory(recvPool_, recvPoolBytes_, transport);
-  std::vector<std::shared_future<mscclpp::RegisteredMemory>> remoteRecvPools(numRanks_);
-  std::vector<std::shared_future<mscclpp::Connection>> barrierConnections(numRanks_);
+  std::vector<std::shared_future<mscclpp::Connection>> connections(numRanks_);
   for (int peer = 0; peer < numRanks_; ++peer) {
     if (peer == rank_) continue;
-    communicator.sendMemory(peerMemories_[rank_], peer, ControlBufferTag);
-    remoteMemories[peer] = communicator.recvMemory(peer, ControlBufferTag);
-    communicator.sendMemory(recvPoolMemories_[rank_], peer, RecvPoolTag);
-    remoteRecvPools[peer] = communicator.recvMemory(peer, RecvPoolTag);
-    barrierConnections[peer] = communicator.connect(ipcConfig, peer, BarrierConnectionTag);
+    communicator_.sendMemory(peerBufferMemories_[rank_], peer, BufferTag);
+    remoteMemories[peer] = communicator_.recvMemory(peer, BufferTag);
+    connections[peer] = communicator_.connect(ipcConfig, peer, ConnectionTag);
   }
 
-  bufferPtrs_.resize(numRanks_);
-  recvPoolPtrs_.resize(numRanks_);
-  barrierChannels_.reserve(numRanks_ - 1);
-  std::vector<mscclpp::BaseMemoryChannelDeviceHandle> barrierChannelHandles(numRanks_);
+  peerMappedBufferBases_.resize(numRanks_);
+  baseMemoryChannels_.reserve(numRanks_ - 1);
+  std::vector<mscclpp::BaseMemoryChannelDeviceHandle> baseMemoryChannelHandles(numRanks_);
   for (int peer = 0; peer < numRanks_; ++peer) {
     if (peer != rank_) {
-      peerMemories_[peer] = remoteMemories[peer].get();
-      recvPoolMemories_[peer] = remoteRecvPools[peer].get();
+      peerBufferMemories_[peer] = remoteMemories[peer].get();
     }
-    void* base = peer == rank_ ? symmetricBuffer_ : peerMemories_[peer].data();
-    bufferPtrs_[peer] = base;
-    recvPoolPtrs_[peer] = peer == rank_ ? recvPool_ : recvPoolMemories_[peer].data();
+    peerMappedBufferBases_[peer] = peer == rank_ ? symmetricBuffer_.get() : peerBufferMemories_[peer].data();
     if (peer != rank_) {
-      auto semaphore =
-          std::make_shared<mscclpp::MemoryDevice2DeviceSemaphore>(communicator, barrierConnections[peer].get());
-      barrierChannels_.emplace_back(semaphore);
-      barrierChannelHandles[peer] = barrierChannels_.back().deviceHandle();
+      auto semaphore = std::make_shared<mscclpp::MemoryDevice2DeviceSemaphore>(communicator_, connections[peer].get());
+      baseMemoryChannels_.emplace_back(semaphore);
+      baseMemoryChannelHandles[peer] = baseMemoryChannels_.back().deviceHandle();
     }
   }
 
-  bufferPtrsGpu_ = static_cast<void**>(mscclpp::detail::gpuCalloc(sizeof(void*) * static_cast<size_t>(numRanks_)));
-  mscclpp::gpuMemcpy<void*>(bufferPtrsGpu_, bufferPtrs_.data(), numRanks_, cudaMemcpyHostToDevice);
-  recvPoolPtrsGpu_ = static_cast<void**>(mscclpp::detail::gpuCalloc(sizeof(void*) * static_cast<size_t>(numRanks_)));
-  mscclpp::gpuMemcpy<void*>(recvPoolPtrsGpu_, recvPoolPtrs_.data(), numRanks_, cudaMemcpyHostToDevice);
-  barrierChannelHandles_ = mscclpp::detail::gpuCallocShared<mscclpp::BaseMemoryChannelDeviceHandle>(numRanks_);
-  mscclpp::gpuMemcpy<mscclpp::BaseMemoryChannelDeviceHandle>(barrierChannelHandles_.get(), barrierChannelHandles.data(),
-                                                             numRanks_, cudaMemcpyHostToDevice);
-  combineRecvIdxGpu_ = static_cast<int*>(
-      mscclpp::detail::gpuCalloc(sizeof(int) * static_cast<size_t>(RecvPoolConfig::RecvPoolMaxTokens) * numRanks_));
-  moeRecvCounter_ = static_cast<volatile int*>(mscclpp::detail::gpuCallocHost(sizeof(int), cudaHostAllocMapped));
-  CUDA_CHECK(cudaHostGetDevicePointer(&moeRecvCounterMapped_, const_cast<int*>(moeRecvCounter_), 0));
-  moeRecvExpertCounter_ = static_cast<volatile int*>(
-      mscclpp::detail::gpuCallocHost(sizeof(int) * RecvPoolConfig::MaxLocalExperts, cudaHostAllocMapped));
-  CUDA_CHECK(cudaHostGetDevicePointer(&moeRecvExpertCounterMapped_, const_cast<int*>(moeRecvExpertCounter_), 0));
-  *moeRecvCounter_ = -1;
-  for (int i = 0; i < RecvPoolConfig::MaxLocalExperts; ++i) moeRecvExpertCounter_[i] = -1;
-
-  int deviceId;
+  peerMappedBufferBasesGpu_ =
+      static_cast<void**>(mscclpp::detail::gpuCalloc(sizeof(void*) * static_cast<size_t>(numRanks_)));
+  mscclpp::gpuMemcpy<void*>(peerMappedBufferBasesGpu_, peerMappedBufferBases_.data(), numRanks_,
+                            cudaMemcpyHostToDevice);
+  baseMemoryChannelHandles_ = mscclpp::detail::gpuCallocShared<mscclpp::BaseMemoryChannelDeviceHandle>(numRanks_);
+  mscclpp::gpuMemcpy<mscclpp::BaseMemoryChannelDeviceHandle>(
+      baseMemoryChannelHandles_.get(), baseMemoryChannelHandles.data(), numRanks_, cudaMemcpyHostToDevice);
   int maxSharedMemoryPerBlock;
   int numSms;
-  CUDA_CHECK(cudaGetDevice(&deviceId));
-  CUDA_CHECK(cudaDeviceGetAttribute(&maxSharedMemoryPerBlock, cudaDevAttrMaxSharedMemoryPerBlockOptin, deviceId));
-  CUDA_CHECK(cudaDeviceGetAttribute(&numSms, cudaDevAttrMultiProcessorCount, deviceId));
-  deviceContext_ = {.localBufferBase_ = symmetricBuffer_,
-                    .peerBufferBases_ = bufferPtrsGpu_,
-                    .peerPayloadBases_ = recvPoolPtrsGpu_,
-                    .channels_ = barrierChannelHandles_.get(),
-                    .workspace_ = nullptr,
-                    .combineRecvIdx_ = combineRecvIdxGpu_,
-                    .mappedRecvCounter_ = moeRecvCounterMapped_,
-                    .mappedRecvExpertCounters_ = moeRecvExpertCounterMapped_,
+  MSCCLPP_CUDATHROW(
+      cudaDeviceGetAttribute(&maxSharedMemoryPerBlock, cudaDevAttrMaxSharedMemoryPerBlockOptin, deviceId_));
+  MSCCLPP_CUDATHROW(cudaDeviceGetAttribute(&numSms, cudaDevAttrMultiProcessorCount, deviceId_));
+  deviceContext_ = {.localBufferBase_ = symmetricBuffer_.get(),
+                    .peerBufferBases_ = peerMappedBufferBasesGpu_,
+                    .channels_ = baseMemoryChannelHandles_.get(),
+                    .workspace_ = workspace_,
                     .maxSharedMemoryPerBlock_ = maxSharedMemoryPerBlock,
                     .numSms_ = numSms,
-                    .deviceId_ = deviceId,
+                    .deviceId_ = deviceId_,
                     .rank_ = rank_,
                     .numRanks_ = numRanks_};
   deviceContext_.devicePtr_ = static_cast<DeviceContext*>(mscclpp::detail::gpuCalloc(sizeof(DeviceContext)));
   mscclpp::gpuMemcpy<DeviceContext>(deviceContext_.devicePtr_, &deviceContext_, 1, cudaMemcpyHostToDevice);
 }
 
-bool ThroughputContext::canUseDirectRecvPool(int numTokens, int numRecvTokens, int hidden, int xElementSize) const {
-  if (!collectiveDirectReady_ || numTokens < 0 || numRecvTokens < 0 || hidden <= 0 || xElementSize != 2 ||
-      numTokens > RecvPoolConfig::RecvPoolMaxTokens || numRecvTokens > RecvPoolConfig::RecvPoolMaxTokens)
-    return false;
-  const int64_t hiddenBytes = static_cast<int64_t>(hidden) * xElementSize;
-  return hiddenBytes <= maxHiddenBytes_ && static_cast<size_t>(numRecvTokens) * static_cast<size_t>(hiddenBytes) <=
-                                               RecvPoolConfig::recvPoolHiddenBytes(numRanks_);
+bool ThroughputRuntimeContext::fitsReceiveBuffer(int maxTokensPerRank) const {
+  if (maxTokensPerRank <= 0 || maxTokensPerRank > maxTokensPerRank_) return false;
+  const uint64_t hiddenBytes = static_cast<uint64_t>(hidden_) * sizeof(Bf16);
+  const uint64_t maxRows = static_cast<uint64_t>(numRanks_) * maxTokensPerRank;
+  // Kernel row sizes, route indices, and expert counters use signed int arithmetic.
+  constexpr uint64_t MaxIndex = std::numeric_limits<int>::max();
+  return hiddenBytes <= MaxIndex && maxRows * static_cast<uint64_t>(numTopk_) <= MaxIndex;
 }
 
-void MoERuntime::prepare(int* numTokensPerRank, int* numTokensPerExpert, bool* isTokenInRank, const int64_t* topkIdx,
-                         int numTokens, int numTopk, int numExperts, cudaStream_t stream) {
-  requireMode(MoEMode::THROUGHPUT);
-  auto& context = *throughputContext_;
-  EP_HOST_ASSERT(context.available_);
-  EP_HOST_ASSERT(context.deviceContext_.devicePtr_ != nullptr);
-  EP_HOST_ASSERT(numExperts > 0 && numExperts % context.numRanks_ == 0);
-  EP_HOST_ASSERT(numTopk > 0 && numTopk <= 32);
-  ep::throughputPrepare(topkIdx, numTokensPerRank, numTokensPerExpert, isTokenInRank, numTokens, numTopk, numExperts,
-                        context.deviceContext_, stream);
+ThroughputStorageLayout ThroughputRuntimeContext::storageLayout() const {
+  return {symmetricBuffer_.get(), maxTokensPerRank_, hidden_, numRanks_, numExperts_, numTopk_};
 }
 
-int MoERuntime::notify(int* rankPrefixMatrix, int* channelPrefixMatrix, int* numRecvTokensPerExpert,
-                       const int* numTokensPerRank, const int* numTokensPerExpert, const bool* isTokenInRank,
-                       int numTokens, int numExperts, int expertAlignment, int numBlocks, cudaStream_t stream) {
+Workload ThroughputRuntimeContext::makeWorkload(int numTokens, int maxTokensPerRank, DispatchDataType dataType) const {
+  return {.numTokens_ = numTokens,
+          .hidden_ = hidden_,
+          .numTopk_ = numTopk_,
+          .numExperts_ = numExperts_,
+          .invalidTokenExpertId_ = -1,
+          .maxTokensPerRank_ = maxTokensPerRank,
+          .outputLayout_ = outputLayout_,
+          .dispatchDataType_ = dataType,
+          .emitLocalExpertIds_ = false};
+}
+
+void ThroughputRuntimeContext::validatePrepareRequest(const PrepareRequest& request) const {
+  EP_HOST_ASSERT(available_);
+  EP_HOST_ASSERT(deviceContext_.devicePtr_ != nullptr);
+  if (request.maxTokensPerRank <= 0 || request.maxTokensPerRank > maxTokensPerRank_ || request.numTokens < 0 ||
+      request.numTokens > request.maxTokensPerRank) {
+    EP_THROW("Throughput requests require 0 <= numTokens <= maxTokensPerRank <= runtime capacity");
+  }
+  EP_HOST_ASSERT(request.numBlocks > 0 && request.numBlocks <= MaxDispatchBlocks);
+  EP_HOST_ASSERT(numRanks_ <= ThroughputCountThreads);
+  EP_HOST_ASSERT(request.numBlocks <= maxResidentThroughputDispatchBlocks(outputLayout_, deviceContext_));
+  EP_HOST_ASSERT(request.topkIdx != nullptr || request.numTokens == 0);
+  if (!fitsReceiveBuffer(request.maxTokensPerRank)) {
+    EP_THROW("Throughput receive-buffer capacity exceeded for this runtime configuration");
+  }
+}
+
+PrepareHandle MoERuntime::prepare(const PrepareRequest& request) {
   requireMode(MoEMode::THROUGHPUT);
   auto& context = *throughputContext_;
-  EP_HOST_ASSERT(context.available_);
-  EP_HOST_ASSERT(context.deviceContext_.devicePtr_ != nullptr);
-  EP_HOST_ASSERT(numExperts > 0 && numExperts % context.numRanks_ == 0);
-  EP_HOST_ASSERT(numBlocks > 0);
-  const int numLocalExperts = numExperts / context.numRanks_;
-  EP_HOST_ASSERT(numLocalExperts <= RecvPoolConfig::MaxLocalExperts);
+  context.validatePrepareRequest(request);
+  const ThroughputWorkspaceLayout workspaceLayout(context.workspace_, context.maxTokensPerRank_, context.numRanks_,
+                                                  context.numExperts_, context.numTopk_);
+  EP_HOST_ASSERT(workspaceLayout.totalBytes_ <= context.workspaceBytes_);
+  const uint64_t nextRoutingEpoch = context.routingEpoch_ + 1;
+  auto metadata = std::make_shared<PrepareHandle::Impl>(throughputContext_, nextRoutingEpoch, request);
 
-  const int numChannels = numBlocks;
+  // Rebuilding routing invalidates handles that borrow the runtime workspace.
+  context.routingEpoch_ = nextRoutingEpoch;
+  const Workload workload = context.makeWorkload(request.numTokens, request.maxTokensPerRank);
+  throughputCountRoutes(request.topkIdx, workspaceLayout, workload, context.deviceContext_, request.stream);
+  throughputExchangeCounts(workspaceLayout, request.outputCount, workload, context.deviceContext_, request.stream);
+  return PrepareHandle(std::move(metadata));
+}
 
-  *context.moeRecvCounter_ = -1;
-  for (int i = 0; i < numLocalExperts; ++i) context.moeRecvExpertCounter_[i] = -1;
-  throughputExchangeCounts(numTokensPerRank, numTokensPerExpert, numExperts, numTokens, isTokenInRank,
-                           channelPrefixMatrix, rankPrefixMatrix, expertAlignment, context.deviceContext_, stream,
-                           numChannels);
+DispatchHandle MoERuntime::launchThroughputDispatch(const ThroughputDispatchRequest& request) {
+  auto& context = *throughputContext_;
+  const PrepareRequest prepareRequest{request.topkIdx, request.numTokens, request.maxTokensPerRank, request.numBlocks,
+                                      request.stream};
+  context.validatePrepareRequest(prepareRequest);
+  EP_HOST_ASSERT(request.input != nullptr || request.numTokens == 0);
+  EP_HOST_ASSERT(reinterpret_cast<uintptr_t>(request.input) % alignof(int4) == 0);
+  EP_HOST_ASSERT(request.dispatchDataType == DispatchDataType::BF16 ||
+                 request.dispatchDataType == DispatchDataType::FP8_E4M3);
 
-  int numRecvTokens = -1;
-  const auto start = std::chrono::steady_clock::now();
-  while (true) {
-    numRecvTokens = static_cast<int>(*context.moeRecvCounter_);
-    bool ready = numRecvTokens >= 0;
-    for (int i = 0; i < numLocalExperts && ready; ++i) ready &= context.moeRecvExpertCounter_[i] >= 0;
-    if (ready) break;
-    if (std::chrono::steady_clock::now() - start >= ReceiveCountTimeout) {
-      throw std::runtime_error("MSCCL++ EP throughput receive-count timeout");
+  const int elementBytes = dispatchElementBytes(request.dispatchDataType);
+  const int hiddenBytes = context.hidden_ * elementBytes;
+  if (hiddenBytes % static_cast<int>(sizeof(int4)) != 0) {
+    EP_THROW("Throughput dispatch requires the row byte size to be a multiple of int4");
+  }
+  if (request.dispatchDataType == DispatchDataType::FP8_E4M3) {
+    EP_HOST_ASSERT(context.hidden_ % dispatchElementsPerScale(request.dispatchDataType) == 0);
+    EP_HOST_ASSERT(request.inputScales != nullptr || request.numTokens == 0);
+  }
+
+  const bool reusePreparation = request.prepareHandle.impl_ != nullptr;
+  PrepareHandle preparation = request.prepareHandle;
+  if (reusePreparation) {
+    const auto& metadata = *preparation.impl_;
+    const auto owner = metadata.owner_.lock();
+    if (!owner) {
+      EP_THROW("Expired preparation handle");
     }
-  }
-  for (int i = 0; i < numLocalExperts; ++i) numRecvTokensPerExpert[i] = context.moeRecvExpertCounter_[i];
-
-  const int outputRows = context.outputLayout_ == DispatchLayout::RANK_MAJOR
-                             ? context.numRanks_ * context.maxTokensPerRank_
-                             : numRecvTokens;
-  const bool localDirectReady = numTokens >= 0 && numTokens <= RecvPoolConfig::RecvPoolMaxTokens && outputRows >= 0 &&
-                                outputRows <= RecvPoolConfig::RecvPoolMaxTokens &&
-                                static_cast<size_t>(outputRows) * static_cast<size_t>(context.maxHiddenBytes_) <=
-                                    RecvPoolConfig::recvPoolHiddenBytes(context.numRanks_);
-  std::vector<int> directReadyByRank(context.numRanks_, 0);
-  directReadyByRank[context.rank_] = localDirectReady ? 1 : 0;
-  context.bootstrap_->allGather(directReadyByRank.data(), sizeof(int));
-  context.collectiveDirectReady_ =
-      std::all_of(directReadyByRank.begin(), directReadyByRank.end(), [](int ready) { return ready != 0; });
-  return numRecvTokens;
-}
-
-void MoERuntime::launchThroughputDispatch(const ThroughputDispatchRequest& request) {
-  void* recvX = request.recvX;
-  float* recvXScales = request.recvXScales;
-  int64_t* recvTopkIdx = request.recvTopkIdx;
-  float* recvTopkWeights = request.recvTopkWeights;
-  int* sendHead = request.sendHead;
-  const void* x = request.input;
-  const float* xScales = request.inputScales;
-  const int64_t* topkIdx = request.topkIdx;
-  const float* topkWeights = request.topkWeights;
-  const bool* isTokenInRank = request.isTokenInRank;
-  const int* rankPrefixMatrix = request.rankPrefixMatrix;
-  const int* channelPrefixMatrix = request.channelPrefixMatrix;
-  const int numTokens = request.numTokens;
-  const int hidden = request.hidden;
-  const int numTopk = request.numTopk;
-  const int numScales = request.numScales;
-  const int numExperts = request.numExperts;
-  const int xElementSize = request.inputElementSize;
-  const int numRecvTokens = request.numRecvTokens;
-  const bool cachedMode = request.cachedMode;
-  const int numBlocks = request.numBlocks;
-  const cudaStream_t stream = request.stream;
-
-  auto& context = *throughputContext_;
-  EP_HOST_ASSERT(context.available_);
-  EP_HOST_ASSERT(context.deviceContext_.devicePtr_ != nullptr);
-  EP_HOST_ASSERT(hidden > 0 && xElementSize == 2);
-  EP_HOST_ASSERT(static_cast<int64_t>(hidden) * xElementSize <= context.maxHiddenBytes_);
-  EP_HOST_ASSERT((hidden * xElementSize) % sizeof(int4) == 0);
-  EP_HOST_ASSERT(numTopk >= 0 && numTopk <= RecvPoolConfig::MaxTopk);
-  EP_HOST_ASSERT(numScales >= 0 && numScales <= RecvPoolConfig::MaxScales);
-  EP_HOST_ASSERT(numBlocks > 0);
-
-  const int numChannels = numBlocks;
-  const int effectiveNumExperts = cachedMode ? 0 : numExperts;
-  if (cachedMode) {
-    throughputPublishCachedPrefix(rankPrefixMatrix, context.deviceContext_, stream);
+    if (owner != throughputContext_) {
+      EP_THROW("Preparation handle belongs to a different runtime");
+    }
+    if (metadata.routingEpoch_ != context.routingEpoch_) {
+      EP_THROW("Stale preparation handle: a newer preparation has replaced its metadata");
+    }
+    if (metadata.topkIdx_ != request.topkIdx || metadata.numTokens_ != request.numTokens ||
+        metadata.maxTokensPerRank_ != request.maxTokensPerRank || metadata.numBlocks_ != request.numBlocks ||
+        metadata.stream_ != request.stream) {
+      EP_THROW("Dispatch routing IDs, token counts, capacity, block count, and stream must match the preparation");
+    }
+  } else {
+    preparation = prepare(prepareRequest);
   }
 
-  context.dispatchReady_ = context.canUseDirectRecvPool(numTokens, numRecvTokens, hidden, xElementSize);
-  EP_HOST_ASSERT(context.dispatchReady_ && "throughput dispatch capacity exceeded");
-  const size_t poolHeaderBytes = RecvPoolConfig::recvPoolHeaderBytes(context.numRanks_);
-  EP_HOST_ASSERT(recvX == static_cast<uint8_t*>(context.recvPoolPtrs_[context.rank_]) + poolHeaderBytes);
+  const ThroughputWorkspaceLayout workspaceLayout(context.workspace_, context.maxTokensPerRank_, context.numRanks_,
+                                                  context.numExperts_, context.numTopk_);
+  if (reusePreparation) {
+    // Reused routing skips the collective prepare phase, so synchronize explicitly
+    // before overwriting payload storage that peers consumed in the previous pair.
+    throughputSynchronizePeers(context.deviceContext_, request.stream);
+  }
+  const ThroughputStorageLayout storageLayout = context.storageLayout();
+  const Workload workload = context.makeWorkload(request.numTokens, request.maxTokensPerRank, request.dispatchDataType);
+  throughputDispatch(request.input, request.topkIdx, request.topkWeights, request.inputScales, workload,
+                     workspaceLayout, storageLayout.payload_, storageLayout.recvBuffer_, context.deviceContext_,
+                     request.numBlocks, request.stream);
 
-  const int hiddenInt4 = static_cast<int>(static_cast<int64_t>(hidden) * xElementSize / sizeof(int4));
-  context.dispatchMetadataReady_ = true;
-  if (recvTopkWeights != nullptr) context.recvTopkWeights_ = recvTopkWeights;
-  throughputDispatch(sendHead, x, topkIdx, topkWeights, xScales, isTokenInRank, channelPrefixMatrix, numTokens,
-                     numRecvTokens, hiddenInt4, numTopk, effectiveNumExperts, numScales, recvTopkIdx, recvTopkWeights,
-                     recvXScales, numChannels, static_cast<int64_t>(poolHeaderBytes),
-                     static_cast<int64_t>(RecvPoolConfig::recvPoolMetadataOffset(context.numRanks_)),
-                     RecvPoolConfig::RecvPoolMetaBytes, context.outputLayout_, context.maxTokensPerRank_,
-                     context.deviceContext_, stream);
+  return DispatchHandle(
+      std::make_shared<const DispatchHandle::Impl>(throughputContext_, context.routingEpoch_, request));
 }
 
 void MoERuntime::launchThroughputCombine(const ThroughputCombineRequest& request) {
-  void* combinedX = request.output;
-  float* combinedTopkWeights = request.outputTopkWeights;
-  const void* x = request.input;
-  const float* topkWeights = request.topkWeights;
-  const int* sendHead = request.sendHead;
-  const int numInputTokens = request.numInputTokens;
-  const int numOutputTokens = request.numOutputTokens;
-  const int hidden = request.hidden;
-  const int numTopk = request.numTopk;
-  const int xElementSize = request.inputElementSize;
-  const int numBlocks = request.numBlocks;
-  const cudaStream_t stream = request.stream;
-
   auto& context = *throughputContext_;
+  if (!request.handle.impl_) {
+    EP_THROW("Invalid or expired dispatch handle");
+  }
+  const auto& handle = *request.handle.impl_;
+  const auto owner = handle.owner_.lock();
+  if (!owner) {
+    EP_THROW("Invalid or expired dispatch handle");
+  }
+  if (owner != throughputContext_) {
+    EP_THROW("Dispatch handle belongs to a different runtime");
+  }
+  const auto* metadata = std::get_if<DispatchHandle::Impl::ThroughputMetadata>(&handle.metadata_);
+  if (metadata == nullptr) {
+    EP_THROW("Dispatch handle does not contain throughput metadata");
+  }
+  if (metadata->routingEpoch_ != context.routingEpoch_) {
+    EP_THROW("Stale dispatch handle: a newer preparation has replaced its routing metadata");
+  }
+
   EP_HOST_ASSERT(context.available_);
   EP_HOST_ASSERT(context.deviceContext_.devicePtr_ != nullptr);
-  EP_HOST_ASSERT(context.dispatchReady_);
-  EP_HOST_ASSERT(xElementSize == 2);
-  EP_HOST_ASSERT(static_cast<int64_t>(hidden) * xElementSize <= context.maxHiddenBytes_);
-  EP_HOST_ASSERT((hidden * xElementSize) % sizeof(int4) == 0);
-  EP_HOST_ASSERT(numTopk >= 0 && numTopk <= RecvPoolConfig::MaxTopk);
-  EP_HOST_ASSERT((combinedTopkWeights == nullptr) == (topkWeights == nullptr));
-  EP_HOST_ASSERT(numBlocks > 0);
+  EP_HOST_ASSERT(request.numBlocks > 0 && request.numBlocks <= MaxWorkerBlocks);
+  EP_HOST_ASSERT(request.output != nullptr || handle.numTokens_ == 0);
+  EP_HOST_ASSERT(reinterpret_cast<uintptr_t>(request.output) % alignof(int4) == 0);
 
-  EP_HOST_ASSERT(numInputTokens <= RecvPoolConfig::RecvPoolMaxTokens);
-  const size_t recvPoolHeaderBytes = RecvPoolConfig::recvPoolHeaderBytes(context.numRanks_);
-  const size_t recvPoolMetadataOffset = RecvPoolConfig::recvPoolMetadataOffset(context.numRanks_);
-  auto* localRecvPool = static_cast<uint8_t*>(context.recvPoolPtrs_[context.rank_]);
-  void* localRecvPoolX = localRecvPool + recvPoolHeaderBytes;
-  if (numInputTokens > 0 && x != localRecvPoolX) {
-    CUDA_CHECK(cudaMemcpyAsync(localRecvPoolX, x, static_cast<size_t>(numInputTokens) * hidden * xElementSize,
-                               cudaMemcpyDeviceToDevice, stream));
-  }
-  const bool weightsAlreadyStaged =
-      context.dispatchMetadataReady_ && topkWeights != nullptr && topkWeights == context.recvTopkWeights_;
-  if (numInputTokens > 0 && numTopk > 0 && topkWeights != nullptr && !weightsAlreadyStaged) {
-    const size_t weightBytes = static_cast<size_t>(numTopk) * sizeof(float);
-    void* localMetadataWeights = localRecvPool + recvPoolMetadataOffset + static_cast<size_t>(numTopk) * sizeof(int);
-    CUDA_CHECK(cudaMemcpy2DAsync(localMetadataWeights, RecvPoolConfig::RecvPoolMetaBytes, topkWeights, weightBytes,
-                                 weightBytes, numInputTokens, cudaMemcpyDeviceToDevice, stream));
-  }
-
-  throughputReduceCombine(combinedX, combinedTopkWeights, sendHead, numOutputTokens, hidden, numTopk,
-                          static_cast<int64_t>(recvPoolHeaderBytes), static_cast<int64_t>(recvPoolMetadataOffset),
-                          RecvPoolConfig::RecvPoolMetaBytes, numBlocks, context.deviceContext_, stream);
+  const ThroughputStorageLayout storageLayout = context.storageLayout();
+  const ThroughputWorkspaceLayout workspaceLayout(context.workspace_, context.maxTokensPerRank_, context.numRanks_,
+                                                  context.numExperts_, context.numTopk_);
+  const Workload workload = context.makeWorkload(handle.numTokens_, handle.maxTokensPerRank_, handle.dispatchDataType_);
+  throughputReduceCombine(request.output, workload, workspaceLayout, storageLayout.payload_,
+                          storageLayout.combineBuffer_, context.deviceContext_, request.numBlocks, request.stream);
 }
 
 }  // namespace ep
