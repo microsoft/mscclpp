@@ -51,6 +51,9 @@ class NcclEPComm(CommBackend):
         self._resources: ExitStack | None = None
         self._meta: dict[str, Any] = {}
 
+    def uses_adapted_layout(self, config: MoEBenchConfig) -> bool:
+        return config.comm_mode == "throughput" or config.effective_layout == "rank_major"
+
     def setup(self, config, rank, inputs, topk_ids, topk_weights, recv, expert_output, output) -> None:
         import torch
         import torch.distributed as dist
@@ -59,7 +62,7 @@ class NcclEPComm(CommBackend):
         world, tokens = config.world_size, inputs.shape[0]
         self.mode, self.layout_name = config.comm_mode, config.effective_layout
         throughput = self.mode == "throughput"
-        self.adapt_layout = throughput or self.layout_name == "rank_major"
+        self.adapt_layout = self.uses_adapted_layout(config)
         self.route_id_base, self.route_valid_rows = 0, None
         cap = (
             world

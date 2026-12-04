@@ -21,6 +21,10 @@ class CommBackend(ABC):
     route_valid_rows: Any = None
     combine_buffer: Any = None
 
+    def uses_adapted_layout(self, config: MoEBenchConfig) -> bool:
+        """Whether this backend requires adapting native rows before local expert compute."""
+        return bool(self.adapt_layout)
+
     @abstractmethod
     def setup(
         self,
@@ -93,9 +97,6 @@ class MoELayerBackend(ABC):
 
     def refresh_input(self, inputs: Any) -> None:
         """Sync mutated inputs into backend-owned direct staging buffers (used outside timing by --check)."""
-
-    def phase_events(self) -> list[Any] | None:
-        return None
 
     def supports_phases(self) -> bool:
         return False

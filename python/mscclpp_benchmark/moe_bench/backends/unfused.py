@@ -83,11 +83,7 @@ class UnfusedMoELayer(MoELayerBackend):
         self.counts = list(local_counts) if local_counts is not None else [0] * self.config.experts_per_rank
         self.total_routes = sum(self.counts)
 
-        will_adapt = getattr(self.comm, "adapt_layout", False) or (
-            self.config.comm_mode == "throughput" or self.config.effective_layout != "expert_major"
-            if self.config.comm == "nccl-ep"
-            else self.config.effective_layout != "expert_major"
-        )
+        will_adapt = self.comm.uses_adapted_layout(self.config)
         has_routed = hasattr(self.compute, "compute_routed")
         if not (will_adapt and has_routed):
             shape = (self.config.experts_per_rank, self.config.world_size * inputs.shape[0], self.config.hidden)
@@ -179,6 +175,7 @@ class UnfusedMoELayer(MoELayerBackend):
             self.comm.combine_buffer.reshape_as(self._accumulator).copy_(self._accumulator)
             return self.comm.combine_buffer
 
+        # NumPy fallback kept for Torch-free CPU unit tests.
         if valid is not None:
             ids = np.where(valid[:, None], ids.reshape(valid.size, -1), -1)
         ids = ids.reshape(-1)

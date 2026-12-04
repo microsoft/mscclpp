@@ -25,12 +25,14 @@ from mscclpp_benchmark.moe_bench import (
     register_backend,
     run_benchmark,
 )
+from mscclpp_benchmark.moe_bench.backends.base import _REGISTRY
 from mscclpp_benchmark.moe_bench.backends.comm_mscclpp import MscclppEPComm
+from mscclpp_benchmark.moe_bench.backends.comm_nccl import NcclEPComm
 from mscclpp_benchmark.moe_bench.backends.compute_flashinfer import _parse_version
 from mscclpp_benchmark.moe_bench.backends.megamoe import MegaMoELayer, is_megamoe_available
 from mscclpp_benchmark.moe_bench.backends.unfused import UnfusedMoELayer
 from mscclpp_benchmark.moe_bench.config import ROUTING_PRESETS
-from mscclpp_benchmark.moe_bench.plot import _series_label, load_summaries, render_plots
+from mscclpp_benchmark.moe_bench.plot import _aggregate_records, _series_label, load_summaries, render_plots
 from mscclpp_benchmark.moe_bench.reference import CHECK_ATOL, CHECK_RTOL, ROUNDING_SLACK, compare_outputs
 from mscclpp_benchmark.moe_bench.results import stability_diagnostics
 from mscclpp_benchmark.moe_bench.routing import generate_routing
@@ -215,9 +217,9 @@ class _MockLayer(MoELayerBackend):
         pass
 
 
-def test_registry_and_config_validation(tmp_path):
+def test_registry_and_config_validation(tmp_path, monkeypatch):
     assert {"unfused", "megamoe"} <= set(list_backends())
-    register_backend("test-custom-moe", lambda c, r, d: _MockLayer(c, r, d, clock=[0.0]))
+    monkeypatch.setitem(_REGISTRY, "test-custom-moe", lambda c, r, d: _MockLayer(c, r, d, clock=[0.0]))
     cfg = MoEBenchConfig(backend="test-custom-moe", graph="none")
     assert isinstance(create_layer_backend("test-custom-moe", cfg, 0, None), _MockLayer)
     with pytest.raises(ValueError, match="Unknown MoE backend"):
@@ -452,7 +454,7 @@ def test_megamoe_optional_import_and_mocked_execution():
     with mock.patch("importlib.util.find_spec", return_value=None):
         assert is_megamoe_available() is False
     layer = MegaMoELayer(cfg, 0, "cpu")
-    assert layer.supports_phases() is False and layer.phase_events() is None
+    assert layer.supports_phases() is False
     with mock.patch.object(layer, "_import_megamoe", side_effect=RuntimeError("MSCCLPP_BUILD_EXT_MEGAMOE=ON")):
         with pytest.raises(RuntimeError, match="MSCCLPP_BUILD_EXT_MEGAMOE=ON"):
             layer.setup(np.zeros((6, 16), dtype=np.float32), np.zeros((6, 2), dtype=np.int64), np.ones((6, 2)))
@@ -732,3 +734,217 @@ def test_rendezvous_multinode_requires_master_addr_and_single_rank_inits_pg(monk
         runner_main(["--graph", "none"])
     assert mocked_run.called
     assert pg_events == [("init", "gloo", 0, 1), ("destroy",)]
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for dev-guide & repo-docs critique items (#1, #2, #4, #6, #7, #10)
+# ---------------------------------------------------------------------------
+def test_megamoe_aot_default_skips_jit_and_staged_refresh_is_noop(monkeypatch):
+    # Item #1: without --w4-profile, MegaMoELayer passes kernel=None (builtin AOT, no compile_kernel call).
+    compile_calls: list = []
+    passed_kernels: list = []
+
+    class _FakeTensor:
+        def __init__(self, shape, dtype="f32", device="cpu"):
+            self.shape, self.dtype, self.device = shape, dtype, device
+            self.copy_calls = 0
+
+        def copy_(self, other):
+            self.copy_calls += 1
+            return self
+
+        def to(self, *a, **kw):
+            return self
+
+        def contiguous(self):
+            return self
+
+        def __getitem__(self, item):
+            return _FakeTensor(self.shape, self.dtype, self.device)
+
+        def __truediv__(self, other):
+            return self
+
+    fake_torch = SimpleNamespace(
+        float8_e4m3fn="fp8",
+        uint8="u8",
+        float32="f32",
+        int32="i32",
+        Generator=lambda device=None: SimpleNamespace(manual_seed=lambda s: None),
+        empty=lambda shape, dtype=None, device=None: _FakeTensor(shape, dtype, device),
+        empty_like=lambda t: _FakeTensor(t.shape, t.dtype, t.device),
+        randn=lambda shape, dtype=None, device=None, generator=None: _FakeTensor(shape, dtype, device),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    def _make_mm_tuple():
+        return (
+            lambda boot: SimpleNamespace(),  # Communicator
+            SimpleNamespace(create=lambda r, w: SimpleNamespace(initialize=lambda addr: None, barrier=lambda: None)),
+            lambda mm_cfg, comm, *w, kernel=None: (passed_kernels.append(kernel), SimpleNamespace())[1],
+            lambda **kw: SimpleNamespace(
+                is_w8a16=(kw["weight_dtype"] == "mxfp8"),
+                local_experts=1,
+                hidden=kw["hidden"],
+                intermediate=kw["intermediate"],
+            ),
+            lambda src: (src, src),
+            lambda src: (src, src),
+            lambda kcfg, cache_dir=None: (compile_calls.append(kcfg), "jit-kernel")[1],
+            lambda mm_cfg, profile_path=None: {"profile": profile_path},
+        )
+
+    # Without --w4-profile -> builtin AOT (kernel=None, compile_kernel NOT invoked)
+    cfg_aot = MoEBenchConfig(
+        backend="megamoe", tokens_per_rank=4, hidden=128, intermediate=128, experts_per_rank=1, top_k=1, graph="none"
+    )
+    layer_aot = MegaMoELayer(cfg_aot, 0, "cpu")
+    with mock.patch.object(layer_aot, "_import_megamoe", side_effect=_make_mm_tuple):
+        layer_aot.setup(_FakeTensor((4, 128)), _FakeTensor((4, 1)), _FakeTensor((4, 1)))
+    assert compile_calls == [] and passed_kernels == [None]
+
+    # Item #2: in staged mode, refresh_input() is a no-op (no self-aliasing copy_).
+    layer_aot.refresh_input(_FakeTensor((4, 128)))
+    assert layer_aot.inputs.copy_calls == 0
+
+    # With --w4-profile -> resolves profile and calls compile_kernel
+    cfg_jit = MoEBenchConfig(
+        backend="megamoe",
+        tokens_per_rank=4,
+        hidden=128,
+        intermediate=128,
+        experts_per_rank=1,
+        top_k=1,
+        graph="none",
+        w4_profile="",
+    )
+    layer_jit = MegaMoELayer(cfg_jit, 0, "cpu")
+    with mock.patch.object(layer_jit, "_import_megamoe", side_effect=_make_mm_tuple):
+        layer_jit.setup(_FakeTensor((4, 128)), _FakeTensor((4, 1)), _FakeTensor((4, 1)))
+    assert len(compile_calls) == 1 and passed_kernels[-1] == "jit-kernel"
+
+
+def test_config_validation_hardening(tmp_path):
+    # Item #4: ragged odd capacity_tokens for nccl-ep throughput, unsupported direct_send, megamoe dtypes, unknown YAML keys.
+    with pytest.raises(ValueError, match="even capacity_tokens"):
+        MoEBenchConfig(
+            world_size=4,
+            gpus_per_node=4,
+            comm="nccl-ep",
+            comm_mode="throughput",
+            tokens_per_rank=4,
+            volume="ragged",
+            graph="none",
+        ).validate()
+    with pytest.raises(ValueError, match="direct_send"):
+        MoEBenchConfig(world_size=4, gpus_per_node=4, comm="nccl-ep", combine_mode="direct_send").validate()
+    with pytest.raises(ValueError, match="direct_send"):
+        MoEBenchConfig(backend="megamoe", world_size=4, gpus_per_node=4, combine_mode="direct_send").validate()
+    with pytest.raises(ValueError, match="dtype pair"):
+        MoEBenchConfig(backend="megamoe", weight_dtype="mxfp8", activation_dtype="mxfp8").validate()
+    with pytest.raises(ValueError, match="activation_scale"):
+        MoEBenchConfig(
+            backend="megamoe", weight_dtype="mxfp4", activation_dtype="mxfp8", activation_scale=1.0
+        ).validate()
+    with pytest.raises(ValueError, match="finite positive"):
+        MoEBenchConfig(
+            backend="megamoe", weight_dtype="mxfp4", activation_dtype="fp8_static", activation_scale=0.0
+        ).validate()
+    # Valid fp8_static with positive scale passes.
+    MoEBenchConfig(
+        backend="megamoe", weight_dtype="mxfp4", activation_dtype="fp8_static", activation_scale=0.5
+    ).validate()
+
+    bad_yml = tmp_path / "bad.yaml"
+    bad_yml.write_text("hidden: 4096\nunknown_typo_key: 123\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown --config YAML keys: unknown_typo_key"):
+        config_from_args(build_parser().parse_args(["--config", str(bad_yml)]), world_size=1, gpus_per_node=1)
+
+
+def test_comm_backend_uses_adapted_layout_and_multinode_metadata(monkeypatch):
+    # Item #6: layout adaptation authority lives on each CommBackend.
+    mscclpp_comm, nccl_comm = MscclppEPComm(), NcclEPComm()
+    assert (
+        mscclpp_comm.uses_adapted_layout(MoEBenchConfig(comm="mscclpp-ep", comm_mode="latency", layout="expert_major"))
+        is False
+    )
+    assert (
+        mscclpp_comm.uses_adapted_layout(MoEBenchConfig(comm="mscclpp-ep", comm_mode="latency", layout="rank_major"))
+        is True
+    )
+    assert (
+        nccl_comm.uses_adapted_layout(MoEBenchConfig(comm="nccl-ep", comm_mode="latency", layout="expert_major"))
+        is False
+    )
+    assert (
+        nccl_comm.uses_adapted_layout(
+            MoEBenchConfig(comm="nccl-ep", comm_mode="throughput", layout="expert_major", graph="none")
+        )
+        is True
+    )
+
+    # Item #10: MscclppEPComm uses config.gpus_per_node < world (not LOCAL_WORLD_SIZE) for transport metadata.
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    fake_ep = SimpleNamespace(
+        MoEMode=SimpleNamespace(LATENCY="L"),
+        DispatchLayout=SimpleNamespace(EXPERT_MAJOR="EM"),
+        CombineMode=SimpleNamespace(RANK_LOCAL_REDUCE="RLR"),
+        MoECommunicatorConfig=lambda **kw: SimpleNamespace(**kw),
+        MoECommunicator=lambda cfg: SimpleNamespace(is_available=lambda: True, initialize=lambda: None),
+    )
+    fake_mscclpp = SimpleNamespace(
+        __version__="0.9.0",
+        CommGroup=lambda torch_group=None: SimpleNamespace(nranks_per_ipc_domain=8),
+        ep=fake_ep,
+    )
+    fake_dist = SimpleNamespace(distributed_c10d=SimpleNamespace(_get_default_group=lambda: object()))
+    fake_torch = SimpleNamespace(distributed=fake_dist, cuda=SimpleNamespace(is_available=lambda: False))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "torch.distributed", fake_dist)
+    monkeypatch.setitem(sys.modules, "mscclpp", fake_mscclpp)
+    monkeypatch.setitem(sys.modules, "mscclpp.ep", fake_ep)
+
+    cfg_mn = MoEBenchConfig(
+        world_size=8, gpus_per_node=4, comm="mscclpp-ep", comm_mode="latency", layout="expert_major"
+    )
+    comm = MscclppEPComm()
+    fake_in = SimpleNamespace(shape=(16, 4096), device="cuda:0")
+    comm.setup(cfg_mn, 0, fake_in, fake_in, fake_in, fake_in, fake_in, fake_in)
+    assert comm.metadata()["communication_transport"] == "cuda_ipc_mnnvl"
+    comm.close()
+
+
+def test_plot_deduplicates_legend_distinguishes_volume_profile_and_aggregates_duplicates(tmp_path):
+    # Item #7: volume=ragged & w4_profile in labels, multi-axis legend dedup, explicit median aggregation of duplicates.
+    def _mk(routing, tokens, med, *, backend="megamoe", volume="uniform", w4_profile=None, stable=True):
+        cfg = MoEBenchConfig(
+            backend=backend,
+            routing=routing,
+            tokens_per_rank=tokens,
+            volume=volume,
+            w4_profile=w4_profile,
+            graph="layer",
+            graph_batch=4,
+        )
+        return {
+            "config": cfg.to_dict(),
+            "latency": {"slowest_rank": {"median_us": med, "p95_us": med * 1.1}},
+            "stability": {"split_prefix_pass": stable},
+        }
+
+    r_unif = _mk("balanced", 32, 60.0, volume="uniform")
+    r_rag = _mk("balanced", 32, 70.0, volume="ragged")
+    r_prof = _mk("zipf", 32, 55.0, volume="uniform", w4_profile="/tmp/custom_prof.json")
+    assert _series_label(r_unif) != _series_label(r_rag)
+    assert "ragged" in _series_label(r_rag)
+    assert "profile=custom_prof.json" in _series_label(r_prof)
+
+    # Duplicate (routing, label, tokens) aggregated via median (not overwritten or zigzagged).
+    dup_a, dup_b, dup_c = _mk("balanced", 32, 50.0), _mk("balanced", 32, 70.0), _mk("balanced", 32, 90.0)
+    agg = _aggregate_records([dup_a, dup_b, dup_c])
+    pts = agg["balanced"][_series_label(dup_a)]
+    assert len(pts) == 1 and pts[0][0] == 32 and pts[0][1] == pytest.approx(70.0)
+
+    # Series appearing ONLY in the second routing panel still renders cleanly with multi-axis legend.
+    figs = render_plots([r_unif, r_prof], tmp_path / "figs_multi")
+    assert len(figs) == 6 and all(p.exists() and p.stat().st_size > 0 for p in figs)

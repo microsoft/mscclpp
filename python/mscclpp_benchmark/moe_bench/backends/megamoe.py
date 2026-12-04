@@ -39,7 +39,7 @@ class MegaMoELayer(MoELayerBackend):
             from mscclpp import Communicator, TcpBootstrap
             from mscclpp.megamoe import MegaMoE, MegaMoEConfig, is_available
             from mscclpp.megamoe._quantization import quantize_mxfp4, quantize_mxfp8
-            from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
+            from mscclpp.megamoe.jit import compile_kernel
             from mscclpp.megamoe.w4a8 import resolve_w4a8_kernel_config
         except ImportError as exc:
             raise RuntimeError("Backend 'megamoe' requires mscclpp built with MSCCLPP_BUILD_EXT_MEGAMOE=ON.") from exc
@@ -52,15 +52,12 @@ class MegaMoELayer(MoELayerBackend):
             MegaMoEConfig,
             quantize_mxfp4,
             quantize_mxfp8,
-            W4A8KernelConfig,
             compile_kernel,
             resolve_w4a8_kernel_config,
         )
 
     def setup(self, inputs, topk_ids, topk_weights, *, active_tokens=None, local_counts=None) -> None:
-        Communicator, TcpBootstrap, MegaMoE, MegaMoEConfig, q_fp4, q_fp8, W4Cfg, compile_k, resolve_k = (
-            self._import_megamoe()
-        )
+        Communicator, TcpBootstrap, MegaMoE, MegaMoEConfig, q_fp4, q_fp8, compile_k, resolve_k = self._import_megamoe()
         import torch
 
         cfg = self.config
@@ -80,12 +77,12 @@ class MegaMoELayer(MoELayerBackend):
             activation_scale=cfg.activation_scale,
             combine_route_weights=cfg.combine_route_weights,
         )
-        kcfg = (
-            resolve_k(self.mm_config, profile_path=cfg.w4_profile or None)
-            if (not self.mm_config.is_w8a16 and cfg.w4_profile is not None)
-            else W4Cfg()
-        )
-        kernel = None if self.mm_config.is_w8a16 else compile_k(kcfg, cache_dir=cfg.cache_dir)
+        # Only JIT-compile a W4A8 kernel when --w4-profile is explicitly requested;
+        # otherwise pass kernel=None so MegaMoE uses its builtin AOT kernels without requiring nvcc.
+        kernel = None
+        if not self.mm_config.is_w8a16 and cfg.w4_profile is not None:
+            kcfg = resolve_k(self.mm_config, profile_path=cfg.w4_profile or None)
+            kernel = compile_k(kcfg, cache_dir=cfg.cache_dir)
 
         addr, port = os.environ.get("MASTER_ADDR", "127.0.0.1"), cfg.bootstrap_port or (
             int(os.environ.get("MASTER_PORT", "29500")) + 1
@@ -136,9 +133,10 @@ class MegaMoELayer(MoELayerBackend):
         }
 
     def refresh_input(self, inputs: Any) -> None:
+        if self.config.input_mode != "direct":
+            return
         active = inputs[: self._active_tokens]
-        if active is not self.inputs:
-            self.inputs.copy_(active) if hasattr(self.inputs, "copy_") else self.inputs.__setitem__(slice(None), active)
+        self.inputs.copy_(active) if hasattr(self.inputs, "copy_") else self.inputs.__setitem__(slice(None), active)
 
     def run_layer(self, inputs, topk_ids, topk_weights, *, events=None) -> Any:
         stream = None

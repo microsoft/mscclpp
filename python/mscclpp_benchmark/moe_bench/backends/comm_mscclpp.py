@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from ..config import MoEBenchConfig
@@ -34,6 +33,9 @@ class MscclppEPComm(CommBackend):
         self.x = self._device = None
         self._meta: dict[str, Any] = {}
 
+    def uses_adapted_layout(self, config: MoEBenchConfig) -> bool:
+        return config.effective_layout != "expert_major"
+
     def setup(self, config, rank, inputs, topk_ids, topk_weights, recv, expert_output, output) -> None:
         import torch
         import torch.distributed as dist
@@ -42,7 +44,7 @@ class MscclppEPComm(CommBackend):
 
         self._device = getattr(inputs, "device", None)
         self.mode, self.layout, self.combine_mode_name = config.comm_mode, config.effective_layout, config.combine_mode
-        self.adapt_layout = self.layout != "expert_major"
+        self.adapt_layout = self.uses_adapted_layout(config)
         world = config.world_size
         self.route_id_base = rank * config.experts_per_rank if self.mode == "latency" else 0
         for enum, name, val in (
@@ -83,7 +85,7 @@ class MscclppEPComm(CommBackend):
             else:
                 self.num_recv_tokens = _received_tokens(topk_ids, rank, world, config.experts_per_rank)
 
-        multinode = int(os.environ.get("LOCAL_WORLD_SIZE", world)) < world
+        multinode = config.gpus_per_node < world
         self._meta = {
             "communication_backend": "mscclpp-ep",
             "mscclpp_version": mscclpp.__version__,

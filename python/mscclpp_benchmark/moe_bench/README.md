@@ -1,47 +1,41 @@
 # Unified MoE Benchmark (`mscclpp_benchmark.moe_bench`)
 
-End-to-end distributed Mixture-of-Experts (MoE) layer benchmark supporting **both**:
-- **Unfused MoE layers** (`--backend unfused`): composes any `CommBackend` (`mscclpp-ep` latency/throughput with configurable `--combine-mode`, optional `nccl-ep`) with any `ComputeBackend` (`flashinfer` MXFP8/MXFP4 SwiGLU grouped GEMM, or `identity` for exact communication verification).
-- **Fused single-kernel MoE layers** (`--backend megamoe`): delegates directly to `mscclpp.megamoe` (gracefully optional-imported; activates automatically when built with `MSCCLPP_BUILD_EXT_MEGAMOE=ON`).
-- **Custom backends**: plug in any future MoE implementation (DeepEP, Triton/CUTLASS, custom fused kernels) by subclassing `MoELayerBackend` and calling `register_backend(name, factory)`.
+End-to-end distributed Mixture-of-Experts (MoE) layer benchmark supporting:
+- **Unfused MoE layers** (`--backend unfused`): combines a communication backend (`mscclpp-ep` latency/throughput with configurable `--combine-mode`, or `nccl-ep`) with a local expert MLP backend (`flashinfer` MXFP8/MXFP4 SwiGLU grouped GEMM, or `identity` for exact communication verification).
+- **Fused single-kernel MoE layers** (`--backend megamoe`): runs `mscclpp.megamoe` directly when MSCCL++ is built with `MSCCLPP_BUILD_EXT_MEGAMOE=ON`.
+- **Custom backends**: register additional MoE implementations by subclassing `MoELayerBackend` and calling `register_backend(name, factory)`.
 
-## Installation
-
-Core benchmark extras (relaxed `>=` bounds, no hard NCCL-EP dependency):
+## Installation & Prerequisites
 
 ```bash
-pip install -e ".[moe-benchmark]"        # core runner, routing, traffic, JSON reporting
-pip install -e ".[moe-flashinfer]"       # adds FlashInfer + CUTLASS DSL MXFP8/MXFP4 compute
+pip install -e ".[moe-benchmark]"    # core runner, routing, traffic, JSON reporting
+pip install -e ".[moe-flashinfer]"   # adds FlashInfer + CUTLASS DSL MXFP8/MXFP4 compute
 ```
 
-Optional communication/compute runtimes:
-- **MSCCL++ EP**: build with `-DMSCCLPP_BUILD_EXT_EP=ON`.
-- **MSCCL++ MegaMoE**: build with `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON`.
-- **NVIDIA NCCL-EP**: install `nccl-extensions` separately (`--comm nccl-ep`).
-- **Plotting**: `matplotlib` (included in `mscclpp[benchmark]`).
+Runtime requirements by backend:
+- **MSCCL++ EP (`--comm mscclpp-ep`)**: build MSCCL++ with `-DMSCCLPP_BUILD_EXT_EP=ON`; requires all ranks to share one CUDA IPC / MNNVL domain.
+- **MSCCL++ MegaMoE (`--backend megamoe`)**: build MSCCL++ with `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON` (SM100+ GPUs). Uses builtin AOT kernels by default; pass `--w4-profile` to JIT-compile a W4A8 kernel from a profile.
+- **FlashInfer compute (`--compute flashinfer`)**: Blackwell SM100+ GPUs, CUDA >= 13.0, `hidden` and `intermediate` divisible by 128, and `--activation-dtype mxfp8 --weight-dtype mxfp4`.
+- **NCCL-EP (`--comm nccl-ep`)**: install `nccl-extensions` separately; throughput mode requires even `capacity_tokens` and `--graph mlp` or `--graph none`.
+- **Plotting (`mscclpp_benchmark.moe_bench.plot`)**: requires `matplotlib` (included in `mscclpp[benchmark]`).
 
-## Launching
+## Quickstart & Launching
 
-Launch directly with `torchrun`, `mpirun`, or `srun` (single standard entry point, matching `mscclpp_benchmark.ep.bench`):
+Launch directly with `torchrun`, `mpirun`, or `srun`:
 
 ```bash
-# Unfused MSCCL++ EP (latency, expert_major, rank_local_reduce) + FlashInfer MXFP8/MXFP4
+# Unfused MSCCL++ EP (latency, expert_major) + FlashInfer MXFP8/MXFP4
 torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
   --backend unfused --comm mscclpp-ep --comm-mode latency --layout expert_major \
   --combine-mode rank_local_reduce --compute flashinfer \
   --tokens 128 --hidden 4096 --intermediate 4608 --experts-per-rank 16 --top-k 8 \
   --routing zipf_skewed --graph layer --graph-batch 10 --check --json-output out/unfused.json
 
-# Unfused MSCCL++ EP (latency, direct_send) or rank_major fused routed finalize (zero expert-major scratch)
-torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
-  --backend unfused --comm mscclpp-ep --comm-mode latency --layout rank_major \
-  --compute flashinfer --tokens 256 --routing hot_last_rank --graph layer --graph-batch 10
-
-# Fused MegaMoE (W4A8 MXFP4/MXFP8, ragged per-rank token volume, strong-uneven hotspots)
+# Fused MegaMoE (W4A8 MXFP4/MXFP8, ragged per-rank token volume)
 torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
   --backend megamoe --weight-dtype mxfp4 --activation-dtype mxfp8 \
-  --tokens 64 --hidden 4096 --intermediate 6656 --experts-per-rank 4 --top-k 8 \
-  --routing strong_uneven --volume ragged --graph layer --graph-batch 10 --check \
+  --tokens 32 --hidden 4096 --intermediate 6656 --experts-per-rank 4 --top-k 8 \
+  --routing strong_uneven --volume ragged --graph layer --graph-batch 4 --check \
   --json-output out/megamoe.json
 
 # Multi-node launch via srun or mpirun (export MASTER_ADDR reachable by all nodes)
@@ -54,52 +48,93 @@ mpirun -np 32 --npernode 8 -x MASTER_ADDR=<head-node-ip> -x MASTER_PORT=29500 \
   --backend unfused --comm mscclpp-ep --routing intra_node_heavy --json-output out/ep32.json
 ```
 
-## Routing Presets & Volume
+### Example Terminal Output
 
-`--experts-per-rank` defaults to `16` (`num_experts = experts_per_rank * world_size`), and `--top-k` defaults to `8`.
+```text
+=== Unified MoE Benchmark [megamoe] ===
+World: 4 (4/node) | Tokens/rank: 32 (ragged) | H=4096 I=6656 | Experts: 16 (4/rank), top_k=8
+Routing: strong_uneven | Graph: layer (batch=4) | Warmup: 10, Iters: 40
+Slowest-rank latency: median=65.52 us | p95=66.04 us | mean=65.65 us | min=65.20 us | max=69.49 us
+Global throughput (@median): 1,953,602.0 tokens/s
+Stability [PASS]: split median=0.01%, p95=0.23%, prefix-75=0.00%
+Correctness [passed]: max_abs_error=0.003906, max_tol_frac=0.0964
 
-| Preset (`--routing`) | Behavior |
+Traffic per GPU (4 GPUs/node; tokens = copies per destination GPU)
+Rank   Sent tok   remote   x-node   Recv tok   remote   x-node   Recv rte
+   0        149      110        0        121       82        0        260
+...
+Same-GPU: 26.0% | Same-node: 100.0% | Idle receivers: 0 | Busiest: rank 1 (1.07x mean)
+```
+
+## CLI Options & Validation Constraints
+
+Use `--config <file.yaml>` to load defaults from a flat YAML mapping; explicitly passed CLI flags override YAML entries, and omitted flags fall back to dataclass defaults. Unknown YAML keys are rejected.
+
+| Option | Default | Notes / Constraints |
+| --- | --- | --- |
+| `--backend` | `unfused` | `unfused`, `megamoe`, or any registered backend name |
+| `--tokens`, `--hidden`, `--intermediate` | `128`, `4096`, `4608` | `flashinfer` requires `hidden` and `intermediate` divisible by 128 |
+| `--experts-per-rank`, `--num-experts`, `--top-k` | `16`, `None`, `8` | `num_experts = experts_per_rank * world_size`; `--num-experts` must divide evenly by `world_size` |
+| `--routing`, `--volume`, `--frame` | `balanced`, `uniform`, `0` | `--volume ragged` shifts top/bottom quarters by `±max(1, tokens // 4)` while conserving total tokens |
+| `--comm`, `--comm-mode`, `--layout`, `--combine-mode` | `mscclpp-ep`, `latency`, auto, `rank_local_reduce` | `direct_send` requires `mscclpp-ep` + `latency` + `expert_major`; `nccl-ep` throughput requires even `capacity_tokens` and `--graph mlp\|none` |
+| `--compute`, `--weight-dtype`, `--activation-dtype` | `flashinfer`, `mxfp4`, `mxfp8` | `megamoe` supports `(mxfp4, mxfp8\|fp8_static)` and `(mxfp8, bf16)`; `--activation-scale` must be finite `> 0` and only for `fp8_static` |
+| `--input-mode`, `--sm-margin`, `--gate-up-clamp`, `--w4-profile`, `--cache-dir`, `--bootstrap-port` | `staged`, `32`, `-1.0`, `None`, `None`, `None` | MegaMoE options; omit `--w4-profile` for builtin AOT kernels |
+| `--graph`, `--graph-batch`, `--graph-timing` | `layer`, `10`, `isolated` | `graph` in `{none, mlp, layer}` (`megamoe` disallows `mlp`); `steady-state` requires `--graph layer` |
+| `--warmup`, `--iterations`, `--seed` | `10`, `50`, `42` | `warmup >= 0`, `iterations >= 1` |
+| `--check` / `--no-check`, `--rtol`, `--atol` | `false`, `0.05`, `0.01` | Verifies initial input, mutated input, and post-timing replay with BF16 partial rounding slack (`2^-6`) |
+| `--json-output` | `None` | Writes the structured JSON summary from rank 0 |
+
+## Routing Presets
+
+| Preset (`--routing`) | Behavior & Requirements |
 | --- | --- |
 | `balanced`, `even` | Uniform-random distinct top-k experts per token |
-| `zipf` | Intra-rank Zipfian popularity (`--zipf-alpha`, ~15% zero experts) |
-| `zipf_skewed` | Cross-rank `1/(r+1)^0.7` + intra-rank Zipfian skew |
-| `hot_experts` | Bimodal: ~1–2 hot experts/rank absorb bulk; ~25% empty |
-| `lognormal` | Global `LogNormal(0, sigma)` popularity (`--lognormal-sigma`) |
-| `hot_last_rank` | Last rank absorbs `--hot-mass` (default 0.8) of all routes |
-| `idle_half` | Odd ranks receive 0 routes (tests idle-receiver fast path) |
-| `local_heavy` / `remote_heavy` | Rank-scope locality (`--local-fraction` vs `1 - local_fraction`) |
-| `intra_node_heavy` / `cross_node_heavy` | Node-scope locality using `gpus_per_node` |
-| `weak_uneven` / `strong_uneven` | Persistent + rotating destination/expert hotspots (`--frame` rotates) |
+| `zipf` / `zipf_skewed` | Intra-rank Zipfian (`--zipf-alpha`, default `1.2`, ~15% zero experts); `zipf_skewed` adds `1/(r+1)^0.7` cross-rank skew |
+| `hot_experts` | Bimodal: ~1–2 hot experts per rank absorb bulk; ~25% empty |
+| `lognormal` | Global `LogNormal(0, sigma)` popularity (`--lognormal-sigma`, default `0.85`) |
+| `hot_last_rank` | Last rank absorbs `--hot-mass` (default `0.8`) of routes (`world_size >= 2`) |
+| `idle_half` | Odd ranks receive 0 routes (`world_size >= 2`, receiving experts `>= top_k`) |
+| `local_heavy` / `remote_heavy` | Rank-scope locality using `--local-fraction` (default `0.8`) vs `1 - local_fraction` (`world_size >= 2`) |
+| `intra_node_heavy` / `cross_node_heavy` | Node-scope locality using `gpus_per_node` (`world_size > gpus_per_node`) |
+| `weak_uneven` / `strong_uneven` | Persistent and rotating destination/expert hotspots (`--frame` rotates blocks) |
 
-Add `--volume ragged` to test deterministic ragged per-rank active token counts (preserving the global token budget `world_size * tokens_per_rank` with capacity `tokens + max(1, tokens // 4)`).
+## Timing Methodology, JSON Output & Plotting
 
-## Timing Methodology & Verification
+- Iterations are pipelined back-to-back on one non-default CUDA stream with pre-materialized CUDA events and no per-iteration barriers or stream synchronizations.
+- `--graph none` and `--graph mlp` report per-phase (`dispatch`, `compute`, `combine`) timings for unfused backends; `--graph layer` captures `--graph-batch` calls per replay and reports normalized per-call total latency.
+- `--json-output` writes `schema_version: 1` with top-level keys `config`, `metadata`, `latency` (`slowest_rank` median/p95/mean/min/max, `throughput_tokens_per_s`, `slowest_rank_samples_us`, `phases`), `stability`, `traffic` (`route_matrix`, `token_matrix`, `per_rank`), `expert_load`, `correctness`, and `ranks`. All numeric fields are finite JSON numbers (non-finite metrics serialize as `null`).
+- Stability checks (`stability.split_prefix_pass`, evaluated when `iterations >= 4`) pass when split-half median drift `<= 5%`, 75%-prefix median drift `<= 5%`, and split-half p95 drift `<= 10%`.
 
-- **No per-iteration barriers or stream syncs**: iterations are pipelined back-to-back on a single non-default CUDA stream with pre-materialized CUDA events, synchronizing once after the loop.
-- **CUDA Graph modes (`--graph`)**:
-  - `none`: eager pipelined execution with per-phase (`dispatch`, `compute`, `combine`) event breakdown for unfused backends.
-  - `mlp`: captures only the local compute step (unfused backends), preserving per-phase timing.
-  - `layer`: captures `--graph-batch` (default `10`) back-to-back full-layer calls per replay to amortize launch skew; elapsed time is normalized per call. Supports `--graph-timing isolated|steady-state`.
-- **Reporting**: slowest-rank `median_us`, `p95_us`, `mean_us`, `min_us`, `max_us`, throughput (`tokens/s`), split-half/75%-prefix stability flags, expert load imbalance, and realized `[src][dst]` per-GPU route & token traffic matrices.
-- **Verification (`--check`)**: element-wise reference comparison with BF16 partial rounding slack on (1) initial input, (2) mutated input (catches stale dispatch/graph buffers), and (3) post-timing replay output. Strictly JSON-safe (`allow_nan=False`).
-
-## Plotting JSON Summaries
+Render latency and pairwise delta charts from one or more JSON summaries:
 
 ```bash
 python -m mscclpp_benchmark.moe_bench.plot \
   --inputs out/unfused_t*.json out/megamoe_t*.json --out-dir out/figures
 ```
 
+Outputs `latency_median.{png,svg}` and `latency_p95.{png,svg}` (log2 axes, filled markers when `split_prefix_pass` passes, hollow markers when it fails; repeated `(routing, series, tokens)` runs are aggregated by median). When exactly two distinct series are present, `delta_median.{png,svg}` is also written.
+
 ## Adding a Custom Backend
 
 ```python
 from mscclpp_benchmark.moe_bench import MoELayerBackend, register_backend
 
+
 class CustomMoELayer(MoELayerBackend):
-    def setup(self, inputs, topk_ids, topk_weights, *, active_tokens=None, local_counts=None): ...
-    def run_layer(self, inputs, topk_ids, topk_weights, *, events=None): ...
-    def metadata(self): return {"layer_backend": "custom"}
-    def close(self): ...
+    def setup(self, inputs, topk_ids, topk_weights, *, active_tokens=None, local_counts=None):
+        self.output = inputs.clone()
+
+    def run_layer(self, inputs, topk_ids, topk_weights, *, events=None):
+        return self.output
+
+    def metadata(self):
+        return {"layer_backend": "custom"}
+
+    def close(self):
+        pass
+
 
 register_backend("custom", CustomMoELayer)
 ```
+
+Run custom backends without CUDA graph hooks using `--backend custom --graph none` (or override `capture_graph` and `replay_graph` to support `--graph layer`).

@@ -87,6 +87,17 @@ def make_expert_weights(hidden: int, intermediate: int, expert_id: int, seed: in
     )
 
 
+def pack_swiglu_fc1(gate, up):
+    """Pack Torch [H, I] gate/up weights into CuTe's [2I, H] 64-row interleaved (up, gate) layout."""
+    import torch
+
+    hidden, inter = gate.shape
+    return torch.stack(
+        (up.T.reshape(inter // 64, 64, hidden), gate.T.reshape(inter // 64, 64, hidden)),
+        dim=1,
+    ).reshape(2 * inter, hidden)
+
+
 def decode_mx(payload, sf, bits: int, *, swizzled: bool = False):
     import torch
 
@@ -133,10 +144,7 @@ def unfused_reference_output(config: MoEBenchConfig, x, ids, weights):
         for expert in torch.unique(ids[ids >= 0]).tolist():
             tok, slot = (ids == expert).nonzero(as_tuple=True)
             gate, up, down = make_expert_weights(config.hidden, config.intermediate, int(expert), config.seed, x.device)
-            first = torch.empty((2 * config.intermediate, config.hidden), device=x.device, dtype=torch.bfloat16)
-            for st in range(0, config.intermediate, 64):
-                first[2 * st : 2 * st + 64] = up.T[st : st + 64]
-                first[2 * st + 64 : 2 * st + 128] = gate.T[st : st + 64]
+            first = pack_swiglu_fc1(gate, up)
             w1, w2 = (decode_mx(*quantize_weights(w), 4, swizzled=True) for w in (first, down.T))
             proj = (quantize_mxfp8_ref(x[tok]) @ w1.T).reshape(tok.numel(), -1, 2, 64)
             up_o, gate_o = proj[:, :, 0].reshape(tok.numel(), -1), proj[:, :, 1].reshape(tok.numel(), -1)

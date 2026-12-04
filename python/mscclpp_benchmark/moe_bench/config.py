@@ -84,6 +84,15 @@ class MoEBenchConfig:
         return self.experts_per_rank * self.world_size
 
     @property
+    def capacity_tokens(self) -> int:
+        delta = (
+            max(1, self.tokens_per_rank // 4)
+            if (self.volume == "ragged" and self.tokens_per_rank > 1 and self.world_size >= 2)
+            else 0
+        )
+        return self.tokens_per_rank + delta
+
+    @property
     def effective_layout(self) -> str:
         return self.layout or ("expert_major" if self.comm_mode == "latency" else "token_major")
 
@@ -154,17 +163,18 @@ class MoEBenchConfig:
                 raise ValueError(f"{self.comm} mode={self.comm_mode} does not support layout={layout!r}")
             if self.combine_mode not in ("rank_local_reduce", "direct_send"):
                 raise ValueError(f"Unsupported combine_mode={self.combine_mode!r}")
-            if (
-                self.comm == "mscclpp-ep"
-                and self.combine_mode == "direct_send"
-                and (self.comm_mode != "latency" or layout != "expert_major")
+            if self.combine_mode == "direct_send" and (
+                self.comm != "mscclpp-ep" or self.comm_mode != "latency" or layout != "expert_major"
             ):
-                raise ValueError("mscclpp-ep combine_mode='direct_send' requires latency + expert_major")
+                raise ValueError("combine_mode='direct_send' is supported only for mscclpp-ep latency + expert_major")
             if self.comm == "nccl-ep" and self.comm_mode == "throughput":
                 if self.graph == "layer":
                     raise ValueError("nccl-ep throughput does not support --graph layer; use mlp or none")
-                if self.tokens_per_rank % 2:
-                    raise ValueError("nccl-ep throughput requires even tokens_per_rank")
+                if self.capacity_tokens % 2:
+                    raise ValueError(
+                        f"nccl-ep throughput requires even capacity_tokens "
+                        f"(got {self.capacity_tokens} for tokens_per_rank={self.tokens_per_rank}, volume={self.volume!r})"
+                    )
             if self.compute not in ("flashinfer", "identity"):
                 raise ValueError(f"Unsupported compute={self.compute!r}")
             if self.compute == "flashinfer":
@@ -175,12 +185,26 @@ class MoEBenchConfig:
         elif self.backend == "megamoe":
             if self.graph == "mlp":
                 raise ValueError("megamoe backend does not support --graph mlp; use layer or none")
-            if (
-                self.input_mode not in ("staged", "direct")
-                or self.weight_dtype not in ("mxfp4", "mxfp8")
-                or self.activation_dtype not in ("mxfp8", "fp8_static", "bf16")
-            ):
-                raise ValueError("Invalid megamoe input_mode, weight_dtype, or activation_dtype")
+            if self.combine_mode != "rank_local_reduce":
+                raise ValueError("megamoe backend does not support --combine-mode direct_send")
+            if self.input_mode not in ("staged", "direct"):
+                raise ValueError(f"Invalid megamoe input_mode={self.input_mode!r}; expected 'staged' or 'direct'")
+            valid_pairs = (("mxfp4", "mxfp8"), ("mxfp4", "fp8_static"), ("mxfp8", "bf16"))
+            if (self.weight_dtype, self.activation_dtype) not in valid_pairs:
+                raise ValueError(
+                    f"Unsupported megamoe dtype pair ({self.weight_dtype!r}, {self.activation_dtype!r}); "
+                    f"supported: {valid_pairs}"
+                )
+            if self.activation_scale is not None:
+                if self.activation_dtype != "fp8_static":
+                    raise ValueError("activation_scale is valid only when activation_dtype='fp8_static'")
+                if (
+                    isinstance(self.activation_scale, bool)
+                    or not isinstance(self.activation_scale, (int, float))
+                    or not math.isfinite(self.activation_scale)
+                    or self.activation_scale <= 0
+                ):
+                    raise ValueError("activation_scale must be a finite positive number")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -267,6 +291,10 @@ def config_from_args(args: argparse.Namespace, *, world_size: int, gpus_per_node
         loaded = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
         if not isinstance(loaded, dict):
             raise ValueError("--config YAML must contain a mapping")
+        allowed_keys = (set(MoEBenchConfig.__dataclass_fields__) - {"world_size", "gpus_per_node"}) | {"num_experts"}
+        unknown = set(loaded) - allowed_keys
+        if unknown:
+            raise ValueError(f"Unknown --config YAML keys: {', '.join(sorted(unknown))}")
         if isinstance(loaded.get("routing"), str):
             loaded["routing"] = ROUTING_ALIASES.get(loaded["routing"], loaded["routing"])
         values.update(loaded)

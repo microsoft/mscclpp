@@ -10,7 +10,7 @@ import re
 from typing import Any
 
 from ..config import MoEBenchConfig
-from ..reference import make_expert_weights
+from ..reference import make_expert_weights, pack_swiglu_fc1
 from ..routing import volume_amplitude
 from .base import ComputeBackend
 
@@ -108,10 +108,7 @@ class FlashInferCompute(ComputeBackend):
             gate, up, down = make_expert_weights(
                 self.hidden, self.inter, rank * len(self.counts) + e, config.seed, device
             )
-            first = torch.stack(
-                (up.T.reshape(self.inter // 64, 64, self.hidden), gate.T.reshape(self.inter // 64, 64, self.hidden)),
-                dim=1,
-            ).reshape(2 * self.inter, self.hidden)
+            first = pack_swiglu_fc1(gate, up)
             for proj, mat in enumerate((first, down.T)):
                 q, sf = quantize_weights(mat)
                 self.weights[proj][e].copy_(q)
