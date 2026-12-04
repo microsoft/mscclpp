@@ -16,9 +16,19 @@ MARKERS = ("o", "s", "^", "D", "v", "P")
 
 def _series_label(summary: dict) -> str:
     cfg = summary["config"]
+    graph = cfg.get("graph", "none")
+    batch = cfg.get("effective_graph_batch", 1)
+    graph_tag = f"graph={graph}x{batch}" if graph == "layer" and batch > 1 else f"graph={graph}"
     if cfg["backend"] == "unfused":
-        return f"{cfg['comm']}/{cfg['comm_mode']}/{cfg['effective_layout']} ({cfg['compute']})"
-    return f"{cfg['backend']} ({cfg['weight_dtype']}/{cfg['activation_dtype']}, {cfg['graph']})"
+        details = [cfg["compute"]]
+        if cfg.get("comm") == "mscclpp-ep" and cfg.get("combine_mode"):
+            details.append(cfg["combine_mode"])
+        details.append(graph_tag)
+        return f"{cfg['comm']}/{cfg['comm_mode']}/{cfg['effective_layout']} ({', '.join(details)})"
+    details = [f"{cfg['weight_dtype']}/{cfg['activation_dtype']}", graph_tag]
+    if cfg.get("input_mode") == "direct":
+        details.append("direct")
+    return f"{cfg['backend']} ({', '.join(details)})"
 
 
 def load_summaries(paths: list[Path]) -> list[dict]:

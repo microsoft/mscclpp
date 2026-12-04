@@ -187,48 +187,75 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python -m mscclpp_benchmark.moe_bench",
         description="Unified MoE benchmark for unfused EP + grouped-GEMM and fused kernels.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        argument_default=argparse.SUPPRESS,
     )
-    p.add_argument("--config", type=Path, default=None, help="Optional YAML defaults file")
-    p.add_argument("--backend", default="unfused", help="Registered MoELayerBackend name (unfused, megamoe, ...)")
-    p.add_argument("--tokens", "--tokens-per-rank", dest="tokens_per_rank", type=int, default=128)
-    p.add_argument("--hidden", type=int, default=4096)
-    p.add_argument("--intermediate", type=int, default=4608)
-    p.add_argument("--experts-per-rank", type=int, default=16)
-    p.add_argument("--num-experts", type=int, default=None, help="Optional global expert override")
-    p.add_argument("--top-k", type=int, default=8)
-    p.add_argument("--routing", type=lambda s: ROUTING_ALIASES.get(s, s), choices=ROUTING_PRESETS, default="balanced")
-    p.add_argument("--volume", choices=("uniform", "ragged"), default="uniform")
-    p.add_argument("--zipf-alpha", type=float, default=1.2)
-    p.add_argument("--lognormal-sigma", type=float, default=0.85)
-    p.add_argument("--hot-mass", type=float, default=0.8)
-    p.add_argument("--local-fraction", type=float, default=0.8)
-    p.add_argument("--frame", type=int, default=0)
-    p.add_argument("--comm", choices=("mscclpp-ep", "nccl-ep"), default="mscclpp-ep")
-    p.add_argument("--comm-mode", choices=("latency", "throughput"), default="latency")
-    p.add_argument("--layout", choices=("expert_major", "rank_major", "token_major"), default=None)
-    p.add_argument("--combine-mode", choices=("rank_local_reduce", "direct_send"), default="rank_local_reduce")
-    p.add_argument("--compute", choices=("flashinfer", "identity"), default="flashinfer")
-    p.add_argument("--activation-dtype", choices=("mxfp8", "fp8_static", "bf16"), default="mxfp8")
-    p.add_argument("--weight-dtype", choices=("mxfp4", "mxfp8"), default="mxfp4")
-    p.add_argument("--sm-margin", type=int, default=32)
-    p.add_argument("--gate-up-clamp", type=float, default=-1.0)
-    p.add_argument("--input-mode", choices=("staged", "direct"), default="staged")
-    p.add_argument("--combine-route-weights", action=argparse.BooleanOptionalAction, default=False)
-    p.add_argument("--activation-scale", type=float, default=None)
-    p.add_argument("--cache-dir", default=None)
-    p.add_argument("--w4-profile", nargs="?", const="", default=None)
-    p.add_argument("--bootstrap-port", type=int, default=None)
-    p.add_argument("--graph", choices=("none", "mlp", "layer"), default="layer")
-    p.add_argument("--graph-batch", type=int, default=10)
-    p.add_argument("--graph-timing", choices=("isolated", "steady-state"), default="isolated")
-    p.add_argument("--warmup", type=int, default=10)
-    p.add_argument("--iterations", type=int, default=50)
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--check", action="store_true")
-    p.add_argument("--rtol", type=float, default=None)
-    p.add_argument("--atol", type=float, default=None)
-    p.add_argument("--json-output", default=None)
+    p.add_argument("--config", type=Path, help="Optional YAML defaults file")
+    p.add_argument("--backend", help="Registered MoELayerBackend name (default: unfused)")
+    p.add_argument(
+        "--tokens", "--tokens-per-rank", dest="tokens_per_rank", type=int, help="Tokens per rank (default: 128)"
+    )
+    p.add_argument("--hidden", type=int, help="Hidden dimension (default: 4096)")
+    p.add_argument("--intermediate", type=int, help="Intermediate dimension (default: 4608)")
+    p.add_argument("--experts-per-rank", type=int, help="Local experts per rank (default: 16)")
+    p.add_argument("--num-experts", type=int, help="Optional global expert override")
+    p.add_argument("--top-k", type=int, help="Top-k experts per token (default: 8)")
+    p.add_argument(
+        "--routing",
+        type=lambda s: ROUTING_ALIASES.get(s, s),
+        choices=ROUTING_PRESETS,
+        help="Routing preset (default: balanced)",
+    )
+    p.add_argument("--volume", choices=("uniform", "ragged"), help="Per-rank token volume (default: uniform)")
+    p.add_argument("--zipf-alpha", type=float, help="Zipf exponent (default: 1.2)")
+    p.add_argument("--lognormal-sigma", type=float, help="LogNormal sigma (default: 0.85)")
+    p.add_argument("--hot-mass", type=float, help="Probability mass for hot_last_rank (default: 0.8)")
+    p.add_argument("--local-fraction", type=float, help="Local routing fraction (default: 0.8)")
+    p.add_argument("--frame", type=int, help="Synthetic routing frame index (default: 0)")
+    p.add_argument("--comm", choices=("mscclpp-ep", "nccl-ep"), help="Unfused comm backend (default: mscclpp-ep)")
+    p.add_argument("--comm-mode", choices=("latency", "throughput"), help="EP comm mode (default: latency)")
+    p.add_argument(
+        "--layout", choices=("expert_major", "rank_major", "token_major"), help="Dispatch layout (default: auto)"
+    )
+    p.add_argument(
+        "--combine-mode", choices=("rank_local_reduce", "direct_send"), help="Combine mode (default: rank_local_reduce)"
+    )
+    p.add_argument(
+        "--compute", choices=("flashinfer", "identity"), help="Unfused compute backend (default: flashinfer)"
+    )
+    p.add_argument(
+        "--activation-dtype", choices=("mxfp8", "fp8_static", "bf16"), help="Activation dtype (default: mxfp8)"
+    )
+    p.add_argument("--weight-dtype", choices=("mxfp4", "mxfp8"), help="Weight dtype (default: mxfp4)")
+    p.add_argument("--sm-margin", type=int, help="MegaMoE SM margin (default: 32)")
+    p.add_argument("--gate-up-clamp", type=float, help="MegaMoE gate/up clamp (default: -1.0)")
+    p.add_argument("--input-mode", choices=("staged", "direct"), help="MegaMoE input staging mode (default: staged)")
+    p.add_argument(
+        "--combine-route-weights",
+        action=argparse.BooleanOptionalAction,
+        default=argparse.SUPPRESS,
+        help="Apply route weights in combine (default: false)",
+    )
+    p.add_argument("--activation-scale", type=float, help="Static FP8 activation scale")
+    p.add_argument("--cache-dir", help="MegaMoE kernel JIT cache directory")
+    p.add_argument("--w4-profile", nargs="?", const="", help="MegaMoE W4A8 kernel profile JSON")
+    p.add_argument("--bootstrap-port", type=int, help="MSCCL++ TcpBootstrap port")
+    p.add_argument("--graph", choices=("none", "mlp", "layer"), help="CUDA graph mode (default: layer)")
+    p.add_argument("--graph-batch", type=int, help="Calls captured per layer graph replay (default: 10)")
+    p.add_argument(
+        "--graph-timing", choices=("isolated", "steady-state"), help="Graph replay timing mode (default: isolated)"
+    )
+    p.add_argument("--warmup", type=int, help="Warmup iterations (default: 10)")
+    p.add_argument("--iterations", type=int, help="Timed iterations (default: 50)")
+    p.add_argument("--seed", type=int, help="RNG seed (default: 42)")
+    p.add_argument(
+        "--check",
+        action=argparse.BooleanOptionalAction,
+        default=argparse.SUPPRESS,
+        help="Run reference correctness checks (default: false)",
+    )
+    p.add_argument("--rtol", type=float, help="Correctness relative tolerance")
+    p.add_argument("--atol", type=float, help="Correctness absolute tolerance")
+    p.add_argument("--json-output", help="Path to write structured JSON summary")
     return p
 
 
@@ -243,13 +270,15 @@ def config_from_args(args: argparse.Namespace, *, world_size: int, gpus_per_node
         if isinstance(loaded.get("routing"), str):
             loaded["routing"] = ROUTING_ALIASES.get(loaded["routing"], loaded["routing"])
         values.update(loaded)
+    # Only explicitly provided CLI flags override YAML defaults; unset fields fall back to MoEBenchConfig defaults.
     for field in MoEBenchConfig.__dataclass_fields__:
         if field not in ("world_size", "gpus_per_node") and hasattr(args, field):
             values[field] = getattr(args, field)
-    if getattr(args, "num_experts", None) is not None:
-        if args.num_experts % world_size:
-            raise ValueError(f"--num-experts ({args.num_experts}) must be divisible by world_size ({world_size})")
-        values["experts_per_rank"] = args.num_experts // world_size
+    num_experts = getattr(args, "num_experts", values.pop("num_experts", None))
+    if num_experts is not None:
+        if num_experts % world_size:
+            raise ValueError(f"--num-experts ({num_experts}) must be divisible by world_size ({world_size})")
+        values["experts_per_rank"] = num_experts // world_size
     cfg = MoEBenchConfig(**{**values, "world_size": world_size, "gpus_per_node": gpus_per_node})
     cfg.validate()
     return cfg

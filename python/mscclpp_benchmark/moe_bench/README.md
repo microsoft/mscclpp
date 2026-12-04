@@ -44,8 +44,13 @@ torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
   --routing strong_uneven --volume ragged --graph layer --graph-batch 10 --check \
   --json-output out/megamoe.json
 
-# Multi-node launch via srun or torchrun (--nnodes / --rdzv-endpoint)
-srun --nodes=4 --ntasks-per-node=8 python -m mscclpp_benchmark.moe_bench \
+# Multi-node launch via srun or mpirun (export MASTER_ADDR reachable by all nodes)
+MASTER_ADDR=<head-node-ip> MASTER_PORT=29500 \
+  srun --nodes=4 --ntasks-per-node=8 python -m mscclpp_benchmark.moe_bench \
+  --backend unfused --comm mscclpp-ep --routing intra_node_heavy --json-output out/ep32.json
+
+mpirun -np 32 --npernode 8 -x MASTER_ADDR=<head-node-ip> -x MASTER_PORT=29500 \
+  python -m mscclpp_benchmark.moe_bench \
   --backend unfused --comm mscclpp-ep --routing intra_node_heavy --json-output out/ep32.json
 ```
 

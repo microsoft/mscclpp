@@ -283,6 +283,24 @@ def run_benchmark(
             backend.close()
 
 
+def resolve_rendezvous(world: int, local_world: int, env: dict[str, str] | None = None) -> tuple[str, str]:
+    """Resolve ``(MASTER_ADDR, MASTER_PORT)``; fail fast on multi-node launches without a shared address."""
+    source = os.environ if env is None else env
+    addr = source.get("MASTER_ADDR")
+    if not addr:
+        if world > local_world:
+            addr = source.get("SLURM_LAUNCH_NODE_IPADDR")
+            if not addr:
+                raise RuntimeError(
+                    f"Multi-node launch (world_size={world} > local_world_size={local_world}) requires "
+                    "MASTER_ADDR to be set to a shared rendezvous address reachable by all nodes."
+                )
+        else:
+            addr = "127.0.0.1"
+    port = source.get("MASTER_PORT") or "29500"
+    return addr, port
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     rank, world, local_rank, local_world = detect_distributed_env()
@@ -296,9 +314,10 @@ def main(argv: list[str] | None = None) -> None:
     torch.cuda.set_device(local_rank)
     torch.cuda.set_stream(torch.cuda.Stream())
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29500")
-    if world > 1 and not dist.is_initialized():
+    master_addr, master_port = resolve_rendezvous(world, local_world)
+    os.environ["MASTER_ADDR"] = master_addr
+    os.environ["MASTER_PORT"] = master_port
+    if not dist.is_initialized():
         dist.init_process_group("gloo", rank=rank, world_size=world, timeout=timedelta(minutes=5))
     device = torch.device("cuda", local_rank)
     props = torch.cuda.get_device_properties(device)

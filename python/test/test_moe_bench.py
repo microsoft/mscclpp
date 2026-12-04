@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from types import SimpleNamespace
 from unittest import mock
 
@@ -24,15 +25,21 @@ from mscclpp_benchmark.moe_bench import (
     register_backend,
     run_benchmark,
 )
+from mscclpp_benchmark.moe_bench.backends.comm_mscclpp import MscclppEPComm
 from mscclpp_benchmark.moe_bench.backends.compute_flashinfer import _parse_version
 from mscclpp_benchmark.moe_bench.backends.megamoe import MegaMoELayer, is_megamoe_available
 from mscclpp_benchmark.moe_bench.backends.unfused import UnfusedMoELayer
 from mscclpp_benchmark.moe_bench.config import ROUTING_PRESETS
-from mscclpp_benchmark.moe_bench.plot import load_summaries, render_plots
+from mscclpp_benchmark.moe_bench.plot import _series_label, load_summaries, render_plots
 from mscclpp_benchmark.moe_bench.reference import CHECK_ATOL, CHECK_RTOL, ROUNDING_SLACK, compare_outputs
 from mscclpp_benchmark.moe_bench.results import stability_diagnostics
 from mscclpp_benchmark.moe_bench.routing import generate_routing
-from mscclpp_benchmark.moe_bench.runner import detect_distributed_env, execute_timed_loop
+from mscclpp_benchmark.moe_bench.runner import (
+    detect_distributed_env,
+    execute_timed_loop,
+    main as runner_main,
+    resolve_rendezvous,
+)
 from mscclpp_benchmark.moe_bench.traffic import send_counts, traffic_summary
 
 
@@ -459,8 +466,13 @@ def test_megamoe_optional_import_and_mocked_execution():
     layer._active_tokens = 4
     layer.inputs, layer.output = np.zeros((4, 16), dtype=np.float32), np.empty((4, 16), dtype=np.float32)
     layer.ids, layer.scores = np.zeros((4, 2), dtype=np.int32), np.full((4, 2), 0.5, dtype=np.float32)
-    out = layer.run_layer(np.ones((6, 16), dtype=np.float32), layer.ids, layer.scores)
-    assert calls == [4] and np.all(out == 3.0)
+    # Direct mode stages inputs outside timing (setup / refresh_input); run_layer() must not copy per iteration.
+    layer.refresh_input(np.ones((6, 16), dtype=np.float32))
+    out = layer.run_layer(np.full((6, 16), 9.0, dtype=np.float32), layer.ids, layer.scores)
+    assert calls == [4] and np.all(out == 3.0)  # still sees staged 1.0, not unstaged 9.0
+    layer.refresh_input(np.full((6, 16), 2.0, dtype=np.float32))
+    out2 = layer.run_layer(np.zeros((6, 16), dtype=np.float32), layer.ids, layer.scores)
+    assert calls == [4, 4] and np.all(out2 == 6.0)
     layer.close()
     assert len(barriers) == 1 and layer.context is None
 
@@ -581,3 +593,142 @@ def test_timed_loop_no_per_iter_barriers_graph_batch_and_end_to_end(tmp_path):
     assert stability_diagnostics([100.0] * 10 + [140.0] * 10)["split_prefix_pass"] is False
     figs = render_plots(load_summaries(paths), tmp_path / "figs")
     assert len(figs) == 6 and all(p.exists() and p.stat().st_size > 0 for p in figs)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for PR #994 Copilot review findings
+# ---------------------------------------------------------------------------
+def test_comm_mscclpp_close_does_not_mask_partial_setup_failure():
+    # Finding 1: if is_available() returns False or initialize() raises before self.x is assigned,
+    # close() in finally must not raise AttributeError and mask the real setup failure.
+    comm = MscclppEPComm()
+    comm.comm = SimpleNamespace(name="partial-comm")
+    assert comm.x is None
+    with pytest.raises(RuntimeError, match="unavailable"):
+        try:
+            raise RuntimeError("MSCCL++ latency EP is unavailable")
+        finally:
+            comm.close()
+    assert comm.comm is None and comm.group is None
+
+
+def test_config_yaml_preserved_when_cli_flags_omitted(tmp_path):
+    # Finding 3: omitted CLI flags must NOT overwrite YAML values with CLI defaults.
+    yml = tmp_path / "custom.yaml"
+    yml.write_text(
+        "\n".join(
+            [
+                "hidden: 4096",
+                "intermediate: 6656",
+                "experts_per_rank: 4",
+                "top_k: 4",
+                "tokens_per_rank: 32",
+                "routing: strong-uneven",
+                "combine_mode: direct_send",
+                "graph: none",
+                "check: true",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    parser = build_parser()
+    cfg = config_from_args(parser.parse_args(["--config", str(yml), "--tokens", "64"]), world_size=4, gpus_per_node=4)
+    assert cfg.tokens_per_rank == 64  # explicit CLI override wins
+    assert cfg.intermediate == 6656
+    assert cfg.experts_per_rank == 4
+    assert cfg.top_k == 4
+    assert cfg.routing == "strong_uneven"
+    assert cfg.combine_mode == "direct_send"
+    assert cfg.graph == "none"
+    assert cfg.check is True
+
+    # Explicit --no-check overrides YAML check: true.
+    cfg_no_check = config_from_args(
+        parser.parse_args(["--config", str(yml), "--no-check"]), world_size=4, gpus_per_node=4
+    )
+    assert cfg_no_check.check is False
+
+
+def test_plot_series_keys_distinguish_combine_mode_and_graph(tmp_path):
+    # Finding 4: distinct combine_mode or graph modes must not merge into one curve or suppress delta plot.
+    def _rec(combine_mode="rank_local_reduce", graph="layer", batch=10, med=50.0):
+        cfg = MoEBenchConfig(
+            backend="unfused",
+            comm="mscclpp-ep",
+            comm_mode="latency",
+            layout="expert_major",
+            combine_mode=combine_mode,
+            graph=graph,
+            graph_batch=batch,
+            tokens_per_rank=32,
+        )
+        return {
+            "config": cfg.to_dict(),
+            "latency": {"slowest_rank": {"median_us": med, "p95_us": med * 1.05}},
+            "stability": {"split_prefix_pass": True},
+        }
+
+    r_local, r_direct = _rec(combine_mode="rank_local_reduce", med=60.0), _rec(combine_mode="direct_send", med=52.0)
+    assert _series_label(r_local) != _series_label(r_direct)
+    figs_cm = render_plots([r_local, r_direct], tmp_path / "figs_cm")
+    assert any(p.name == "delta_median.png" for p in figs_cm)
+
+    r_eager, r_graph = _rec(graph="none", med=75.0), _rec(graph="layer", batch=10, med=55.0)
+    assert _series_label(r_eager) != _series_label(r_graph)
+    figs_gr = render_plots([r_eager, r_graph], tmp_path / "figs_gr")
+    assert any(p.name == "delta_median.png" for p in figs_gr)
+
+
+def test_rendezvous_multinode_requires_master_addr_and_single_rank_inits_pg(monkeypatch):
+    # Finding 5: multi-node launch without MASTER_ADDR / SLURM_LAUNCH_NODE_IPADDR fails fast.
+    with pytest.raises(RuntimeError, match="MASTER_ADDR"):
+        resolve_rendezvous(world=16, local_world=8, env={})
+    assert resolve_rendezvous(world=16, local_world=8, env={"SLURM_LAUNCH_NODE_IPADDR": "198.51.100.10"}) == (
+        "198.51.100.10",
+        "29500",
+    )
+    assert resolve_rendezvous(
+        world=16, local_world=8, env={"MASTER_ADDR": "198.51.100.20", "MASTER_PORT": "29600"}
+    ) == ("198.51.100.20", "29600")
+    assert resolve_rendezvous(world=1, local_world=1, env={}) == ("127.0.0.1", "29500")
+
+    # Finding 6: single-rank main() initializes and tears down the default process group.
+    for k in ("RANK", "WORLD_SIZE", "LOCAL_RANK", "LOCAL_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"):
+        monkeypatch.delenv(k, raising=False)
+    pg_events: list[tuple] = []
+    initialized = [False]
+
+    fake_dist = SimpleNamespace(
+        is_initialized=lambda: initialized[0],
+        init_process_group=lambda backend, rank, world_size, timeout: (
+            pg_events.append(("init", backend, rank, world_size)),
+            initialized.__setitem__(0, True),
+        ),
+        destroy_process_group=lambda: (
+            pg_events.append(("destroy",)),
+            initialized.__setitem__(0, False),
+        ),
+    )
+    fake_torch = SimpleNamespace(
+        __version__="2.9.0",
+        version=SimpleNamespace(cuda="13.0"),
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            set_device=lambda idx: None,
+            set_stream=lambda s: None,
+            Stream=lambda: SimpleNamespace(),
+            get_device_properties=lambda dev: SimpleNamespace(name="FakeGPU", major=10, minor=0),
+        ),
+        backends=SimpleNamespace(
+            cuda=SimpleNamespace(matmul=SimpleNamespace(allow_bf16_reduced_precision_reduction=True))
+        ),
+        device=lambda kind, idx: f"{kind}:{idx}",
+        distributed=fake_dist,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "torch.distributed", fake_dist)
+    with mock.patch("mscclpp_benchmark.moe_bench.runner.run_benchmark", return_value={}) as mocked_run:
+        runner_main(["--graph", "none"])
+    assert mocked_run.called
+    assert pg_events == [("init", "gloo", 0, 1), ("destroy",)]

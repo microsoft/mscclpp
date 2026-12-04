@@ -146,8 +146,10 @@ class MegaMoELayer(MoELayerBackend):
             import torch
 
             stream = torch.cuda.current_stream() if torch.cuda.is_available() else None
-        self.refresh_input(inputs)
-        self.context(self.inputs, self.ids, self.scores, output=self.output, stream=stream)
+        # Direct-mode input staging happens outside timing (in setup() / refresh_input()),
+        # matching layer-graph replay so eager and graph modes time the same workload.
+        active_in = self.inputs if self.config.input_mode == "direct" else inputs[: self._active_tokens]
+        self.context(active_in, self.ids, self.scores, output=self.output, stream=stream)
         return self.output
 
     def capture_graph(self, mode: str, batch_size: int) -> bool:

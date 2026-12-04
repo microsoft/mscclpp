@@ -31,6 +31,7 @@ class MscclppEPComm(CommBackend):
 
     def __init__(self) -> None:
         self.comm = self.group = self.handle = self.prepare_handle = self.prepare_counts = None
+        self.x = self._device = None
         self._meta: dict[str, Any] = {}
 
     def setup(self, config, rank, inputs, topk_ids, topk_weights, recv, expert_output, output) -> None:
@@ -39,6 +40,7 @@ class MscclppEPComm(CommBackend):
         import mscclpp
         import mscclpp.ep as ep
 
+        self._device = getattr(inputs, "device", None)
         self.mode, self.layout, self.combine_mode_name = config.comm_mode, config.effective_layout, config.combine_mode
         self.adapt_layout = self.layout != "expert_major"
         world = config.world_size
@@ -124,9 +126,14 @@ class MscclppEPComm(CommBackend):
         return dict(self._meta)
 
     def close(self) -> None:
-        if self.comm is not None:
-            import torch
+        try:
+            if self.comm is not None:
+                dev = getattr(self, "_device", None) or getattr(getattr(self, "x", None), "device", None)
+                if dev is not None:
+                    import torch
 
-            torch.cuda.synchronize(self.x.device)
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize(dev)
+        finally:
             self.handle = self.prepare_handle = self.route_ids = self.route_weights = self.route_valid_rows = None
-            self.combine_buffer = self.comm = self.group = None
+            self.combine_buffer = self.comm = self.group = self.x = self._device = None
