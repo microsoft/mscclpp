@@ -209,8 +209,9 @@ void LatencyRuntimeContext::initialize() {
         HierarchicalDispatchScratch::numInts(maxTokensPerRank_, nTokensPerChunk_));
     const auto storage = storageLayout();
     const int maxCombineChunks = configCellDiv(maxTokensPerRank_, nTokensPerChunk_);
-    hierarchicalCombineMetadata_ =
-        mscclpp::detail::gpuCallocShared<int>(1 + static_cast<size_t>(maxTokensPerRank_) * (1 + 3 * numTopk_));
+    hierarchicalCombineMetadata_ = mscclpp::detail::gpuCallocShared<int>(1 + static_cast<size_t>(maxTokensPerRank_));
+    hierarchicalCombineRoutes_ =
+        mscclpp::detail::gpuCallocShared<HierarchicalCombineRoute>(static_cast<size_t>(maxTokensPerRank_) * numTopk_);
     hierarchicalCombineLocal_ =
         mscclpp::detail::gpuCallocShared<float>(static_cast<size_t>(maxTokensPerRank_) * hidden_);
     hierarchicalCombineChunkReady_ = mscclpp::detail::gpuCallocShared<int>(2 * static_cast<size_t>(maxCombineChunks));
@@ -225,7 +226,7 @@ void LatencyRuntimeContext::initialize() {
         .dispatchScratch_ = reinterpret_cast<HierarchicalDispatchScratch*>(hierarchicalDispatchScratch_.get()),
         .combineRemoteTokenIndices_ = hierarchicalCombineMetadata_.get() + 1,
         .nIncomingTokens_ = hierarchicalCombineMetadata_.get(),
-        .combineRoutes_ = hierarchicalCombineMetadata_.get() + 1 + maxTokensPerRank_,
+        .combineRoutes_ = hierarchicalCombineRoutes_.get(),
         .combineLocalBuffer_ = hierarchicalCombineLocal_.get(),
         .combineSendBuffer_ = storage.hierarchicalCombineSendBuffer_,
         .combineRecvBuffer_ = storage.hierarchicalCombineRecvBuffer_,

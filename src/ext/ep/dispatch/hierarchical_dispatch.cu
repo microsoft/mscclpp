@@ -363,10 +363,8 @@ MSCCLPP_DEVICE_INLINE void dispatchForward(void* output, void* outputScales, int
           weight = laneIdx < nTopk ? payload.topkWeights_[laneIdx] : 0.0f;
           if (laneIdx < nTopk) {
             // Preserve routes for combine before releasing recvBuffer for the next dispatch round.
-            auto* cached = hierarchicalCtx.combineRoutes_ + static_cast<size_t>(tokenIdx) * 3 * nTopk;
-            cached[laneIdx] = expertIdx;
-            cached[nTopk + laneIdx] = slotIdx;
-            reinterpret_cast<float*>(cached + 2 * nTopk)[laneIdx] = weight;
+            hierarchicalCtx.combineRoutes_[static_cast<size_t>(tokenIdx) * nTopk + laneIdx] = {expertIdx, slotIdx,
+                                                                                               weight};
           }
           const int dstRank = expertIdx >= 0 ? expertIdx / nLocalExperts : -1;
           EP_DEVICE_ASSERT(dstRank < 0 || !transport.isIntraDomainPeer(dstRank) ||

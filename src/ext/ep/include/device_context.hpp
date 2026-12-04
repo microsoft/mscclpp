@@ -44,8 +44,8 @@ struct HierarchicalDeviceContext {
   HierarchicalDispatchScratch* dispatchScratch_ = nullptr;
   int* combineRemoteTokenIndices_ = nullptr;
   int* nIncomingTokens_ = nullptr;
-  /// Private [compact token, IDs then destination slots then weights] cache, never exposed to remote writes.
-  int* combineRoutes_ = nullptr;
+  /// Private [compact token, topk] routing cache, never exposed to remote writes.
+  HierarchicalCombineRoute* combineRoutes_ = nullptr;
   float* combineLocalBuffer_ = nullptr;
   /// Independent registered RDMA send/landing tokens (FP32 or BF16), indexed by compact remote token.
   void* combineSendBuffer_ = nullptr;
