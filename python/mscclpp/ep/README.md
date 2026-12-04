@@ -212,6 +212,42 @@ with latency `DIRECT_SEND` (either layout). The default is `True` for
   RANK_MAJOR static-FP8 dispatch and must be explicitly configured. MXFP8
   dispatch and every other combine consume BF16 expert output.
 
+**Standalone MXFP8 reference conversions**
+
+The benchmark package provides reusable PyTorch reference conversions without
+importing MPI or the native MSCCL++ extensions:
+
+```python
+from mscclpp_benchmark.ep.quantization import quantize_mxfp8, dequantize_mxfp8
+
+payload, scales = quantize_mxfp8(x)
+restored_fp32 = dequantize_mxfp8(payload, scales)
+```
+
+These helpers run on CPU or CUDA, accept noncontiguous tensors, preserve leading
+dimensions, and use one unswizzled E8M0 scale per 32 elements. Quantization
+accepts finite BF16, FP16, or FP32 inputs and produces contiguous buffers suitable
+for prequantized throughput dispatch after moving them to CUDA. Zero blocks use
+scale byte 127; nonzero scales match the native EP clamp to bytes 1 through 254.
+Dequantization also handles externally supplied scale byte 0 (`2**-127`) and
+byte 255 (NaN). Quantization can underflow tiny values; reconstruction can
+overflow the FP32 range. These helpers are numerical references, not native
+Blackwell GEMMs or communication tests.
+
+Call quantization before the timed loop. Its finite-input check synchronizes
+CUDA inputs and is not CUDA-graph-capture safe. With PyTorch and pytest installed,
+the focused tests run directly from a source checkout, including a Colab runtime,
+without building MSCCL++ or installing MPI:
+
+```bash
+PYTHONPATH=python python -m pytest --noconftest python/test/test_ep_quantization.py
+```
+
+CPU tests run everywhere; CUDA cases run only when a GPU is available. Reference
+FP8 conversion does not imply the GPU supports native FP8 arithmetic or MXFP8
+GEMMs. Multi-rank dispatch/combine and hardware performance require separate
+validation.
+
 Configure a default `quant` on the communicator or override it per dispatch.
 Explicit `QuantConfig(format=DispatchDataType.BF16)` overrides an FP8 default.
 There are no implicit casts or contiguous copies to accept incompatible input;
