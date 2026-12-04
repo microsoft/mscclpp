@@ -51,7 +51,7 @@ __global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
   initW4A8StaticScaleStage<ActDtype, Types>(sharedStorage);
 
   // 3. Execute warp-specialized roles.
-  dispatchW4A8WarpRole<Types>(threadLoc.warpIdx, [&]<WarpRole Role>() {
+  dispatchW4A8WarpRole<Types>(threadLoc.warpIdx, params.net.nNet != 0, [&]<WarpRole Role>() {
     if constexpr (Role == WarpRole::Dispatch) {
       runDispatchRole<Hidden, Types::DispatchChunk, Types::DispatchStages>(params, sharedStorage, threadLoc.warpIdx,
                                                                            nTokens, input, inputScales, scores);

@@ -119,6 +119,8 @@ def _validate_static_scale(scale, device=None):
             raise ValueError("static FP8 scale tensor must be a 1-element float32 tensor")
         if device is not None and scale.device != device:
             raise ValueError(f"static FP8 scale tensor must be on {device}")
+        if not bool((torch.isfinite(scale) & (scale > 0)).all()):
+            raise ValueError("static FP8 scale tensor must contain a finite positive value")
         return scale
     if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0:
         raise ValueError("static FP8 scale must be a finite positive float or 1-element float32 tensor")
