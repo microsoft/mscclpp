@@ -1,8 +1,11 @@
 // Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
+// Licensed under the MIT License.
 
 #ifndef MSCCLPP_PORT_CHANNEL_HPP_
 #define MSCCLPP_PORT_CHANNEL_HPP_
+
+#include <utility>
+#include <variant>
 
 #include "core.hpp"
 #include "port_channel_device.hpp"
@@ -29,6 +32,9 @@ class ProxyService : public BaseProxyService {
   /// Constructor.
   /// @param fifoSize Size of the FIFO used by the proxy service (default: DEFAULT_FIFO_SIZE).
   ProxyService(int fifoSize = DEFAULT_FIFO_SIZE);
+
+  /// Destructor. Stops the proxy before releasing the service state.
+  ~ProxyService() noexcept override;
 
   /// Build and add a semaphore to the proxy service.
   /// @param connection The connection associated with the semaphore.
@@ -84,38 +90,55 @@ class ProxyService : public BaseProxyService {
   std::vector<RegisteredMemory> memories_;
   std::shared_ptr<Proxy> proxy_;
   std::unordered_map<std::shared_ptr<BaseConnection>, int> inflightRequests_;
-  // Latest pending TriggerSync FIFO position per connection. Proxy publishes pos+1 to the
+  // Latest pending TriggerFlush FIFO position per connection. Proxy publishes pos+1 to the
   // connection's gpuFlushDonePos_ when the CQ drains, then erases the entry.
   std::unordered_map<std::shared_ptr<BaseConnection>, uint64_t> pendingFlushPos_;
 
   ProxyHandlerResult handleTrigger(ProxyTrigger triggerRaw);
   void progressFlushes();
+  void drainPendingOperations();
 };
 
 /// Port channel without specifying source/destination memory regions.
 struct BasePortChannel {
  protected:
-  SemaphoreId semaphoreId_;
-
-  std::shared_ptr<Host2DeviceSemaphore> semaphore_;
-
-  std::shared_ptr<Proxy> proxy_;
+  struct HostState {
+    SemaphoreId id;
+    std::shared_ptr<Host2DeviceSemaphore> semaphore;
+    std::shared_ptr<Proxy> proxy;
+    HostState(SemaphoreId id, std::shared_ptr<Host2DeviceSemaphore> semaphore, std::shared_ptr<Proxy> proxy)
+        : id(id), semaphore(std::move(semaphore)), proxy(std::move(proxy)) {}
+  };
+  struct DeviceState {
+    std::shared_ptr<PortDevice2DeviceSemaphore> semaphore;
+    explicit DeviceState(std::shared_ptr<PortDevice2DeviceSemaphore> semaphore) : semaphore(std::move(semaphore)) {}
+  };
+  std::variant<std::monostate, HostState, DeviceState> state_;
 
  public:
-  /// Constructor.
-  BasePortChannel() = default;
+  /// Construct an unassigned channel. Handle extraction throws InvalidUsage until assigned.
+  BasePortChannel() noexcept : state_(std::monostate{}) {}
 
   /// Constructor.
   /// @param semaphoreId The ID of the semaphore.
   /// @param semaphore The semaphore used to synchronize the communication.
   /// @param proxy The proxy used for communication.
+  /// @throws Error with InvalidUsage for a null semaphore/proxy or device-mode connection.
   BasePortChannel(SemaphoreId semaphoreId, std::shared_ptr<Host2DeviceSemaphore> semaphore,
                   std::shared_ptr<Proxy> proxy);
 
-  /// Constructor.
+  /// Constructor for a channel in device mode (PortChannelBackend::Device).
+  /// @param semaphore The semaphore of a PortChannel device-mode connection.
+  /// @throws Error with InvalidUsage if semaphore is null or moved from.
+  explicit BasePortChannel(std::shared_ptr<PortDevice2DeviceSemaphore> semaphore);
+
+  /// Construct a Host channel from a raw Semaphore.
+  /// @pre semaphore must be initialized.
+  /// Each construction creates new counters, shared by channel copies.
   /// @param semaphoreId The ID of the semaphore.
   /// @param semaphore The semaphore used to synchronize the communication.
   /// @param proxy The proxy used for communication.
+  /// @throws Error with InvalidUsage for an invalid Host proxy/connection.
   BasePortChannel(SemaphoreId semaphoreId, const Semaphore& semaphore, std::shared_ptr<Proxy> proxy);
 
   /// Copy constructor.
@@ -124,42 +147,72 @@ struct BasePortChannel {
 
   /// Assignment operator.
   /// @param other The other BasePortChannel to assign from.
-  BasePortChannel& operator=(BasePortChannel& other) = default;
+  BasePortChannel& operator=(const BasePortChannel& other) = default;
+
+  /// Move synchronization ownership.
+  BasePortChannel(BasePortChannel&& other) noexcept = default;
+  /// Move synchronization ownership.
+  BasePortChannel& operator=(BasePortChannel&& other) noexcept = default;
 
   /// Device-side handle for BasePortChannel.
-  using DeviceHandle = BasePortChannelDeviceHandle;
+  /// @tparam Backend PortChannelBackend::Host or PortChannelBackend::Device.
+  template <PortChannelBackend Backend>
+  using DeviceHandle = BasePortChannelDeviceHandle<Backend>;
 
-  /// Returns the device-side handle.
-  /// User should make sure the BasePortChannel is not released when using the returned handle.
+  /// Returns the device-side handle for the explicitly selected Backend.
+  /// Keep the channel and application buffers alive while using the returned handle.
   /// @return The device-side handle.
-  DeviceHandle deviceHandle() const;
+  /// @throws Error with InvalidUsage for unassigned, mismatched or moved semaphore state.
+  template <PortChannelBackend Backend>
+  DeviceHandle<Backend> deviceHandle() const
+    requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device);
 };
 
 /// Port channel.
+/// Copies share synchronization ownership and retain memory bindings.
 struct PortChannel : public BasePortChannel {
  private:
-  MemoryId dst_;
-  MemoryId src_;
+  struct HostBinding {
+    MemoryId dst;
+    MemoryId src;
+    HostBinding(MemoryId dst, MemoryId src) : dst(dst), src(src) {}
+  };
+  struct DeviceBinding {
+    RegisteredMemory dst;
+    RegisteredMemory src;
+    DeviceBinding(RegisteredMemory dst, RegisteredMemory src) : dst(std::move(dst)), src(std::move(src)) {}
+  };
+  std::variant<std::monostate, HostBinding, DeviceBinding> binding_;
 
  public:
-  /// Constructor.
-  PortChannel() = default;
+  /// Construct an unassigned channel. Handle extraction throws InvalidUsage until assigned.
+  PortChannel() noexcept : BasePortChannel(), binding_(std::monostate{}) {}
 
-  /// Constructor.
+  /// Constructor. See BasePortChannel for semaphore/proxy requirements.
   /// @param semaphoreId The ID of the semaphore.
   /// @param semaphore The semaphore.
   /// @param proxy The proxy.
-  /// @param dst The destination memory region.
-  /// @param src The source memory region.
+  /// @param dst The destination memory ID in the proxy service.
+  /// @param src The source memory ID in the proxy service.
   PortChannel(SemaphoreId semaphoreId, std::shared_ptr<Host2DeviceSemaphore> semaphore, std::shared_ptr<Proxy> proxy,
               MemoryId dst, MemoryId src);
 
-  /// Constructor.
+  /// Constructor for a channel in device mode (PortChannelBackend::Device).
+  /// See BasePortChannel for semaphore requirements.
+  /// @param semaphore The semaphore of a PortChannel device-mode connection.
+  /// @param dst The destination registered memory.
+  /// @param src The source registered memory.
+  /// @throws Error with InvalidUsage for uninitialized or incompatible registrations.
+  PortChannel(std::shared_ptr<PortDevice2DeviceSemaphore> semaphore, RegisteredMemory dst, RegisteredMemory src);
+
+  /// Construct a Host channel from a raw Semaphore. See BasePortChannel for proxy/connection requirements.
+  /// @pre semaphore must be initialized.
+  /// Each construction creates new counters, shared by channel copies.
   /// @param semaphoreId The ID of the semaphore.
   /// @param semaphore The semaphore.
   /// @param proxy The proxy.
-  /// @param dst The destination memory region.
-  /// @param src The source memory region.
+  /// @param dst The destination memory ID in the proxy service.
+  /// @param src The source memory ID in the proxy service.
   PortChannel(SemaphoreId semaphoreId, const Semaphore& semaphore, std::shared_ptr<Proxy> proxy, MemoryId dst,
               MemoryId src);
 
@@ -169,15 +222,27 @@ struct PortChannel : public BasePortChannel {
 
   /// Assignment operator.
   /// @param other The other PortChannel to assign from.
-  PortChannel& operator=(PortChannel& other) = default;
+  PortChannel& operator=(const PortChannel& other) = default;
+
+  /// Move synchronization ownership and memory bindings.
+  PortChannel(PortChannel&& other) noexcept = default;
+  /// Move synchronization ownership and memory bindings.
+  PortChannel& operator=(PortChannel&& other) noexcept = default;
 
   /// Device-side handle for PortChannel.
-  using DeviceHandle = PortChannelDeviceHandle;
+  /// @tparam Backend PortChannelBackend::Host or PortChannelBackend::Device.
+  template <PortChannelBackend Backend>
+  using DeviceHandle = PortChannelDeviceHandle<Backend>;
 
-  /// Returns the device-side handle.
-  /// User should make sure the PortChannel is not released when using the returned handle.
+  /// Returns the device-side handle for the explicitly selected Backend.
+  /// Keep the channel and application buffers alive while using the returned handle.
+  /// Base-only replacement requires compatible proxy/connection/regions; replace the whole owner to rebind.
   /// @return The device-side handle.
-  DeviceHandle deviceHandle() const;
+  /// @throws Error with InvalidUsage for unassigned/mismatched bindings, invalid registrations,
+  /// or unassigned, mismatched or moved semaphore state.
+  template <PortChannelBackend Backend>
+  DeviceHandle<Backend> deviceHandle() const
+    requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device);
 };
 
 /// @deprecated Use BasePortChannel instead.

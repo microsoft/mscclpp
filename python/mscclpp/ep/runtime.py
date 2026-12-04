@@ -53,7 +53,7 @@ class Runtime(ABC):
         return self.cpp_runtime.is_available()
 
     def is_internode_available(self) -> bool:
-        return self.cpp_runtime.is_internode_available()
+        return self.is_available() and self.context.world_size > self.context.comm.nranks_per_node
 
     def initialize(self) -> None:
         """Collectively initialize deferred runtime resources."""

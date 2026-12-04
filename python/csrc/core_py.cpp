@@ -50,7 +50,10 @@ void register_core(nb::module_& m) {
       .value("float8_e5m2", DataType::FLOAT8_E5M2)
       .value("float8_e5m2fnuz", DataType::FLOAT8_E5M2FNUZ)
       .value("uint8", DataType::UINT8)
-      .value("float8_e4m3b15", DataType::FLOAT8_E4M3B15);
+      .value("float8_e4m3b15", DataType::FLOAT8_E4M3B15)
+      .def_prop_ro(
+          "name", [](DataType self) { return nb::cast<std::string>(nb::cast(self).attr("__name__")); },
+          "The data type name, such as 'float32' or 'bfloat16'.");
 
   nb::class_<Bootstrap>(m, "CppBootstrap")
       .def("get_rank", &Bootstrap::getRank)
@@ -157,7 +160,8 @@ void register_core(nb::module_& m) {
   nb::enum_<EndpointConfig::Ib::Mode>(m, "CppIbMode")
       .value("Default", EndpointConfig::Ib::Mode::Default)
       .value("Host", EndpointConfig::Ib::Mode::Host)
-      .value("HostNoAtomic", EndpointConfig::Ib::Mode::HostNoAtomic);
+      .value("HostNoAtomic", EndpointConfig::Ib::Mode::HostNoAtomic)
+      .value("Device", EndpointConfig::Ib::Mode::Device);
 
   nb::class_<EndpointConfig::Ib>(m, "CppEndpointConfigIb")
       .def(nb::init<>())
@@ -316,10 +320,10 @@ NB_MODULE(_mscclpp, m) {
 #endif
   register_env(m);
   register_error(m);
+  register_semaphore(m);
   register_port_channel(m);
   register_memory_channel(m);
   register_fifo(m);
-  register_semaphore(m);
   register_utils(m);
   register_core(m);
   register_numa(m);

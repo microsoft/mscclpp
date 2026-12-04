@@ -629,10 +629,7 @@ def main():
     assert dispatch_out.tokens.dtype == dispatch_dtype
     if output_layout == ep.DispatchLayout.RANK_MAJOR:
         assert dispatch_out.combine_input_buffer is not None
-        if combine_mode == ep.CombineMode.RANK_LOCAL_REDUCE:
-            assert dispatch_out.combine_input_buffer.data_ptr() == dispatch_out.tokens.data_ptr()
-        else:
-            assert dispatch_out.combine_input_buffer.data_ptr() != dispatch_out.tokens.data_ptr()
+        assert dispatch_out.combine_input_buffer.data_ptr() != dispatch_out.tokens.data_ptr()
     packed_recv_x = dispatch_out.tokens
     packed_recv_count = (
         dispatch_out.layout.num_tokens_per_expert

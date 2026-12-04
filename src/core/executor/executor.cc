@@ -457,7 +457,8 @@ struct Executor::Impl {
       }
       chanIndex = 0;
       for (const int index : plan.impl_->threadblockPortChannels.at(threadblock)) {
-        deviceExecutionPlan.channels.portChannels[chanIndex++] = mscclpp::deviceHandle(context.portChannels[index]);
+        deviceExecutionPlan.channels.portChannels[chanIndex++] =
+            context.portChannels[index].deviceHandle<mscclpp::PortChannelBackend::Host>();
       }
       chanIndex = 0;
       for (const int index : plan.impl_->threadblockNvlsChannels.at(threadblock)) {

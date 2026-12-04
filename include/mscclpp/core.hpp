@@ -12,6 +12,7 @@
 #include <mscclpp/gpu_data_types.hpp>
 #include <mscclpp/version.hpp>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mscclpp {
@@ -390,9 +391,10 @@ struct EndpointConfig {
   struct Ib {
     /// IB mode for signaling, used to select between different implementations.
     enum class Mode {
-      Default,      // Use the MSCCLPP_IBV_MODE environment variable (or "host" if unset).
-      Host,         // Use the host stack with RDMA atomics.
-      HostNoAtomic  // Use the host stack with write-with-immediate signaling (no RDMA atomics).
+      Default,       // Use the MSCCLPP_IBV_MODE environment variable (or "host" if unset).
+      Host,          // Use the host stack with RDMA atomics.
+      HostNoAtomic,  // Use the host stack with write-with-immediate signaling (no RDMA atomics).
+      Device         // GPU-initiated RDMA: PortChannel device operations post work requests directly from the GPU
     };
 
     static constexpr int DefaultPort = -1;
@@ -649,12 +651,35 @@ class Connection {
   /// @param newValue The new value to write.
   void updateAndSync(RegisteredMemory dst, uint64_t dstOffset, uint64_t* src, uint64_t newValue);
 
-  /// Atomically add a value to a 64-bit integer in a destination RegisteredMemory.
+  /// Add a value to a 64-bit integer in a destination RegisteredMemory.
+  ///
+  /// The caller supplies only its own contribution, unlike updateAndSync(), which needs the
+  /// destination's current value. Addition is modulo 2^64 (the signed operand contributes its
+  /// two's-complement bit pattern) and commutes, so arrival order does not matter.
+  ///
+  /// The addition must be a real read-modify-write at the destination, so how many concurrent
+  /// writers one address allows depends on the transport:
+  ///
+  /// - IB: any number of writers, via NIC atomic fetch-and-add. Throws in no-atomic mode, where
+  ///   the device has no RDMA atomics.
+  /// - Ethernet: any number of remote writers. The receiving process does the update and
+  ///   serializes its connections. The destination GPU must not write the address concurrently;
+  ///   such a write is lost inside the read-modify-write window.
+  /// - CudaIpc on ROCm: any number of writers. The proxy runs a kernel, which a caller kernel
+  ///   does not block.
+  /// - CudaIpc on CUDA: throws. The host cannot read-modify-write device memory, and a
+  ///   proxy-launched kernel cannot run while the caller's kernel waits. Use a device-side atomic
+  ///   on peer memory reached through a MemoryChannel.
+  ///
+  /// The 8-byte target word must fit within @p dst, and its final address must be naturally
+  /// 8-byte aligned.
   ///
   /// @param dst The destination RegisteredMemory.
   /// @param dstOffset The offset in bytes from the start of the destination RegisteredMemory.
-  /// @param value The 64-bit signed value to atomically add.
-  void atomicAdd(RegisteredMemory dst, uint64_t dstOffset, int64_t value);
+  /// @param value The 64-bit signed value to add.
+  /// @throws Error with ErrorCode::InvalidUsage if the target is out of bounds or misaligned, or
+  ///   if the transport cannot accumulate.
+  void accumulate(RegisteredMemory dst, uint64_t dstOffset, int64_t value);
 
   /// Flush any pending writes to the remote process.
   /// @param timeoutUsec Timeout in microseconds. Default: -1 (no timeout)
@@ -690,8 +715,6 @@ class Connection {
   friend class Semaphore;
   friend class ProxyService;
   friend class BaseConnection;
-  friend struct BasePortChannel;
-  friend struct PortChannel;
 };
 
 /// SemaphoreStub object only used for constructing Semaphore, not for direct use by the user.
@@ -967,19 +990,52 @@ extern const TransportFlags AllIBTransports;
 /// A constant TransportFlags object representing all transports.
 extern const TransportFlags AllTransports;
 
-/// A type which could be safely used on the device side.
+namespace detail {
+// Keep member-expression deduction in class scope: HIP rejects host-only calls in a kernel's type aliases.
+template <class T, auto... Backend>
+struct DeviceHandleResult {};
+
 template <class T>
-using DeviceHandle = typename T::DeviceHandle;
+  requires requires(T& t) { t.deviceHandle(); }
+struct DeviceHandleResult<T> {
+  using type = decltype(std::declval<T&>().deviceHandle());
+};
+
+template <class T, auto Backend>
+  requires requires(T& t) { t.template deviceHandle<Backend>(); }
+struct DeviceHandleResult<T, Backend> {
+  using type = decltype(std::declval<T&>().template deviceHandle<Backend>());
+};
+}  // namespace detail
+
+/// Result type of the owner's fixed or backend-selected member extractor.
+/// @tparam T Owner type, preserving const and reference qualifiers.
+/// @tparam Backend Optional member selector; Port requires Host or Device.
+template <class T, auto... Backend>
+using DeviceHandle = typename detail::DeviceHandleResult<T, Backend...>::type;
 
 /// Retrieve the deviceHandle instance from a host object.
 template <typename T>
-DeviceHandle<std::remove_reference_t<T>> deviceHandle(T&& t) {
+DeviceHandle<T> deviceHandle(T&& t) {
   return t.deviceHandle();
+}
+
+/// Retrieve the deviceHandle instance using the owner's templated member extractor.
+/// @tparam Backend The member's backend selector (no default).
+template <auto Backend, typename T>
+DeviceHandle<T, Backend> deviceHandle(T&& t) {
+  return t.template deviceHandle<Backend>();
 }
 
 /// Packet value type.
 template <class T>
 using PacketPayload = typename T::Payload;
+
+/// Convert TransportFlags to string and output to stream.
+/// @param os Output stream.
+/// @param transportFlags Input transport flags.
+/// @return Output stream.
+std::ostream& operator<<(std::ostream& os, const TransportFlags& transportFlags);
 
 /// Convert Transport to string and output to stream.
 /// @param os Output stream.

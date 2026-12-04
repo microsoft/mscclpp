@@ -3,35 +3,25 @@
 #ifndef MSCCLPP_EP_EXCEPTION_HPP_
 #define MSCCLPP_EP_EXCEPTION_HPP_
 
-#include <exception>
 #include <mscclpp/assert_device.hpp>
-#include <mscclpp/gpu.hpp>
+#include <mscclpp/errors.hpp>
+#include <mscclpp/gpu_utils.hpp>
 #include <string>
 
 #ifndef EP_STATIC_ASSERT
 #define EP_STATIC_ASSERT(cond, reason) static_assert(cond, reason)
 #endif
 
-class EPException : public std::exception {
- private:
-  std::string message = {};
-
+class EPException : public mscclpp::Error {
  public:
-  explicit EPException(const char* name, const char* file, const int line, const std::string& error) {
-    message = std::string("Failed: ") + name + " error " + file + ":" + std::to_string(line) + " '" + error + "'";
-  }
-
-  const char* what() const noexcept override { return message.c_str(); }
+  explicit EPException(const char* name, const char* file, const int line, const std::string& error)
+      : mscclpp::Error(
+            std::string("Failed: ") + name + " error " + file + ":" + std::to_string(line) + " '" + error + "'",
+            mscclpp::ErrorCode::InvalidUsage) {}
 };
 
-#ifndef CUDA_CHECK
-#define CUDA_CHECK(cmd)                                                     \
-  do {                                                                      \
-    cudaError_t e = (cmd);                                                  \
-    if (e != cudaSuccess) {                                                 \
-      throw EPException("CUDA", __FILE__, __LINE__, cudaGetErrorString(e)); \
-    }                                                                       \
-  } while (0)
+#ifndef EP_THROW
+#define EP_THROW(error) throw EPException("InvalidUsage", __FILE__, __LINE__, (error))
 #endif
 
 #ifndef EP_HOST_ASSERT
