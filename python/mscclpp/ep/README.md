@@ -395,8 +395,10 @@ mapped to static FP8 on `rank_major` for MSCCL++ latency and DeepEP),
 `fp8_e4m3_static` (`rank_major` static FP8 for MSCCL++ latency and DeepEP), or
 `mxfp8_e4m3` (`rank_major` MXFP8 for MSCCL++ latency and DeepEP, and both
 throughput layouts for MSCCL++ with quantization outside the timed loop). NCCL-EP
-supports `bf16` and `fp8_e4m3` (latency `expert_major`). For
-static FP8, `--fp8-scale` sets the scalar multiplier (default `1.0`),
+supports `bf16` and `fp8_e4m3` (latency `expert_major`).
+For MSCCL++ throughput MXFP8, omit `--ep-layout` to use `token_major`, or
+explicitly select `token_major` or `rank_major`; `expert_major` is unsupported.
+For static FP8, `--fp8-scale` sets the scalar multiplier (default `1.0`),
 `--fp8-input-mode` selects MSCCL++ fused BF16 quantization (`quantize`,
 default) or prequantized E4M3 input (`prequantized`), and `--combine-dtype`
 selects MSCCL++ latency `rank_major` combine input (`bf16` default or

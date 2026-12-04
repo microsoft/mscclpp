@@ -190,23 +190,27 @@ __global__ void stageThroughputFp8ExpertOutput(Bf16* output, const Fp8E4M3* inpu
 
 __global__ void initializeThroughputMxfp8(Fp8E4M3* input, uint8_t* scales, const Bf16* reference, int numTokens,
                                           int hidden) {
-  const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index >= static_cast<size_t>(numTokens) * hidden) return;
-  const float value = static_cast<float>(reference[index]);
-  const uint8_t scale = mscclpp::ep::quantizeE8M0Scale(std::abs(value));
-  mscclpp::f32x2 scaled;
-  scaled.data[0] = scaled.data[1] = value * mscclpp::ep::inverseE8M0Scale(scale);
-  input[index] = mscclpp::to<mscclpp::f8_e4m3x2>(scaled).data[0];
-  if (index % 32 == 0) scales[index / 32] = scale;
+  const size_t thread = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t index = thread; index < static_cast<size_t>(numTokens) * hidden; index += stride) {
+    const float value = static_cast<float>(reference[index]);
+    const uint8_t scale = mscclpp::ep::quantizeE8M0Scale(std::abs(value));
+    mscclpp::f32x2 scaled;
+    scaled.data[0] = scaled.data[1] = value * mscclpp::ep::inverseE8M0Scale(scale);
+    input[index] = mscclpp::to<mscclpp::f8_e4m3x2>(scaled).data[0];
+    if (index % 32 == 0) scales[index / 32] = scale;
+  }
 }
 
 __global__ void stageThroughputMxfp8ExpertOutput(Bf16* output, const Fp8E4M3* input, const uint8_t* scales,
                                                  const float* rowWeights, int rows, int hidden) {
-  const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index >= static_cast<size_t>(rows) * hidden) return;
-  const float weight = rowWeights[index / hidden];
-  output[index] = static_cast<Bf16>(
-      weight == 0.0f ? 0.0f : std::ldexp(fp8ToFloat(input[index]), int{scales[index / 32]} - 127) * weight);
+  const size_t thread = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t index = thread; index < static_cast<size_t>(rows) * hidden; index += stride) {
+    const float weight = rowWeights[index / hidden];
+    output[index] = static_cast<Bf16>(
+        weight == 0.0f ? 0.0f : std::ldexp(fp8ToFloat(input[index]), int{scales[index / 32]} - 127) * weight);
+  }
 }
 
 __global__ void dequantizeExpertMajor(Bf16* output, const Fp8E4M3* input, const float* scales, int rowsPerExpert,
@@ -1327,6 +1331,13 @@ TEST(MoERuntimeTest, DispatchCombineCorrectness) {
 
 TEST(MoERuntimeTest, ThroughputCorrectness) {
   using namespace mscclpp::ep;
+  // Exceed the capped launch grid for both MXFP8 initialization and expert-output staging.
+  runThroughputCorrectnessCase(*communicator, gEnv->rank, dispatchBlocks_, combineBlocks_, DispatchLayout::RANK_MAJOR,
+                               {.usePreparation = true,
+                                .numTokens = 129,
+                                .hidden = 9216,
+                                .runtimeCapacity = 160,
+                                .dataType = DispatchDataType::MXFP8_E4M3});
   for (const auto layout : {DispatchLayout::TOKEN_MAJOR, DispatchLayout::RANK_MAJOR}) {
     for (const auto dataType : {DispatchDataType::BF16, DispatchDataType::FP8_E4M3, DispatchDataType::MXFP8_E4M3}) {
       runThroughputCorrectnessCase(*communicator, gEnv->rank, dispatchBlocks_, combineBlocks_, layout,

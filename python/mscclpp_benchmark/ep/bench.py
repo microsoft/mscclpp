@@ -169,10 +169,19 @@ def parse_args() -> argparse.Namespace:
                 f"--dispatch-dtype {args.dispatch_dtype} is supported only by mscclpp and deepep "
                 "(NCCL-EP supports only bf16 and fp8_e4m3)"
             )
-        if args.backend == "mscclpp" and (args.mode != "latency" or args.ep_layout != "rank_major"):
-            raise SystemExit(
-                f"MSCCL++ --dispatch-dtype {args.dispatch_dtype} requires --mode latency --ep-layout rank_major"
-            )
+        if args.backend == "mscclpp":
+            if args.dispatch_dtype == "fp8_e4m3_static":
+                if args.mode != "latency" or args.ep_layout != "rank_major":
+                    raise SystemExit(
+                        "MSCCL++ --dispatch-dtype fp8_e4m3_static requires --mode latency --ep-layout rank_major"
+                    )
+            elif (args.mode == "latency" and args.ep_layout != "rank_major") or (
+                args.mode == "throughput" and args.ep_layout not in (None, "token_major", "rank_major")
+            ):
+                raise SystemExit(
+                    "MSCCL++ --dispatch-dtype mxfp8_e4m3 requires latency rank_major "
+                    "or throughput token_major/rank_major layout"
+                )
         if args.backend == "deepep" and args.ep_layout == "expert_major":
             raise SystemExit(
                 f"DeepEP --dispatch-dtype {args.dispatch_dtype} requires rank_major layout (omit --ep-layout or pass rank_major)"
