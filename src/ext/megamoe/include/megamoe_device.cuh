@@ -70,6 +70,13 @@ constexpr bool W4NetAgentPosts = W4NetAgent && !W4OffloadOutputStore && W4NetAge
                                      KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads *
                                          KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
 
+template <class Schedule, int LocalMode, class KernelParams>
+constexpr bool UseOutputOffload =
+    (LocalMode == 0) && KernelParams::WeightMxfp4 &&
+    (KernelParams::Tiles::K >= 256 || KernelParams::Collective::OffloadOutputStore) &&
+    (KernelParams::Collective::DispatchWarps >= 4) && (KernelParams::Collective::EpilogueTokens == 32) &&
+    ((Schedule::EpilogueEnd - Schedule::EpilogueBegin) == 4) && ((Schedule::NumWarps - Schedule::DispatchEnd) >= 4);
+
 struct Control {
   uint64_t epoch;
   int numTokenTiles;

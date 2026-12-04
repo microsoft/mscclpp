@@ -67,7 +67,8 @@ output = moe(inputs, topk_ids, topk_weights)
 ```
 
 `inputs` and outputs are BF16. Routing IDs are int32; `-1` masks an unused slot.
-Routing weights are float32.
+Tokens with no active routes produce zero output, including single-rank top-1
+execution. Routing weights are float32.
 
 ## Inter-rack execution
 
@@ -110,6 +111,8 @@ rack in each direction. The rack partial sums accumulate in BF16, one rounding p
 added route, so inter-rack results carry more rounding error than NVLink-only
 ones. Inter-rack execution requires MXFP8 activations, and an idle warp after the
 dispatch warps (the default kernel configuration has a full idle warpgroup).
+Output-store offload is not supported across racks, including implicit offload
+enabled by `tile_k >= 256` when the warp layout permits it.
 
 Each rail pair uses `MSCCLPP_MEGAMOE_NET_QPS` queue pairs (default 4, at most 8;
 set it identically on every rank): the routes go on the first, the token rows

@@ -239,7 +239,7 @@ MSCCLPP_DEVICE_INLINE void runW4A8EpilogueStage(const KernelParams& params, Stor
 }
 
 template <class Types, class RoleFn>
-MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, RoleFn&& runRole) {
+MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, bool hasNetwork, RoleFn&& runRole) {
   using Schedule = typename Types::WarpSchedule;
   if (warpIdx < Schedule::DispatchBegin) {
     // Reconfigure the complete transfer warpgroup before its load/MMA roles diverge.
@@ -272,12 +272,16 @@ MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, RoleFn&& runRole) {
                                               : (AvailDispatchRegs > 80 ? 80 : AvailDispatchRegs);
     if (W4NetAgentPosts && warpIdx >= W4NetAgentWarp) {
       hal::regDealloc<W4NetAgentRegisters>();
-      if (warpIdx == W4NetAgentWarp) runRole.template operator()<WarpRole::NetAgentPosting>();
+      if (hasNetwork) {
+        if (warpIdx == W4NetAgentWarp) runRole.template operator()<WarpRole::NetAgentPosting>();
+      } else {
+        runRole.template operator()<WarpRole::OutputOffload>();
+      }
     } else {
       if constexpr (DispatchRoleRegisters < LaunchConfig::EntryRegisters) hal::regDealloc<DispatchRoleRegisters>();
       if (warpIdx < Schedule::DispatchEnd) {
         runRole.template operator()<WarpRole::Dispatch>();
-      } else if (W4NetAgent && warpIdx == W4NetAgentWarp) {
+      } else if (hasNetwork && W4NetAgent && warpIdx == W4NetAgentWarp) {
         runRole.template operator()<WarpRole::NetAgent>();
       } else {
         runRole.template operator()<WarpRole::OutputOffload>();
@@ -310,7 +314,7 @@ MSCCLPP_DEVICE_INLINE void finishW4A8KernelStage(const KernelParams& params, Sto
   if (threadIdx.x == 0) netTrace(params.net, NetTrace::KernelEnd, params.workspace.control->epoch);
   if (params.config.computeOnly) return;
   if constexpr (KernelParams::WeightMxfp4 && KernelParams::Activation == ActivationDtype::Mxfp8) {
-    completeStandaloneCombineEpoch(params, nTokens);
+    completeStandaloneCombineEpoch(params, nTokens, output);
     return;
   }
   joinAndCombineOutputs<Hidden>(params, nTokens, output);

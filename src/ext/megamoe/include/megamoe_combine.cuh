@@ -229,8 +229,17 @@ MSCCLPP_DEVICE_INLINE void combineResults(const KernelParams& params, int nToken
 }
 
 template <class KernelParams>
-MSCCLPP_DEVICE_INLINE void completeStandaloneCombineEpoch(const KernelParams& params, int nTokens) {
-  if (!params.config.combineRouteWeights && params.config.worldSize == 1 && params.config.topK == 1) return;
+MSCCLPP_DEVICE_INLINE void completeStandaloneCombineEpoch(const KernelParams& params, int nTokens, __bfloat16* output) {
+  if (!params.config.combineRouteWeights && params.config.worldSize == 1 && params.config.topK == 1) {
+    // FC2 stores valid top-1 routes directly; masked rows have no producer.
+    const int* routeIds = at<int>(params.local, params.symmetric.topkIds);
+    for (int token = blockIdx.x; token < nTokens; token += gridDim.x) {
+      if (routeIds[token] >= 0) continue;
+      for (int feature = threadIdx.x; feature < params.config.hidden; feature += KernelParams::ThreadCount)
+        output[size_t(token) * params.config.hidden + feature] = __bfloat16(0.0f);
+    }
+    return;
+  }
   traceKernel(KernelTracePhase::OutputJoin, true);
   hal::syncResidentGrid(&params.workspace.control->residentGridSyncState, gridDim.x);
   if (blockIdx.x == 0) {
@@ -251,7 +260,10 @@ template <int Hidden = 0, class KernelParams>
 __device__ void joinAndCombineOutputs(const KernelParams& params, int nTokens, __bfloat16* output) {
   if (params.config.computeOnly) return;
   if constexpr (KernelParams::WeightMxfp4 && KernelParams::Activation == ActivationDtype::Mxfp8) {
-    if (!params.config.combineRouteWeights && params.config.worldSize == 1 && params.config.topK == 1) return;
+    if (!params.config.combineRouteWeights && params.config.worldSize == 1 && params.config.topK == 1) {
+      completeStandaloneCombineEpoch(params, nTokens, output);
+      return;
+    }
   }
   if (!syncPeerPartialOutputs(params, hasCombineWork<Hidden>(params, nTokens))) return;
   traceKernel(KernelTracePhase::Combine, true);

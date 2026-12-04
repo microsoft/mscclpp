@@ -500,8 +500,10 @@ std::shared_ptr<KernelPlan> createKernelPlan(const Config& c, void* symmetric, c
           "dispatch_warps)");
     // The network agent uses the spare warps that output offload would take, and FC2 reductions must stay with the
     // epilogue warps that report them.
-    if (nNet && W4OffloadOutputStore)
-      throw std::invalid_argument("MegaMoE inter-rack execution does not support offload_output_store");
+    if (nNet && UseOutputOffload<W4A8WarpSchedule, 0, W4A8Parameters>)
+      throw std::invalid_argument(
+          "MegaMoE inter-rack execution does not support offload_output_store (including implicit offload with "
+          "tile_k >= 256)");
     // Distinct CTAs build, send rows, and relay for each remote rack.
     if (3 * nNet >= plan->ctas)
       throw std::invalid_argument("MegaMoE inter-rack execution needs more than three CTAs per remote rack");

@@ -414,13 +414,6 @@ MSCCLPP_DEVICE_INLINE void storeOutputChunk(const KernelParams& params, const Ta
 
 #endif  // MSCCLPP_BULK_AVAILABLE
 
-template <class Schedule, int LocalMode, class KernelParams>
-constexpr bool UseOutputOffload =
-    (LocalMode == 0) && KernelParams::WeightMxfp4 &&
-    (KernelParams::Tiles::K >= 256 || KernelParams::Collective::OffloadOutputStore) &&
-    (KernelParams::Collective::DispatchWarps >= 4) && (KernelParams::Collective::EpilogueTokens == 32) &&
-    ((Schedule::EpilogueEnd - Schedule::EpilogueBegin) == 4) && ((Schedule::NumWarps - Schedule::DispatchEnd) >= 4);
-
 constexpr uint32_t OutputOffloadSlotEmptyBarrier = hal::FirstUserBarrierId + 0u;
 constexpr uint32_t OutputOffloadSlotFullBarrier = hal::FirstUserBarrierId + 1u;
 constexpr int OutputOffloadThreads = 256;
