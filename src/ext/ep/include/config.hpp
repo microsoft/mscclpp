@@ -87,6 +87,13 @@ struct InterDomainDispatchPayload {
         dstSlots_(reinterpret_cast<int*>(topkWeights_ + topk)) {}
 };
 
+// Per-(token, topk) cached routing metadata written by hierarchical dispatch and read by hierarchical combine.
+struct HierarchicalCombineRoute {
+  int expertIdx;
+  int dstSlot;
+  float weight;
+};
+
 struct alignas(BufferAlignmentBytes) InterDomainDispatchHeader {
   mscclpp::LL8Packet nRemoteTokens;
   mscclpp::LL8Packet nTokensPerRank[MaxNumRanks];

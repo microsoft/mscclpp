@@ -75,14 +75,12 @@ MSCCLPP_DEVICE_INLINE IntraDomainRoute resolveGatewayRoute(int tokenIdx, int lan
   constexpr bool IsDirectSend = Mode == CombineMode::DIRECT_SEND;
   const int nTopk = workload.numTopk_;
   if (laneIdx >= nTopk) return {};
-  const auto* cached = context->hierarchicalCtx_.combineRoutes_ + static_cast<size_t>(tokenIdx) * 3 * nTopk;
-  const int expertIdx = cached[laneIdx];
+  const auto& cached = context->hierarchicalCtx_.combineRoutes_[static_cast<size_t>(tokenIdx) * nTopk + laneIdx];
   const int nLocalExperts = workload.numExperts_ / context->numRanks_;
-  const int peerRank = expertIdx >= 0 && expertIdx < workload.numExperts_ ? expertIdx / nLocalExperts : -1;
-  const float weight = (IsDirectSend && workload.applyRouterWeights_)
-                           ? reinterpret_cast<const float*>(cached + 2 * nTopk)[laneIdx]
-                           : 1.0f;
-  return {peerRank, cached[nTopk + laneIdx], weight};
+  const int peerRank =
+      cached.expertIdx >= 0 && cached.expertIdx < workload.numExperts_ ? cached.expertIdx / nLocalExperts : -1;
+  const float weight = (IsDirectSend && workload.applyRouterWeights_) ? cached.weight : 1.0f;
+  return {peerRank, cached.dstSlot, weight};
 }
 
 template <CombineMode Mode>

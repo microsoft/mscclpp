@@ -133,6 +133,7 @@ struct LatencyRuntimeContext {
   std::shared_ptr<ChannelCtx> portChannelCtx_;
   std::shared_ptr<int> hierarchicalDispatchScratch_;
   std::shared_ptr<int> hierarchicalCombineMetadata_;
+  std::shared_ptr<HierarchicalCombineRoute> hierarchicalCombineRoutes_;
   std::shared_ptr<float> hierarchicalCombineLocal_;
   std::shared_ptr<int> hierarchicalCombineChunkReady_;
 };
