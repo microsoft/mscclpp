@@ -948,3 +948,142 @@ def test_plot_deduplicates_legend_distinguishes_volume_profile_and_aggregates_du
     # Series appearing ONLY in the second routing panel still renders cleanly with multi-axis legend.
     figs = render_plots([r_unif, r_prof], tmp_path / "figs_multi")
     assert len(figs) == 6 and all(p.exists() and p.stat().st_size > 0 for p in figs)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for 4 remaining PR #994 Copilot review findings
+# ---------------------------------------------------------------------------
+def test_run_benchmark_converts_routing_tensors_for_torch_cuda_inputs(monkeypatch):
+    # Finding 1: passing a torch tensor as inputs= must infer device=inputs.device and convert topk_ids/weights.
+    class _FakeTorchTensor:
+        def __init__(self, arr: np.ndarray, device: str = "cuda:0", dtype: str = "float32") -> None:
+            self.arr, self.device, self.dtype = arr, device, dtype
+
+        def detach(self):
+            return self
+
+        def to(self, *, device=None, dtype=None):
+            return _FakeTorchTensor(self.arr, device=device or self.device, dtype=dtype or self.dtype)
+
+    fake_torch = SimpleNamespace(
+        int64="torch.int64",
+        float32="torch.float32",
+        from_numpy=lambda arr: _FakeTorchTensor(arr, device="cpu", dtype=str(arr.dtype)),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    seen: dict = {}
+
+    class _InspectBackend(_MockLayer):
+        def setup(self, inputs, topk_ids, topk_weights, *, active_tokens=None, local_counts=None) -> None:
+            seen["device"] = self.device
+            seen["ids"] = topk_ids
+            seen["weights"] = topk_weights
+            self.inputs, self.output = inputs, inputs
+
+        def run_layer(self, inputs, topk_ids, topk_weights, *, events=None):
+            self.clock[0] += 0.020
+            return self.output
+
+        def supports_phases(self) -> bool:
+            return False
+
+    clk = [0.0]
+    cfg = MoEBenchConfig(
+        backend="test-cuda-inspect",
+        tokens_per_rank=4,
+        hidden=128,
+        intermediate=128,
+        experts_per_rank=2,
+        top_k=2,
+        graph="none",
+        warmup=1,
+        iterations=2,
+    )
+    monkeypatch.setitem(_REGISTRY, "test-cuda-inspect", lambda c, r, d: _InspectBackend(c, r, d, clock=clk))
+    fake_in = _FakeTorchTensor(np.ones((4, 128), dtype=np.float32), device="cuda:2", dtype="bfloat16")
+    run_benchmark(
+        cfg,
+        rank=0,
+        device=None,
+        inputs=fake_in,
+        event_factory=_SpyEventFactory(clk),
+        dist_ops=_SpyDistOps(1),
+    )
+    assert seen["device"] == "cuda:2"
+    assert (
+        isinstance(seen["ids"], _FakeTorchTensor)
+        and seen["ids"].device == "cuda:2"
+        and seen["ids"].dtype == "torch.int64"
+    )
+    assert (
+        isinstance(seen["weights"], _FakeTorchTensor)
+        and seen["weights"].device == "cuda:2"
+        and seen["weights"].dtype == "torch.float32"
+    )
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), -1e-4, True])
+def test_config_rejects_nonfinite_or_negative_rtol_atol(bad):
+    # Finding 2: reject NaN, +/-inf, negative, or bool rtol/atol; preserve 0.0 for exact checks.
+    with pytest.raises(ValueError, match="rtol"):
+        MoEBenchConfig(rtol=bad).validate()
+    with pytest.raises(ValueError, match="atol"):
+        MoEBenchConfig(atol=bad).validate()
+    MoEBenchConfig(rtol=0.0, atol=0.0).validate()
+
+
+def test_config_cli_experts_per_rank_supersedes_yaml_num_experts(tmp_path):
+    # Finding 3: explicit CLI --experts-per-rank must override YAML num_experts when --num-experts is omitted.
+    yml = tmp_path / "experts.yaml"
+    yml.write_text("num_experts: 64\n", encoding="utf-8")
+    parser = build_parser()
+
+    # Neither CLI flag -> YAML num_experts applies (64 / 4 = 16).
+    cfg_yaml = config_from_args(parser.parse_args(["--config", str(yml)]), world_size=4, gpus_per_node=4)
+    assert cfg_yaml.experts_per_rank == 16 and cfg_yaml.num_experts == 64
+
+    # Explicit CLI --experts-per-rank -> supersedes YAML num_experts (4 * 4 = 16).
+    cfg_epr = config_from_args(
+        parser.parse_args(["--config", str(yml), "--experts-per-rank", "4"]), world_size=4, gpus_per_node=4
+    )
+    assert cfg_epr.experts_per_rank == 4 and cfg_epr.num_experts == 16
+
+    # Explicit CLI --num-experts still takes precedence when supplied.
+    cfg_ne = config_from_args(
+        parser.parse_args(["--config", str(yml), "--experts-per-rank", "4", "--num-experts", "32"]),
+        world_size=4,
+        gpus_per_node=4,
+    )
+    assert cfg_ne.experts_per_rank == 8 and cfg_ne.num_experts == 32
+
+
+def test_plot_separates_heterogeneous_workloads_in_aggregation(tmp_path):
+    # Finding 4: runs with different model shapes / world sizes must not merge into one aggregated point.
+    def _rec(hidden, med, *, world=8):
+        cfg = MoEBenchConfig(
+            backend="megamoe",
+            world_size=world,
+            gpus_per_node=min(world, 8),
+            hidden=hidden,
+            intermediate=4608,
+            experts_per_rank=4,
+            top_k=8,
+            tokens_per_rank=32,
+            routing="balanced",
+            graph="layer",
+            graph_batch=4,
+        )
+        return {
+            "config": cfg.to_dict(),
+            "latency": {"slowest_rank": {"median_us": med, "p95_us": med * 1.05}},
+            "stability": {"split_prefix_pass": True},
+        }
+
+    r_4k, r_8k = _rec(4096, 60.0), _rec(8192, 110.0)
+    agg = _aggregate_records([r_4k, r_8k])
+    series = agg["balanced"]
+    assert len(series) == 2
+    assert any("H4096" in k for k in series) and any("H8192" in k for k in series)
+    figs = render_plots([r_4k, r_8k], tmp_path / "figs_shapes")
+    assert any(p.name == "delta_median.png" for p in figs)

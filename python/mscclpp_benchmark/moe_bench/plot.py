@@ -15,7 +15,27 @@ PALETTE = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9")
 MARKERS = ("o", "s", "^", "D", "v", "P")
 
 
-def _series_label(summary: dict) -> str:
+def _workload_signature(summary: dict) -> tuple[int, int, int, int, int]:
+    cfg = summary["config"]
+    world = int(
+        cfg.get("world_size")
+        or len(summary.get("ranks", []))
+        or len(summary.get("traffic", {}).get("per_rank", []))
+        or 1
+    )
+    hidden = int(cfg["hidden"])
+    inter = int(cfg["intermediate"])
+    experts = int(cfg.get("num_experts") or (int(cfg["experts_per_rank"]) * world))
+    topk = int(cfg["top_k"])
+    return (world, hidden, inter, experts, topk)
+
+
+def _workload_tag(sig: tuple[int, int, int, int, int]) -> str:
+    w, h, i, e, k = sig
+    return f"EP{w} H{h} I{i} E{e} K{k}"
+
+
+def _series_label(summary: dict, *, workload_tag: str | None = None) -> str:
     cfg = summary["config"]
     graph = cfg.get("graph", "none")
     batch = cfg.get("effective_graph_batch", 1)
@@ -27,16 +47,18 @@ def _series_label(summary: dict) -> str:
         details.append(graph_tag)
         if cfg.get("volume") == "ragged":
             details.append("ragged")
-        return f"{cfg['comm']}/{cfg['comm_mode']}/{cfg['effective_layout']} ({', '.join(details)})"
-    details = [f"{cfg['weight_dtype']}/{cfg['activation_dtype']}", graph_tag]
-    if cfg.get("volume") == "ragged":
-        details.append("ragged")
-    if cfg.get("input_mode") == "direct":
-        details.append("direct")
-    if cfg.get("w4_profile") is not None:
-        prof = Path(cfg["w4_profile"]).name if cfg["w4_profile"] else "packaged"
-        details.append(f"profile={prof}")
-    return f"{cfg['backend']} ({', '.join(details)})"
+        label = f"{cfg['comm']}/{cfg['comm_mode']}/{cfg['effective_layout']} ({', '.join(details)})"
+    else:
+        details = [f"{cfg['weight_dtype']}/{cfg['activation_dtype']}", graph_tag]
+        if cfg.get("volume") == "ragged":
+            details.append("ragged")
+        if cfg.get("input_mode") == "direct":
+            details.append("direct")
+        if cfg.get("w4_profile") is not None:
+            prof = Path(cfg["w4_profile"]).name if cfg["w4_profile"] else "packaged"
+            details.append(f"profile={prof}")
+        label = f"{cfg['backend']} ({', '.join(details)})"
+    return f"{label} [{workload_tag}]" if workload_tag else label
 
 
 def load_summaries(paths: list[Path]) -> list[dict]:
@@ -47,16 +69,19 @@ def load_summaries(paths: list[Path]) -> list[dict]:
 
 
 def _aggregate_records(records: list[dict]) -> dict[str, dict[str, list[tuple[int, float, float, bool]]]]:
-    """Group records by (routing, series_label, tokens), taking medians over repeated runs."""
+    """Group records by (routing, series_label[+workload], tokens), taking medians over repeated runs."""
+    workloads = {_workload_signature(rec) for rec in records}
+    include_workload = len(workloads) > 1
     raw: dict[str, dict[str, dict[int, list[tuple[float, float, bool]]]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(list))
     )
     for rec in records:
         lat = rec["latency"]["slowest_rank"]
         stable = rec.get("stability", {}).get("split_prefix_pass") is not False
-        raw[rec["config"]["routing"]][_series_label(rec)][int(rec["config"]["tokens_per_rank"])].append(
-            (float(lat["median_us"]), float(lat["p95_us"]), stable)
-        )
+        tag = _workload_tag(_workload_signature(rec)) if include_workload else None
+        raw[rec["config"]["routing"]][_series_label(rec, workload_tag=tag)][
+            int(rec["config"]["tokens_per_rank"])
+        ].append((float(lat["median_us"]), float(lat["p95_us"]), stable))
     aggregated: dict[str, dict[str, list[tuple[int, float, float, bool]]]] = {}
     for routing, by_lbl in raw.items():
         aggregated[routing] = {}

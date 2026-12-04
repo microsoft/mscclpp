@@ -186,6 +186,13 @@ def run_benchmark(
         inputs = make_input(plan.capacity_tokens, config.hidden, config.seed, rank, device)
         topk_ids = torch.from_numpy(plan.padded_ids()).to(device=device, dtype=torch.int64)
         topk_weights = torch.from_numpy(plan.padded_weights()).to(device=device, dtype=torch.float32)
+    elif hasattr(inputs, "detach"):
+        import torch
+
+        if device is None:
+            device = inputs.device
+        topk_ids = torch.from_numpy(plan.padded_ids()).to(device=device, dtype=torch.int64)
+        topk_weights = torch.from_numpy(plan.padded_weights()).to(device=device, dtype=torch.float32)
     else:
         topk_ids, topk_weights = plan.padded_ids(), plan.padded_weights()
 

@@ -148,6 +148,12 @@ class MoEBenchConfig:
             raise ValueError("--graph-timing steady-state requires --graph layer")
         if self.warmup < 0 or self.iterations < 1 or self.frame < 0 or not 0 <= self.seed < 2**63:
             raise ValueError("Invalid warmup, iterations, frame, or seed")
+        for name in ("rtol", "atol"):
+            val = getattr(self, name)
+            if val is not None and (
+                isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0
+            ):
+                raise ValueError(f"{name} must be finite and >= 0; got {val!r}")
         if self.routing in ("hot_last_rank", "idle_half", "local_heavy", "remote_heavy") and self.world_size < 2:
             raise ValueError(f"routing={self.routing!r} requires world_size >= 2")
         if self.routing == "idle_half" and ((self.world_size + 1) // 2) * self.experts_per_rank < self.top_k:
@@ -299,10 +305,16 @@ def config_from_args(args: argparse.Namespace, *, world_size: int, gpus_per_node
             loaded["routing"] = ROUTING_ALIASES.get(loaded["routing"], loaded["routing"])
         values.update(loaded)
     # Only explicitly provided CLI flags override YAML defaults; unset fields fall back to MoEBenchConfig defaults.
+    yaml_num_experts = values.pop("num_experts", None)
     for field in MoEBenchConfig.__dataclass_fields__:
         if field not in ("world_size", "gpus_per_node") and hasattr(args, field):
             values[field] = getattr(args, field)
-    num_experts = getattr(args, "num_experts", values.pop("num_experts", None))
+    if hasattr(args, "num_experts"):
+        num_experts = args.num_experts
+    elif hasattr(args, "experts_per_rank"):
+        num_experts = None
+    else:
+        num_experts = yaml_num_experts
     if num_experts is not None:
         if num_experts % world_size:
             raise ValueError(f"--num-experts ({num_experts}) must be divisible by world_size ({world_size})")
