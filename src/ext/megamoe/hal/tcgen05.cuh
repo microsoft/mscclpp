@@ -30,8 +30,6 @@ __host__ __device__ constexpr uint32_t accumulatorStage(uint32_t base, int stage
 
 MSCCLPP_DEVICE_INLINE void clusterSync() { korpa::sm100::cluster_sync(); }
 
-MSCCLPP_DEVICE_INLINE uint32_t clusterRank() { return korpa::sm100::cluster_rank(); }
-
 MSCCLPP_DEVICE_INLINE dim3 blockIdInCluster() {
   return {korpa::sm100::cluster_id_x(), korpa::sm100::cluster_id_y(), korpa::sm100::cluster_id_z()};
 }
@@ -40,11 +38,7 @@ MSCCLPP_DEVICE_INLINE bool electOneSync() { return korpa::sm100::warp_elect(); }
 
 MSCCLPP_DEVICE_INLINE void fenceBarrierInit() { korpa::sm100::fence_mbar_init_cluster(); }
 
-MSCCLPP_DEVICE_INLINE void fenceAsyncShared() { korpa::sm100::fence_async_smem_cta(); }
-
 MSCCLPP_DEVICE_INLINE void fenceTmemLoad() { korpa::sm100::tmem_wait_load(); }
-
-MSCCLPP_DEVICE_INLINE void fenceTmemStore() { korpa::sm100::tmem_wait_store(); }
 
 template <uint32_t RegCount>
 MSCCLPP_DEVICE_INLINE void regAlloc() {
@@ -113,11 +107,6 @@ template <int ClusterSize, class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE void copyScaleAtomToTmem(uint32_t tmemAddress, uint64_t smemDescriptor) {
   static_assert(ClusterSize == 1 || ClusterSize == 2);
   korpa::sm100::utccp_cp_32x128b<ClusterSize>(tmemAddress, smemDescriptor);
-}
-
-template <class Arch = ActiveArch>
-MSCCLPP_DEVICE_INLINE void storeTmem32x32b8x(uint32_t tmemAddress, const uint32_t (&words)[8]) {
-  korpa::sm100::tmem_store_32x32b<8>(tmemAddress, words);
 }
 
 template <int ReadTokens, class Arch = ActiveArch>

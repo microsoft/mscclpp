@@ -119,7 +119,6 @@ def compiler_fixture(tmp_path, monkeypatch):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("fixture")
     monkeypatch.setenv("CUDA_HOME", str(cuda))
-    monkeypatch.delenv("MSCCLPP_MEGAMOE_CUTLASS_ROOT", raising=False)
     monkeypatch.setenv("MSCCLPP_MEGAMOE_CUDA_INCLUDE_DIRS", "")
     monkeypatch.setattr(jit, "_package_root", lambda: package)
     monkeypatch.setattr(jit, "_source_root", lambda: source)
@@ -327,16 +326,6 @@ def test_changed_headers_or_config_get_new_cache_key(compiler_fixture):
     fourth = jit.compile_kernel(_tuned(load_stages=6), cache_dir=cache)
     assert len({first.key, second.key, third.key, fourth.key}) == 4
     assert len(commands) == 16
-
-
-def test_legacy_cutlass_inputs_are_ignored(compiler_fixture, monkeypatch, tmp_path):
-    cache, commands, _ = compiler_fixture
-    first = jit.compile_kernel(_tuned(), cache_dir=cache)
-    monkeypatch.setenv("MSCCLPP_MEGAMOE_CUTLASS_ROOT", str(tmp_path / "missing-env"))
-    second = jit.compile_kernel(_tuned(), cache_dir=cache, cutlass_root=tmp_path / "missing-explicit")
-    assert first.key == second.key and second.cache_hit
-    assert len(commands) == 4
-    assert not any("missing-" in arg for command in commands for arg in command)
 
 
 def test_corrupt_or_stale_cache_is_rejected(compiler_fixture, monkeypatch):

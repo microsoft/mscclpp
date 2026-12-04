@@ -133,9 +133,9 @@ MSCCLPP_DEVICE_INLINE void transformWeights(
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      hal::storeTmem32x32b8x(w8WeightAddress(weightBase, transformState.index(), i, lane), converted[i]);
+      korpa::sm100::tmem_store_32x32b<8>(w8WeightAddress(weightBase, transformState.index(), i, lane), converted[i]);
     }
-    hal::fenceTmemStore();
+    korpa::sm100::tmem_wait_store();
     transformed.producerCommit(transformState);
     ++transformState;
   }

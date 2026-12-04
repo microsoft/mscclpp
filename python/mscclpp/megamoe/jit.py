@@ -405,15 +405,13 @@ def _run(command, log, timeout):
             raise RuntimeError(f"MegaMoE JIT command failed ({process.returncode}); see {log.name}\n{output[-4000:]}")
 
 
-def compile_kernel(config, *, cache_dir=None, nvcc=None, cutlass_root=None, timeout=600):
+def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600):
     """Compile one specialization once per host/cache, outside collective construction.
 
     Set ``MSCCLPP_MEGAMOE_NVCC`` (nvcc >=13.0) or ``CUDA_HOME`` if needed.
     ``MSCCLPP_MEGAMOE_CUDA_INCLUDE_DIRS`` supplies path-separated matching runtime
     include directories when compiler and runtime packages are installed separately.
-    ``cutlass_root`` is accepted for compatibility and ignored.
     """
-    del cutlass_root
     if not isinstance(config, W4A8KernelConfig):
         raise TypeError("config must be W4A8KernelConfig")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float("inf"):

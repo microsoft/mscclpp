@@ -185,7 +185,7 @@ MSCCLPP_DEVICE_INLINE void initW4A8StaticScaleStage(Storage& sharedStorage) {
     } else {
       __syncthreads();
     }
-    hal::fenceAsyncShared();
+    korpa::sm100::fence_async_smem_cta();
   }
 }
 

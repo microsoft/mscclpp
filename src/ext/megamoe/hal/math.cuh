@@ -14,22 +14,14 @@
 namespace mscclpp::megamoe::hal {
 
 template <class Arch = ActiveArch>
-MSCCLPP_DEVICE_INLINE float approxEx2F32(float x) {
-  return korpa::sm100::math_ex2_f32_approx(x);
-}
-
-template <class Arch = ActiveArch>
-MSCCLPP_DEVICE_INLINE float approxRcpF32(float x) {
-  return korpa::sm100::math_rcp_f32_approx(x);
-}
-
-template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE float2 swigluPair(float2 gate, float2 up) {
   float2 product = __fmul2_rn(gate, up);
   float2 exponent = __fmul2_rn(gate, make_float2(-1.4426950408889634f, -1.4426950408889634f));
-  float2 denominator = make_float2(approxEx2F32<Arch>(exponent.x), approxEx2F32<Arch>(exponent.y));
+  float2 denominator =
+      make_float2(korpa::sm100::math_ex2_f32_approx(exponent.x), korpa::sm100::math_ex2_f32_approx(exponent.y));
   denominator = __fadd2_rn(denominator, make_float2(1.0f, 1.0f));
-  float2 inverse = make_float2(approxRcpF32<Arch>(denominator.x), approxRcpF32<Arch>(denominator.y));
+  float2 inverse =
+      make_float2(korpa::sm100::math_rcp_f32_approx(denominator.x), korpa::sm100::math_rcp_f32_approx(denominator.y));
   return __fmul2_rn(product, inverse);
 }
 

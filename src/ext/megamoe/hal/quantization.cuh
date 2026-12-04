@@ -61,29 +61,14 @@ MSCCLPP_DEVICE_INLINE mscclpp::f32x8 dequantizeE4M3x8(uint2 raw) {
 }
 
 template <class Arch = ActiveArch>
-MSCCLPP_DEVICE_INLINE uint32_t expandE8M0ScalePairPacked(uint16_t scales) {
-  return korpa::sm100::cvt_ue8m0x2_to_bf16x2(scales);
-}
-
-template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE uint32_t expandE8M0ScalePair(uint8_t scale) {
   const uint16_t packedScale = uint16_t(scale) | (uint16_t(scale) << 8);
-  return expandE8M0ScalePairPacked<Arch>(packedScale);
-}
-
-template <class Arch = ActiveArch>
-MSCCLPP_DEVICE_INLINE uint32_t cvtE4M3x2ToBf16x2(uint16_t weights) {
-  return korpa::sm100::cvt_e4m3x2_to_bf16x2(weights);
-}
-
-template <class Arch = ActiveArch>
-MSCCLPP_DEVICE_INLINE uint32_t mulBf16x2(uint32_t a, uint32_t b) {
-  return korpa::sm100::math_mul_bf16x2(a, b);
+  return korpa::sm100::cvt_ue8m0x2_to_bf16x2(packedScale);
 }
 
 template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE uint32_t decodeScaledPairWithExpandedScale(uint16_t weights, uint32_t expandedScale) {
-  return mulBf16x2<Arch>(cvtE4M3x2ToBf16x2<Arch>(weights), expandedScale);
+  return korpa::sm100::math_mul_bf16x2(korpa::sm100::cvt_e4m3x2_to_bf16x2(weights), expandedScale);
 }
 
 }  // namespace mscclpp::megamoe::hal

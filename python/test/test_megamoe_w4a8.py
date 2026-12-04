@@ -70,9 +70,9 @@ def test_packaged_gb300_ep32_dynamic_n128_policy(tokens, tile_k, load_stages, di
     )
 
 
-def test_packaged_profiles_contain_only_gb300_ep32_token_buckets():
+def test_packaged_profiles_contain_gb300_and_gb200_ep32_token_buckets():
     profile = load_w4a8_kernel_profiles()
-    assert set(profile) == {"version", "kind", "GB300"}
+    assert set(profile) == {"version", "kind", "GB300", "GB200"}
     assert profile["version"] == 1
     entries = profile["GB300"]["entries"]
     assert len(entries) == 6
@@ -88,6 +88,48 @@ def test_packaged_profiles_contain_only_gb300_ep32_token_buckets():
             "gate_up_clamp": "negative",
         }
         assert entry["config"]["tile_n"] == 128
+    gb200_entries = profile["GB200"]["entries"]
+    assert len(gb200_entries) == 3
+    assert {entry["match"]["max_tokens"] for entry in gb200_entries} == {320, 640, 1280}
+    for entry in gb200_entries:
+        assert entry["match"] == {
+            "world_size": 32,
+            "max_tokens": entry["match"]["max_tokens"],
+            "hidden": 4096,
+            "intermediate": 6656,
+            "local_experts": 4,
+            "top_k": 8,
+            "gate_up_clamp": "negative",
+        }
+        assert entry["config"]["tile_n"] == 192
+
+
+@pytest.mark.parametrize("max_tokens", [320, 640, 1280])
+@pytest.mark.parametrize("device_name", ["GB200", "NVIDIA GB200"])
+def test_packaged_gb200_ep32_n192_policy(max_tokens, device_name):
+    config = _config(tokens=max_tokens, num_experts=4 * 32)
+    assert resolve_w4a8_kernel_config(config, device_name=device_name) == W4A8KernelConfig(
+        tile_n=192,
+        tile_k=128,
+        load_stages=6,
+        num_warps=16,
+        transfer_registers=128,
+        load_warps=2,
+        epilogue_tokens=32,
+        epilogue_warps=4,
+        epilogue_registers=224,
+        dispatch_chunk=4096,
+        dispatch_warps=4,
+        dispatch_stages=1,
+        fixed_token_count=False,
+        expert_major_tasks=False,
+        cache_weights=False,
+        cluster_size=2,
+        adaptive_cache_weights=False,
+        balanced_token_tiles=True,
+        offload_output_store=True,
+        spread_cluster_scheduling=True,
+    )
 
 
 @pytest.mark.parametrize("device_name", ["GB300", "NVIDIA GB300"])
@@ -102,15 +144,21 @@ def test_offline_device_selection_does_not_query_cuda(monkeypatch):
 
     monkeypatch.setattr(w4a8, "_current_gpu_name", unexpected_device_query)
     assert resolve_w4a8_kernel_config(_config(), device_name="GB300").tile_n == 128
+    assert resolve_w4a8_kernel_config(_config(tokens=320, num_experts=4 * 32), device_name="GB200").tile_n == 192
 
 
-def test_detected_gpu_cannot_fall_back_to_gb300(monkeypatch):
+def test_detected_gpu_cannot_fall_back_to_other_gpu(monkeypatch):
+    monkeypatch.setattr(w4a8, "_current_gpu_name", lambda: "NVIDIA B200")
+    with pytest.raises(W4A8KernelProfileMismatchError, match="GPU 'B200'"):
+        resolve_w4a8_kernel_config(_config())
     monkeypatch.setattr(w4a8, "_current_gpu_name", lambda: "NVIDIA GB200")
     with pytest.raises(W4A8KernelProfileMismatchError, match="GPU 'GB200'"):
         resolve_w4a8_kernel_config(_config())
 
 
-def test_explicit_gpu_cannot_fall_back_to_gb300():
+def test_explicit_gpu_cannot_fall_back_to_other_gpu():
+    with pytest.raises(W4A8KernelProfileMismatchError, match="GPU 'B200'"):
+        resolve_w4a8_kernel_config(_config(), device_name="B200")
     with pytest.raises(W4A8KernelProfileMismatchError, match="GPU 'GB200'"):
         resolve_w4a8_kernel_config(_config(), device_name="GB200")
 
@@ -301,8 +349,8 @@ def test_flat_legacy_profile_is_rejected(tmp_path):
 
 def test_profile_requires_gpu_sections(tmp_path):
     profile = load_w4a8_kernel_profiles()
-    del profile["GB300"]
+    empty = {"version": profile["version"], "kind": profile["kind"]}
     path = tmp_path / "empty.json"
-    path.write_text(json.dumps(profile))
+    path.write_text(json.dumps(empty))
     with pytest.raises(ValueError, match="GPU sections"):
         load_w4a8_kernel_profiles(path)

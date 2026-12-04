@@ -128,7 +128,7 @@ struct AccumulatorPipeline {
     ThreadCategory role = ThreadCategory::NonParticipant;
     uint32_t producerArvCount = 1;
     uint32_t consumerArvCount = 1;
-    uint32_t dstBlockId = clusterRank();
+    uint32_t dstBlockId = korpa::sm100::cluster_rank();
     int initializingWarp = 0;
   };
 

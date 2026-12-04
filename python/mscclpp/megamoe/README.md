@@ -96,12 +96,11 @@ policy knobs—including `load_stages`, `dispatch_chunk` (including `2560`),
 `balanced_token_tiles`, `offload_output_store`, and `spread_cluster_scheduling`—
 are independently configurable across all supported `tile_n` values.
 
-JIT environment variables and compatibility options:
+JIT environment variables:
 
 - `MSCCLPP_MEGAMOE_NVCC`: path to `nvcc` (>=13.0); defaults to `$CUDA_HOME/bin/nvcc`.
 - `MSCCLPP_MEGAMOE_CUDA_INCLUDE_DIRS`: path-separated runtime include directories when compiler and runtime packages are installed separately.
 - `MSCCLPP_MEGAMOE_CACHE_DIR`: directory for the content-addressed JIT cache.
-- `compile_kernel(..., cutlass_root=...)`: accepted and ignored for caller compatibility.
 
 `fixed_token_count=True` is intended for captured decode where every rank uses
 the same token-row count; route masks may still differ.
@@ -138,12 +137,14 @@ section explicitly with `resolve_w4a8_kernel_config(config, device_name="GB300")
 Profiles use `"version": 1` with required GPU-model sections.
 
 The packaged GB300 EP32 profiles cover H4096/I6656, 32 local experts per GPU,
-1024 global experts, top-8, and 32/64/128/256/512/1024 input tokens per rank.
-All six packaged profiles use N128 with `sm_margin=0`, tuned per token bucket on
-balanced routing and frozen across balanced, Zipf, rank-skewed Zipf, and
-hot-expert routing. Select the profiles with `--w4-profile --sm-margin 0` in the
-benchmark. Resident-grid tuning metadata is separate from the selectable JIT
-policies.
+1024 global experts, top-8, and 32/64/128/256/512/1024 input tokens per rank
+using N128 (`sm_margin=0`). The packaged GB200 EP32 profiles cover H4096/I6656,
+4 local experts per GPU, 128 global experts, top-8, and large-batch ragged token
+buckets (max_tokens 320, 640, and 1280) using `tile_n=192`, `load_stages=6`,
+`dispatch_chunk=4096`, `balanced_token_tiles=True`, `offload_output_store=True`,
+and `spread_cluster_scheduling=True`. Select packaged profiles with
+`--w4-profile` in the benchmark. Resident-grid tuning metadata is separate from
+the selectable JIT policies.
 
 ## Benchmark
 
