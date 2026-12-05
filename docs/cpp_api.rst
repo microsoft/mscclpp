@@ -71,6 +71,9 @@ Semaphores
 .. doxygenclass:: mscclpp::MemoryDevice2DeviceSemaphore
    :members:
 
+.. doxygenclass:: mscclpp::PortDevice2DeviceSemaphore
+   :members:
+
 .. doxygenclass:: mscclpp::Semaphore
    :members:
 
@@ -227,10 +230,49 @@ These device-side handle structures provide GPU kernel interfaces for MSCCL++ co
 Channel Device Interfaces
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
+GPU channel types consistently use ``DeviceHandle`` names for non-owning state.
+``BasePortChannelDeviceHandle<Backend>`` and ``PortChannelDeviceHandle<Backend>`` default to Host;
+the Memory and Switch handle types remain concrete. Header filenames and Python API names are unchanged.
+
+Construct ``BasePortChannel`` with a Host semaphore ID, semaphore and proxy, or a Device semaphore.
+``PortChannel`` additionally binds Host source/destination memory IDs or Device registered memories.
+For initialized ``MemoryChannel memory`` and Host-backed ``PortChannel host``:
+
+.. code-block:: cpp
+
+   using Backend = mscclpp::PortChannelBackend;
+   mscclpp::DeviceHandle<mscclpp::MemoryChannel> memoryHandle = mscclpp::deviceHandle(memory);
+   mscclpp::DeviceHandle<mscclpp::PortChannel, Backend::Host> hostHandle =
+       mscclpp::deviceHandle<Backend::Host>(host);
+
+Port extraction requires one Host or Device selector; fixed Memory/Switch extraction uses no selector.
+Unsupported selectors or counts, including omitted Port selectors, are compile-time errors.
+The alias follows the member call's exact result type on ``Owner&``; helpers use a named lvalue and
+preserve const/reference results without extending owner lifetime. Keep owners and buffers alive during GPU use.
+Port extraction throws ``Error`` with ``ErrorCode::InvalidUsage`` for unassigned/mismatched owner or
+binding state, moved semaphores, or invalid Device registrations. Host registry ID0 is valid.
+Copies share semaphore/counter ownership and retain memory bindings. Same-backend base-only replacement
+requires compatible proxy/connection/regions; prefer whole-owner assignment to rebind.
+
+Port source migration:
+
+* Replace ``BasePortChannel<B>`` / ``PortChannel<B>`` with the bare owner names.
+* Replace ``Channel::DeviceHandle`` with ``Channel::DeviceHandle<B>``; generic Port types use
+  ``mscclpp::DeviceHandle<Channel, B>``.
+* Use ``channel.deviceHandle<B>()`` or ``mscclpp::deviceHandle<B>(channel)``; neither has a default backend.
+
+``SmChannelDeviceHandle`` remains a deprecated direct alias to ``MemoryChannelDeviceHandle``.
+In type positions, use ``PortChannelDeviceHandle<>*`` rather than ``PortChannelDeviceHandle*``, and
+likewise for the base GPU handle. This is a limited source-compatibility break, not a binary-compatibility
+guarantee. Rebuild consumers.
+
 .. doxygenstruct:: mscclpp::BaseMemoryChannelDeviceHandle
    :members:
 
-.. doxygenstruct:: mscclpp::BasePortChannelDeviceHandle
+.. doxygenstruct:: mscclpp::BasePortChannelDeviceHandle< PortChannelBackend::Host >
+   :members:
+
+.. doxygenstruct:: mscclpp::BasePortChannelDeviceHandle< PortChannelBackend::Device >
    :members:
 
 .. doxygenunion:: mscclpp::LL16Packet
@@ -240,7 +282,10 @@ Channel Device Interfaces
 .. doxygenstruct:: mscclpp::MemoryChannelDeviceHandle
    :members:
 
-.. doxygenstruct:: mscclpp::PortChannelDeviceHandle
+.. doxygenstruct:: mscclpp::PortChannelDeviceHandle< PortChannelBackend::Host >
+   :members:
+
+.. doxygenstruct:: mscclpp::PortChannelDeviceHandle< PortChannelBackend::Device >
    :members:
 
 .. doxygenstruct:: mscclpp::SwitchChannelDeviceHandle
@@ -259,6 +304,9 @@ Semaphore Device Interfaces
    :members:
 
 .. doxygenstruct:: mscclpp::MemoryDevice2DeviceSemaphoreDeviceHandle
+   :members:
+
+.. doxygenstruct:: mscclpp::PortDevice2DeviceSemaphoreDeviceHandle
    :members:
 
 FIFO Device Interfaces

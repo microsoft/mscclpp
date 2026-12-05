@@ -10,7 +10,7 @@
 
 #define MAGIC_CONST 777
 
-__constant__ mscclpp::PortChannelDeviceHandle gPortChannel;
+__constant__ mscclpp::PortChannelDeviceHandle<> gPortChannel;
 
 __global__ void kernelLocalPortChannelTest(void* dst, void* src, size_t bytes, int* ret) {
   if (blockIdx.x == 0) {
@@ -61,7 +61,7 @@ static void localPortChannelTest(mscclpp::Transport transport) {
 
   auto sid = proxyService->buildAndAddSemaphore(*communicator, connection);
   auto portChannel = proxyService->portChannel(sid, dstMemId, srcMemId);
-  auto portChannelHandle = portChannel.deviceHandle();
+  auto portChannelHandle = portChannel.deviceHandle<mscclpp::PortChannelBackend::Host>();
 
   MSCCLPP_CUDATHROW(cudaMemcpyToSymbol(gPortChannel, &portChannelHandle, sizeof(portChannelHandle)));
 
