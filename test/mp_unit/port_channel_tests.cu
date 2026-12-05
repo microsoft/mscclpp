@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "../packet_ping_pong.cuh"
 #include "connection.hpp"
 #include "gdr.hpp"
 #include "mp_unit_tests.hpp"
@@ -537,64 +538,9 @@ template <bool CheckCorrectness, mscclpp::PortChannelBackend Backend = mscclpp::
 __global__ void kernelProxyLLPingPong(int* buff, mscclpp::LLPacket* putPktBuf, mscclpp::LLPacket* getPktBuf, int rank,
                                       int nElem, int nTries, int* ret) {
   if (rank > 1) return;
-
   auto portChan = getPortChannel<Backend, Mode>(gChannelOneToOneTestConstPortChans);
-  volatile int* buffPtr = (volatile int*)buff;
-  int putOffset = (rank == 0) ? 0 : 10000000;
-  int getOffset = (rank == 0) ? 10000000 : 0;
-  int threadId = threadIdx.x + blockIdx.x * blockDim.x;
-  int numThreads = blockDim.x * gridDim.x;
-  int flusher = 0;
-  const int nPkt = nElem / 2;
-  for (int i = 0; i < nTries; i++) {
-    uint64_t flag = (uint64_t)i + 1;
-
-    // rank=0: 0, 1, 0, 1, ...
-    // rank=1: 1, 0, 1, 0, ...
-    if ((rank ^ (i & 1)) == 0) {
-      if constexpr (CheckCorrectness) {
-        // If each thread writes 8 bytes at once, we don't need a barrier before copyToPackets().
-        for (int j = threadId; j < nPkt; j += numThreads) {
-          buffPtr[2 * j] = putOffset + i + 2 * j;
-          buffPtr[2 * j + 1] = putOffset + i + 2 * j + 1;
-        }
-        // __syncthreads();
-      }
-      mscclpp::copyToPackets(putPktBuf, buff, nElem * sizeof(int), threadId, numThreads, flag);
-      gChannelOneToOneTestPortChansSyncer.sync(gridDim.x);
-      if (threadId == 0) {
-        // Send data from the local putPacketBuffer to the remote getPacketBuffer
-        portChan.put(0, nPkt * sizeof(mscclpp::LLPacket));
-      }
-      flusher++;
-      if (flusher == 64) {
-        if (threadId == 0) portChan.flush();
-        flusher = 0;
-      }
-    } else {
-      mscclpp::copyFromPackets(buff, getPktBuf, nElem * sizeof(int), threadId, numThreads, flag);
-      if constexpr (CheckCorrectness) {
-        // If each thread reads 8 bytes at once, we don't need a barrier after copyFromPackets().
-        // __syncthreads();
-        for (int j = threadId; j < nPkt; j += numThreads) {
-          if (buffPtr[2 * j] != getOffset + i + 2 * j) {
-            // printf("ERROR: rank = %d, buffPtr[%d] = %d, expected %d. Skipping following errors\n", rank, 2 * j,
-            //        buffPtr[2 * j], getOffset + i + 2 * j);
-            *ret = 1;
-            break;
-          }
-          if (buffPtr[2 * j + 1] != getOffset + i + 2 * j + 1) {
-            // printf("ERROR: rank = %d, buffPtr[%d] = %d, expected %d. Skipping following errors\n", rank, 2 * j + 1,
-            //        buffPtr[2 * j + 1], getOffset + i + 2 * j + 1);
-            *ret = 1;
-            break;
-          }
-        }
-      }
-      // Make sure all threads are done in this iteration
-      gChannelOneToOneTestPortChansSyncer.sync(gridDim.x);
-    }
-  }
+  mscclpp::test::packetPingPong<CheckCorrectness>(portChan, gChannelOneToOneTestPortChansSyncer, buff, putPktBuf,
+                                                  getPktBuf, rank, nElem, nTries, ret);
 }
 
 void PortChannelOneToOneTest::testPacketPingPong(bool useIb, IbMode ibMode, Concurrency concurrency) {

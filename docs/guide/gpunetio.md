@@ -20,6 +20,42 @@ cmake -DFETCHCONTENT_SOURCE_DIR_GPUNETIO=/path/to/gpunetio ..
 
 The GPUNetIO license is installed to `share/licenses/mscclpp/gpunetio`.
 
+### Isolated MRC packet ping-pong test
+
+The opt-in `doca_packet_ping_pong` target uses the **direct DOCA SDK RCX factory only**. It shares the LL16
+packet loop with `PacketPingPongIbDeviceMode` and `PacketPingPongPerfIbDeviceMode`, but does not link the
+general PortChannel backend or the open-source GPUNetIO host implementation. The SDK and open-source
+host APIs have different ABIs. Existing library and IB behavior are unchanged.
+
+```bash
+cmake -S . -B build-packet -DMSCCLPP_BUILD_TESTS=ON -DMSCCLPP_USE_CUDA=ON \
+  -DMSCCLPP_BUILD_DOCA_PACKET_TEST=ON -DMSCCLPP_DOCA_PACKET_ROOT=/path/to/doca
+cmake --build build-packet --target doca_packet_ping_pong -j2
+# Use two reserved nodes, one MPI rank per node, with the selected GPU/NIC on each:
+mpirun -np 2 --host NODE0,NODE1 build-packet/bin/doca_packet_ping_pong --correctness --bf off
+mpirun -np 2 --host NODE0,NODE1 build-packet/bin/doca_packet_ping_pong --bf on
+```
+
+This target requires CUDA >=12.8, SM90+, DOCA SDK 3.2, RCX subtype 0 and Data Direct-capable mlx5 headers/devices.
+Make the SDK runtime libraries available to the dynamic loader on both nodes. Defaults are CUDA device 0,
+`mlx5_2`, port 1, GID 3 and 1024 threads; use `--help` for overrides. CUDA buffers use mandatory PCIe DMA-BUF
+Data Direct registration. SQ/RQ descriptors are host-backed GPU-mapped for the NIC; CQs and doorbell records
+are GPU-resident. GPU threads exclusively own posting and progress; there is no CPU proxy.
+
+The GPU path reserves one SQ entry, prepares a **plain RDMA WRITE**, submits it and flushes every 64 sends.
+There are no RDMA atomic operations, WRITE-with-Immediate messages, receive-credit pumping, software ACKs,
+command exchanges or DUMP/read operations. An unused RQ/CQ is created because SDK QP export requires it.
+Queue publication uses system scope. BlueFlame is limited to wire writes <=512 KiB and retains the SDK's
+recovery doorbell, global SQ mirror and shared-source drain. The 16-byte wire packet embeds its payload
+in the WQE using cache-global loads of the changing packet flags.
+
+Correctness checks 1000 alternating transfers at 8 B, 4 KiB, 4 MiB and 16 MiB payload sizes. Latency uses
+8 B payload / 16 B wire packets, with 1,000,000 warmup and 1,000,000 measured alternating transfers by default.
+Reported latency is maximum-rank host time **per alternating transfer**, including launch/synchronization
+overhead; approximately double it for full RTT. Both ranks drain their send CQs and then rendezvous outside timing
+before buffers/QPs are released. Packet waits and send-CQ polls explicitly trap on timeout even in Release;
+final verification requires complete send progress and unchanged RQ, GET and DUMP progress.
+
 ## Requirements
 
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR
