@@ -38,12 +38,14 @@ void throughputSynchronizePeers(const DeviceContext& context, cudaStream_t strea
 template <int NumThreads, DispatchLayout Layout, DispatchDataType DataType>
 __global__ void __launch_bounds__(NumThreads, 1)
     throughputDispatchKernel(const int4* input, const int64_t* topkIdx, const float* topkWeights,
-                             const float* inputScales, Workload workload, ThroughputWorkspaceLayout workspace,
+                             const void* inputScales, Workload workload, ThroughputWorkspaceLayout workspace,
                              ThroughputPayloadView payload, void* recvBuffer, const DeviceContext* context) {
   static_assert(NumThreads == ThroughputDispatchThreads);
   const int numTopk = workload.numTopk_;
   const int hiddenInt4 = workload.hidden_ * dispatchElementBytes(DataType) / sizeof(int4);
   const int numScales = dispatchNumScales(DataType, workload.hidden_);
+  using ScaleType = std::conditional_t<DataType == DispatchDataType::MXFP8_E4M3, uint8_t, float>;
+  const auto* scales = static_cast<const ScaleType*>(inputScales);
   const TransportView transport(context);
   const int numRanks = context->numRanks_;
   const int numBlocks = static_cast<int>(gridDim.x);
@@ -93,13 +95,13 @@ __global__ void __launch_bounds__(NumThreads, 1)
       const float weight = laneId < numTopk && topkWeights != nullptr
                                ? __ldg(topkWeights + static_cast<int64_t>(token) * numTopk + laneId)
                                : 1.0f;
-      const bool cacheScales = DataType == DispatchDataType::FP8_E4M3 && numScales <= 2 * WARP_SIZE;
-      float firstScale = 0.0f;
-      float secondScale = 0.0f;
+      const bool cacheScales = DataType != DispatchDataType::BF16 && numScales <= 2 * WARP_SIZE;
+      ScaleType firstScale = 0;
+      ScaleType secondScale = 0;
       if (cacheScales) {
-        if (laneId < numScales) firstScale = inputScales[static_cast<int64_t>(token) * numScales + laneId];
+        if (laneId < numScales) firstScale = scales[static_cast<int64_t>(token) * numScales + laneId];
         if (laneId + WARP_SIZE < numScales)
-          secondScale = inputScales[static_cast<int64_t>(token) * numScales + laneId + WARP_SIZE];
+          secondScale = scales[static_cast<int64_t>(token) * numScales + laneId + WARP_SIZE];
       }
       for (int destinationLane = 0; destinationLane < numDestinations; ++destinationLane) {
         const int dstRank = warpBroadcast(laneRank, destinationLane);
@@ -113,14 +115,14 @@ __global__ void __launch_bounds__(NumThreads, 1)
           payload.topKIndices(dstBuffer, outputIndex)[laneId] = localExpert;
           payload.topKValues(dstBuffer, outputIndex)[laneId] = localExpert >= 0 ? weight : 0.0f;
         }
-        if constexpr (DataType == DispatchDataType::FP8_E4M3) {
-          auto* metadataScales = payload.scaleFactors(dstBuffer, outputIndex);
+        if constexpr (DataType != DispatchDataType::BF16) {
+          auto* metadataScales = payload.scaleFactors<ScaleType>(dstBuffer, outputIndex);
           if (cacheScales) {
             if (laneId < numScales) metadataScales[laneId] = firstScale;
             if (laneId + WARP_SIZE < numScales) metadataScales[laneId + WARP_SIZE] = secondScale;
           } else {
             for (int scale = laneId; scale < numScales; scale += WARP_SIZE) {
-              metadataScales[scale] = inputScales[static_cast<int64_t>(token) * numScales + scale];
+              metadataScales[scale] = scales[static_cast<int64_t>(token) * numScales + scale];
             }
           }
         }
@@ -142,18 +144,22 @@ int maxResidentThroughputDispatchBlocks(const DeviceContext& context) {
 
 int maxResidentThroughputDispatchBlocks(DispatchLayout layout, const DeviceContext& context) {
   if (layout == DispatchLayout::RANK_MAJOR) {
-    return std::min(maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::RANK_MAJOR,
-                                                        DispatchDataType::BF16>(context),
-                    maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::RANK_MAJOR,
-                                                        DispatchDataType::FP8_E4M3>(context));
+    return std::min({maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::RANK_MAJOR,
+                                                         DispatchDataType::BF16>(context),
+                     maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::RANK_MAJOR,
+                                                         DispatchDataType::FP8_E4M3>(context),
+                     maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::RANK_MAJOR,
+                                                         DispatchDataType::MXFP8_E4M3>(context)});
   }
-  return std::min(maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::TOKEN_MAJOR,
-                                                      DispatchDataType::BF16>(context),
-                  maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::TOKEN_MAJOR,
-                                                      DispatchDataType::FP8_E4M3>(context));
+  return std::min({maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::TOKEN_MAJOR,
+                                                       DispatchDataType::BF16>(context),
+                   maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::TOKEN_MAJOR,
+                                                       DispatchDataType::FP8_E4M3>(context),
+                   maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::TOKEN_MAJOR,
+                                                       DispatchDataType::MXFP8_E4M3>(context)});
 }
 
-void throughputDispatch(const void* input, const int64_t* topkIdx, const float* topkWeights, const float* inputScales,
+void throughputDispatch(const void* input, const int64_t* topkIdx, const float* topkWeights, const void* inputScales,
                         const Workload& workload, const ThroughputWorkspaceLayout& workspace,
                         const ThroughputPayloadView& payload, void* recvBuffer, const DeviceContext& context,
                         int numBlocks, cudaStream_t stream) {
@@ -164,16 +170,21 @@ void throughputDispatch(const void* input, const int64_t* topkIdx, const float* 
   EP_HOST_ASSERT(workspace.syncer_ != nullptr);
   EP_HOST_ASSERT(numBlocks > 0);
   EP_HOST_ASSERT(workload.dispatchDataType_ == DispatchDataType::BF16 ||
-                 workload.dispatchDataType_ == DispatchDataType::FP8_E4M3);
+                 workload.dispatchDataType_ == DispatchDataType::FP8_E4M3 ||
+                 workload.dispatchDataType_ == DispatchDataType::MXFP8_E4M3);
 
   const bool rankMajor = workload.outputLayout_ == DispatchLayout::RANK_MAJOR;
   const bool fp8 = workload.dispatchDataType_ == DispatchDataType::FP8_E4M3;
+  const bool mxfp8 = workload.dispatchDataType_ == DispatchDataType::MXFP8_E4M3;
   EP_HOST_ASSERT(numBlocks <= maxResidentThroughputDispatchBlocks(workload.outputLayout_, context));
   auto kernel =
-      rankMajor ? (fp8 ? throughputDispatchKernel<NumThreads, DispatchLayout::RANK_MAJOR, DispatchDataType::FP8_E4M3>
-                       : throughputDispatchKernel<NumThreads, DispatchLayout::RANK_MAJOR, DispatchDataType::BF16>)
-                : (fp8 ? throughputDispatchKernel<NumThreads, DispatchLayout::TOKEN_MAJOR, DispatchDataType::FP8_E4M3>
-                       : throughputDispatchKernel<NumThreads, DispatchLayout::TOKEN_MAJOR, DispatchDataType::BF16>);
+      rankMajor
+          ? (fp8     ? throughputDispatchKernel<NumThreads, DispatchLayout::RANK_MAJOR, DispatchDataType::FP8_E4M3>
+             : mxfp8 ? throughputDispatchKernel<NumThreads, DispatchLayout::RANK_MAJOR, DispatchDataType::MXFP8_E4M3>
+                     : throughputDispatchKernel<NumThreads, DispatchLayout::RANK_MAJOR, DispatchDataType::BF16>)
+          : (fp8     ? throughputDispatchKernel<NumThreads, DispatchLayout::TOKEN_MAJOR, DispatchDataType::FP8_E4M3>
+             : mxfp8 ? throughputDispatchKernel<NumThreads, DispatchLayout::TOKEN_MAJOR, DispatchDataType::MXFP8_E4M3>
+                     : throughputDispatchKernel<NumThreads, DispatchLayout::TOKEN_MAJOR, DispatchDataType::BF16>);
   kernel<<<dim3(numBlocks), dim3(NumThreads), 0, stream>>>(reinterpret_cast<const int4*>(input), topkIdx, topkWeights,
                                                            inputScales, workload, workspace, payload, recvBuffer,
                                                            context.devicePtr_);

@@ -314,6 +314,10 @@ CASES = [
     (MoEMode.THROUGHPUT, DispatchLayout.RANK_MAJOR, DispatchDataType.BF16, CombineMode.RANK_LOCAL_REDUCE, True),
     (MoEMode.THROUGHPUT, DispatchLayout.RANK_MAJOR, DispatchDataType.FP8_E4M3, CombineMode.RANK_LOCAL_REDUCE, False),
     (MoEMode.THROUGHPUT, DispatchLayout.RANK_MAJOR, DispatchDataType.FP8_E4M3, CombineMode.RANK_LOCAL_REDUCE, True),
+    (MoEMode.THROUGHPUT, DispatchLayout.TOKEN_MAJOR, DispatchDataType.MXFP8_E4M3, CombineMode.RANK_LOCAL_REDUCE, False),
+    (MoEMode.THROUGHPUT, DispatchLayout.TOKEN_MAJOR, DispatchDataType.MXFP8_E4M3, CombineMode.RANK_LOCAL_REDUCE, True),
+    (MoEMode.THROUGHPUT, DispatchLayout.RANK_MAJOR, DispatchDataType.MXFP8_E4M3, CombineMode.RANK_LOCAL_REDUCE, False),
+    (MoEMode.THROUGHPUT, DispatchLayout.RANK_MAJOR, DispatchDataType.MXFP8_E4M3, CombineMode.RANK_LOCAL_REDUCE, True),
     (MoEMode.LATENCY, DispatchLayout.EXPERT_MAJOR, DispatchDataType.BF16, CombineMode.RANK_LOCAL_REDUCE, False),
     (MoEMode.LATENCY, DispatchLayout.EXPERT_MAJOR, DispatchDataType.BF16, CombineMode.DIRECT_SEND, False),
     (MoEMode.LATENCY, DispatchLayout.EXPERT_MAJOR, DispatchDataType.FP8_E4M3, CombineMode.RANK_LOCAL_REDUCE, False),
@@ -331,6 +335,18 @@ CASES = [
     (MoEMode.LATENCY, DispatchLayout.RANK_MAJOR, DispatchDataType.MXFP8_E4M3, CombineMode.RANK_LOCAL_REDUCE, False),
     (MoEMode.LATENCY, DispatchLayout.RANK_MAJOR, DispatchDataType.MXFP8_E4M3, CombineMode.DIRECT_SEND, False),
 ]
+
+
+@pytest.mark.parametrize("layout", [DispatchLayout.TOKEN_MAJOR, DispatchLayout.RANK_MAJOR])
+def test_throughput_mxfp8_quant_contract(layout):
+    from mscclpp.ep.utils import validate_quant
+
+    quant = QuantConfig(format=DispatchDataType.MXFP8_E4M3, block_scales=torch.zeros((2, 3), dtype=torch.uint8))
+    assert validate_quant(quant, MoEMode.THROUGHPUT, layout, 96) == DispatchDataType.MXFP8_E4M3
+    with pytest.raises(ValueError, match="multiple of 32"):
+        validate_quant(quant, MoEMode.THROUGHPUT, layout, 80)
+    with pytest.raises(ValueError, match="does not accept a scalar scale"):
+        validate_quant(replace(quant, scale=1.0), MoEMode.THROUGHPUT, layout, 96)
 
 
 def _rank_major_quantized_reference(
@@ -433,6 +449,14 @@ def _run_dispatch_combine_case(
             if fp8 and mode == MoEMode.THROUGHPUT:
                 dispatch_input = torch.ones_like(input, dtype=torch.float8_e4m3fn)
                 quant.block_scales = values[:, None].expand(-1, hidden_size // 128).contiguous()
+            elif mxfp8 and mode == MoEMode.THROUGHPUT:
+                exponents = (torch.arange(hidden_size // 32, device="cuda", dtype=torch.int32) % 4) - 1
+                quant.block_scales = (exponents + 127).to(torch.uint8).expand(num_tokens, -1).contiguous()
+                dispatch_input = (
+                    torch.ldexp(input.float().view(num_tokens, hidden_size // 32, 32), -exponents[None, :, None])
+                    .to(torch.float8_e4m3fn)
+                    .view(num_tokens, hidden_size)
+                )
             elif static_scale is not None and input_mode == QuantConfig.InputMode.PREQUANTIZED:
                 dispatch_input = (input.float() * static_scale).to(torch.float8_e4m3fn)
 

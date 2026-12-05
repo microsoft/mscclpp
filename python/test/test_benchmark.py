@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from mscclpp_benchmark.correctness import (
     _comparison_tolerance,

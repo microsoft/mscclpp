@@ -113,11 +113,11 @@ def validate_quant(
         if scale is None:
             raise ValueError("FP8_E4M3_STATIC dispatch requires quant.scale")
     elif data_type == DispatchDataType.MXFP8_E4M3:
-        if mode != MoEMode.LATENCY or layout != DispatchLayout.RANK_MAJOR:
-            raise ValueError("MXFP8 dispatch requires latency RANK_MAJOR")
+        if mode == MoEMode.LATENCY and layout != DispatchLayout.RANK_MAJOR:
+            raise ValueError("MXFP8 dispatch requires latency RANK_MAJOR or throughput")
         if hidden % 32:
             raise ValueError("MXFP8 dispatch requires hidden_size to be a multiple of 32")
-        if block_scales is not None:
+        if mode == MoEMode.LATENCY and block_scales is not None:
             raise ValueError("latency MXFP8 dispatch quantizes BF16 input; precomputed block_scales are unsupported")
         if scale is not None:
             raise ValueError("MXFP8 dispatch does not accept a scalar scale")

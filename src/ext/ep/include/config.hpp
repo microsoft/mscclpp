@@ -263,10 +263,10 @@ inline size_t latencyStorageSize(int maxTokensPerRank, int hidden, int numRanks,
 //   [unused data capacity]
 //   [topKIndices: int[maxRows][topK]]
 //   [topKValues: float[maxRows][topK]]
-//   [FP8 scales: float[maxRows][hidden / 128]]
+//   [scales: float[maxRows][hidden / 128] or uint8_t[maxRows][hidden / 32]]
 struct ThroughputPayloadView {
   int topK_;
-  int numScales_;
+  size_t scaleBytes_;
   size_t topKIndicesOffset_;
   size_t topKValuesOffset_;
   size_t scaleFactorsOffset_;
@@ -274,15 +274,14 @@ struct ThroughputPayloadView {
 
   MSCCLPP_HOST_DEVICE_INLINE ThroughputPayloadView(size_t maxRows, int hidden, int topK)
       : topK_(topK),
-        numScales_(dispatchNumScales(DispatchDataType::FP8_E4M3, hidden)),
+        scaleBytes_(dispatchNumScales(DispatchDataType::MXFP8_E4M3, hidden)),
         topKIndicesOffset_(
             configAlign<size_t>(maxRows * static_cast<size_t>(hidden) * sizeof(Bf16), BufferAlignmentBytes)),
         topKValuesOffset_(configAlign<size_t>(topKIndicesOffset_ + maxRows * static_cast<size_t>(topK_) * sizeof(int),
                                               BufferAlignmentBytes)),
         scaleFactorsOffset_(configAlign<size_t>(
             topKValuesOffset_ + maxRows * static_cast<size_t>(topK_) * sizeof(float), BufferAlignmentBytes)),
-        numBytes_(configAlign<size_t>(scaleFactorsOffset_ + maxRows * static_cast<size_t>(numScales_) * sizeof(float),
-                                      BufferAlignmentBytes)) {}
+        numBytes_(configAlign<size_t>(scaleFactorsOffset_ + maxRows * scaleBytes_, BufferAlignmentBytes)) {}
 
   template <typename T>
   MSCCLPP_HOST_DEVICE_INLINE T* data(void* base) const {
@@ -310,12 +309,14 @@ struct ThroughputPayloadView {
     return reinterpret_cast<const float*>(static_cast<const uint8_t*>(base) + topKValuesOffset_) + row * topK_;
   }
 
-  MSCCLPP_HOST_DEVICE_INLINE float* scaleFactors(void* base, int64_t row) const {
-    return reinterpret_cast<float*>(static_cast<uint8_t*>(base) + scaleFactorsOffset_) + row * numScales_;
+  template <typename T = float>
+  MSCCLPP_HOST_DEVICE_INLINE T* scaleFactors(void* base, int64_t row) const {
+    return reinterpret_cast<T*>(static_cast<uint8_t*>(base) + scaleFactorsOffset_ + row * scaleBytes_);
   }
 
-  MSCCLPP_HOST_DEVICE_INLINE const float* scaleFactors(const void* base, int64_t row) const {
-    return reinterpret_cast<const float*>(static_cast<const uint8_t*>(base) + scaleFactorsOffset_) + row * numScales_;
+  template <typename T = float>
+  MSCCLPP_HOST_DEVICE_INLINE const T* scaleFactors(const void* base, int64_t row) const {
+    return reinterpret_cast<const T*>(static_cast<const uint8_t*>(base) + scaleFactorsOffset_ + row * scaleBytes_);
   }
 };
 
