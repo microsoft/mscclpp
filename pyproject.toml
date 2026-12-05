@@ -42,6 +42,15 @@ benchmark = [
     "netifaces",
     "matplotlib",
 ]
+moe-benchmark = [
+    "torch>=2.1",
+    "PyYAML>=6",
+]
+moe-flashinfer = [
+    "mscclpp[moe-benchmark]",
+    "flashinfer-python>=0.7.1",
+    "nvidia-cutlass-dsl>=4.8.0",
+]
 test = [
     "pytest",
     "mpi4py",
