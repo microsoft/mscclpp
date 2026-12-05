@@ -101,6 +101,10 @@ class MoELayerBackend(ABC):
     def supports_phases(self) -> bool:
         return False
 
+    def weight_sha256(self) -> str | None:
+        """Optional SHA-256 digest of initialized local expert weights for provenance."""
+        return None
+
     def reference_output(self, inputs: Any, topk_ids: Any, topk_weights: Any) -> tuple[Any, Any | None]:
         raise NotImplementedError(f"{type(self).__name__} does not implement a reference checker")
 

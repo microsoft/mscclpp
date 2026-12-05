@@ -15,7 +15,14 @@ import numpy as np
 from .backends import MoELayerBackend, create_layer_backend
 from .config import MoEBenchConfig, build_parser, config_from_args
 from .reference import CHECK_ATOL, CHECK_RTOL, ROUNDING_SLACK, compare_outputs, make_input
-from .results import format_summary, summarize_run, write_json
+from .results import (
+    collect_installed_versions,
+    digest_arrays,
+    digest_strings,
+    format_summary,
+    summarize_run,
+    write_json,
+)
 from .routing import generate_routing
 from .traffic import load_summary, send_counts, traffic_summary
 
@@ -204,6 +211,11 @@ def run_benchmark(
     owned = backend is None
     backend = create_layer_backend(config.backend, config, rank, device) if owned else backend
     try:
+        route_sha = digest_arrays(plan.topk_ids, plan.topk_weights)
+        try:
+            input_sha = digest_arrays(inputs[: plan.active_tokens])
+        except Exception:
+            input_sha = None
         backend.setup(inputs, topk_ids, topk_weights, active_tokens=plan.active_tokens, local_counts=local_counts)
         has_layer_graph = backend.capture_graph(config.graph, config.effective_graph_batch)
 
@@ -256,9 +268,27 @@ def run_benchmark(
             }
 
         reports = dist_ops.all_gather_object({"totals_us": totals_us, "phases_us": phases_us})
+        prov_reports = dist_ops.all_gather_object(
+            {"route_sha256": route_sha, "input_sha256": input_sha, "weight_sha256": backend.weight_sha256()}
+        )
+        route_shas = [p["route_sha256"] for p in prov_reports]
+        input_shas = [p["input_sha256"] for p in prov_reports]
+        weight_shas = [p["weight_sha256"] for p in prov_reports]
+        provenance = {
+            "route_sha256": digest_strings(route_shas),
+            "input_sha256": digest_strings(input_shas) if all(input_shas) else None,
+            "weight_sha256": digest_strings(weight_shas) if all(weight_shas) else None,
+            "route_sha256_by_rank": route_shas,
+            "input_sha256_by_rank": input_shas if all(input_shas) else None,
+            "weight_sha256_by_rank": weight_shas if all(weight_shas) else None,
+        }
+        if config.route_file is not None:
+            provenance["route_file"] = str(config.route_file)
         meta = {
             "hostname": platform.node(),
             "python_version": platform.python_version(),
+            "versions": collect_installed_versions(),
+            "provenance": provenance,
             **(hardware_info or {}),
             **backend.metadata(),
             "timing_methodology": {

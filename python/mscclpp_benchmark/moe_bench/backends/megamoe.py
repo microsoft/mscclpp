@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import time
 from typing import Any
 
 from ..config import MoEBenchConfig
+from ..results import digest_arrays, digest_strings
 from .base import MoELayerBackend
 
 
@@ -31,6 +33,7 @@ class MegaMoELayer(MoELayerBackend):
         super().__init__(config, rank, device)
         self.context = self.bootstrap = self.communicator = self.mm_config = self.layer_graph = None
         self.inputs = self.ids = self.scores = self.output = self._weights = None
+        self._weight_digest: str | None = None
         self._active_tokens = config.tokens_per_rank
         self._meta: dict[str, Any] = {}
 
@@ -87,8 +90,20 @@ class MegaMoELayer(MoELayerBackend):
         addr, port = os.environ.get("MASTER_ADDR", "127.0.0.1"), cfg.bootstrap_port or (
             int(os.environ.get("MASTER_PORT", "29500")) + 1
         )
-        self.bootstrap = TcpBootstrap.create(self.rank, cfg.world_size)
-        self.bootstrap.initialize(f"{addr}:{port}")
+        last_exc: Exception | None = None
+        for attempt in range(cfg.bootstrap_retries):
+            try:
+                self.bootstrap = TcpBootstrap.create(self.rank, cfg.world_size)
+                self.bootstrap.initialize(f"{addr}:{port}")
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                self.bootstrap = None
+                if attempt + 1 < cfg.bootstrap_retries:
+                    time.sleep(0.5 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
         self.communicator = Communicator(self.bootstrap)
 
         gen = torch.Generator(device=self.device).manual_seed(cfg.seed + 100_000 + self.rank)
@@ -111,6 +126,10 @@ class MegaMoELayer(MoELayerBackend):
             weights.extend((vals, sfs))
 
         self.context = MegaMoE(self.mm_config, self.communicator, *weights, kernel=kernel)
+        try:
+            self._weight_digest = digest_strings([digest_arrays(w) for w in weights])
+        except Exception:
+            self._weight_digest = None
         self._weights = weights if cfg.check else None
         self.inputs = inputs[: self._active_tokens]
         if cfg.input_mode == "direct":
@@ -243,6 +262,9 @@ class MegaMoELayer(MoELayerBackend):
             cfg.activation_scale if cfg.is_static_fp8 else 1.0
         )
         return local_sum.to(self.device, torch.bfloat16), None
+
+    def weight_sha256(self) -> str | None:
+        return self._weight_digest
 
     def metadata(self) -> dict[str, Any]:
         return dict(self._meta)

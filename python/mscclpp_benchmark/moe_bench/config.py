@@ -47,6 +47,7 @@ class MoEBenchConfig:
     top_k: int = 8
     activation: str = "swiglu"
     routing: str = "balanced"
+    route_file: str | None = None
     volume: str = "uniform"
     zipf_alpha: float = 1.2
     lognormal_sigma: float = 0.85
@@ -68,6 +69,7 @@ class MoEBenchConfig:
     cache_dir: str | None = None
     w4_profile: str | None = None
     bootstrap_port: int | None = None
+    bootstrap_retries: int = 3
     graph: str = "layer"
     graph_batch: int = 10
     graph_timing: str = "isolated"
@@ -148,6 +150,8 @@ class MoEBenchConfig:
             raise ValueError("--graph-timing steady-state requires --graph layer")
         if self.warmup < 0 or self.iterations < 1 or self.frame < 0 or not 0 <= self.seed < 2**63:
             raise ValueError("Invalid warmup, iterations, frame, or seed")
+        if type(self.bootstrap_retries) is not int or self.bootstrap_retries < 1:
+            raise ValueError(f"bootstrap_retries must be a positive integer; got {self.bootstrap_retries!r}")
         for name in ("rtol", "atol"):
             val = getattr(self, name)
             if val is not None and (
@@ -235,6 +239,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=ROUTING_PRESETS,
         help="Routing preset (default: balanced)",
     )
+    p.add_argument(
+        "--route-file",
+        help="Optional pre-generated .npz route frame (counts, ids, weights) for deterministic replay",
+    )
     p.add_argument("--volume", choices=("uniform", "ragged"), help="Per-rank token volume (default: uniform)")
     p.add_argument("--zipf-alpha", type=float, help="Zipf exponent (default: 1.2)")
     p.add_argument("--lognormal-sigma", type=float, help="LogNormal sigma (default: 0.85)")
@@ -269,6 +277,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cache-dir", help="MegaMoE kernel JIT cache directory")
     p.add_argument("--w4-profile", nargs="?", const="", help="MegaMoE W4A8 kernel profile JSON")
     p.add_argument("--bootstrap-port", type=int, help="MSCCL++ TcpBootstrap port")
+    p.add_argument("--bootstrap-retries", type=int, help="Bounded TcpBootstrap initialization attempts (default: 3)")
     p.add_argument("--graph", choices=("none", "mlp", "layer"), help="CUDA graph mode (default: layer)")
     p.add_argument("--graph-batch", type=int, help="Calls captured per layer graph replay (default: 10)")
     p.add_argument(

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from pathlib import Path
 import random
 
 import numpy as np
@@ -168,11 +169,58 @@ def _hotspot_pop(cfg: MoEBenchConfig) -> np.ndarray:
     return pop
 
 
+def load_route_file(path: str | Path, config: MoEBenchConfig, rank: int) -> RoutingPlan:
+    """Load and validate a pre-generated ``(counts, ids, weights)`` ``.npz`` route frame."""
+    with np.load(Path(path), allow_pickle=False) as archive:
+        missing = [k for k in ("counts", "ids", "weights") if k not in archive]
+        if missing:
+            raise ValueError(f"Route file {path} missing required arrays: {', '.join(missing)}")
+        counts = np.asarray(archive["counts"])
+        ids = np.asarray(archive["ids"])
+        weights = np.asarray(archive["weights"])
+
+    if counts.ndim != 1 or counts.shape[0] != config.world_size or not np.issubdtype(counts.dtype, np.integer):
+        raise ValueError(
+            f"route_file counts must be 1D int array of length {config.world_size}; got {counts.shape}/{counts.dtype}"
+        )
+    counts_i64 = counts.astype(np.int64, copy=False)
+    if not (counts_i64 > 0).all():
+        raise ValueError("route_file counts must be strictly positive for every rank")
+    total_tokens = int(counts_i64.sum())
+    expected_shape = (total_tokens, config.top_k)
+    if ids.shape != expected_shape or not np.issubdtype(ids.dtype, np.integer):
+        raise ValueError(f"route_file ids must be integer array of shape {expected_shape}; got {ids.shape}/{ids.dtype}")
+    if weights.shape != expected_shape or not np.issubdtype(weights.dtype, np.floating):
+        raise ValueError(
+            f"route_file weights must be float array of shape {expected_shape}; got {weights.shape}/{weights.dtype}"
+        )
+    ids_i64 = ids.astype(np.int64, copy=False)
+    weights_f32 = weights.astype(np.float32, copy=False)
+    if not ((ids_i64 >= 0).all() and (ids_i64 < config.num_experts).all()):
+        raise ValueError(f"route_file ids must lie in [0, {config.num_experts})")
+    if config.top_k > 1 and not (np.diff(np.sort(ids_i64, axis=1), axis=1) > 0).all():
+        raise ValueError("route_file ids contain duplicate experts within a token")
+    if not (np.isfinite(weights_f32).all() and (weights_f32 > 0).all()):
+        raise ValueError("route_file weights must be finite and strictly positive")
+    if not np.allclose(weights_f32.sum(axis=1), 1.0, atol=1e-5, rtol=0.0):
+        raise ValueError("route_file weights must sum to 1.0 per token")
+
+    cap = int(counts_i64.max())
+    if config.backend == "unfused" and config.comm == "nccl-ep" and config.comm_mode == "throughput" and cap % 2:
+        raise ValueError(f"nccl-ep throughput requires even route_file capacity_tokens; got {cap}")
+    offsets = np.cumsum(counts_i64)[:-1]
+    rank_ids = np.split(ids_i64, offsets)[rank].copy()
+    rank_weights = np.split(weights_f32, offsets)[rank].copy()
+    return RoutingPlan(rank, config.world_size, counts_i64.tolist(), cap, rank_ids, rank_weights)
+
+
 def generate_routing(config: MoEBenchConfig, rank: int) -> RoutingPlan:
     """Generate deterministic per-rank routing IDs, normalized weights, and volume plan."""
     config.validate()
     if type(rank) is not int or not 0 <= rank < config.world_size:
         raise ValueError(f"rank must be in [0, {config.world_size})")
+    if config.route_file is not None:
+        return load_route_file(config.route_file, config, rank)
     world, experts, le, top_k = config.world_size, config.num_experts, config.experts_per_rank, config.top_k
     counts_by_rank = active_token_counts(config.tokens_per_rank, config.volume, world, config.seed, config.frame)
     cap = config.tokens_per_rank + volume_amplitude(config.tokens_per_rank, config.volume, world)

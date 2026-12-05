@@ -5,15 +5,78 @@
 
 from __future__ import annotations
 
+import hashlib
+from importlib.metadata import PackageNotFoundError, version as pkg_version
 import json
 import math
 from pathlib import Path
 import statistics
 
+import numpy as np
+
 from .traffic import format_traffic_table
 
 SCHEMA_VERSION = 1
 PHASES = ("dispatch", "compute", "combine", "total")
+
+_OPTIONAL_PACKAGES = (
+    ("torch", "torch"),
+    ("mscclpp", "mscclpp"),
+    ("flashinfer_python", "flashinfer-python"),
+    ("nvidia_cutlass_dsl", "nvidia-cutlass-dsl"),
+    ("nccl_extensions", "nccl-extensions"),
+    ("nccl4py", "nccl4py"),
+    ("nvidia_nccl_cu13", "nvidia-nccl-cu13"),
+    ("deep_ep", "deep_ep"),
+)
+
+
+def collect_installed_versions() -> dict[str, str]:
+    """Collect installed versions of benchmark and backend packages without failing on missing extras."""
+    versions: dict[str, str] = {}
+    for key, dist_name in _OPTIONAL_PACKAGES:
+        try:
+            versions[key] = pkg_version(dist_name)
+        except PackageNotFoundError:
+            continue
+    try:
+        import torch
+
+        if getattr(torch, "version", None) is not None and getattr(torch.version, "cuda", None) is not None:
+            versions["torch_cuda"] = str(torch.version.cuda)
+        if "torch" not in versions and getattr(torch, "__version__", None):
+            versions["torch"] = str(torch.__version__)
+    except ImportError:
+        pass
+    return versions
+
+
+def digest_arrays(*arrays) -> str:
+    """Deterministic SHA-256 over array/tensor dtype, shape, and raw contiguous bytes."""
+    h = hashlib.sha256()
+    for item in arrays:
+        if hasattr(item, "detach"):
+            import torch
+
+            t = item.detach().contiguous()
+            dtype_str = str(t.dtype)
+            shape = list(t.shape)
+            raw = t.view(torch.uint8).cpu().numpy()
+        else:
+            a = np.ascontiguousarray(item)
+            dtype_str = a.dtype.str
+            shape = list(a.shape)
+            raw = a
+        h.update(json.dumps([dtype_str, shape], separators=(",", ":")).encode())
+        h.update(memoryview(raw).cast("B"))
+    return h.hexdigest()
+
+
+def digest_strings(values: list[str]) -> str:
+    """Deterministic SHA-256 over an ordered list of strings (e.g., per-rank digests)."""
+    h = hashlib.sha256()
+    h.update(json.dumps(values, separators=(",", ":")).encode())
+    return h.hexdigest()
 
 
 def percentile(ordered: list[float], fraction: float) -> float:
@@ -59,6 +122,36 @@ def stability_diagnostics(samples: list[float], *, max_drift_pct: float = 5.0) -
         "split_prefix_pass": split_med <= max_drift_pct
         and split_p95 <= max_drift_pct * 2.0
         and pref_med <= max_drift_pct,
+    }
+
+
+def between_run_diagnostics(run_values: list[float], *, max_spread_pct: float = 5.0) -> dict:
+    """Check min-max spread across repeated or paired AB/BA runs for the same cell."""
+    n = len(run_values)
+    if n < 2:
+        val = float(run_values[0]) if n == 1 else None
+        return {
+            "run_count": n,
+            "max_spread_pct_threshold": max_spread_pct,
+            "min_us": val,
+            "max_us": val,
+            "median_us": val,
+            "spread_pct": None,
+            "between_pair_pass": None,
+        }
+    vals = [float(v) for v in run_values]
+    if any(not math.isfinite(v) or v <= 0 for v in vals):
+        raise ValueError("Between-run latency values must be finite and positive")
+    lo, hi, med = min(vals), max(vals), statistics.median(vals)
+    spread_pct = (hi - lo) / max(med, 1e-9) * 100.0
+    return {
+        "run_count": n,
+        "max_spread_pct_threshold": max_spread_pct,
+        "min_us": lo,
+        "max_us": hi,
+        "median_us": med,
+        "spread_pct": spread_pct,
+        "between_pair_pass": spread_pct <= max_spread_pct,
     }
 
 
@@ -121,6 +214,64 @@ def summarize_run(
         "correctness": correctness,
         "ranks": per_rank,
     }
+
+
+def workload_signature(summary: dict) -> tuple[int, int, int, int, int]:
+    """Return ``(world_size, hidden, intermediate, num_experts, top_k)`` for a summary record."""
+    cfg = summary["config"]
+    world = int(
+        cfg.get("world_size")
+        or len(summary.get("ranks", []))
+        or len(summary.get("traffic", {}).get("per_rank", []))
+        or 1
+    )
+    hidden = int(cfg["hidden"])
+    inter = int(cfg["intermediate"])
+    experts = int(cfg.get("num_experts") or (int(cfg["experts_per_rank"]) * world))
+    topk = int(cfg["top_k"])
+    return (world, hidden, inter, experts, topk)
+
+
+def workload_tag(sig: tuple[int, int, int, int, int]) -> str:
+    w, h, i, e, k = sig
+    return f"EP{w} H{h} I{i} E{e} K{k}"
+
+
+def series_label(
+    summary: dict,
+    *,
+    workload: str | None = None,
+    include_sm_margin: bool = False,
+    include_input_mode: bool = False,
+) -> str:
+    """Build a concise, distinguishing series label for a benchmark summary record."""
+    cfg = summary["config"]
+    graph = cfg.get("graph", "none")
+    batch = cfg.get("effective_graph_batch", 1)
+    graph_tag = f"graph={graph}x{batch}" if graph == "layer" and batch > 1 else f"graph={graph}"
+    if cfg["backend"] == "unfused":
+        details = [cfg["compute"]]
+        if cfg.get("comm") == "mscclpp-ep" and cfg.get("combine_mode"):
+            details.append(cfg["combine_mode"])
+        details.append(graph_tag)
+        if cfg.get("volume") == "ragged":
+            details.append("ragged")
+        label = f"{cfg['comm']}/{cfg['comm_mode']}/{cfg['effective_layout']} ({', '.join(details)})"
+    else:
+        details = [f"{cfg['weight_dtype']}/{cfg['activation_dtype']}", graph_tag]
+        if cfg.get("volume") == "ragged":
+            details.append("ragged")
+        if include_input_mode and cfg.get("input_mode"):
+            details.append(cfg["input_mode"])
+        elif cfg.get("input_mode") == "direct":
+            details.append("direct")
+        if include_sm_margin and cfg.get("sm_margin") is not None:
+            details.append(f"sm={cfg['sm_margin']}")
+        if cfg.get("w4_profile") is not None:
+            prof = Path(cfg["w4_profile"]).name if cfg["w4_profile"] else "packaged"
+            details.append(f"profile={prof}")
+        label = f"{cfg['backend']} ({', '.join(details)})"
+    return f"{label} [{workload}]" if workload else label
 
 
 def write_json(path: str | Path, data: dict) -> Path:

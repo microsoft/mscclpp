@@ -1,64 +1,54 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Optional CLI to plot latency and relative delta across moe_bench JSON summaries."""
+"""Optional CLI to plot latency, min-max whiskers, and median/p95 relative delta."""
 
 from __future__ import annotations
 
 import argparse
 from collections import defaultdict
 import json
+import math
 from pathlib import Path
-import statistics
+from typing import Any
+
+from .results import between_run_diagnostics, series_label, workload_signature, workload_tag
 
 PALETTE = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9")
 MARKERS = ("o", "s", "^", "D", "v", "P")
+INK = "#253447"
+NEUTRAL = "#536174"
+STYLE = {
+    "font.family": "DejaVu Sans",
+    "font.size": 10,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.labelcolor": INK,
+    "text.color": INK,
+    "axes.edgecolor": "#a5b2c0",
+    "xtick.color": NEUTRAL,
+    "ytick.color": NEUTRAL,
+    "xtick.labelsize": 9,
+    "ytick.labelsize": 9,
+    "svg.fonttype": "none",
+    "svg.hashsalt": "mscclpp-moe-bench-v1",
+    "savefig.facecolor": "white",
+}
 
 
-def _workload_signature(summary: dict) -> tuple[int, int, int, int, int]:
-    cfg = summary["config"]
-    world = int(
-        cfg.get("world_size")
-        or len(summary.get("ranks", []))
-        or len(summary.get("traffic", {}).get("per_rank", []))
-        or 1
+def _series_label(
+    summary: dict,
+    *,
+    workload: str | None = None,
+    include_sm_margin: bool = False,
+    include_input_mode: bool = False,
+) -> str:
+    return series_label(
+        summary,
+        workload=workload,
+        include_sm_margin=include_sm_margin,
+        include_input_mode=include_input_mode,
     )
-    hidden = int(cfg["hidden"])
-    inter = int(cfg["intermediate"])
-    experts = int(cfg.get("num_experts") or (int(cfg["experts_per_rank"]) * world))
-    topk = int(cfg["top_k"])
-    return (world, hidden, inter, experts, topk)
-
-
-def _workload_tag(sig: tuple[int, int, int, int, int]) -> str:
-    w, h, i, e, k = sig
-    return f"EP{w} H{h} I{i} E{e} K{k}"
-
-
-def _series_label(summary: dict, *, workload_tag: str | None = None) -> str:
-    cfg = summary["config"]
-    graph = cfg.get("graph", "none")
-    batch = cfg.get("effective_graph_batch", 1)
-    graph_tag = f"graph={graph}x{batch}" if graph == "layer" and batch > 1 else f"graph={graph}"
-    if cfg["backend"] == "unfused":
-        details = [cfg["compute"]]
-        if cfg.get("comm") == "mscclpp-ep" and cfg.get("combine_mode"):
-            details.append(cfg["combine_mode"])
-        details.append(graph_tag)
-        if cfg.get("volume") == "ragged":
-            details.append("ragged")
-        label = f"{cfg['comm']}/{cfg['comm_mode']}/{cfg['effective_layout']} ({', '.join(details)})"
-    else:
-        details = [f"{cfg['weight_dtype']}/{cfg['activation_dtype']}", graph_tag]
-        if cfg.get("volume") == "ragged":
-            details.append("ragged")
-        if cfg.get("input_mode") == "direct":
-            details.append("direct")
-        if cfg.get("w4_profile") is not None:
-            prof = Path(cfg["w4_profile"]).name if cfg["w4_profile"] else "packaged"
-            details.append(f"profile={prof}")
-        label = f"{cfg['backend']} ({', '.join(details)})"
-    return f"{label} [{workload_tag}]" if workload_tag else label
 
 
 def load_summaries(paths: list[Path]) -> list[dict]:
@@ -68,105 +58,210 @@ def load_summaries(paths: list[Path]) -> list[dict]:
     return records
 
 
-def _aggregate_records(records: list[dict]) -> dict[str, dict[str, list[tuple[int, float, float, bool]]]]:
-    """Group records by (routing, series_label[+workload], tokens), taking medians over repeated runs."""
-    workloads = {_workload_signature(rec) for rec in records}
+def _aggregate_records(records: list[dict]) -> dict[str, dict[str, dict[int, dict[str, Any]]]]:
+    """Group records by ``(routing, series_label, tokens)`` with min/median/max and stability."""
+    workloads = {workload_signature(rec) for rec in records}
     include_workload = len(workloads) > 1
+    megamoe_recs = [r for r in records if r["config"].get("backend") == "megamoe"]
+    include_sm_margin = len({r["config"].get("sm_margin") for r in megamoe_recs}) > 1
+    include_input_mode = len({r["config"].get("input_mode") for r in megamoe_recs}) > 1
+
     raw: dict[str, dict[str, dict[int, list[tuple[float, float, bool]]]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(list))
     )
     for rec in records:
         lat = rec["latency"]["slowest_rank"]
-        stable = rec.get("stability", {}).get("split_prefix_pass") is not False
-        tag = _workload_tag(_workload_signature(rec)) if include_workload else None
-        raw[rec["config"]["routing"]][_series_label(rec, workload_tag=tag)][
-            int(rec["config"]["tokens_per_rank"])
-        ].append((float(lat["median_us"]), float(lat["p95_us"]), stable))
-    aggregated: dict[str, dict[str, list[tuple[int, float, float, bool]]]] = {}
+        split_ok = rec.get("stability", {}).get("split_prefix_pass") is not False
+        tag = workload_tag(workload_signature(rec)) if include_workload else None
+        lbl = _series_label(
+            rec,
+            workload=tag,
+            include_sm_margin=include_sm_margin,
+            include_input_mode=include_input_mode,
+        )
+        raw[rec["config"]["routing"]][lbl][int(rec["config"]["tokens_per_rank"])].append(
+            (float(lat["median_us"]), float(lat["p95_us"]), split_ok)
+        )
+
+    aggregated: dict[str, dict[str, dict[int, dict[str, Any]]]] = {}
     for routing, by_lbl in raw.items():
         aggregated[routing] = {}
         for lbl, by_tok in by_lbl.items():
-            aggregated[routing][lbl] = [
-                (
-                    tok,
-                    statistics.median(v[0] for v in vals),
-                    statistics.median(v[1] for v in vals),
-                    all(v[2] for v in vals),
+            cells: dict[int, dict[str, Any]] = {}
+            for tok, vals in sorted(by_tok.items()):
+                med_diag = between_run_diagnostics([v[0] for v in vals])
+                p95_diag = between_run_diagnostics([v[1] for v in vals])
+                stable = (
+                    all(v[2] for v in vals)
+                    and (med_diag["between_pair_pass"] is not False)
+                    and (p95_diag["between_pair_pass"] is not False)
                 )
-                for tok, vals in sorted(by_tok.items())
-            ]
+                cells[tok] = {
+                    "count": len(vals),
+                    "median": med_diag,
+                    "p95": p95_diag,
+                    "stable": stable,
+                }
+            aggregated[routing][lbl] = cells
     return aggregated
 
 
-def render_plots(records: list[dict], out_dir: Path, *, title: str | None = None) -> list[Path]:
-    import matplotlib
+def _setup_token_axis(ax, budgets: list[int]) -> None:
+    from matplotlib.ticker import FixedLocator, NullLocator, StrMethodFormatter
 
-    matplotlib.use("Agg")
+    ax.set_xscale("log", base=2)
+    pad = 0.5 if len(budgets) == 1 else 0.37
+    ax.set_xlim(budgets[0] * (2**-pad), budgets[-1] * (2**pad))
+    ax.xaxis.set_major_locator(FixedLocator(budgets))
+    ax.xaxis.set_major_formatter(StrMethodFormatter("{x:g}"))
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.set_axisbelow(True)
+    ax.grid(True, axis="y", color="#e0e6ed", linewidth=0.65)
+
+
+def _draw_gap(ax, token: int) -> None:
+    ax.plot(token, 0.055, marker="x", color=NEUTRAL, ls="none", ms=5, transform=ax.get_xaxis_transform(), zorder=4)
+
+
+def _save_figure(fig, out_dir: Path, stem: str, outputs: list[Path]) -> None:
+    for ext in ("png", "svg"):
+        target = out_dir / f"{stem}.{ext}"
+        meta = {"Date": None} if ext == "svg" else {}
+        fig.savefig(target, format=ext, dpi=200, metadata=meta)
+        outputs.append(target)
+
+
+def render_plots(records: list[dict], out_dir: Path, *, title: str | None = None) -> list[Path]:
+    import matplotlib as mpl
+
+    mpl.use("Agg")
+    from matplotlib.lines import Line2D
     import matplotlib.pyplot as plt
+    from matplotlib.ticker import LogLocator, MaxNLocator, NullLocator, StrMethodFormatter
 
     out_dir.mkdir(parents=True, exist_ok=True)
     grouped = _aggregate_records(records)
     routings = sorted(grouped)
     labels = sorted({lbl for by_lbl in grouped.values() for lbl in by_lbl})
+    budgets = sorted({tok for by_lbl in grouped.values() for cells in by_lbl.values() for tok in cells})
     outputs: list[Path] = []
 
-    for idx_m, (metric, ylabel) in enumerate((("median", "Median latency (us)"), ("p95", "P95 latency (us)"))):
-        fig, axes = plt.subplots(1, len(routings), figsize=(4.5 * len(routings), 4.0), sharey=True, squeeze=False)
-        fig.suptitle(title or f"Unified MoE Benchmark — {metric} latency", fontsize=11)
-        legend_entries: dict[str, object] = {}
-        for ax, routing in zip(axes[0], routings):
-            ax.set(title=routing, xlabel="Tokens / rank")
-            ax.set_xscale("log", base=2)
-            ax.set_yscale("log", base=2)
-            ax.grid(True, axis="y", alpha=0.35)
-            for i, lbl in enumerate(labels):
-                pts = grouped[routing].get(lbl, [])
-                if not pts:
-                    continue
-                xs, ys = [p[0] for p in pts], [p[1 + idx_m] for p in pts]
-                col, mk = PALETTE[i % len(PALETTE)], MARKERS[i % len(MARKERS)]
-                (line,) = ax.plot(xs, ys, color=col, lw=1.3, alpha=0.85, label=lbl)
-                legend_entries.setdefault(lbl, line)
-                for x, y, (_, _, _, st) in zip(xs, ys, pts):
-                    ax.plot(x, y, color=col, marker=mk, ms=5.5, mfc=col if st else "white", mew=1.2)
-        axes[0][0].set_ylabel(ylabel)
-        if legend_entries:
-            fig.legend(
-                list(legend_entries.values()),
-                list(legend_entries.keys()),
-                loc="lower center",
-                ncol=min(len(legend_entries), 3),
-                frameon=False,
-                fontsize=8.5,
+    with mpl.rc_context(STYLE):
+        for metric, ylabel in (("median", "Median latency (us)"), ("p95", "P95 latency (us)")):
+            fig, axes = plt.subplots(
+                1, len(routings), figsize=(4.6 * len(routings), 4.3), sharey=True, squeeze=False, layout="constrained"
             )
-        fig.tight_layout(rect=(0, 0.08, 1, 0.93))
-        for ext in ("png", "svg"):
-            p = out_dir / f"latency_{metric}.{ext}"
-            fig.savefig(p, dpi=180)
-            outputs.append(p)
-        plt.close(fig)
+            fig.suptitle(title or f"Unified MoE Benchmark — {metric} latency", fontsize=11)
+            legend_entries: dict[str, Any] = {}
+            for ax, routing in zip(axes[0], routings):
+                _setup_token_axis(ax, budgets)
+                ax.set_title(routing, fontweight="semibold", pad=6)
+                ax.set_xlabel("Tokens / rank (log2)")
+                ax.set_yscale("log", base=2)
+                ax.yaxis.set_major_locator(LogLocator(base=2))
+                ax.yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+                ax.yaxis.set_minor_locator(NullLocator())
+                for i, lbl in enumerate(labels):
+                    cells = grouped[routing].get(lbl, {})
+                    if not cells:
+                        continue
+                    col, mk = PALETTE[i % len(PALETTE)], MARKERS[i % len(MARKERS)]
+                    # Use NaN for missing token budgets so lines never bridge across gaps.
+                    ys = [cells[t][metric]["median_us"] if t in cells else math.nan for t in budgets]
+                    (line,) = ax.plot(budgets, ys, color=col, lw=1.25, alpha=0.85, label=lbl)
+                    legend_entries.setdefault(lbl, line)
+                    for t in budgets:
+                        if t not in cells:
+                            _draw_gap(ax, t)
+                            continue
+                        cell = cells[t]
+                        diag = cell[metric]
+                        y = diag["median_us"]
+                        yerr = [[y - diag["min_us"]], [diag["max_us"] - y]] if cell["count"] >= 2 else None
+                        ax.errorbar(
+                            t,
+                            y,
+                            yerr=yerr,
+                            marker=mk,
+                            ls="none",
+                            color=col,
+                            markerfacecolor=col if cell["stable"] else "white",
+                            markeredgewidth=1.2,
+                            ms=5.2,
+                            capsize=3.2,
+                            elinewidth=1.0,
+                            zorder=3,
+                        )
+            axes[0][0].set_ylabel(ylabel)
+            handles = list(legend_entries.values()) + [
+                Line2D([], [], label="Stability pass", color=NEUTRAL, marker="o", ls="none", ms=5),
+                Line2D([], [], label="Descriptive only", color=NEUTRAL, marker="o", mfc="white", ls="none", ms=5),
+                Line2D([], [], label="Missing budget", color=NEUTRAL, marker="x", ls="none", ms=5),
+            ]
+            fig.legend(
+                handles=handles, loc="outside lower center", ncol=min(len(handles), 3), frameon=False, fontsize=8.5
+            )
+            _save_figure(fig, out_dir, f"latency_{metric}", outputs)
+            plt.close(fig)
 
-    if len(labels) == 2:
-        b_lbl, c_lbl = labels
-        fig, axes = plt.subplots(1, len(routings), figsize=(4.5 * len(routings), 3.6), sharey=True, squeeze=False)
-        fig.suptitle(title or f"Relative median delta: ({c_lbl} - {b_lbl}) / {b_lbl} (%)", fontsize=10)
-        for ax, routing in zip(axes[0], routings):
-            ax.set(title=routing, xlabel="Tokens / rank")
-            ax.set_xscale("log", base=2)
-            ax.axhline(0.0, color="#666666", lw=0.9)
-            ax.grid(True, axis="y", alpha=0.35)
-            bm = {t: m for t, m, _, _ in grouped[routing].get(b_lbl, [])}
-            cm = {t: m for t, m, _, _ in grouped[routing].get(c_lbl, [])}
-            xs = sorted(set(bm) & set(cm))
-            if xs:
-                ax.plot(xs, [100.0 * (cm[t] - bm[t]) / bm[t] for t in xs], color="#253447", marker="o", lw=1.3)
-        axes[0][0].set_ylabel("Median delta (%)")
-        fig.tight_layout(rect=(0, 0, 1, 0.92))
-        for ext in ("png", "svg"):
-            p = out_dir / f"delta_median.{ext}"
-            fig.savefig(p, dpi=180)
-            outputs.append(p)
-        plt.close(fig)
+        if len(labels) == 2:
+            b_lbl, c_lbl = labels
+            fig, axes = plt.subplots(
+                2,
+                len(routings),
+                figsize=(4.6 * len(routings), 6.6),
+                sharex=True,
+                sharey="row",
+                squeeze=False,
+                layout="constrained",
+            )
+            fig.suptitle(title or f"Relative latency delta: ({c_lbl} - {b_lbl}) / {b_lbl} (%)", fontsize=10.5)
+            for row_idx, (metric, ylabel) in enumerate((("median", "Median delta (%)"), ("p95", "P95 delta (%)"))):
+                for ax, routing in zip(axes[row_idx], routings):
+                    _setup_token_axis(ax, budgets)
+                    if row_idx == 0:
+                        ax.set_title(routing, fontweight="semibold", pad=6)
+                    else:
+                        ax.set_xlabel("Tokens / rank (log2)")
+                    ax.axhline(0.0, color="#7b8795", lw=0.9)
+                    ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
+                    b_cells = grouped[routing].get(b_lbl, {})
+                    c_cells = grouped[routing].get(c_lbl, {})
+                    ys = []
+                    for t in budgets:
+                        if t not in b_cells or t not in c_cells:
+                            ys.append(math.nan)
+                            _draw_gap(ax, t)
+                            continue
+                        b_d, c_d = b_cells[t][metric], c_cells[t][metric]
+                        delta = 100.0 * (c_d["median_us"] - b_d["median_us"]) / b_d["median_us"]
+                        ys.append(delta)
+                        stable = b_cells[t]["stable"] and c_cells[t]["stable"]
+                        yerr = None
+                        if b_cells[t]["count"] >= 2 or c_cells[t]["count"] >= 2:
+                            lo_d = 100.0 * (c_d["min_us"] - b_d["max_us"]) / b_d["max_us"]
+                            hi_d = 100.0 * (c_d["max_us"] - b_d["min_us"]) / b_d["min_us"]
+                            yerr = [[max(0.0, delta - lo_d)], [max(0.0, hi_d - delta)]]
+                        ax.errorbar(
+                            t,
+                            delta,
+                            yerr=yerr,
+                            marker="o",
+                            ls="none",
+                            color=INK,
+                            markerfacecolor=INK if stable else "white",
+                            markeredgewidth=1.2,
+                            ms=5.0,
+                            capsize=3.0,
+                            elinewidth=0.95,
+                            zorder=3,
+                        )
+                    ax.plot(budgets, ys, color=INK, lw=1.2, alpha=0.85)
+                    ax.margins(y=0.14)
+                axes[row_idx][0].set_ylabel(ylabel)
+            _save_figure(fig, out_dir, "delta_pct", outputs)
+            plt.close(fig)
+
     return outputs
 
 

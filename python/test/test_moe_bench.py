@@ -34,14 +34,19 @@ from mscclpp_benchmark.moe_bench.backends.unfused import UnfusedMoELayer
 from mscclpp_benchmark.moe_bench.config import ROUTING_PRESETS
 from mscclpp_benchmark.moe_bench.plot import _aggregate_records, _series_label, load_summaries, render_plots
 from mscclpp_benchmark.moe_bench.reference import CHECK_ATOL, CHECK_RTOL, ROUNDING_SLACK, compare_outputs
-from mscclpp_benchmark.moe_bench.results import stability_diagnostics
-from mscclpp_benchmark.moe_bench.routing import generate_routing
+from mscclpp_benchmark.moe_bench.results import (
+    between_run_diagnostics,
+    collect_installed_versions,
+    stability_diagnostics,
+)
+from mscclpp_benchmark.moe_bench.routing import generate_routing, load_route_file
 from mscclpp_benchmark.moe_bench.runner import (
     detect_distributed_env,
     execute_timed_loop,
     main as runner_main,
     resolve_rendezvous,
 )
+from mscclpp_benchmark.moe_bench.summarize import summarize_directory
 from mscclpp_benchmark.moe_bench.traffic import send_counts, traffic_summary
 
 
@@ -674,12 +679,12 @@ def test_plot_series_keys_distinguish_combine_mode_and_graph(tmp_path):
     r_local, r_direct = _rec(combine_mode="rank_local_reduce", med=60.0), _rec(combine_mode="direct_send", med=52.0)
     assert _series_label(r_local) != _series_label(r_direct)
     figs_cm = render_plots([r_local, r_direct], tmp_path / "figs_cm")
-    assert any(p.name == "delta_median.png" for p in figs_cm)
+    assert any(p.name == "delta_pct.png" for p in figs_cm)
 
     r_eager, r_graph = _rec(graph="none", med=75.0), _rec(graph="layer", batch=10, med=55.0)
     assert _series_label(r_eager) != _series_label(r_graph)
     figs_gr = render_plots([r_eager, r_graph], tmp_path / "figs_gr")
-    assert any(p.name == "delta_median.png" for p in figs_gr)
+    assert any(p.name == "delta_pct.png" for p in figs_gr)
 
 
 def test_rendezvous_multinode_requires_master_addr_and_single_rank_inits_pg(monkeypatch):
@@ -942,8 +947,10 @@ def test_plot_deduplicates_legend_distinguishes_volume_profile_and_aggregates_du
     # Duplicate (routing, label, tokens) aggregated via median (not overwritten or zigzagged).
     dup_a, dup_b, dup_c = _mk("balanced", 32, 50.0), _mk("balanced", 32, 70.0), _mk("balanced", 32, 90.0)
     agg = _aggregate_records([dup_a, dup_b, dup_c])
-    pts = agg["balanced"][_series_label(dup_a)]
-    assert len(pts) == 1 and pts[0][0] == 32 and pts[0][1] == pytest.approx(70.0)
+    cells = agg["balanced"][_series_label(dup_a)]
+    assert list(cells) == [32]
+    assert cells[32]["count"] == 3 and cells[32]["median"]["median_us"] == pytest.approx(70.0)
+    assert cells[32]["median"]["min_us"] == pytest.approx(50.0) and cells[32]["median"]["max_us"] == pytest.approx(90.0)
 
     # Series appearing ONLY in the second routing panel still renders cleanly with multi-axis legend.
     figs = render_plots([r_unif, r_prof], tmp_path / "figs_multi")
@@ -1086,4 +1093,295 @@ def test_plot_separates_heterogeneous_workloads_in_aggregation(tmp_path):
     assert len(series) == 2
     assert any("H4096" in k for k in series) and any("H8192" in k for k in series)
     figs = render_plots([r_4k, r_8k], tmp_path / "figs_shapes")
-    assert any(p.name == "delta_median.png" for p in figs)
+    assert any(p.name == "delta_pct.png" for p in figs)
+
+
+# ---------------------------------------------------------------------------
+# Tests for PR #947 + EP32 integration (route-file, provenance, versions,
+# summarize, between-run diagnostics, upgraded plots, bootstrap retries)
+# ---------------------------------------------------------------------------
+def test_route_file_replay_and_validation(tmp_path):
+    counts = np.array([5, 3, 4, 4], dtype=np.int32)
+    total = int(counts.sum())
+    ids = np.array([[i % 8, (i + 3) % 8] for i in range(total)], dtype=np.int32)
+    weights = np.full((total, 2), 0.5, dtype=np.float32)
+    npz_path = tmp_path / "frame0.npz"
+    np.savez_compressed(npz_path, counts=counts, ids=ids, weights=weights)
+
+    cfg = MoEBenchConfig(
+        world_size=4, gpus_per_node=4, experts_per_rank=2, top_k=2, tokens_per_rank=4, route_file=str(npz_path)
+    )
+    p0, p1 = generate_routing(cfg, 0), generate_routing(cfg, 1)
+    assert p0.active_tokens == 5 and p1.active_tokens == 3 and p0.capacity_tokens == 5
+    assert np.array_equal(p0.topk_ids, ids[:5]) and np.array_equal(p1.topk_ids, ids[5:8])
+    assert (p1.padded_ids()[3:] == -1).all() and (p1.padded_weights()[3:] == 0.0).all()
+
+    # Invalid route files fail closed.
+    bad_dup = tmp_path / "bad_dup.npz"
+    np.savez(bad_dup, counts=counts, ids=np.zeros((total, 2), dtype=np.int32), weights=weights)
+    with pytest.raises(ValueError, match="duplicate"):
+        load_route_file(bad_dup, cfg, 0)
+
+    bad_sum = tmp_path / "bad_sum.npz"
+    np.savez(bad_sum, counts=counts, ids=ids, weights=np.ones((total, 2), dtype=np.float32))
+    with pytest.raises(ValueError, match="sum to 1.0"):
+        load_route_file(bad_sum, cfg, 0)
+
+    bad_missing = tmp_path / "bad_missing.npz"
+    np.savez(bad_missing, counts=counts, ids=ids)
+    with pytest.raises(ValueError, match="missing required arrays"):
+        load_route_file(bad_missing, cfg, 0)
+
+    # Odd capacity_tokens rejected for nccl-ep throughput.
+    cfg_nccl = MoEBenchConfig(
+        world_size=4,
+        gpus_per_node=4,
+        comm="nccl-ep",
+        comm_mode="throughput",
+        graph="none",
+        experts_per_rank=2,
+        top_k=2,
+        tokens_per_rank=4,
+        route_file=str(npz_path),
+    )
+    with pytest.raises(ValueError, match="even route_file capacity_tokens"):
+        generate_routing(cfg_nccl, 0)
+
+
+def test_provenance_versions_and_route_file_in_run_benchmark(tmp_path):
+    counts = np.array([6], dtype=np.int32)
+    ids = np.array([[0, 1], [1, 2], [2, 3], [3, 0], [0, 2], [1, 3]], dtype=np.int32)
+    weights = np.tile(np.array([[0.4, 0.6]], dtype=np.float32), (6, 1))
+    npz_path = tmp_path / "single.npz"
+    np.savez(npz_path, counts=counts, ids=ids, weights=weights)
+
+    class _ProvenanceLayer(_MockLayer):
+        def weight_sha256(self) -> str:
+            return "a" * 64
+
+    cfg = MoEBenchConfig(
+        backend="unfused",
+        world_size=1,
+        gpus_per_node=1,
+        tokens_per_rank=6,
+        hidden=128,
+        intermediate=128,
+        experts_per_rank=4,
+        top_k=2,
+        route_file=str(npz_path),
+        graph="none",
+        warmup=1,
+        iterations=4,
+    )
+    x = np.random.default_rng(11).standard_normal((6, 128)).astype(np.float32)
+    clk1, clk2 = [0.0], [0.0]
+    s1 = run_benchmark(
+        cfg,
+        rank=0,
+        device="cpu",
+        backend=_ProvenanceLayer(cfg, 0, "cpu", clock=clk1),
+        inputs=x.copy(),
+        event_factory=_SpyEventFactory(clk1),
+        dist_ops=_SpyDistOps(1),
+    )
+    s2 = run_benchmark(
+        cfg,
+        rank=0,
+        device="cpu",
+        backend=_ProvenanceLayer(cfg, 0, "cpu", clock=clk2),
+        inputs=x.copy(),
+        event_factory=_SpyEventFactory(clk2),
+        dist_ops=_SpyDistOps(1),
+    )
+    p1, p2 = s1["metadata"]["provenance"], s2["metadata"]["provenance"]
+    assert len(p1["route_sha256"]) == 64 and p1["route_sha256"] == p2["route_sha256"]
+    assert len(p1["input_sha256"]) == 64 and p1["input_sha256"] == p2["input_sha256"]
+    assert len(p1["weight_sha256"]) == 64 and p1["weight_sha256"] == p2["weight_sha256"]
+    assert p1["route_file"] == str(npz_path)
+    assert isinstance(s1["metadata"]["versions"], dict)
+    assert isinstance(collect_installed_versions(), dict)
+
+
+def test_between_run_diagnostics_and_summarize_cli(tmp_path):
+    assert between_run_diagnostics([100.0])["between_pair_pass"] is None
+    tight = between_run_diagnostics([100.0, 102.0])
+    assert tight["between_pair_pass"] is True and tight["spread_pct"] < 5.0
+    wide = between_run_diagnostics([100.0, 120.0])
+    assert wide["between_pair_pass"] is False and wide["spread_pct"] > 5.0
+
+    def _write_run(name, *, backend, comm="mscclpp-ep", med=100.0, p95=105.0, split_ok=True):
+        cfg = MoEBenchConfig(
+            backend=backend,
+            comm=comm,
+            world_size=4,
+            gpus_per_node=4,
+            tokens_per_rank=32,
+            hidden=4096,
+            intermediate=4608,
+            experts_per_rank=4,
+            top_k=8,
+            routing="balanced",
+            graph="layer",
+            graph_batch=4,
+        )
+        payload = {
+            "schema_version": 1,
+            "config": cfg.to_dict(),
+            "metadata": {"versions": {"torch": "2.11.0"}, "provenance": {"route_sha256": "b" * 64}},
+            "latency": {
+                "slowest_rank": {"median_us": med, "p95_us": p95, "mean_us": med, "min_us": med, "max_us": p95},
+                "throughput_tokens_per_s": 4 * 32 * 1e6 / med,
+                "slowest_rank_samples_us": [med] * 10,
+                "phases": None,
+            },
+            "stability": {"split_prefix_pass": split_ok},
+            "correctness": {"status": "passed", "max_abs_error": 0.001, "max_tolerance_fraction": 0.1},
+        }
+        (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+        (tmp_path / f"{name}.status").write_text("0\n", encoding="utf-8")
+
+    # Repeated baseline runs + faster megamoe + partial failure (.status=1, no .json)
+    _write_run("moe-balanced-mscclpp-a", backend="unfused", comm="mscclpp-ep", med=100.0, p95=105.0)
+    _write_run("moe-balanced-mscclpp-b", backend="unfused", comm="mscclpp-ep", med=102.0, p95=107.0)
+    _write_run("moe-balanced-megamoe", backend="megamoe", med=50.5, p95=52.0)
+    (tmp_path / "moe-balanced-nccl").with_suffix(".status").write_text("1\n", encoding="utf-8")
+    (tmp_path / "versions.json").write_text(json.dumps({"mscclpp": "0.9.0"}), encoding="utf-8")
+
+    out = summarize_directory(tmp_path, versions_file=tmp_path / "versions.json")
+    assert (tmp_path / "results.json").exists() and (tmp_path / "results.csv").exists()
+    md = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "failed (exit 1)" in md and "2.00x" in md and "pair:PASS" in md and "mscclpp" in md
+    assert len(out["between_run"]) == 1 and out["versions"]["torch"] == "2.11.0"
+
+
+def test_plot_whiskers_gaps_sm_margin_and_deterministic_svg(tmp_path):
+    def _mk(routing, tokens, med, *, sm_margin=32, stable=True):
+        cfg = MoEBenchConfig(
+            backend="megamoe",
+            world_size=8,
+            gpus_per_node=4,
+            routing=routing,
+            tokens_per_rank=tokens,
+            sm_margin=sm_margin,
+            graph="layer",
+            graph_batch=4,
+        )
+        return {
+            "config": cfg.to_dict(),
+            "latency": {"slowest_rank": {"median_us": med, "p95_us": med * 1.08}},
+            "stability": {"split_prefix_pass": stable},
+        }
+
+    # Varying sm_margin separates series; repeated runs create whiskers; missing budget leaves a gap.
+    records = [
+        _mk("balanced", 16, 60.0, sm_margin=32),
+        _mk("balanced", 16, 62.0, sm_margin=32),
+        _mk("balanced", 64, 120.0, sm_margin=32),  # T=32 intentionally missing
+        _mk("balanced", 16, 55.0, sm_margin=16),
+        _mk("balanced", 32, 80.0, sm_margin=16),
+        _mk("balanced", 64, 110.0, sm_margin=16),
+    ]
+    agg = _aggregate_records(records)
+    labels = sorted(agg["balanced"])
+    assert len(labels) == 2 and any("sm=32" in s for s in labels) and any("sm=16" in s for s in labels)
+    figs = render_plots(records, tmp_path / "figs_upgraded")
+    names = {p.name for p in figs}
+    assert names == {
+        "latency_median.png",
+        "latency_median.svg",
+        "latency_p95.png",
+        "latency_p95.svg",
+        "delta_pct.png",
+        "delta_pct.svg",
+    }
+    svg_text = (tmp_path / "figs_upgraded" / "delta_pct.svg").read_text(encoding="utf-8")
+    assert "<dc:date>" not in svg_text
+
+
+def test_megamoe_bootstrap_retries(monkeypatch):
+    with pytest.raises(ValueError, match="bootstrap_retries"):
+        MoEBenchConfig(backend="megamoe", bootstrap_retries=0).validate()
+
+    class _FakeTensor:
+        def __init__(self, shape, dtype="f32", device="cpu"):
+            self.shape, self.dtype, self.device = shape, dtype, device
+
+        def copy_(self, other):
+            return self
+
+        def to(self, *a, **kw):
+            return self
+
+        def contiguous(self):
+            return self
+
+        def __getitem__(self, item):
+            return _FakeTensor(self.shape, self.dtype, self.device)
+
+        def __truediv__(self, other):
+            return self
+
+    fake_torch = SimpleNamespace(
+        float8_e4m3fn="fp8",
+        uint8="u8",
+        float32="f32",
+        int32="i32",
+        Generator=lambda device=None: SimpleNamespace(manual_seed=lambda s: None),
+        empty=lambda shape, dtype=None, device=None: _FakeTensor(shape, dtype, device),
+        empty_like=lambda t: _FakeTensor(t.shape, t.dtype, t.device),
+        randn=lambda shape, dtype=None, device=None, generator=None: _FakeTensor(shape, dtype, device),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr("mscclpp_benchmark.moe_bench.backends.megamoe.time.sleep", lambda _: None)
+
+    attempts = [0]
+
+    def _init_flaky(addr):
+        attempts[0] += 1
+        if attempts[0] < 3:
+            raise RuntimeError("transient socket reset")
+
+    mm_tuple = (
+        lambda boot: SimpleNamespace(),
+        SimpleNamespace(create=lambda r, w: SimpleNamespace(initialize=_init_flaky, barrier=lambda: None)),
+        lambda mm_cfg, comm, *w, kernel=None: SimpleNamespace(),
+        lambda **kw: SimpleNamespace(
+            is_w8a16=False, local_experts=1, hidden=kw["hidden"], intermediate=kw["intermediate"]
+        ),
+        lambda src: (src, src),
+        lambda src: (src, src),
+        lambda kcfg, cache_dir=None: None,
+        lambda mm_cfg, profile_path=None: None,
+    )
+    cfg = MoEBenchConfig(
+        backend="megamoe",
+        tokens_per_rank=4,
+        hidden=128,
+        intermediate=128,
+        experts_per_rank=1,
+        top_k=1,
+        graph="none",
+        bootstrap_retries=3,
+    )
+    layer = MegaMoELayer(cfg, 0, "cpu")
+    with mock.patch.object(layer, "_import_megamoe", return_value=mm_tuple):
+        layer.setup(_FakeTensor((4, 128)), _FakeTensor((4, 1)), _FakeTensor((4, 1)))
+    assert attempts[0] == 3
+
+    # Fails after exhausting retries.
+    attempts_fail = [0]
+
+    def _init_always_fail(addr):
+        attempts_fail[0] += 1
+        raise RuntimeError("unreachable")
+
+    mm_fail = (
+        mm_tuple[0],
+        SimpleNamespace(create=lambda r, w: SimpleNamespace(initialize=_init_always_fail)),
+        *mm_tuple[2:],
+    )
+    layer2 = MegaMoELayer(MoEBenchConfig(**{**cfg.__dict__, "bootstrap_retries": 2}), 0, "cpu")
+    with mock.patch.object(layer2, "_import_megamoe", return_value=mm_fail):
+        with pytest.raises(RuntimeError, match="unreachable"):
+            layer2.setup(_FakeTensor((4, 128)), _FakeTensor((4, 1)), _FakeTensor((4, 1)))
+    assert attempts_fail[0] == 2

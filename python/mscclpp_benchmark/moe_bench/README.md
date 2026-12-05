@@ -75,10 +75,10 @@ Use `--config <file.yaml>` to load defaults from a flat YAML mapping; explicitly
 | `--backend` | `unfused` | `unfused`, `megamoe`, or any registered backend name |
 | `--tokens`, `--hidden`, `--intermediate` | `128`, `4096`, `4608` | `flashinfer` requires `hidden` and `intermediate` divisible by 128 |
 | `--experts-per-rank`, `--num-experts`, `--top-k` | `16`, `None`, `8` | `num_experts = experts_per_rank * world_size`; `--num-experts` must divide evenly by `world_size` |
-| `--routing`, `--volume`, `--frame` | `balanced`, `uniform`, `0` | `--volume ragged` shifts top/bottom quarters by `±max(1, tokens // 4)` while conserving total tokens |
+| `--routing`, `--route-file`, `--volume`, `--frame` | `balanced`, `None`, `uniform`, `0` | `--route-file <path.npz>` replays pre-generated `(counts, ids, weights)` frames; `--volume ragged` shifts top/bottom quarters by `±max(1, tokens // 4)` while conserving total tokens |
 | `--comm`, `--comm-mode`, `--layout`, `--combine-mode` | `mscclpp-ep`, `latency`, auto, `rank_local_reduce` | `direct_send` requires `mscclpp-ep` + `latency` + `expert_major`; `nccl-ep` throughput requires even `capacity_tokens` and `--graph mlp\|none` |
 | `--compute`, `--weight-dtype`, `--activation-dtype` | `flashinfer`, `mxfp4`, `mxfp8` | `megamoe` supports `(mxfp4, mxfp8\|fp8_static)` and `(mxfp8, bf16)`; `--activation-scale` must be finite `> 0` and only for `fp8_static` |
-| `--input-mode`, `--sm-margin`, `--gate-up-clamp`, `--w4-profile`, `--cache-dir`, `--bootstrap-port` | `staged`, `32`, `-1.0`, `None`, `None`, `None` | MegaMoE options; omit `--w4-profile` for builtin AOT kernels |
+| `--input-mode`, `--sm-margin`, `--gate-up-clamp`, `--w4-profile`, `--cache-dir`, `--bootstrap-port`, `--bootstrap-retries` | `staged`, `32`, `-1.0`, `None`, `None`, `None`, `3` | MegaMoE options; omit `--w4-profile` for builtin AOT kernels; `--bootstrap-retries` sets bounded `TcpBootstrap.initialize` attempts (`>= 1`) |
 | `--graph`, `--graph-batch`, `--graph-timing` | `layer`, `10`, `isolated` | `graph` in `{none, mlp, layer}` (`megamoe` disallows `mlp`); `steady-state` requires `--graph layer` |
 | `--warmup`, `--iterations`, `--seed` | `10`, `50`, `42` | `warmup >= 0`, `iterations >= 1` |
 | `--check` / `--no-check`, `--rtol`, `--atol` | `false`, `0.05`, `0.01` | Verifies initial input, mutated input, and post-timing replay with BF16 partial rounding slack (`2^-6`) |
@@ -98,21 +98,27 @@ Use `--config <file.yaml>` to load defaults from a flat YAML mapping; explicitly
 | `intra_node_heavy` / `cross_node_heavy` | Node-scope locality using `gpus_per_node` (`world_size > gpus_per_node`) |
 | `weak_uneven` / `strong_uneven` | Persistent and rotating destination/expert hotspots (`--frame` rotates blocks) |
 
-## Timing Methodology, JSON Output & Plotting
+## Timing Methodology, JSON Output, Summaries & Plotting
 
 - Iterations are pipelined back-to-back on one non-default CUDA stream with pre-materialized CUDA events and no per-iteration barriers or stream synchronizations.
 - `--graph none` and `--graph mlp` report per-phase (`dispatch`, `compute`, `combine`) timings for unfused backends; `--graph layer` captures `--graph-batch` calls per replay and reports normalized per-call total latency.
-- `--json-output` writes `schema_version: 1` with top-level keys `config`, `metadata`, `latency` (`slowest_rank` median/p95/mean/min/max, `throughput_tokens_per_s`, `slowest_rank_samples_us`, `phases`), `stability`, `traffic` (`route_matrix`, `token_matrix`, `per_rank`), `expert_load`, `correctness`, and `ranks`. All numeric fields are finite JSON numbers (non-finite metrics serialize as `null`).
-- Stability checks (`stability.split_prefix_pass`, evaluated when `iterations >= 4`) pass when split-half median drift `<= 5%`, 75%-prefix median drift `<= 5%`, and split-half p95 drift `<= 10%`.
+- `--json-output` writes `schema_version: 1` with top-level keys `config`, `metadata`, `latency` (`slowest_rank` median/p95/mean/min/max, `throughput_tokens_per_s`, `slowest_rank_samples_us`, `phases`), `stability`, `traffic` (`route_matrix`, `token_matrix`, `per_rank`), `expert_load`, `correctness`, and `ranks`. `metadata.versions` records installed package versions, and `metadata.provenance` records SHA-256 digests (`route_sha256`, `input_sha256`, and `weight_sha256` when available) for paired A/B verification.
+- Stability checks (`stability.split_prefix_pass`, evaluated when `iterations >= 4`) pass when split-half median drift `<= 5%`, 75%-prefix median drift `<= 5%`, and split-half p95 drift `<= 10%`. Across repeated or paired AB/BA runs, `between_pair_pass` checks min–max spread `<= 5%` of the cell median.
 
-Render latency and pairwise delta charts from one or more JSON summaries:
+Summarize a directory of JSON summaries (and optional `.status` exit-code files) into `results.json`, `results.csv`, and `summary.md`:
+
+```bash
+python -m mscclpp_benchmark.moe_bench.summarize out/ --baseline mscclpp-ep
+```
+
+Render latency and 2-row median/p95 relative delta charts from one or more JSON summaries:
 
 ```bash
 python -m mscclpp_benchmark.moe_bench.plot \
   --inputs out/unfused_t*.json out/megamoe_t*.json --out-dir out/figures
 ```
 
-Outputs `latency_median.{png,svg}` and `latency_p95.{png,svg}` (log2 axes, filled markers when `split_prefix_pass` passes, hollow markers when it fails; repeated `(routing, series, tokens)` runs are aggregated by median). When exactly two distinct series are present, `delta_median.{png,svg}` is also written.
+Outputs `latency_median.{png,svg}` and `latency_p95.{png,svg}` with exact log2 token ticks, min–max whiskers across repeated runs, filled markers when stability limits pass (hollow when descriptive), and `×` gap markers for missing token budgets without bridging gaps. When two distinct series are present, a combined 2-row median + p95 relative delta figure `delta_pct.{png,svg}` is also written.
 
 ## Adding a Custom Backend
 

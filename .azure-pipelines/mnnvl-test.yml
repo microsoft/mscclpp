@@ -23,10 +23,12 @@ pr:
     - .azure-pipelines/mnnvl-test.yml
     - python/mscclpp/ep/**
     - python/mscclpp_benchmark/ep/**
+    - python/mscclpp_benchmark/moe_bench/**
     - src/ext/ep/**
     - test/deploy/install-ep-backends.sh
     - test/deploy/run-ep-benchmark.sh
     - test/deploy/summarize_ep_benchmark.py
+    - test/deploy/*moe*
 
 parameters:
 - name: vmssName
@@ -261,4 +263,119 @@ jobs:
     inputs:
       targetPath: $(Build.ArtifactStagingDirectory)/ep-benchmark-results
       artifact: ep-benchmark-results-$(System.JobAttempt)
+      publishLocation: pipeline
+
+- job: MoeBenchmark
+  displayName: Unified MoE layer benchmark (unfused EP + grouped-GEMM & fused)
+  timeoutInMinutes: 120
+  # Shares the GB200 nodes, container name, and deploy directory with EpBenchmark.
+  dependsOn: EpBenchmark
+  condition: succeededOrFailed()
+  strategy:
+    matrix:
+      cuda13:
+        containerImage: ghcr.io/microsoft/mscclpp/mscclpp:base-dev-cuda13.0
+  pool:
+    name: msccl-ci-gb200
+  container:
+    image: $[ variables['containerImage'] ]
+
+  steps:
+  - task: Bash@3
+    displayName: Generate deploy files
+    env:
+      NODE_IP1: $(GB200-IP1)
+      NODE_IP2: $(GB200-IP2)
+      NODE_IP3: $(GB200-IP3)
+      NODE_IP4: $(GB200-IP4)
+      NODE_COUNT: ${{ parameters.epBenchmarkNodes }}
+    inputs:
+      targetType: 'inline'
+      script: |
+        set -eu
+        DEPLOY_DIR="$(System.DefaultWorkingDirectory)/test/deploy"
+        ALL_NODES=("${NODE_IP1}" "${NODE_IP2}" "${NODE_IP3}" "${NODE_IP4}")
+        NODES=("${ALL_NODES[@]:0:${NODE_COUNT}}")
+
+        : > "${DEPLOY_DIR}/config"
+        : > "${DEPLOY_DIR}/hostfile"
+        : > "${DEPLOY_DIR}/hostfile_mpi"
+        for node in "${NODES[@]}"; do
+          if [ -z "${node}" ]; then
+            echo "Missing GB200 node IP for epBenchmarkNodes=${NODE_COUNT}" >&2
+            exit 1
+          fi
+          timeout 10 bash -c "cat < /dev/null > /dev/tcp/${node}/22" \
+            && echo "${node}:22 OPEN" || echo "${node}:22 UNREACHABLE"
+          printf 'Host %s\n  Port 22345\n  IdentityFile /root/mscclpp/sshkey\n  StrictHostKeyChecking no\n' \
+            "${node}" >> "${DEPLOY_DIR}/config"
+          echo "azhpcuser@${node}" >> "${DEPLOY_DIR}/hostfile"
+          echo "${node}" >> "${DEPLOY_DIR}/hostfile_mpi"
+        done
+
+        echo "##vso[task.setvariable variable=headNode]${NODES[0]}"
+
+  - template: templates/deploy.yml
+    parameters:
+      subscription: mscclpp-ci-h100
+      vmssName: ${{ parameters.vmssName }}
+      pilot: true
+      resourceGroup: mscclpp
+      gpuArch: '100a'
+      buildTests: 'false'
+      cmakeArgs: '-DMSCCLPP_USE_IB=OFF'
+      deployArgs: 'multi-node-test false cuda'
+      setupNvme: true
+
+  - template: templates/run-remote-task.yml
+    parameters:
+      name: InstallMoeBackends
+      displayName: Install PyTorch, NCCL-EP, and FlashInfer compute extras
+      runRemoteArgs: '--hostfile $(System.DefaultWorkingDirectory)/test/deploy/hostfile --user azhpcuser'
+      remoteScript: |
+        INSTALL_DEEPEP=0 INSTALL_MOE_EXTRAS=1 bash test/deploy/install-ep-backends.sh
+
+  - template: templates/run-remote-task.yml
+    parameters:
+      name: RunMoeBenchmark
+      displayName: Run unified MoE layer benchmark
+      runRemoteArgs: '--host $(headNode) --user azhpcuser'
+      remoteScript: |
+        export MOE_BENCH_LOG_DIR=/root/mscclpp/moe-benchmark-results
+        if [ "${{ parameters.epBenchmarkNodes }}" -gt 1 ]; then
+          export MOE_BENCH_HOSTFILE=/root/mscclpp/test/deploy/hostfile_mpi
+          export MOE_BENCH_NP=$(( ${{ parameters.epBenchmarkNodes }} * 4 ))
+          export MOE_BENCH_PPN=4
+          export MOE_BENCH_TCP_IF=$(GB200-MPI-TCP-IF-INCLUDE)
+          export MASTER_ADDR=$(headNode)
+        fi
+        bash test/deploy/run-moe-benchmark.sh
+
+  - task: Bash@3
+    name: CollectMoeResults
+    displayName: Collect MoE benchmark results
+    condition: and(succeededOrFailed(), ne(variables['headNode'], ''))
+    inputs:
+      targetType: 'inline'
+      script: |
+        set -eu
+        DEST="$(Build.ArtifactStagingDirectory)/moe-benchmark-results"
+        rm -rf "${DEST}"
+        if ! scp -r -i "${SSHKEYFILE_SECUREFILEPATH}" -o StrictHostKeyChecking=no \
+            "azhpcuser@$(headNode):/mnt/nvme/mscclpp-ci/mscclpp/moe-benchmark-results" "$(Build.ArtifactStagingDirectory)/"; then
+          echo "##vso[task.logissue type=warning]No MoE benchmark results found on $(headNode)"
+          exit 0
+        fi
+        ls -la "${DEST}"
+        if [ -f "${DEST}/summary.md" ]; then
+          echo "##vso[task.uploadsummary]${DEST}/summary.md"
+        fi
+        echo "##vso[task.setvariable variable=moeResultsCollected]true"
+
+  - task: PublishPipelineArtifact@1
+    displayName: Publish MoE benchmark results
+    condition: and(succeededOrFailed(), eq(variables['moeResultsCollected'], 'true'))
+    inputs:
+      targetPath: $(Build.ArtifactStagingDirectory)/moe-benchmark-results
+      artifact: moe-benchmark-results-$(System.JobAttempt)
       publishLocation: pipeline
