@@ -218,6 +218,12 @@ jobs:
       remoteScript: |
         INSTALL_MOE_EXTRAS=1 bash test/deploy/install-ep-backends.sh
 
+  - task: Bash@3
+    displayName: Record backend installation success
+    inputs:
+      targetType: 'inline'
+      script: echo "##vso[task.setvariable variable=backendsInstalled]true"
+
   - template: templates/run-remote-task.yml
     parameters:
       name: RunEpBenchmark
@@ -238,7 +244,7 @@ jobs:
   - task: Bash@3
     name: RunMoeBenchmark
     displayName: Run unified MoE layer benchmark
-    condition: and(succeededOrFailed(), succeeded('InstallBackends'))
+    condition: and(succeededOrFailed(), eq(variables['backendsInstalled'], 'true'))
     inputs:
       targetType: 'inline'
       script: |

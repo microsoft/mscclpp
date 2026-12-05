@@ -12,7 +12,14 @@ import math
 from pathlib import Path
 from typing import Any
 
-from .results import between_run_diagnostics, series_label, workload_signature, workload_tag
+from .results import (
+    between_run_diagnostics,
+    route_provenance_key,
+    route_provenance_tag,
+    series_label,
+    workload_signature,
+    workload_tag,
+)
 
 PALETTE = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9")
 MARKERS = ("o", "s", "^", "D", "v", "P")
@@ -40,15 +47,22 @@ def _series_label(
     summary: dict,
     *,
     workload: str | None = None,
+    route_tag: str | None = None,
     include_sm_margin: bool = False,
     include_input_mode: bool = False,
 ) -> str:
     return series_label(
         summary,
         workload=workload,
+        route_tag=route_tag,
         include_sm_margin=include_sm_margin,
         include_input_mode=include_input_mode,
     )
+
+
+def _token_key(val: Any) -> int | float:
+    f = float(val)
+    return int(f) if f.is_integer() else f
 
 
 def load_summaries(paths: list[Path]) -> list[dict]:
@@ -58,36 +72,46 @@ def load_summaries(paths: list[Path]) -> list[dict]:
     return records
 
 
-def _aggregate_records(records: list[dict]) -> dict[str, dict[str, dict[int, dict[str, Any]]]]:
-    """Group records by ``(routing, series_label, tokens)`` with min/median/max and stability."""
+def _aggregate_records(records: list[dict]) -> dict[str, dict[str, dict[int | float, dict[str, Any]]]]:
+    """Group records by ``(routing, series_label[+provenance], tokens)`` without merging mismatched routes."""
     workloads = {workload_signature(rec) for rec in records}
     include_workload = len(workloads) > 1
     megamoe_recs = [r for r in records if r["config"].get("backend") == "megamoe"]
     include_sm_margin = len({r["config"].get("sm_margin") for r in megamoe_recs}) > 1
     include_input_mode = len({r["config"].get("input_mode") for r in megamoe_recs}) > 1
 
-    raw: dict[str, dict[str, dict[int, list[tuple[float, float, bool]]]]] = defaultdict(
+    # Detect (routing, workload, tokens) cells that mix distinct routing provenance digests.
+    cell_provs: dict[tuple, set[str]] = defaultdict(set)
+    for rec in records:
+        cell_key = (rec["config"]["routing"], workload_signature(rec), _token_key(rec["config"]["tokens_per_rank"]))
+        cell_provs[cell_key].add(route_provenance_key(rec))
+
+    raw: dict[str, dict[str, dict[int | float, list[tuple[float, float, bool, str]]]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(list))
     )
     for rec in records:
         lat = rec["latency"]["slowest_rank"]
         split_ok = rec.get("stability", {}).get("split_prefix_pass") is True
-        tag = workload_tag(workload_signature(rec)) if include_workload else None
+        wsig = workload_signature(rec)
+        tok = _token_key(rec["config"]["tokens_per_rank"])
+        rprov = route_provenance_key(rec)
+        mixed_prov = len(cell_provs[(rec["config"]["routing"], wsig, tok)]) > 1
+        tag = workload_tag(wsig) if include_workload else None
+        rtag = route_provenance_tag(rprov) if mixed_prov else None
         lbl = _series_label(
             rec,
             workload=tag,
+            route_tag=rtag,
             include_sm_margin=include_sm_margin,
             include_input_mode=include_input_mode,
         )
-        raw[rec["config"]["routing"]][lbl][int(rec["config"]["tokens_per_rank"])].append(
-            (float(lat["median_us"]), float(lat["p95_us"]), split_ok)
-        )
+        raw[rec["config"]["routing"]][lbl][tok].append((float(lat["median_us"]), float(lat["p95_us"]), split_ok, rprov))
 
-    aggregated: dict[str, dict[str, dict[int, dict[str, Any]]]] = {}
+    aggregated: dict[str, dict[str, dict[int | float, dict[str, Any]]]] = {}
     for routing, by_lbl in raw.items():
         aggregated[routing] = {}
         for lbl, by_tok in by_lbl.items():
-            cells: dict[int, dict[str, Any]] = {}
+            cells: dict[int | float, dict[str, Any]] = {}
             for tok, vals in sorted(by_tok.items()):
                 med_diag = between_run_diagnostics([v[0] for v in vals])
                 p95_diag = between_run_diagnostics([v[1] for v in vals])
@@ -101,6 +125,7 @@ def _aggregate_records(records: list[dict]) -> dict[str, dict[str, dict[int, dic
                     "median": med_diag,
                     "p95": p95_diag,
                     "stable": stable,
+                    "route_prov": vals[0][3],
                 }
             aggregated[routing][lbl] = cells
     return aggregated
@@ -230,7 +255,11 @@ def render_plots(records: list[dict], out_dir: Path, *, title: str | None = None
                     c_cells = grouped[routing].get(c_lbl, {})
                     ys = []
                     for t in budgets:
-                        if t not in b_cells or t not in c_cells:
+                        if (
+                            t not in b_cells
+                            or t not in c_cells
+                            or b_cells[t].get("route_prov") != c_cells[t].get("route_prov")
+                        ):
                             ys.append(math.nan)
                             _draw_gap(ax, t)
                             continue

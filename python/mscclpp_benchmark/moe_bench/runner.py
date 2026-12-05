@@ -298,8 +298,19 @@ def run_benchmark(
                 "graph_timing": config.graph_timing if has_layer_graph else None,
             },
         }
+        config_dict = config.to_dict()
+        if config.route_file is not None:
+            counts = plan.active_tokens_per_rank
+            total_active = sum(counts)
+            config_dict["tokens_per_rank"] = (
+                total_active // config.world_size
+                if total_active % config.world_size == 0
+                else total_active / config.world_size
+            )
+            config_dict["resolved_capacity_tokens"] = plan.capacity_tokens
+            config_dict["volume"] = "uniform" if len(set(counts)) == 1 else "ragged"
         summary = summarize_run(
-            config_dict=config.to_dict(),
+            config_dict=config_dict,
             per_rank_totals_us=[r["totals_us"] for r in reports],
             per_rank_phases_us=[r["phases_us"] for r in reports],
             active_tokens_per_rank=plan.active_tokens_per_rank,

@@ -125,6 +125,12 @@ class UnfusedMoELayer(MoELayerBackend):
 
         tokens, counts_t = self.comm.dispatch()
         self.native_recv = tokens
+        if (
+            not self.comm.adapt_layout
+            and hasattr(self.compute, "set_expert_stride")
+            and getattr(tokens, "ndim", 0) >= 2
+        ):
+            self.compute.set_expert_stride(tokens.shape[1])
         if self.comm.adapt_layout and not self.uses_routed:
             rows = self.comm.combine_buffer.reshape(-1, self.config.hidden).shape[0]
             slots = [e * self.recv.shape[1] + r for e, c in enumerate(self.counts) for r in range(c)]

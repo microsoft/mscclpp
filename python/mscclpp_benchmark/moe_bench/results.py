@@ -237,10 +237,21 @@ def workload_tag(sig: tuple[int, int, int, int, int]) -> str:
     return f"EP{w} H{h} I{i} E{e} K{k}"
 
 
+def route_provenance_key(summary: dict) -> str:
+    """Return normalized routing SHA-256 provenance digest or ``'unverified'`` when absent."""
+    sha = ((summary.get("metadata") or {}).get("provenance") or {}).get("route_sha256")
+    return str(sha) if sha else "unverified"
+
+
+def route_provenance_tag(key: str) -> str:
+    return "route=unverified" if key == "unverified" else f"route={key[:8]}"
+
+
 def series_label(
     summary: dict,
     *,
     workload: str | None = None,
+    route_tag: str | None = None,
     include_sm_margin: bool = False,
     include_input_mode: bool = False,
 ) -> str:
@@ -267,11 +278,20 @@ def series_label(
             details.append("direct")
         if include_sm_margin and cfg.get("sm_margin") is not None:
             details.append(f"sm={cfg['sm_margin']}")
+        if cfg.get("combine_route_weights") is True:
+            details.append("combine_rw")
+        clamp = cfg.get("gate_up_clamp")
+        if clamp is not None and clamp >= 0:
+            details.append(f"clamp={clamp:g}")
+        scale = cfg.get("activation_scale")
+        if scale is not None:
+            details.append(f"scale={scale:g}")
         if cfg.get("w4_profile") is not None:
             prof = Path(cfg["w4_profile"]).name if cfg["w4_profile"] else "packaged"
             details.append(f"profile={prof}")
         label = f"{cfg['backend']} ({', '.join(details)})"
-    return f"{label} [{workload}]" if workload else label
+    suffixes = [s for s in (workload, route_tag) if s]
+    return f"{label} [{' | '.join(suffixes)}]" if suffixes else label
 
 
 def write_json(path: str | Path, data: dict) -> Path:

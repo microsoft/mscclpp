@@ -1036,3 +1036,145 @@ def test_plot_disambiguation_whiskers_gaps_title_and_none_stability(tmp_path):
     assert "<dc:date>" not in delta_svg and "GB200 Sweep" in delta_svg
     assert _series_label(r_none) in delta_svg and _series_label(r_pass) in delta_svg
     assert len(render_plots([r_unif, r_prof], tmp_path / "figs_multi")) == 6
+
+
+def test_copilot_review_fixes_all_seven(tmp_path, monkeypatch):
+    # 1. Pipeline YAML gates RunMoeBenchmark on recorded backendsInstalled variable (not succeeded('InstallBackends')).
+    import pathlib
+    import yaml
+
+    yml_text = (pathlib.Path(__file__).resolve().parents[2] / ".azure-pipelines/mnnvl-test.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "succeeded('InstallBackends')" not in yml_text
+    doc = yaml.safe_load(yml_text)
+    ep_steps = next(j["steps"] for j in doc["jobs"] if j["job"] == "EpBenchmark")
+    mark_idx = next(i for i, s in enumerate(ep_steps) if s.get("displayName") == "Record backend installation success")
+    assert "backendsInstalled]true" in ep_steps[mark_idx]["inputs"]["script"]
+    moe_step = next(s for s in ep_steps if s.get("name") == "RunMoeBenchmark")
+    assert moe_step["condition"] == "and(succeededOrFailed(), eq(variables['backendsInstalled'], 'true'))"
+
+    # 2. MegaMoE series_label includes combine_route_weights, gate_up_clamp >= 0, and activation_scale.
+    m_base = _make_record(60.0, backend="megamoe")
+    m_crw = _make_record(61.0, backend="megamoe", combine_route_weights=True)
+    m_clamp = _make_record(62.0, backend="megamoe", gate_up_clamp=7.0)
+    m_scale = _make_record(63.0, backend="megamoe", activation_dtype="fp8_static", activation_scale=0.5)
+    labels = [_series_label(r) for r in (m_base, m_crw, m_clamp, m_scale)]
+    assert len(set(labels)) == 4
+    assert "combine_rw" in labels[1] and "clamp=7" in labels[2] and "scale=0.5" in labels[3]
+
+    # 3. Route-file runs emit resolved tokens_per_rank, resolved_capacity_tokens, and uniform/ragged volume.
+    npz = tmp_path / "uniform16.npz"
+    ids16 = np.array([[i % 4, (i + 1) % 4] for i in range(16)], dtype=np.int32)
+    np.savez(npz, counts=np.array([16], dtype=np.int32), ids=ids16, weights=np.full((16, 2), 0.5, dtype=np.float32))
+    cfg_rf = _cfg(tokens_per_rank=128, experts_per_rank=4, volume="ragged", route_file=str(npz), warmup=1, iterations=2)
+    clk = [0.0]
+    s_rf = run_benchmark(
+        cfg_rf,
+        rank=0,
+        device="cpu",
+        backend=_MockLayer(cfg_rf, 0, "cpu", clock=clk),
+        inputs=np.ones((16, 128), dtype=np.float32),
+        event_factory=_SpyEventFactory(clk),
+        dist_ops=_SpyDistOps(1),
+    )
+    assert s_rf["config"]["tokens_per_rank"] == 16
+    assert s_rf["config"]["resolved_capacity_tokens"] == 16
+    assert s_rf["config"]["volume"] == "uniform"
+
+    # 4 & 6. Provenance-aware grouping in plot.py & summarize.py + explicit unavailable --baseline returns None.
+    r_p1 = _make_record(100.0, backend="unfused", comm="mscclpp-ep")
+    r_p1["metadata"]["provenance"]["route_sha256"] = "a" * 64
+    r_p2 = _make_record(50.0, backend="megamoe")
+    r_p2["metadata"]["provenance"]["route_sha256"] = "b" * 64
+    r_unv = _make_record(80.0, backend="unfused", comm="mscclpp-ep")
+    r_unv["metadata"]["provenance"] = {}
+
+    agg_prov = _aggregate_records([r_p1, r_p2, r_unv])
+    prov_labels = list(agg_prov["balanced"])
+    assert len(prov_labels) == 3
+    assert any("route=aaaaaaaa" in lbl for lbl in prov_labels)
+    assert any("route=bbbbbbbb" in lbl for lbl in prov_labels)
+    assert any("route=unverified" in lbl for lbl in prov_labels)
+
+    sum_dir = tmp_path / "sum_prov"
+    sum_dir.mkdir()
+    for name, rec in (("a", r_p1), ("b", r_p2), ("c", r_unv)):
+        (sum_dir / f"{name}.json").write_text(json.dumps(rec), encoding="utf-8")
+    out_prov = summarize_directory(sum_dir)
+    # Different route_sha256 runs must never merge into between_run or compare against each other.
+    assert out_prov["between_run"] == {}
+    by_case = {r["case"]: r for r in out_prov["results"]}
+    assert by_case["a"]["speedup_vs_baseline"] == pytest.approx(1.0)
+    assert by_case["b"]["speedup_vs_baseline"] == pytest.approx(1.0)
+    assert "route=aaaaaaaa" in (sum_dir / "summary.md").read_text(encoding="utf-8")
+
+    # Explicit --baseline that is absent must NOT fall back to mscclpp or first row.
+    out_miss = summarize_directory(sum_dir, baseline="nonexistent-backend")
+    assert all(r["speedup_vs_baseline"] is None for r in out_miss["results"])
+
+    # 5. nccl-ep throughput skips synthetic capacity_tokens % 2 check when route_file is provided.
+    MoEBenchConfig(
+        world_size=4,
+        gpus_per_node=4,
+        comm="nccl-ep",
+        comm_mode="throughput",
+        tokens_per_rank=3,
+        route_file=str(npz),
+        graph="none",
+    ).validate()
+
+    # 7. UnfusedMoELayer propagates actual dispatch receive-buffer stride into FlashInferCompute.set_expert_stride().
+    strides_seen: list[int] = []
+
+    class _StrideComm:
+        adapt_layout = False
+        combine_buffer = None
+
+        def setup(self, config, rank, inputs, topk_ids, topk_weights, recv, expert_output, output) -> None:
+            self.output = output
+
+        def dispatch(self):
+            # Simulate a runtime-owned expert-major buffer with stride 24 (!= world * tokens = 8).
+            return np.zeros((2, 24, 128), dtype=np.float32), [2, 3]
+
+        def combine(self) -> None:
+            pass
+
+        def metadata(self):
+            return {"communication_backend": "mock-stride-comm"}
+
+        def close(self) -> None:
+            pass
+
+    class _StrideCompute:
+        def setup(self, config, rank, counts, device, *, max_tokens_per_rank=None) -> None:
+            self.counts = list(counts)
+
+        def set_expert_stride(self, stride: int) -> None:
+            strides_seen.append(stride)
+
+        def compute(self, tokens, out):
+            return out
+
+        def metadata(self, *, routed: bool = False):
+            return {"compute_backend": "mock-stride-compute"}
+
+    layer_s = UnfusedMoELayer(_cfg(layout="expert_major"), 0, "cpu", comm=_StrideComm(), compute=_StrideCompute())
+    layer_s.setup(
+        np.ones((4, 128), dtype=np.float32),
+        np.zeros((4, 2), dtype=np.int64),
+        np.full((4, 2), 0.5, dtype=np.float32),
+        local_counts=[2, 3],
+    )
+    assert strides_seen == [24]
+
+    # Direct FlashInferCompute.set_expert_stride + compute() stride mismatch guard.
+    recorded_i64: list[list[int]] = []
+    monkeypatch.setitem(sys.modules, "torch", _make_fake_torch(recorded_i64))
+    fi = FlashInferCompute()
+    fi.counts, fi.rows, fi._device, fi._expert_stride = [2, 3], 5, "cpu", 0
+    fi.set_expert_stride(24)
+    assert recorded_i64 == [[0, 1, 24, 25, 26]]
+    with pytest.raises(ValueError, match="does not match initialized stride 24"):
+        fi.compute(SimpleNamespace(ndim=3, shape=(2, 16, 128)), SimpleNamespace())

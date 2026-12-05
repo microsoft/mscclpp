@@ -176,7 +176,7 @@ class MoEBenchConfig:
             if self.comm == "nccl-ep" and self.comm_mode == "throughput":
                 if self.graph == "layer":
                     raise ValueError("nccl-ep throughput does not support --graph layer; use mlp or none")
-                if self.capacity_tokens % 2:
+                if self.route_file is None and self.capacity_tokens % 2:
                     raise ValueError(
                         f"nccl-ep throughput requires even capacity_tokens "
                         f"(got {self.capacity_tokens} for tokens_per_rank={self.tokens_per_rank}, volume={self.volume!r})"

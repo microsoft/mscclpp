@@ -17,6 +17,8 @@ from typing import Any
 from .results import (
     between_run_diagnostics,
     format_stability,
+    route_provenance_key,
+    route_provenance_tag,
     series_label,
     workload_signature,
     workload_tag,
@@ -132,6 +134,7 @@ def collect_runs(results_dir: Path) -> tuple[list[dict[str, Any]], dict[str, str
                 "between_pair_pass": None,
                 "correctness_status": corr.get("status") if isinstance(corr, dict) else "not_run",
                 "route_sha256": prov.get("route_sha256"),
+                "_route_prov": route_provenance_key(data),
             }
         )
     return rows, versions
@@ -141,7 +144,13 @@ def _compute_between_run(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]
     cells: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         if row["status"] == "ok" and row.get("median_us") is not None:
-            key = (row.get("routing"), row.get("workload"), row["series"], row.get("tokens_per_rank"))
+            key = (
+                row.get("routing"),
+                row.get("workload"),
+                row["series"],
+                row.get("tokens_per_rank"),
+                row.get("_route_prov", "unverified"),
+            )
             cells[key].append(row)
     summary: dict[str, dict[str, Any]] = {}
     for key, group in cells.items():
@@ -150,7 +159,7 @@ def _compute_between_run(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]
         for r in group:
             r["between_pair_pass"] = med_d["between_pair_pass"]
         if len(group) >= 2:
-            cell_id = f"{key[0]} | {key[1]} | {key[2]} | T={key[3]}"
+            cell_id = f"{key[0]} | {key[1]} | {key[2]} | T={key[3]} | {route_provenance_tag(key[4])}"
             summary[cell_id] = {"median": med_d, "p95": p95_d}
     return summary
 
@@ -159,10 +168,9 @@ def _pick_baseline(group: list[dict[str, Any]], baseline: str | None) -> float |
     ok_rows = [r for r in group if r["status"] == "ok" and r.get("median_us")]
     if not ok_rows:
         return None
-    if baseline:
+    if baseline is not None:
         matches = [r["median_us"] for r in ok_rows if baseline in r["series"] or baseline == r.get("backend")]
-        if matches:
-            return statistics.median(matches)
+        return statistics.median(matches) if matches else None
     mscclpp = [r["median_us"] for r in ok_rows if r.get("comm") == "mscclpp-ep"]
     if mscclpp:
         return statistics.median(mscclpp)
@@ -195,11 +203,15 @@ def summarize_directory(
         "",
     ]
     for (routing, workload), grp in sorted(groups.items()):
-        # Compute speedup per token count within each (routing, workload) group.
-        by_tok: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+        # Compute speedup per (tokens, route_provenance) so incompatible route frames are never compared.
+        by_tok_prov: dict[tuple[Any, str], list[dict[str, Any]]] = defaultdict(list)
+        provs_per_tok: dict[Any, set[str]] = defaultdict(set)
         for r in grp:
-            by_tok[r.get("tokens_per_rank")].append(r)
-        for tok_grp in by_tok.values():
+            rprov = r.get("_route_prov", "unverified")
+            by_tok_prov[(r.get("tokens_per_rank"), rprov)].append(r)
+            if r["status"] == "ok":
+                provs_per_tok[r.get("tokens_per_rank")].add(rprov)
+        for tok_grp in by_tok_prov.values():
             base_med = _pick_baseline(tok_grp, baseline)
             for r in tok_grp:
                 if base_med and r["status"] == "ok" and r.get("median_us"):
@@ -216,15 +228,18 @@ def summarize_directory(
                 "|---|--:|--:|--:|--:|--:|---|---|---|",
             ]
         )
-        for r in sorted(grp, key=lambda x: (x.get("tokens_per_rank") or 0, x["series"])):
+        for r in sorted(grp, key=lambda x: (x.get("tokens_per_rank") or 0, x.get("_route_prov", ""), x["series"])):
             sp = f"{r['speedup_vs_baseline']:.2f}x" if isinstance(r.get("speedup_vs_baseline"), (int, float)) else "-"
             tp = (
                 f"{r['throughput_tokens_per_s']:,.1f}"
                 if isinstance(r.get("throughput_tokens_per_s"), (int, float))
                 else "-"
             )
+            series_disp = r["series"]
+            if len(provs_per_tok.get(r.get("tokens_per_rank"), set())) > 1 and r["status"] == "ok":
+                series_disp = f"{series_disp} [{route_provenance_tag(r.get('_route_prov', 'unverified'))}]"
             md_lines.append(
-                f"| {r['series']} | {r.get('tokens_per_rank') or '-'} | {_fmt(r.get('median_us'))} "
+                f"| {series_disp} | {r.get('tokens_per_rank') or '-'} | {_fmt(r.get('median_us'))} "
                 f"| {_fmt(r.get('p95_us'))} | {tp} | {sp} "
                 f"| {format_stability(r.get('split_prefix_pass'), r.get('between_pair_pass'))} "
                 f"| {r.get('correctness_status', '-')} | {r['status']} |"
@@ -236,17 +251,18 @@ def summarize_directory(
         md_lines.extend(f"| {k} | {v} |" for k, v in sorted(versions.items()))
         md_lines.append("")
 
+    clean_rows = [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows]
     payload = {
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "versions": versions,
         "between_run": between_run,
-        "results": rows,
+        "results": clean_rows,
     }
     write_json(results_dir / "results.json", payload)
     with (results_dir / "results.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows(clean_rows)
     md_text = "\n".join(md_lines)
     (results_dir / "summary.md").write_text(md_text, encoding="utf-8")
     return payload

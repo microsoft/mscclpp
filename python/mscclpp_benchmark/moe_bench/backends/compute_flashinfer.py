@@ -76,6 +76,22 @@ class FlashInferCompute:
         self._versions: dict[str, str] = {}
         self.counts: list[int] = []
         self.rows = 0
+        self._device: Any = None
+        self._expert_stride: int = 0
+
+    def set_expert_stride(self, stride: int) -> None:
+        """Build expert-major gather/scatter indices for the actual receive-buffer stride."""
+        stride = int(stride)
+        if stride == self._expert_stride and hasattr(self, "indices"):
+            return
+        import torch
+
+        self._expert_stride = stride
+        self.indices = torch.tensor(
+            [e * stride + r for e, c in enumerate(self.counts) for r in range(c)],
+            device=self._device,
+            dtype=torch.int64,
+        )
 
     def setup(
         self,
@@ -85,6 +101,7 @@ class FlashInferCompute:
         device: Any,
         *,
         max_tokens_per_rank: int | None = None,
+        expert_stride: int | None = None,
     ) -> None:
         import torch
         from flashinfer.fused_moe import ActivationType
@@ -96,13 +113,14 @@ class FlashInferCompute:
         )
 
         self._versions = preflight_flashinfer(config, device)
-        self.counts, self.hidden, self.inter = list(counts), config.hidden, config.intermediate
+        self.counts, self.hidden, self.inter, self._device = list(counts), config.hidden, config.intermediate, device
         self.rows = sum(self.counts)
-        per_rank_cap = max_tokens_per_rank if max_tokens_per_rank is not None else config.capacity_tokens
-        cap = config.world_size * per_rank_cap
-        self.indices = torch.tensor(
-            [e * cap + r for e, c in enumerate(self.counts) for r in range(c)], device=device, dtype=torch.int64
-        )
+        if expert_stride is not None:
+            stride = int(expert_stride)
+        else:
+            per_rank_cap = max_tokens_per_rank if max_tokens_per_rank is not None else config.capacity_tokens
+            stride = config.world_size * per_rank_cap
+        self.set_expert_stride(stride)
         self.schedule = make_tile_schedule(self.counts, device)
 
         self.weights, self.scales = [], []
@@ -154,6 +172,10 @@ class FlashInferCompute:
         if not self.rows:
             # Idle receiver: skip zeroing capacity-sized output buffer (~1.75 GiB/iter saved).
             return out
+        if getattr(tokens, "ndim", 0) == 3 and tokens.shape[1] != self._expert_stride:
+            raise ValueError(
+                f"Expert-major receive buffer stride {tokens.shape[1]} does not match initialized stride {self._expert_stride}"
+            )
         torch.index_select(tokens.view(-1, self.hidden), 0, self.indices, out=self.packed)
         self.result.zero_()
         self._run_gemms(self.schedule[0], self.unit_weights, self.result)
