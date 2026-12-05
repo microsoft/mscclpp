@@ -31,6 +31,13 @@ def test_config_dimensions_and_policy():
     assert W4A8KernelConfig().cluster_size == 2
 
 
+def test_config_accepts_multiple_racks():
+    config = _config(world_size=144, num_experts=1152, top_k=8, ranks_per_rack=72)
+    assert config.ranks_per_rack == 72
+    assert config.local_experts == 8
+    assert _config().ranks_per_rack == 0
+
+
 def test_config_preserves_positional_gate_clamp():
     config = MegaMoEConfig(0, 4, 32, 4096, 4352, 64, 7, 32, 0.125)
     assert config.gate_up_clamp == 0.125
@@ -41,7 +48,10 @@ def test_config_preserves_positional_gate_clamp():
     [
         {"rank": 4},
         {"world_size": 0},
-        {"world_size": 73},
+        {"world_size": 257, "num_experts": 257},
+        {"ranks_per_rack": -1},
+        {"ranks_per_rack": 3},
+        {"world_size": 146, "num_experts": 146, "ranks_per_rack": 73},
         {"max_tokens": 0},
         {"max_tokens": True},
         {"hidden": 3968},
@@ -91,7 +101,8 @@ def test_w8a16_config_and_local_expert():
     assert local_cfg.is_w8a16 and local_cfg.local_experts == 1
 
 
-def test_static_fp8_config_and_roundtrip():
+@pytest.mark.parametrize("tensor_scale", [False, True])
+def test_static_fp8_config_and_roundtrip(tensor_scale):
     torch = pytest.importorskip("torch")
     cfg = _config(activation_scale=0.125)
     assert cfg.is_static_fp8
@@ -101,10 +112,22 @@ def test_static_fp8_config_and_roundtrip():
     assert cfg_default_scales.is_static_fp8
     assert cfg_default_scales.activation_scale == 1.0
     source = torch.linspace(-2.0, 2.0, 64, dtype=torch.float32).reshape(2, 32)
-    q = quantize_fp8_static(source, 0.05)
+    scale = torch.tensor([0.05], dtype=torch.float32) if tensor_scale else 0.05
+    q = quantize_fp8_static(source, scale)
     assert q.dtype == torch.float8_e4m3fn and q.shape == (2, 32)
-    restored = dequantize_fp8_static(q, 0.05, dtype=torch.float32)
+    restored = dequantize_fp8_static(q, scale, dtype=torch.float32)
     torch.testing.assert_close(restored, source, atol=0.1, rtol=0.1)
+
+
+@pytest.mark.parametrize("scale", [0.0, -0.5, float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("helper", [quantize_fp8_static, dequantize_fp8_static])
+def test_static_fp8_rejects_invalid_tensor_scale(scale, helper):
+    torch = pytest.importorskip("torch")
+    values = torch.ones(2, 32)
+    if helper is dequantize_fp8_static:
+        values = values.to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="finite positive"):
+        helper(values, torch.tensor([scale], dtype=torch.float32))
 
 
 def test_mxfp8_activation_roundtrip():
@@ -336,15 +359,16 @@ def test_native_w8a16_routed_and_graph():
 
 
 @pytest.mark.parametrize(
-    "activation_dtype,activation_scale,hidden,intermediate,num_experts,top_k,tokens",
+    "activation_dtype,activation_scale,hidden,intermediate,num_experts,top_k,tokens,combine_route_weights",
     [
-        ("mxfp8", None, 4096, 5120, 4, 2, 33),
-        ("mxfp8", None, 5120, 2688, 16, 14, 130),
-        ("fp8_static", 0.25, 4096, 5120, 4, 2, 33),
+        ("mxfp8", None, 4096, 5120, 4, 2, 33, True),
+        ("mxfp8", None, 5120, 2688, 16, 14, 130, True),
+        ("fp8_static", 0.25, 4096, 5120, 4, 2, 33, True),
+        ("mxfp8", None, 4096, 5120, 4, 1, 33, False),
     ],
 )
 def test_native_w4a8_combine_route_weights(
-    activation_dtype, activation_scale, hidden, intermediate, num_experts, top_k, tokens
+    activation_dtype, activation_scale, hidden, intermediate, num_experts, top_k, tokens, combine_route_weights
 ):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
@@ -369,7 +393,7 @@ def test_native_w4a8_combine_route_weights(
         sm_margin=sm_count - 8,
         activation_dtype=activation_dtype,
         activation_scale=activation_scale,
-        combine_route_weights=True,
+        combine_route_weights=combine_route_weights,
     )
     bootstrap = TcpBootstrap.create(0, 1)
     bootstrap.initialize(TcpBootstrap.create_unique_id())
@@ -383,10 +407,30 @@ def test_native_w4a8_combine_route_weights(
     ids[::7, -1] = -1
     scores = torch.rand((tokens, top_k), device=device, dtype=torch.float32)
     scores[ids == -1] = float("nan")
-    output = context(inputs, ids, scores, validate_routing=False)
+    output = torch.full_like(inputs, float("nan"))
+    context(inputs, ids, scores, output=output, validate_routing=False)
     torch.cuda.synchronize()
     expected = _reference(config, inputs, ids, torch.where(ids >= 0, scores, 0.0), weights)
     torch.testing.assert_close(output, expected, rtol=0.05, atol=0.02)
+    if top_k == 1:
+        assert torch.count_nonzero(output[ids[:, 0] == -1]) == 0
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.graph(graph, stream=stream):
+            context(inputs, ids, scores, output=output, stream=stream, validate_routing=False)
+        with torch.cuda.stream(stream):
+            output.fill_(float("nan"))
+            graph.replay()
+        stream.synchronize()
+        torch.testing.assert_close(output, expected, rtol=0.05, atol=0.02)
+        with torch.cuda.stream(stream):
+            ids.fill_(-1)
+            output.fill_(float("nan"))
+            graph.replay()
+        stream.synchronize()
+        assert torch.count_nonzero(output) == 0
+        del graph
     del context
 
 
@@ -452,7 +496,8 @@ def test_native_compute_only_graph(weight_dtype):
     del graph, context
 
 
-def test_native_w4a8_jit_tile_n192(tmp_path):
+@pytest.mark.parametrize("tile_k,offload_output_store", [(128, True), (256, False)])
+def test_native_w4a8_jit_tile_n192(tmp_path, tile_k, offload_output_store):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
@@ -467,11 +512,12 @@ def test_native_w4a8_jit_tile_n192(tmp_path):
         pytest.skip("requires native MegaMoE on an SM100-family GPU")
     policy = W4A8KernelConfig(
         tile_n=192,
-        load_stages=7,
+        tile_k=tile_k,
+        load_stages=7 if tile_k == 128 else 3,
         dispatch_chunk=2560,
         expert_major_tasks=True,
         balanced_token_tiles=True,
-        offload_output_store=True,
+        offload_output_store=offload_output_store,
         spread_cluster_scheduling=True,
     )
     try:
@@ -497,11 +543,12 @@ def test_native_w4a8_jit_tile_n192(tmp_path):
     weights = _weights(config, device)
     context = MegaMoE(config, Communicator(bootstrap), *weights, kernel=kernel)
     assert context.effective_kernel_config["tile_n"] == 192
-    assert context.effective_kernel_config["load_stages"] == 7
+    assert context.effective_kernel_config["tile_k"] == tile_k
+    assert context.effective_kernel_config["load_stages"] == policy.load_stages
     assert context.effective_kernel_config["dispatch_chunk"] == 2560
     assert context.effective_kernel_config["expert_major_tasks"] is True
     assert context.effective_kernel_config["balanced_token_tiles"] is True
-    assert context.effective_kernel_config["offload_output_store"] is True
+    assert context.effective_kernel_config["offload_output_store"] is offload_output_store
     assert context.effective_kernel_config["spread_cluster_scheduling"] is True
     inputs = torch.randn((400, 5120), device=device, dtype=torch.bfloat16).mul_(0.125)
     ids = torch.arange(8, device=device, dtype=torch.int32).unsqueeze(0).expand(400, 8).contiguous()

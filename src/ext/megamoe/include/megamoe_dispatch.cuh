@@ -89,6 +89,10 @@ MSCCLPP_DEVICE_INLINE void resolveDispatchRouteSource(const KernelParams& params
   if constexpr (LocalGather) {
     resolveLocalGatherSource<IsBf16>(params, route, hidden, rowBytes, directInput, directInputScale, nRuntimeTokens,
                                      source, sourceScale);
+  } else if (params.net.isNet(route.srcRank)) {
+    // A network source's row sits in its forwarder's recvRows.
+    source = netRow(params.net, route.srcRank, route.tokenIdx);
+    sourceScale = source + hidden;
   } else {
     resolvePeerRouteSource<IsBf16>(params, route, hidden, rowBytes, source, sourceScale);
   }
@@ -98,19 +102,25 @@ MSCCLPP_DEVICE_INLINE void resolveDispatchRouteSource(const KernelParams& params
 // batchFirstExpertIdx + i. A dispatch group is DispatchWarps consecutive rows of a tile, and only groups with live
 // rows are counted.
 struct DispatchCursor {
-  int batchFirstExpertIdx;     // warp-uniform: first local expert in the current warp batch
+  int leadExperts;             // warp-uniform: layout order of the route segments (routeSegmentAt)
+  int netExperts;              // warp-uniform: 0 without a network path
+  int batchFirstExpertIdx;     // warp-uniform: first layout position in the current warp batch
   int batchEndGroupIdx;        // warp-uniform: first dispatch group after the current warp batch
   int expertFirstGroupIdx;     // per-lane: first dispatch group of this lane's expert
   int expertFirstTileIdx;      // per-lane: first tile of this lane's expert
   int expertNumGroupsPerTile;  // per-lane: dispatch groups per non-final tile of this lane's expert
 };
 
-// Load a warp batch of experts starting at batchFirstExpertIdx, whose groups start at batchFirstGroupIdx. All lanes of
-// the warp must call this.
+// Load a warp batch of route segments starting at layout position batchFirstExpertIdx, whose groups start at
+// batchFirstGroupIdx. Segments are walked in layout order (routeSegmentAt), like their tiles. All lanes of the warp
+// must call this.
 template <class PartitionPolicy, int DispatchWarps>
 MSCCLPP_DEVICE_INLINE DispatchCursor loadDispatchCursor(const Workspace& workspace, int numLocalExperts,
-                                                        int batchFirstExpertIdx, int batchFirstGroupIdx, int laneIdx) {
-  const int expertIdx = batchFirstExpertIdx + laneIdx;
+                                                        int batchFirstExpertIdx, int batchFirstGroupIdx, int laneIdx,
+                                                        int leadExperts, int netExperts) {
+  const int position = batchFirstExpertIdx + laneIdx;
+  const int expertIdx =
+      position < numLocalExperts ? routeSegmentAt(position, leadExperts, netExperts) : numLocalExperts;
   const int numExpertTokens = expertIdx < numLocalExperts ? workspace.numTokensPerExpert[expertIdx] : 0;
   const int numGroupsPerTile = PartitionPolicy::template numDispatchGroupsPerTile<DispatchWarps>(numExpertTokens);
   const int numExpertGroups = PartitionPolicy::template numDispatchGroups<DispatchWarps>(numExpertTokens);
@@ -121,6 +131,8 @@ MSCCLPP_DEVICE_INLINE DispatchCursor loadDispatchCursor(const Workspace& workspa
     if (laneIdx >= distance) scan += other;
   }
   DispatchCursor cursor;
+  cursor.leadExperts = leadExperts;
+  cursor.netExperts = netExperts;
   cursor.batchFirstExpertIdx = batchFirstExpertIdx;
   cursor.batchEndGroupIdx = batchFirstGroupIdx + __shfl_sync(0xffffffff, scan, WARP_SIZE - 1);
   cursor.expertFirstGroupIdx = batchFirstGroupIdx + scan - numExpertGroups;
@@ -140,7 +152,8 @@ MSCCLPP_DEVICE_INLINE bool mapGroupToTile(const Workspace& workspace, int numLoc
     const int nextExpertIdx = cursor.batchFirstExpertIdx + WARP_SIZE;
     if (nextExpertIdx >= numLocalExperts) return false;
     cursor = loadDispatchCursor<PartitionPolicy, DispatchWarps>(workspace, numLocalExperts, nextExpertIdx,
-                                                                cursor.batchEndGroupIdx, laneIdx);
+                                                                cursor.batchEndGroupIdx, laneIdx, cursor.leadExperts,
+                                                                cursor.netExperts);
   }
   // The group belongs to the last expert whose first group does not follow it, which skips experts without rows.
   const unsigned int startedExperts =
@@ -249,6 +262,10 @@ MSCCLPP_DEVICE_INLINE bool prefetchDispatchRow(const KernelParams& params, Stora
     if (route.srcRank < 0) {
       hasRow = false;
     } else {
+      // computeOnly gathers already-delivered rows locally, so it never reads network staging.
+      const bool fromNet = !LocalGather && params.net.isNet(route.srcRank);
+      const uint64_t epoch = workspace.control->epoch;
+      if (fromNet) netWaitRows(params.net, route.srcRank, route.tokenIdx, epoch);
       bulkFence();
 #pragma unroll
       for (int stage = 0; stage < NumStages; ++stage) {
@@ -258,8 +275,15 @@ MSCCLPP_DEVICE_INLINE bool prefetchDispatchRow(const KernelParams& params, Stora
                                                                      directInputScale);
         }
       }
-      if (!params.config.combineRouteWeights) {
+      // Owners weight network sources' rows even with combineRouteWeights: racks return weighted sums.
+      if (fromNet) {
+        workspace.routes[rowIdx].weight =
+            netRouteWeight(params.net, route.srcRank, route.tokenIdx * params.config.topK + route.slotIdx,
+                           params.config.maxTokens * params.config.topK, epoch);
+      } else if (!params.config.combineRouteWeights) {
         workspace.routes[rowIdx].weight = resolveRouteWeight<LocalGather>(params, route, directScores, nRuntimeTokens);
+      } else if (params.net.nNet) {
+        workspace.routes[rowIdx].weight = 1.0f;
       }
     }
   }
@@ -468,9 +492,13 @@ MSCCLPP_DEVICE_INLINE void stageExpertTokens(const KernelParams& params, Storage
   const int hidden = Hidden > 0 ? Hidden : params.config.hidden;
   const int rowBytes = hidden * ElemBytes;
   const int nChunks = (rowBytes + DispatchBytes - 1) / DispatchBytes;
-  const int nLocalExperts = params.config.numExperts / params.config.worldSize;
-  const DispatchCursor cursor =
-      loadDispatchCursor<PartitionPolicy, Types::DispatchWarps>(params.workspace, nLocalExperts, 0, 0, laneIdx);
+  // Dispatch walks the route segments in the order of their tiles (routeSegmentAt).
+  const int nExperts = params.config.numExperts / params.config.worldSize;
+  const bool hasNet = params.net.nNet > 0;
+  const int nLocalExperts = routeSegments(nExperts, hasNet);
+  const DispatchCursor cursor = loadDispatchCursor<PartitionPolicy, Types::DispatchWarps>(
+      params.workspace, nLocalExperts, 0, 0, laneIdx, hasNet ? params.net.leadExperts : nExperts,
+      hasNet ? nExperts : 0);
   stageExpertTokensWithPolicy<PublishPolicy, LocalGather, DispatchBytes>(
       params, sharedStorage, localWarp, laneIdx, hidden, rowBytes, nChunks, nLocalExperts, cursor, nRuntimeTokens,
       directInput, directInputScale, directScores);

@@ -165,6 +165,9 @@ enum class WarpRole {
   Transform,
   Dispatch,
   OutputOffload,
+  // Runs the inter-rack network agent (megamoe_net.cuh); `Posts` says whether its warpgroup can post RDMA.
+  NetAgent,
+  NetAgentPosting,
 };
 
 template <bool Local = false>
