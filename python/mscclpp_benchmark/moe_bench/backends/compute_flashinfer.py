@@ -11,7 +11,6 @@ from typing import Any
 
 from ..config import MoEBenchConfig
 from ..reference import make_expert_weights, pack_swiglu_fc1
-from .base import ComputeBackend
 
 MIN_VERSIONS = {"flashinfer-python": (0, 7, 1), "nvidia-cutlass-dsl": (4, 8, 0)}
 
@@ -70,7 +69,7 @@ def make_tile_schedule(counts: list[int], device: Any):
     return tuple(torch.tensor(v, dtype=torch.int32, device=device) for v in (slots, experts, limits, [len(experts)]))
 
 
-class FlashInferCompute(ComputeBackend):
+class FlashInferCompute:
     """MXFP8/MXFP4 SwiGLU grouped-GEMM backend supporting expert-major and routed finalize."""
 
     def __init__(self) -> None:

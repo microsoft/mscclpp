@@ -14,7 +14,7 @@ import statistics
 
 import numpy as np
 
-from .traffic import format_traffic_table
+from .routing import format_traffic_table
 
 SCHEMA_VERSION = 1
 PHASES = ("dispatch", "compute", "combine", "total")
@@ -285,6 +285,18 @@ def write_json(path: str | Path, data: dict) -> Path:
     return dest
 
 
+def format_stability(split_prefix_pass: bool | None, between_pair_pass: bool | None = None) -> str:
+    """Format split-prefix and optional between-pair stability flags consistently."""
+    if split_prefix_pass is None and between_pair_pass is None:
+        return "-"
+    parts = []
+    if split_prefix_pass is not None:
+        parts.append("PASS" if split_prefix_pass else "WARN")
+    if between_pair_pass is not None:
+        parts.append("pair:PASS" if between_pair_pass else "pair:WARN")
+    return " / ".join(parts)
+
+
 def format_summary(summary: dict) -> str:
     cfg, lat, stab = summary["config"], summary["latency"]["slowest_rank"], summary["stability"]
     lines = [
@@ -301,7 +313,7 @@ def format_summary(summary: dict) -> str:
             + " | ".join(f"{k}={v['max_rank_median_us']:.2f} us" for k, v in summary["latency"]["phases"].items())
         )
     if stab.get("split_prefix_pass") is not None:
-        tag = "PASS" if stab["split_prefix_pass"] else "WARN"
+        tag = format_stability(stab["split_prefix_pass"])
         lines.append(
             f"Stability [{tag}]: split median={stab['split_median_drift_pct']:.2f}%, p95={stab['split_p95_drift_pct']:.2f}%, prefix-75={stab['prefix_75_median_drift_pct']:.2f}%"
         )

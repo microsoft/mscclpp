@@ -14,7 +14,14 @@ from pathlib import Path
 import statistics
 from typing import Any
 
-from .results import between_run_diagnostics, series_label, workload_signature, workload_tag, write_json
+from .results import (
+    between_run_diagnostics,
+    format_stability,
+    series_label,
+    workload_signature,
+    workload_tag,
+    write_json,
+)
 
 CSV_FIELDS = (
     "case",
@@ -162,19 +169,6 @@ def _pick_baseline(group: list[dict[str, Any]], baseline: str | None) -> float |
     return ok_rows[0]["median_us"]
 
 
-def _format_stability(row: dict[str, Any]) -> str:
-    sp = row.get("split_prefix_pass")
-    bp = row.get("between_pair_pass")
-    if sp is None and bp is None:
-        return "-"
-    parts = []
-    if sp is not None:
-        parts.append("PASS" if sp else "WARN")
-    if bp is not None:
-        parts.append("pair:PASS" if bp else "pair:WARN")
-    return " / ".join(parts)
-
-
 def summarize_directory(
     results_dir: Path,
     *,
@@ -231,7 +225,8 @@ def summarize_directory(
             )
             md_lines.append(
                 f"| {r['series']} | {r.get('tokens_per_rank') or '-'} | {_fmt(r.get('median_us'))} "
-                f"| {_fmt(r.get('p95_us'))} | {tp} | {sp} | {_format_stability(r)} "
+                f"| {_fmt(r.get('p95_us'))} | {tp} | {sp} "
+                f"| {format_stability(r.get('split_prefix_pass'), r.get('between_pair_pass'))} "
                 f"| {r.get('correctness_status', '-')} | {r['status']} |"
             )
         md_lines.append("")

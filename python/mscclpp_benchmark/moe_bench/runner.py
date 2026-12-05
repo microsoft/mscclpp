@@ -23,8 +23,7 @@ from .results import (
     summarize_run,
     write_json,
 )
-from .routing import generate_routing
-from .traffic import load_summary, send_counts, traffic_summary
+from .routing import generate_routing, load_summary, send_counts, traffic_summary
 
 _ENV_SCHEMES = (
     ("RANK", "WORLD_SIZE", "LOCAL_RANK", "LOCAL_WORLD_SIZE"),

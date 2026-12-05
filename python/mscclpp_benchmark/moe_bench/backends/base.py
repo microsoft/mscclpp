@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Extensible base interfaces and registry for unified MoE layer backends."""
+"""Unified MoE layer backend base class and registry."""
 
 from __future__ import annotations
 
@@ -9,70 +9,6 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable
 
 from ..config import MoEBenchConfig
-
-
-class CommBackend(ABC):
-    """Communication adapter (dispatch / combine) for unfused MoE layers."""
-
-    adapt_layout: bool = False
-    route_id_base: int = 0
-    route_ids: Any = None
-    route_weights: Any = None
-    route_valid_rows: Any = None
-    combine_buffer: Any = None
-
-    def uses_adapted_layout(self, config: MoEBenchConfig) -> bool:
-        """Whether this backend requires adapting native rows before local expert compute."""
-        return bool(self.adapt_layout)
-
-    @abstractmethod
-    def setup(
-        self,
-        config: MoEBenchConfig,
-        rank: int,
-        inputs: Any,
-        topk_ids: Any,
-        topk_weights: Any,
-        recv: Any,
-        expert_output: Any,
-        output: Any,
-    ) -> None: ...
-
-    @abstractmethod
-    def dispatch(self) -> tuple[Any, Any]: ...
-
-    @abstractmethod
-    def combine(self) -> None: ...
-
-    @abstractmethod
-    def metadata(self) -> dict[str, Any]: ...
-
-    @abstractmethod
-    def close(self) -> None: ...
-
-
-class ComputeBackend(ABC):
-    """Local expert-MLP compute adapter for unfused MoE layers."""
-
-    @abstractmethod
-    def setup(
-        self,
-        config: MoEBenchConfig,
-        rank: int,
-        counts: list[int],
-        device: Any,
-        *,
-        max_tokens_per_rank: int | None = None,
-    ) -> None: ...
-
-    @abstractmethod
-    def compute(self, tokens: Any, out: Any) -> Any: ...
-
-    def metadata(self, *, routed: bool = False) -> dict[str, Any]:
-        return {}
-
-    def close(self) -> None:
-        pass
 
 
 class MoELayerBackend(ABC):

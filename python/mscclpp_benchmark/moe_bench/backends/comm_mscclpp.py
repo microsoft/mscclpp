@@ -8,7 +8,6 @@ from __future__ import annotations
 from typing import Any
 
 from ..config import MoEBenchConfig
-from .base import CommBackend
 
 
 def _received_tokens(ids, rank: int, world: int, experts_per_rank: int) -> int:
@@ -25,8 +24,15 @@ def _received_tokens(ids, rank: int, world: int, experts_per_rank: int) -> int:
     return int(dests[rank])
 
 
-class MscclppEPComm(CommBackend):
+class MscclppEPComm:
     """MSCCL++ ``mscclpp.ep.MoECommunicator`` adapter with configurable ``combine_mode``."""
+
+    adapt_layout: bool = False
+    route_id_base: int = 0
+    route_ids: Any = None
+    route_weights: Any = None
+    route_valid_rows: Any = None
+    combine_buffer: Any = None
 
     def __init__(self) -> None:
         self.comm = self.group = self.handle = self.prepare_handle = self.prepare_counts = None

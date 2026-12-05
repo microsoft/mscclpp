@@ -10,7 +10,6 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 from ..config import MoEBenchConfig
-from .base import CommBackend
 
 
 def _pkg_version(name: str) -> str:
@@ -44,8 +43,15 @@ def _import_nccl_ep(config: MoEBenchConfig):
     return core, ep, algo, native_layout
 
 
-class NcclEPComm(CommBackend):
+class NcclEPComm:
     """NCCL-EP native latency / throughput adapter using torch.distributed bootstrap."""
+
+    adapt_layout: bool = False
+    route_id_base: int = 0
+    route_ids: Any = None
+    route_weights: Any = None
+    route_valid_rows: Any = None
+    combine_buffer: Any = None
 
     def __init__(self) -> None:
         self._resources: ExitStack | None = None

@@ -145,16 +145,16 @@ jobs:
           /root/venv/bin/python3 -m mscclpp_benchmark.bench_collective --collective allgather --dtype float16 --symmetric-memory --buffer-mode out-of-place
 
 - job: EpBenchmark
-  displayName: Unified EP benchmark (MSCCL++ vs NCCL-EP vs DeepEP)
-  timeoutInMinutes: 120
+  displayName: Unified EP & MoE benchmarks (GB200)
+  timeoutInMinutes: 180
   # Shares the GB200 nodes, container name and deploy directory with MultiNodesTest.
   dependsOn: MultiNodesTest
   condition: succeededOrFailed()
   strategy:
     matrix:
       cuda13:
-        # Same image as MultiNodesTest, which is already on the GB200 nodes; PyTorch is
-        # installed by install-ep-backends.sh instead of pulling a second, larger torch image.
+        # Same image as MultiNodesTest, which is already on the GB200 nodes; PyTorch and
+        # optional backends are installed on the NVMe instead of pulling a larger image.
         containerImage: ghcr.io/microsoft/mscclpp/mscclpp:base-dev-cuda13.0
   pool:
     name: msccl-ci-gb200
@@ -207,16 +207,16 @@ jobs:
       cmakeArgs: '-DMSCCLPP_USE_IB=OFF'
       deployArgs: 'multi-node-test false cuda'
       # Docker storage and the deploy directory go on the data NVMe; the root disk cannot
-      # hold the ~7 GB the EP backends install into the container.
+      # hold the ~7 GB the EP and MoE backends install into the container.
       setupNvme: true
 
   - template: templates/run-remote-task.yml
     parameters:
-      name: InstallEpBackends
-      displayName: Install latest NCCL-EP and DeepEP
+      name: InstallBackends
+      displayName: Install PyTorch, NCCL-EP, DeepEP, and FlashInfer compute extras
       runRemoteArgs: '--hostfile $(System.DefaultWorkingDirectory)/test/deploy/hostfile --user azhpcuser'
       remoteScript: |
-        bash test/deploy/install-ep-backends.sh
+        INSTALL_MOE_EXTRAS=1 bash test/deploy/install-ep-backends.sh
 
   - template: templates/run-remote-task.yml
     parameters:
@@ -224,7 +224,6 @@ jobs:
       displayName: Run unified EP benchmark
       runRemoteArgs: '--host $(headNode) --user azhpcuser'
       remoteScript: |
-        # Collected from /mnt/nvme/mscclpp-ci/mscclpp/ep-benchmark-results on the node by the next step.
         export EP_BENCH_LOG_DIR=/root/mscclpp/ep-benchmark-results
         if [ "${{ parameters.epBenchmarkNodes }}" -gt 1 ]; then
           export EP_BENCH_HOSTFILE=/root/mscclpp/test/deploy/hostfile_mpi
@@ -235,112 +234,15 @@ jobs:
         fi
         bash test/deploy/run-ep-benchmark.sh
 
-  # Runs even if the benchmark failed, so partial results are kept.
+  # Runs even if an EP backend failed, as long as backend installation succeeded.
   - task: Bash@3
-    name: CollectEpResults
-    displayName: Collect EP benchmark results
-    condition: and(succeededOrFailed(), ne(variables['headNode'], ''))
+    name: RunMoeBenchmark
+    displayName: Run unified MoE layer benchmark
+    condition: and(succeededOrFailed(), succeeded('InstallBackends'))
     inputs:
       targetType: 'inline'
       script: |
-        set -eu
-        DEST="$(Build.ArtifactStagingDirectory)/ep-benchmark-results"
-        rm -rf "${DEST}"
-        if ! scp -r -i "${SSHKEYFILE_SECUREFILEPATH}" -o StrictHostKeyChecking=no \
-            "azhpcuser@$(headNode):/mnt/nvme/mscclpp-ci/mscclpp/ep-benchmark-results" "$(Build.ArtifactStagingDirectory)/"; then
-          echo "##vso[task.logissue type=warning]No EP benchmark results found on $(headNode)"
-          exit 0
-        fi
-        ls -la "${DEST}"
-        if [ -f "${DEST}/summary.md" ]; then
-          echo "##vso[task.uploadsummary]${DEST}/summary.md"
-        fi
-        echo "##vso[task.setvariable variable=epResultsCollected]true"
-
-  - task: PublishPipelineArtifact@1
-    displayName: Publish EP benchmark results
-    condition: and(succeededOrFailed(), eq(variables['epResultsCollected'], 'true'))
-    inputs:
-      targetPath: $(Build.ArtifactStagingDirectory)/ep-benchmark-results
-      artifact: ep-benchmark-results-$(System.JobAttempt)
-      publishLocation: pipeline
-
-- job: MoeBenchmark
-  displayName: Unified MoE layer benchmark (unfused EP + grouped-GEMM & fused)
-  timeoutInMinutes: 120
-  # Shares the GB200 nodes, container name, and deploy directory with EpBenchmark.
-  dependsOn: EpBenchmark
-  condition: succeededOrFailed()
-  strategy:
-    matrix:
-      cuda13:
-        containerImage: ghcr.io/microsoft/mscclpp/mscclpp:base-dev-cuda13.0
-  pool:
-    name: msccl-ci-gb200
-  container:
-    image: $[ variables['containerImage'] ]
-
-  steps:
-  - task: Bash@3
-    displayName: Generate deploy files
-    env:
-      NODE_IP1: $(GB200-IP1)
-      NODE_IP2: $(GB200-IP2)
-      NODE_IP3: $(GB200-IP3)
-      NODE_IP4: $(GB200-IP4)
-      NODE_COUNT: ${{ parameters.epBenchmarkNodes }}
-    inputs:
-      targetType: 'inline'
-      script: |
-        set -eu
-        DEPLOY_DIR="$(System.DefaultWorkingDirectory)/test/deploy"
-        ALL_NODES=("${NODE_IP1}" "${NODE_IP2}" "${NODE_IP3}" "${NODE_IP4}")
-        NODES=("${ALL_NODES[@]:0:${NODE_COUNT}}")
-
-        : > "${DEPLOY_DIR}/config"
-        : > "${DEPLOY_DIR}/hostfile"
-        : > "${DEPLOY_DIR}/hostfile_mpi"
-        for node in "${NODES[@]}"; do
-          if [ -z "${node}" ]; then
-            echo "Missing GB200 node IP for epBenchmarkNodes=${NODE_COUNT}" >&2
-            exit 1
-          fi
-          timeout 10 bash -c "cat < /dev/null > /dev/tcp/${node}/22" \
-            && echo "${node}:22 OPEN" || echo "${node}:22 UNREACHABLE"
-          printf 'Host %s\n  Port 22345\n  IdentityFile /root/mscclpp/sshkey\n  StrictHostKeyChecking no\n' \
-            "${node}" >> "${DEPLOY_DIR}/config"
-          echo "azhpcuser@${node}" >> "${DEPLOY_DIR}/hostfile"
-          echo "${node}" >> "${DEPLOY_DIR}/hostfile_mpi"
-        done
-
-        echo "##vso[task.setvariable variable=headNode]${NODES[0]}"
-
-  - template: templates/deploy.yml
-    parameters:
-      subscription: mscclpp-ci-h100
-      vmssName: ${{ parameters.vmssName }}
-      pilot: true
-      resourceGroup: mscclpp
-      gpuArch: '100a'
-      buildTests: 'false'
-      cmakeArgs: '-DMSCCLPP_USE_IB=OFF'
-      deployArgs: 'multi-node-test false cuda'
-      setupNvme: true
-
-  - template: templates/run-remote-task.yml
-    parameters:
-      name: InstallMoeBackends
-      displayName: Install PyTorch, NCCL-EP, and FlashInfer compute extras
-      runRemoteArgs: '--hostfile $(System.DefaultWorkingDirectory)/test/deploy/hostfile --user azhpcuser'
-      remoteScript: |
-        INSTALL_DEEPEP=0 INSTALL_MOE_EXTRAS=1 bash test/deploy/install-ep-backends.sh
-
-  - template: templates/run-remote-task.yml
-    parameters:
-      name: RunMoeBenchmark
-      displayName: Run unified MoE layer benchmark
-      runRemoteArgs: '--host $(headNode) --user azhpcuser'
-      remoteScript: |
+        test/deploy/run-remote.sh --host $(headNode) --user azhpcuser <<'REMOTE_CMD'
         export MOE_BENCH_LOG_DIR=/root/mscclpp/moe-benchmark-results
         if [ "${{ parameters.epBenchmarkNodes }}" -gt 1 ]; then
           export MOE_BENCH_HOSTFILE=/root/mscclpp/test/deploy/hostfile_mpi
@@ -350,27 +252,40 @@ jobs:
           export MASTER_ADDR=$(headNode)
         fi
         bash test/deploy/run-moe-benchmark.sh
+        REMOTE_CMD
 
+  # Runs even if a benchmark step failed, so partial results are kept.
   - task: Bash@3
-    name: CollectMoeResults
-    displayName: Collect MoE benchmark results
+    name: CollectBenchmarkResults
+    displayName: Collect EP & MoE benchmark results
     condition: and(succeededOrFailed(), ne(variables['headNode'], ''))
     inputs:
       targetType: 'inline'
       script: |
         set -eu
-        DEST="$(Build.ArtifactStagingDirectory)/moe-benchmark-results"
-        rm -rf "${DEST}"
-        if ! scp -r -i "${SSHKEYFILE_SECUREFILEPATH}" -o StrictHostKeyChecking=no \
-            "azhpcuser@$(headNode):/mnt/nvme/mscclpp-ci/mscclpp/moe-benchmark-results" "$(Build.ArtifactStagingDirectory)/"; then
-          echo "##vso[task.logissue type=warning]No MoE benchmark results found on $(headNode)"
-          exit 0
-        fi
-        ls -la "${DEST}"
-        if [ -f "${DEST}/summary.md" ]; then
-          echo "##vso[task.uploadsummary]${DEST}/summary.md"
-        fi
-        echo "##vso[task.setvariable variable=moeResultsCollected]true"
+        for suite in ep moe; do
+          DIR="${suite}-benchmark-results"
+          DEST="$(Build.ArtifactStagingDirectory)/${DIR}"
+          rm -rf "${DEST}"
+          if ! scp -r -i "${SSHKEYFILE_SECUREFILEPATH}" -o StrictHostKeyChecking=no \
+              "azhpcuser@$(headNode):/mnt/nvme/mscclpp-ci/mscclpp/${DIR}" "$(Build.ArtifactStagingDirectory)/"; then
+            echo "##vso[task.logissue type=warning]No ${suite} benchmark results found on $(headNode)"
+            continue
+          fi
+          ls -la "${DEST}"
+          if [ -f "${DEST}/summary.md" ]; then
+            echo "##vso[task.uploadsummary]${DEST}/summary.md"
+          fi
+          echo "##vso[task.setvariable variable=${suite}ResultsCollected]true"
+        done
+
+  - task: PublishPipelineArtifact@1
+    displayName: Publish EP benchmark results
+    condition: and(succeededOrFailed(), eq(variables['epResultsCollected'], 'true'))
+    inputs:
+      targetPath: $(Build.ArtifactStagingDirectory)/ep-benchmark-results
+      artifact: ep-benchmark-results-$(System.JobAttempt)
+      publishLocation: pipeline
 
   - task: PublishPipelineArtifact@1
     displayName: Publish MoE benchmark results

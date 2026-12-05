@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Unfused MoE layer composing any CommBackend + ComputeBackend."""
+"""Unfused MoE layer composing a communication adapter and local expert MLP adapter."""
 
 from __future__ import annotations
 
@@ -11,14 +11,14 @@ import numpy as np
 
 from ..config import MoEBenchConfig
 from ..reference import unfused_reference_output
-from .base import CommBackend, ComputeBackend, MoELayerBackend
+from .base import MoELayerBackend
 
 
 def _is_torch(obj: Any) -> bool:
     return hasattr(obj, "detach")
 
 
-class IdentityCompute(ComputeBackend):
+class IdentityCompute:
     """Identity expert MLP returning dispatched tokens unchanged (exact EP verification)."""
 
     def setup(
@@ -43,8 +43,11 @@ class IdentityCompute(ComputeBackend):
             "compute_routing": "identity_weighted_reduce" if routed else "identity_copy",
         }
 
+    def close(self) -> None:
+        pass
 
-def _create_comm(name: str) -> CommBackend:
+
+def _create_comm(name: str) -> Any:
     if name == "mscclpp-ep":
         from .comm_mscclpp import MscclppEPComm
 
@@ -56,7 +59,7 @@ def _create_comm(name: str) -> CommBackend:
     raise ValueError(f"Unsupported communication backend: {name!r}")
 
 
-def _create_compute(name: str) -> ComputeBackend:
+def _create_compute(name: str) -> Any:
     if name == "flashinfer":
         from .compute_flashinfer import FlashInferCompute
 
@@ -67,7 +70,7 @@ def _create_compute(name: str) -> ComputeBackend:
 
 
 class UnfusedMoELayer(MoELayerBackend):
-    """Composes ``CommBackend`` + ``ComputeBackend``; skips unused expert-major buffers when routed."""
+    """Composes communication + compute adapters; skips unused expert-major buffers when routed."""
 
     def __init__(
         self,
@@ -75,8 +78,8 @@ class UnfusedMoELayer(MoELayerBackend):
         rank: int,
         device: Any,
         *,
-        comm: CommBackend | None = None,
-        compute: ComputeBackend | None = None,
+        comm: Any = None,
+        compute: Any = None,
     ) -> None:
         super().__init__(config, rank, device)
         self.comm = comm or _create_comm(config.comm)
@@ -91,7 +94,11 @@ class UnfusedMoELayer(MoELayerBackend):
         self.counts = list(local_counts) if local_counts is not None else [0] * self.config.experts_per_rank
         self.total_routes = sum(self.counts)
 
-        will_adapt = self.comm.uses_adapted_layout(self.config)
+        will_adapt = (
+            self.comm.uses_adapted_layout(self.config)
+            if hasattr(self.comm, "uses_adapted_layout")
+            else bool(getattr(self.comm, "adapt_layout", False))
+        )
         has_routed = hasattr(self.compute, "compute_routed")
         if not (will_adapt and has_routed):
             shape = (self.config.experts_per_rank, self.config.world_size * inputs.shape[0], self.config.hidden)
@@ -275,5 +282,6 @@ class UnfusedMoELayer(MoELayerBackend):
 
     def close(self) -> None:
         self.mlp_graph = self.layer_graph = self.native_recv = None
-        self.compute.close()
+        if hasattr(self.compute, "close"):
+            self.compute.close()
         self.comm.close()
