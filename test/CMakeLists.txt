@@ -39,6 +39,11 @@ configure_file(run_mpi_test.sh.in run_mpi_test.sh)
 
 include(CTest)
 
+option(MSCCLPP_BUILD_DOCA_PACKET_TEST "Build the isolated SDK RCX packet ping-pong test" OFF)
+if(MSCCLPP_BUILD_DOCA_PACKET_TEST)
+    add_subdirectory(doca_packet)
+endif()
+
 # Build test framework library
 add_library(test_framework STATIC framework.cc)
 target_include_directories(test_framework PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${TEST_INC_COMMON})

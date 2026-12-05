@@ -1,0 +1,27 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+if(NOT MSCCLPP_USE_CUDA OR NOT MSCCLPP_USE_IB)
+    message(FATAL_ERROR "The DOCA packet test requires CUDA and mlx5 verbs")
+endif()
+
+set(MSCCLPP_DOCA_PACKET_ROOT "/opt/mellanox/doca" CACHE PATH "DOCA SDK prefix for the isolated packet test")
+find_path(DOCA_PACKET_INCLUDE doca_verbs_mp.h HINTS ${MSCCLPP_DOCA_PACKET_ROOT}/include REQUIRED)
+foreach(component gpunetio verbs common)
+    find_library(DOCA_PACKET_${component} NAMES doca_${component}
+        HINTS ${MSCCLPP_DOCA_PACKET_ROOT}/lib/${CMAKE_LIBRARY_ARCHITECTURE}
+              ${MSCCLPP_DOCA_PACKET_ROOT}/lib64 ${MSCCLPP_DOCA_PACKET_ROOT}/lib
+              /opt/mellanox/doca/lib/${CMAKE_LIBRARY_ARCHITECTURE} REQUIRED)
+    list(APPEND DOCA_PACKET_LIBRARIES ${DOCA_PACKET_${component}})
+endforeach()
+find_library(DOCA_PACKET_IBVERBS NAMES ibverbs REQUIRED)
+find_library(DOCA_PACKET_MLX5 NAMES mlx5 REQUIRED)
+
+# Do not link mscclpp: its open-source GPUNetIO host ABI differs from the SDK ABI.
+add_executable(doca_packet_ping_pong packet_factory.cc packet_ping_pong.cu)
+target_include_directories(doca_packet_ping_pong PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(doca_packet_ping_pong SYSTEM PRIVATE ${DOCA_PACKET_INCLUDE})
+target_compile_definitions(doca_packet_ping_pong PRIVATE DOCA_ALLOW_EXPERIMENTAL_API)
+target_link_libraries(doca_packet_ping_pong PRIVATE MPI::MPI_CXX CUDA::cudart CUDA::cuda_driver
+    ${DOCA_PACKET_LIBRARIES} ${DOCA_PACKET_IBVERBS} ${DOCA_PACKET_MLX5})
+add_test(NAME doca_packet_cli_help COMMAND doca_packet_ping_pong --help)
