@@ -150,25 +150,6 @@ def _locality_ids(
     return out
 
 
-def _hotspot_pop(cfg: MoEBenchConfig) -> np.ndarray:
-    w, le, strong, blk = cfg.world_size, cfg.experts_per_rank, cfg.routing == "strong_uneven", cfg.frame // 2
-    pop = np.ones((w, cfg.num_experts), dtype=np.float64)
-    order = np.random.default_rng(np.random.SeedSequence([cfg.seed, 1])).permutation(w)
-    npers = max(1, min(4, w // 4 or 1))
-    persistent, pool = order[:npers], (order[npers:] if len(order) > npers else order)
-    nrot = max(1, min(3, len(pool)))
-    rotating = pool[(nrot * blk + np.arange(nrot)) % len(pool)]
-    dest = np.repeat(np.arange(w), le)
-    pop *= np.where(
-        np.arange(w)[:, None] // cfg.gpus_per_node == dest[None, :] // cfg.gpus_per_node, 3.0 if strong else 1.25, 1.0
-    )
-    pop[:, np.isin(dest, persistent)] *= 4.0 if strong else 1.8
-    pop[:, persistent * le + (np.arange(len(persistent)) % le)] *= 3.0 if strong else 1.45
-    pop[:, np.isin(dest, rotating)] *= (25.0 if blk % 2 else 13.0) if strong else 1.35
-    pop[:, rotating * le + ((blk + np.arange(len(rotating))) % le)] *= 2.2 if strong else 1.15
-    return pop
-
-
 def load_route_file(path: str | Path, config: MoEBenchConfig, rank: int) -> RoutingPlan:
     """Load and validate a pre-generated ``(counts, ids, weights)`` ``.npz`` route frame."""
     with np.load(Path(path), allow_pickle=False) as archive:
@@ -240,10 +221,7 @@ def generate_routing(config: MoEBenchConfig, rank: int) -> RoutingPlan:
     else:
         rng = np.random.default_rng(np.random.SeedSequence([config.seed, 2, config.frame, rank]))
         owner = np.arange(experts) // le
-        if kind in ("weak_uneven", "strong_uneven"):
-            pop = _hotspot_pop(config)[rank]
-            rank_ids = _gumbel_topk(rng, pop / pop.sum(), n, top_k)
-        elif kind in ("balanced", "even"):
+        if kind == "balanced":
             rank_ids = _gumbel_topk(rng, np.full(experts, 1.0 / experts), n, top_k)
         elif kind == "hot_last_rank":
             probs = np.full(experts, (1.0 - config.hot_mass) / (experts - le))

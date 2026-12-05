@@ -31,6 +31,10 @@ MOE_BENCH_NP="${MOE_BENCH_NP:-${NUM_GPUS}}"
 MOE_BENCH_PPN="${MOE_BENCH_PPN:-${NUM_GPUS}}"
 MOE_BENCH_LOG_DIR="${MOE_BENCH_LOG_DIR:-/tmp/moe-benchmark}"
 EP_VERSIONS_FILE="${EP_VERSIONS_FILE:-/tmp/ep-backend-versions.json}"
+if [ -n "${MOE_BENCH_HOSTFILE:-}" ] && [ -z "${MASTER_ADDR:-}" ]; then
+    echo "ERROR: MASTER_ADDR must be set when MOE_BENCH_HOSTFILE is used for multi-node runs" >&2
+    exit 1
+fi
 export MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
 export MASTER_PORT="${MASTER_PORT:-51704}"
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"

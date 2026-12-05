@@ -11,7 +11,6 @@ from typing import Any
 
 from ..config import MoEBenchConfig
 from ..reference import make_expert_weights, pack_swiglu_fc1
-from ..routing import volume_amplitude
 from .base import ComputeBackend
 
 MIN_VERSIONS = {"flashinfer-python": (0, 7, 1), "nvidia-cutlass-dsl": (4, 8, 0)}
@@ -79,7 +78,15 @@ class FlashInferCompute(ComputeBackend):
         self.counts: list[int] = []
         self.rows = 0
 
-    def setup(self, config: MoEBenchConfig, rank: int, counts: list[int], device: Any) -> None:
+    def setup(
+        self,
+        config: MoEBenchConfig,
+        rank: int,
+        counts: list[int],
+        device: Any,
+        *,
+        max_tokens_per_rank: int | None = None,
+    ) -> None:
         import torch
         from flashinfer.fused_moe import ActivationType
         from flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
@@ -92,9 +99,8 @@ class FlashInferCompute(ComputeBackend):
         self._versions = preflight_flashinfer(config, device)
         self.counts, self.hidden, self.inter = list(counts), config.hidden, config.intermediate
         self.rows = sum(self.counts)
-        cap = config.world_size * (
-            config.tokens_per_rank + volume_amplitude(config.tokens_per_rank, config.volume, config.world_size)
-        )
+        per_rank_cap = max_tokens_per_rank if max_tokens_per_rank is not None else config.capacity_tokens
+        cap = config.world_size * per_rank_cap
         self.indices = torch.tensor(
             [e * cap + r for e, c in enumerate(self.counts) for r in range(c)], device=device, dtype=torch.int64
         )

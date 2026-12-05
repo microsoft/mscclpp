@@ -33,6 +33,10 @@ EP_BENCH_LOG_DIR="${EP_BENCH_LOG_DIR:-/tmp/ep-benchmark}"
 EP_BACKEND_ENV="${EP_BACKEND_ENV:-/tmp/ep-backend-env}"
 EP_VERSIONS_FILE="${EP_VERSIONS_FILE:-/tmp/ep-backend-versions.json}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -n "${EP_BENCH_HOSTFILE:-}" ] && [ -z "${MASTER_ADDR:-}" ]; then
+    echo "ERROR: MASTER_ADDR must be set when EP_BENCH_HOSTFILE is used for multi-node runs" >&2
+    exit 1
+fi
 export MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
 export MASTER_PORT="${MASTER_PORT:-51703}"
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
@@ -79,8 +83,10 @@ for mode in ${EP_BENCH_MODES}; do
         backend_mpi_args=(-x "CUDA_HOME=${CUDA_HOME}")
         if [ "${backend}" = deepep ]; then
             if [ -z "${DEEPEP_PYTHONPATH}" ] || [ -z "${DEEPEP_CUDA_HOME}" ]; then
-                echo "ERROR: DeepEP's NCCL or CUDA is unknown; run install-ep-backends.sh first" >&2
-                exit 1
+                echo "ERROR: DeepEP's NCCL or CUDA is unknown; run install-ep-backends.sh first" | tee "${log}" >&2
+                echo "1" > "${EP_BENCH_LOG_DIR}/ep-${mode}-${backend}.status"
+                failed=1
+                continue
             fi
             # DeepEP JIT-compiles kernels with ${CUDA_HOME}/bin/nvcc.
             backend_mpi_args=(-x "PYTHONPATH=${DEEPEP_PYTHONPATH}" -x "CUDA_HOME=${DEEPEP_CUDA_HOME}")

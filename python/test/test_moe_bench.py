@@ -28,7 +28,7 @@ from mscclpp_benchmark.moe_bench import (
 from mscclpp_benchmark.moe_bench.backends.base import _REGISTRY
 from mscclpp_benchmark.moe_bench.backends.comm_mscclpp import MscclppEPComm
 from mscclpp_benchmark.moe_bench.backends.comm_nccl import NcclEPComm
-from mscclpp_benchmark.moe_bench.backends.compute_flashinfer import _parse_version
+from mscclpp_benchmark.moe_bench.backends.compute_flashinfer import FlashInferCompute, _parse_version
 from mscclpp_benchmark.moe_bench.backends.megamoe import MegaMoELayer, is_megamoe_available
 from mscclpp_benchmark.moe_bench.backends.unfused import UnfusedMoELayer
 from mscclpp_benchmark.moe_bench.config import ROUTING_PRESETS
@@ -136,8 +136,9 @@ class _MockRoutedCompute(ComputeBackend):
     def __init__(self, clock: list[float] | None = None) -> None:
         self.clock, self.routed_calls, self.expert_major_calls = clock or [0.0], 0, 0
 
-    def setup(self, config, rank, counts, device) -> None:
+    def setup(self, config, rank, counts, device, *, max_tokens_per_rank=None) -> None:
         self.counts, self.rows = list(counts), sum(counts)
+        self.max_tokens_per_rank = max_tokens_per_rank
 
     def compute(self, tokens, out):
         self.expert_major_calls += 1
@@ -234,11 +235,14 @@ def test_registry_and_config_validation(tmp_path, monkeypatch):
     base = config_from_args(parser.parse_args([]), world_size=8, gpus_per_node=8)
     assert (base.experts_per_rank, base.num_experts, base.top_k, base.combine_mode) == (16, 128, 8, "rank_local_reduce")
     ov = config_from_args(
-        parser.parse_args(["--num-experts", "64", "--combine-mode", "direct_send", "--routing", "weak-uneven"]),
+        parser.parse_args(["--num-experts", "64", "--combine-mode", "direct_send", "--routing", "zipf_skewed"]),
         world_size=8,
         gpus_per_node=8,
     )
-    assert (ov.experts_per_rank, ov.combine_mode, ov.routing) == (8, "direct_send", "weak_uneven")
+    assert (ov.experts_per_rank, ov.combine_mode, ov.routing) == (8, "direct_send", "zipf_skewed")
+    assert len(ROUTING_PRESETS) == 11
+    for removed in ("even", "weak_uneven", "strong_uneven"):
+        assert removed not in ROUTING_PRESETS
 
     with pytest.raises(ValueError, match="direct_send"):
         MoEBenchConfig(world_size=4, gpus_per_node=4, layout="rank_major", combine_mode="direct_send").validate()
@@ -248,7 +252,7 @@ def test_registry_and_config_validation(tmp_path, monkeypatch):
         MoEBenchConfig(backend="megamoe", world_size=4, gpus_per_node=4, graph="mlp").validate()
 
     yml = tmp_path / "bench.yaml"
-    yml.write_text("hidden: 4096\nintermediate: 6656\nrouting: strong-uneven\n", encoding="utf-8")
+    yml.write_text("hidden: 4096\nintermediate: 6656\nrouting: zipf_skewed\n", encoding="utf-8")
     assert (
         config_from_args(
             parser.parse_args(["--config", str(yml), "--tokens", "64"]), world_size=4, gpus_per_node=4
@@ -323,7 +327,7 @@ def test_ragged_volume_and_padding():
         tokens_per_rank=32,
         experts_per_rank=4,
         top_k=4,
-        routing="strong_uneven",
+        routing="zipf_skewed",
         volume="ragged",
         frame=0,
         seed=77,
@@ -334,7 +338,7 @@ def test_ragged_volume_and_padding():
         tokens_per_rank=32,
         experts_per_rank=4,
         top_k=4,
-        routing="strong_uneven",
+        routing="zipf_skewed",
         volume="ragged",
         frame=1,
         seed=77,
@@ -630,7 +634,7 @@ def test_config_yaml_preserved_when_cli_flags_omitted(tmp_path):
                 "experts_per_rank: 4",
                 "top_k: 4",
                 "tokens_per_rank: 32",
-                "routing: strong-uneven",
+                "routing: zipf_skewed",
                 "combine_mode: direct_send",
                 "graph: none",
                 "check: true",
@@ -645,7 +649,7 @@ def test_config_yaml_preserved_when_cli_flags_omitted(tmp_path):
     assert cfg.intermediate == 6656
     assert cfg.experts_per_rank == 4
     assert cfg.top_k == 4
-    assert cfg.routing == "strong_uneven"
+    assert cfg.routing == "zipf_skewed"
     assert cfg.combine_mode == "direct_send"
     assert cfg.graph == "none"
     assert cfg.check is True
@@ -1385,3 +1389,134 @@ def test_megamoe_bootstrap_retries(monkeypatch):
         with pytest.raises(RuntimeError, match="unreachable"):
             layer2.setup(_FakeTensor((4, 128)), _FakeTensor((4, 1)), _FakeTensor((4, 1)))
     assert attempts_fail[0] == 2
+
+
+def test_plot_delta_preserves_series_formula_with_custom_title_and_none_stability_is_descriptive(tmp_path):
+    # Finding 1 (plot.py:219): custom --title preserves ({c_lbl} - {b_lbl}) / {b_lbl} (%) formula.
+    # Finding 3 (plot.py:74): split_prefix_pass=None (<4 iters) renders as descriptive (stable=False).
+    def _rec(backend, med, *, split_pass):
+        cfg = MoEBenchConfig(backend=backend, tokens_per_rank=32, routing="balanced", graph="layer", graph_batch=4)
+        return {
+            "config": cfg.to_dict(),
+            "latency": {"slowest_rank": {"median_us": med, "p95_us": med * 1.05}},
+            "stability": {"split_prefix_pass": split_pass},
+        }
+
+    r_base = _rec("unfused", 100.0, split_pass=None)
+    r_cand = _rec("megamoe", 60.0, split_pass=True)
+    agg = _aggregate_records([r_base, r_cand])
+    b_lbl, c_lbl = sorted(agg["balanced"])
+    assert agg["balanced"][_series_label(r_base)][32]["stable"] is False
+    assert agg["balanced"][_series_label(r_cand)][32]["stable"] is True
+
+    figs = render_plots([r_base, r_cand], tmp_path / "figs_title", title="GB200 Custom Title")
+    delta_svg = (tmp_path / "figs_title" / "delta_pct.svg").read_text(encoding="utf-8")
+    assert "GB200 Custom Title" in delta_svg
+    assert b_lbl in delta_svg and c_lbl in delta_svg
+    assert any(p.name == "delta_pct.png" for p in figs)
+
+
+def test_flashinfer_setup_uses_actual_route_file_capacity_stride(monkeypatch):
+    # Finding 2 (compute_flashinfer.py:97): expert-major indices use actual max_tokens_per_rank
+    # (from inputs.shape[0]) rather than reconstructing capacity from config.tokens_per_rank.
+    recorded_indices: list[list[int]] = []
+
+    class _FakeTensor:
+        def __init__(self, shape, data=None):
+            self.shape, self.data = shape, data
+
+        def copy_(self, other):
+            return self
+
+        def reshape_as(self, other):
+            return self
+
+        def numel(self):
+            out = 1
+            for d in self.shape:
+                out *= d
+            return out
+
+        def flatten(self):
+            return self
+
+        def __getitem__(self, item):
+            return self
+
+        def __ge__(self, other):
+            return self
+
+        @property
+        def T(self):
+            return self
+
+    def _fake_tensor(vals, dtype=None, device=None):
+        if dtype == "int64":
+            recorded_indices.append(list(vals))
+        return _FakeTensor((len(vals),), vals)
+
+    fake_torch = SimpleNamespace(
+        int64="int64",
+        int32="int32",
+        uint8="uint8",
+        bfloat16="bf16",
+        float8_e4m3fn="fp8",
+        float32="f32",
+        finfo=lambda dt: SimpleNamespace(max=3.4e38),
+        tensor=_fake_tensor,
+        empty=lambda shape, dtype=None, device=None: _FakeTensor(shape),
+        empty_like=lambda t: _FakeTensor(t.shape),
+        ones=lambda shape, device=None: _FakeTensor(shape if isinstance(shape, tuple) else (shape,)),
+        full_like=lambda t, v: _FakeTensor(t.shape),
+        nonzero=lambda t: _FakeTensor((0,)),
+    )
+    fake_fi = SimpleNamespace(
+        fused_moe=SimpleNamespace(
+            ActivationType=SimpleNamespace(Swiglu=SimpleNamespace(value=1)),
+            cute_dsl=SimpleNamespace(
+                blockscaled_contiguous_gather_grouped_gemm_act_fusion=SimpleNamespace(
+                    blockscaled_contiguous_gather_grouped_gemm_act_fusion=lambda *a, **kw: None
+                ),
+                blockscaled_contiguous_grouped_gemm_finalize_fusion=SimpleNamespace(
+                    blockscaled_contiguous_grouped_gemm_finalize_fusion=lambda *a, **kw: None
+                ),
+            ),
+        )
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_fi)
+    monkeypatch.setitem(sys.modules, "flashinfer.fused_moe", fake_fi.fused_moe)
+    monkeypatch.setitem(sys.modules, "flashinfer.fused_moe.cute_dsl", fake_fi.fused_moe.cute_dsl)
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_gather_grouped_gemm_act_fusion",
+        fake_fi.fused_moe.cute_dsl.blockscaled_contiguous_gather_grouped_gemm_act_fusion,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_grouped_gemm_finalize_fusion",
+        fake_fi.fused_moe.cute_dsl.blockscaled_contiguous_grouped_gemm_finalize_fusion,
+    )
+    monkeypatch.setattr(
+        "mscclpp_benchmark.moe_bench.backends.compute_flashinfer.preflight_flashinfer", lambda c, d: {"fi": "0.7.1"}
+    )
+    monkeypatch.setattr(
+        "mscclpp_benchmark.moe_bench.backends.compute_flashinfer.make_expert_weights",
+        lambda h, i, e, s, d: (_FakeTensor((h, i)), _FakeTensor((h, i)), _FakeTensor((i, h))),
+    )
+    monkeypatch.setattr(
+        "mscclpp_benchmark.moe_bench.backends.compute_flashinfer.pack_swiglu_fc1", lambda g, u: _FakeTensor((256, 128))
+    )
+    monkeypatch.setattr(
+        "mscclpp_benchmark.moe_bench.backends.compute_flashinfer.quantize_weights",
+        lambda m: (_FakeTensor(m.shape), _FakeTensor(m.shape)),
+    )
+
+    # Config has tokens_per_rank=4 (uniform capacity=4), but route-file supplies max_tokens_per_rank=10.
+    cfg = MoEBenchConfig(
+        world_size=2, gpus_per_node=2, tokens_per_rank=4, hidden=128, intermediate=128, experts_per_rank=2, top_k=1
+    )
+    comp = FlashInferCompute()
+    comp.setup(cfg, rank=0, counts=[2, 3], device="cpu", max_tokens_per_rank=10)
+    # Stride per expert must be world_size * 10 = 20 (NOT world_size * 4 = 8)!
+    assert recorded_indices == [[0, 1, 20, 21, 22]]

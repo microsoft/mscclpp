@@ -71,7 +71,7 @@ def _aggregate_records(records: list[dict]) -> dict[str, dict[str, dict[int, dic
     )
     for rec in records:
         lat = rec["latency"]["slowest_rank"]
-        split_ok = rec.get("stability", {}).get("split_prefix_pass") is not False
+        split_ok = rec.get("stability", {}).get("split_prefix_pass") is True
         tag = workload_tag(workload_signature(rec)) if include_workload else None
         lbl = _series_label(
             rec,
@@ -215,7 +215,8 @@ def render_plots(records: list[dict], out_dir: Path, *, title: str | None = None
                 squeeze=False,
                 layout="constrained",
             )
-            fig.suptitle(title or f"Relative latency delta: ({c_lbl} - {b_lbl}) / {b_lbl} (%)", fontsize=10.5)
+            formula = f"Relative latency delta: ({c_lbl} - {b_lbl}) / {b_lbl} (%)"
+            fig.suptitle(f"{title}\n{formula}" if title else formula, fontsize=10.5)
             for row_idx, (metric, ylabel) in enumerate((("median", "Median delta (%)"), ("p95", "P95 delta (%)"))):
                 for ax, routing in zip(axes[row_idx], routings):
                     _setup_token_axis(ax, budgets)

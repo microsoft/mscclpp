@@ -55,7 +55,15 @@ class ComputeBackend(ABC):
     """Local expert-MLP compute adapter for unfused MoE layers."""
 
     @abstractmethod
-    def setup(self, config: MoEBenchConfig, rank: int, counts: list[int], device: Any) -> None: ...
+    def setup(
+        self,
+        config: MoEBenchConfig,
+        rank: int,
+        counts: list[int],
+        device: Any,
+        *,
+        max_tokens_per_rank: int | None = None,
+    ) -> None: ...
 
     @abstractmethod
     def compute(self, tokens: Any, out: Any) -> Any: ...

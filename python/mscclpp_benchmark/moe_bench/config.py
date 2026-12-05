@@ -22,11 +22,7 @@ ROUTING_PRESETS = (
     "remote_heavy",
     "intra_node_heavy",
     "cross_node_heavy",
-    "even",
-    "weak_uneven",
-    "strong_uneven",
 )
-ROUTING_ALIASES = {"weak-uneven": "weak_uneven", "strong-uneven": "strong_uneven"}
 SUPPORTED_UNFUSED_LAYOUTS = {
     "mscclpp-ep": {"latency": ("expert_major", "rank_major"), "throughput": ("token_major", "rank_major")},
     "nccl-ep": {"latency": ("expert_major", "rank_major"), "throughput": ("token_major", "expert_major")},
@@ -235,7 +231,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--top-k", type=int, help="Top-k experts per token (default: 8)")
     p.add_argument(
         "--routing",
-        type=lambda s: ROUTING_ALIASES.get(s, s),
         choices=ROUTING_PRESETS,
         help="Routing preset (default: balanced)",
     )
@@ -310,8 +305,6 @@ def config_from_args(args: argparse.Namespace, *, world_size: int, gpus_per_node
         unknown = set(loaded) - allowed_keys
         if unknown:
             raise ValueError(f"Unknown --config YAML keys: {', '.join(sorted(unknown))}")
-        if isinstance(loaded.get("routing"), str):
-            loaded["routing"] = ROUTING_ALIASES.get(loaded["routing"], loaded["routing"])
         values.update(loaded)
     # Only explicitly provided CLI flags override YAML defaults; unset fields fall back to MoEBenchConfig defaults.
     yaml_num_experts = values.pop("num_experts", None)

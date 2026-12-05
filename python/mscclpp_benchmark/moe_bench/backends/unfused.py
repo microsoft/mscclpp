@@ -21,7 +21,15 @@ def _is_torch(obj: Any) -> bool:
 class IdentityCompute(ComputeBackend):
     """Identity expert MLP returning dispatched tokens unchanged (exact EP verification)."""
 
-    def setup(self, config: MoEBenchConfig, rank: int, counts: list[int], device: Any) -> None:
+    def setup(
+        self,
+        config: MoEBenchConfig,
+        rank: int,
+        counts: list[int],
+        device: Any,
+        *,
+        max_tokens_per_rank: int | None = None,
+    ) -> None:
         self.counts = list(counts)
 
     def compute(self, tokens: Any, out: Any) -> Any:
@@ -102,7 +110,7 @@ class UnfusedMoELayer(MoELayerBackend):
         else:
             self.output = np.empty_like(inputs)
 
-        self.compute.setup(self.config, self.rank, self.counts, self.device)
+        self.compute.setup(self.config, self.rank, self.counts, self.device, max_tokens_per_rank=inputs.shape[0])
         self.comm.setup(
             self.config, self.rank, inputs, topk_ids, topk_weights, self.recv, self.expert_output, self.output
         )

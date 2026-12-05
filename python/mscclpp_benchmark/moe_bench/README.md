@@ -35,7 +35,7 @@ torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
 torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
   --backend megamoe --weight-dtype mxfp4 --activation-dtype mxfp8 \
   --tokens 32 --hidden 4096 --intermediate 6656 --experts-per-rank 4 --top-k 8 \
-  --routing strong_uneven --volume ragged --graph layer --graph-batch 4 --check \
+  --routing zipf_skewed --volume ragged --graph layer --graph-batch 4 --check \
   --json-output out/megamoe.json
 
 # Multi-node launch via srun or mpirun (export MASTER_ADDR reachable by all nodes)
@@ -53,7 +53,7 @@ mpirun -np 32 --npernode 8 -x MASTER_ADDR=<head-node-ip> -x MASTER_PORT=29500 \
 ```text
 === Unified MoE Benchmark [megamoe] ===
 World: 4 (4/node) | Tokens/rank: 32 (ragged) | H=4096 I=6656 | Experts: 16 (4/rank), top_k=8
-Routing: strong_uneven | Graph: layer (batch=4) | Warmup: 10, Iters: 40
+Routing: zipf_skewed | Graph: layer (batch=4) | Warmup: 10, Iters: 40
 Slowest-rank latency: median=65.52 us | p95=66.04 us | mean=65.65 us | min=65.20 us | max=69.49 us
 Global throughput (@median): 1,953,602.0 tokens/s
 Stability [PASS]: split median=0.01%, p95=0.23%, prefix-75=0.00%
@@ -88,7 +88,7 @@ Use `--config <file.yaml>` to load defaults from a flat YAML mapping; explicitly
 
 | Preset (`--routing`) | Behavior & Requirements |
 | --- | --- |
-| `balanced`, `even` | Uniform-random distinct top-k experts per token |
+| `balanced` | Uniform-random distinct top-k experts per token |
 | `zipf` / `zipf_skewed` | Intra-rank Zipfian (`--zipf-alpha`, default `1.2`, ~15% zero experts); `zipf_skewed` adds `1/(r+1)^0.7` cross-rank skew |
 | `hot_experts` | Bimodal: ~1–2 hot experts per rank absorb bulk; ~25% empty |
 | `lognormal` | Global `LogNormal(0, sigma)` popularity (`--lognormal-sigma`, default `0.85`) |
@@ -96,7 +96,8 @@ Use `--config <file.yaml>` to load defaults from a flat YAML mapping; explicitly
 | `idle_half` | Odd ranks receive 0 routes (`world_size >= 2`, receiving experts `>= top_k`) |
 | `local_heavy` / `remote_heavy` | Rank-scope locality using `--local-fraction` (default `0.8`) vs `1 - local_fraction` (`world_size >= 2`) |
 | `intra_node_heavy` / `cross_node_heavy` | Node-scope locality using `gpus_per_node` (`world_size > gpus_per_node`) |
-| `weak_uneven` / `strong_uneven` | Persistent and rotating destination/expert hotspots (`--frame` rotates blocks) |
+
+Custom multi-factor or trace-derived routing distributions can be replayed deterministically across runs with `--route-file <path.npz>` containing `(counts, ids, weights)` arrays.
 
 ## Timing Methodology, JSON Output, Summaries & Plotting
 
