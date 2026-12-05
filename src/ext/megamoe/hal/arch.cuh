@@ -9,7 +9,8 @@
 #include <cstdint>
 #include <mscclpp/device.hpp>
 
-#if defined(__CUDA_ARCH__) && (!defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || __CUDA_ARCH_FAMILY_SPECIFIC__ != 1000)
+#if defined(__CUDA_ARCH__) && (!defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || __CUDA_ARCH_FAMILY_SPECIFIC__ < 1000 || \
+                               __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1100)
 #error "Native MegaMoE requires an SM100-family compilation target"
 #endif
 

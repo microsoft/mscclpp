@@ -9,8 +9,9 @@
 #include "../debug.hpp"
 #include "sync.hpp"
 
-#if defined(__CUDA_ARCH__) && (!defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || __CUDA_ARCH_FAMILY_SPECIFIC__ != 1000)
-#error "korpa/sm100 requires an sm_100f or sm_100a compilation target"
+#if defined(__CUDA_ARCH__) && (!defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || __CUDA_ARCH_FAMILY_SPECIFIC__ < 1000 || \
+                               __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1100)
+#error "korpa/sm100 requires an SM100-family (sm_100f/sm_100a/sm_103f/sm_103a) compilation target"
 #endif
 
 namespace korpa::sm100 {
