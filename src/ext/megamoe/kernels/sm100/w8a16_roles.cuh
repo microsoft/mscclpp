@@ -362,7 +362,6 @@ MSCCLPP_DEVICE_INLINE void dispatchW8A16WarpRole(int warpIdx, RoleFn&& runRole) 
 template <int Hidden, bool Local, class KernelParams, class Storage, class Allocator>
 MSCCLPP_DEVICE_INLINE void finishW8A16KernelStage(const KernelParams& params, Storage& sharedStorage,
                                                   Allocator& allocator, int warpIdx, int nTokens, __bfloat16* output) {
-  (void)output;
   using Schedule = typename W8A16CollectiveTypesT<Local>::WarpSchedule;
   using LaunchConfig = KernelLaunchConfig<WeightDtype::Mxfp8, Local>;
   constexpr int RestoreRegisters = LaunchConfig::EntryRegisters;
@@ -379,7 +378,7 @@ MSCCLPP_DEVICE_INLINE void finishW8A16KernelStage(const KernelParams& params, St
     allocator.free(sharedStorage.tmem, LaunchConfig::TmemColumns);
   }
   if constexpr (!Local) {
-    if (!params.config.computeOnly) completeStandaloneCombineEpoch(params, nTokens);
+    if (!params.config.computeOnly) completeStandaloneCombineEpoch(params, nTokens, output);
   }
 }
 

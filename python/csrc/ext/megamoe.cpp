@@ -67,7 +67,7 @@ nb::tuple weightDlpacks(std::shared_ptr<MegaMoeContext> context) {
   return nb::make_tuple(makeDlpack2d(context, data[0], localExperts, int64_t(bytes[0] / localExperts), u8),
                         makeDlpack2d(context, data[1], localExperts, int64_t(bytes[1] / localExperts), u8),
                         makeDlpack2d(context, data[2], localExperts, int64_t(bytes[2] / localExperts), u8),
-                        makeDlpack2d(std::move(context), data[3], localExperts, int64_t(bytes[3] / localExperts), u8));
+                        makeDlpack2d(context, data[3], localExperts, int64_t(bytes[3] / localExperts), u8));
 }
 }  // namespace
 #endif
@@ -98,7 +98,8 @@ void register_megamoe(nb::module_& m) {
       .def_rw("activation_dtype", &Config::activationDtype)
       .def_rw("activation_scale", &Config::activationScale)
       .def_rw("combine_route_weights", &Config::combineRouteWeights)
-      .def_rw("compute_only", &Config::computeOnly);
+      .def_rw("compute_only", &Config::computeOnly)
+      .def_rw("ranks_per_rack", &Config::ranksPerRack);
   nb::class_<MegaMoeContext>(m, "CppMegaMoeContext")
       .def_static(
           "create",
@@ -120,6 +121,8 @@ void register_megamoe(nb::module_& m) {
       .def_prop_ro("shared_bytes", &MegaMoeContext::sharedBytes)
       .def_prop_ro("symmetric_bytes", &MegaMoeContext::symmetricBytes)
       .def_prop_ro("private_bytes", &MegaMoeContext::privateBytes)
+      .def_prop_ro("network_bytes", &MegaMoeContext::networkBytes)
+      .def_prop_ro("ranks_per_rack", &MegaMoeContext::ranksPerRack)
       .def_prop_ro("kernel_id", &MegaMoeContext::kernelId)
       .def_prop_ro("kernel_tile_m", &MegaMoeContext::kernelTileM)
       .def_prop_ro("kernel_cluster_size", &MegaMoeContext::kernelClusterSize)
