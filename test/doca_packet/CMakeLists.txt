@@ -25,3 +25,22 @@ target_compile_definitions(doca_packet_ping_pong PRIVATE DOCA_ALLOW_EXPERIMENTAL
 target_link_libraries(doca_packet_ping_pong PRIVATE MPI::MPI_CXX CUDA::cudart CUDA::cuda_driver
     ${DOCA_PACKET_LIBRARIES} ${DOCA_PACKET_IBVERBS} ${DOCA_PACKET_MLX5})
 add_test(NAME doca_packet_cli_help COMMAND doca_packet_ping_pong --help)
+
+add_executable(doca_ping_pong packet_factory.cc packet_ping_pong.cu)
+target_include_directories(doca_ping_pong PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(doca_ping_pong SYSTEM PRIVATE ${DOCA_PACKET_INCLUDE})
+target_compile_definitions(doca_ping_pong PRIVATE DOCA_ALLOW_EXPERIMENTAL_API MSCCLPP_SEQUENCE_PING_PONG)
+target_link_libraries(doca_ping_pong PRIVATE MPI::MPI_CXX CUDA::cudart CUDA::cuda_driver
+    ${DOCA_PACKET_LIBRARIES} ${DOCA_PACKET_IBVERBS} ${DOCA_PACKET_MLX5})
+add_test(NAME doca_ping_pong_cli_help COMMAND doca_ping_pong --help)
+
+add_executable(doca_immediate_ping_pong packet_factory.cc packet_ping_pong.cu)
+target_include_directories(doca_immediate_ping_pong PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(doca_immediate_ping_pong SYSTEM PRIVATE ${DOCA_PACKET_INCLUDE})
+target_compile_definitions(doca_immediate_ping_pong PRIVATE DOCA_ALLOW_EXPERIMENTAL_API
+    MSCCLPP_SEQUENCE_PING_PONG MSCCLPP_IMMEDIATE_PING_PONG)
+target_link_libraries(doca_immediate_ping_pong PRIVATE MPI::MPI_CXX CUDA::cudart CUDA::cuda_driver
+    ${DOCA_PACKET_LIBRARIES} ${DOCA_PACKET_IBVERBS} ${DOCA_PACKET_MLX5})
+add_test(NAME doca_immediate_cli_help COMMAND doca_immediate_ping_pong --help)
+add_test(NAME doca_immediate_cli_invalid_visibility COMMAND doca_immediate_ping_pong --visibility invalid)
+set_tests_properties(doca_immediate_cli_invalid_visibility PROPERTIES WILL_FAIL TRUE)

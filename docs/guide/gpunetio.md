@@ -56,6 +56,77 @@ overhead; approximately double it for full RTT. Both ranks drain their send CQs 
 before buffers/QPs are released. Packet waits and send-CQ polls explicitly trap on timeout even in Release;
 final verification requires complete send progress and unchanged RQ, GET and DUMP progress.
 
+### Isolated atomic-free full ping-pong test
+
+The same build option also provides `doca_ping_pong`, a test-local, single-owner raw-payload variant of the
+full `PingPongPerf` request/reply loop. It is **not** the IB device-mode RDMA-atomic signaling protocol and
+is not a general PortChannel backend. It uses the same isolated SDK factory and CUDA allocator as the packet test.
+
+```bash
+cmake --build build-packet --target doca_ping_pong -j2
+mpirun -np 2 --host NODE0,NODE1 build-packet/bin/doca_ping_pong --correctness --bf off
+mpirun -np 2 --host NODE0,NODE1 build-packet/bin/doca_ping_pong --correctness --iterations 10000 --bf on
+mpirun -np 2 --host NODE0,NODE1 build-packet/bin/doca_ping_pong --iterations 100000 --warmup 1000 --bf on
+```
+
+Each send posts a raw payload WRITE, **waits for its send completion**, then posts an inline 8-byte monotonic
+sequence-number WRITE. The loop flushes again after notification. This adds two completion phases per send;
+the payload completion is intentional, not an optional latency optimization. Back-to-back payload/token
+WRITEs exposed a new token with a partially stale 4 KiB payload in stress testing. Completion-before-notification
+must be qualified on the selected hardware; strict registration alone is not a publication guarantee.
+The receiver uses a system-acquire token load, then immediately validates every payload element without
+retrying stale data. Producer stores use explicit system fences. A validation failure is logged and rejects
+the run; token and send-CQ waits are bounded.
+
+Both data and tokens use mandatory Data Direct registration **without relaxed ordering**. Tokens have one
+exclusive writer; sequence assignment is not a replacement for multi-writer atomic accumulation. No RDMA
+atomics, WRITE-with-Immediate, receive progress, software ACK, GET or DUMP operation is added.
+
+Correctness covers 4 B, 4 KiB, 4 MiB and 16 MiB raw payloads. Latency uses 4 B payload plus 8 B notification
+per send. The output's `rdma_data_bytes_per_send=12` counts RDMA data bytes, **not** network-frame bytes or protocol overhead.
+By default there are 1000 warmup and 1000 measured ping-pong iterations. Each measured launch of N iterations
+has N requests and N-1 replies, matching the full test's final-iteration behavior. Per-rank send counts in the
+output include warmup; rank 1 omits one reply per launch.
+
+`us_per_ping_pong_iteration` is maximum-rank host elapsed time divided by N: approximately full RTT,
+**not** the packet test's alternating-transfer unit, and must not be doubled. Timing includes kernel launch,
+device synchronization, payload generation/validation, producer fences, both completion phases and result
+readback. Closing drain/rendezvous is outside timing. `us_per_actual_one_way_transfer` divides the same
+elapsed time by 2*N-1; it is a normalized average, not an independently measured directional latency.
+
+When comparing against HostNoAtomic, match the application loop, CUDA allocation, threads, iteration counts
+and timing, but state the different signaling protocols: HostNoAtomic uses WRITE-with-Immediate and CPU-to-GPU
+signal forwarding. A median of repeated run averages is neither a per-message median nor a tail-latency metric.
+
+## Isolated WRITE-with-Immediate full ping-pong
+
+The same opt-in build also provides `doca_immediate_ping_pong`. It runs the identical full
+request/reply helper, CUDA allocation, payload validation, producer fences and timing as
+`doca_ping_pong`, but implements `putWithSignal` with one payload WRITE-with-Immediate.
+The 32-bit immediate carries a monotonically increasing notification sequence, not application
+payload. The exclusive GPU owner polls and validates its receive CQ, then advances its local
+notification counter. This is a single-QP benchmark channel, not general accumulation support.
+
+```bash
+mpirun -np 2 --host node0,node1 ./build/bin/doca_immediate_ping_pong \
+  --nic mlx5_2 --gpu 0 --bf on --visibility dump --correctness --iterations 10000
+```
+
+`--visibility dump` is the default: after acquiring the receive CQE, the owner completes a
+one-byte local DUMP on a separate self-connected RCX QP before publishing the notification.
+There is no intermediate sender payload-completion wait or second network notification WRITE.
+`--visibility native` explicitly skips DUMP and relies on qualified native GPUDirect ordering
+for the actual CQ/payload mappings. A receive CQ acquire alone does not prove that ordering;
+native mode is experimental and must be correctness-qualified on each intended configuration.
+
+Both modes use local send-completion `flush`, matching the IB device/sequence benchmark contract,
+not the older MRC backend's stronger peer-software-ACK drain. Receive descriptors are initialized
+before either peer sends; receive CQ/RQ credits publish every 16 notifications and fully drain
+outside timing. There are no software ACKs, remote reads or RDMA atomics. A 4-byte latency send
+has 4 RDMA data bytes plus immediate metadata, not a separate 8-byte token WRITE.
+The output retains the full-RTT-like `us_per_ping_pong_iteration` unit and labels visibility policy
+and network-write/DUMP counts separately.
+
 ## Requirements
 
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR
