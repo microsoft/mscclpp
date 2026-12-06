@@ -39,7 +39,7 @@ configure_file(run_mpi_test.sh.in run_mpi_test.sh)
 
 include(CTest)
 
-option(MSCCLPP_BUILD_DOCA_PACKET_TEST "Build the isolated SDK RCX packet ping-pong test" OFF)
+option(MSCCLPP_BUILD_DOCA_PACKET_TEST "Build the isolated SDK RCX packet and full ping-pong tests" OFF)
 if(MSCCLPP_BUILD_DOCA_PACKET_TEST)
     add_subdirectory(doca_packet)
 endif()

@@ -43,7 +43,7 @@ struct PacketHandle {
 class PacketFactory {
  public:
   PacketFactory(const std::string& nic, int port, int gidIndex, std::shared_ptr<void> source,
-                std::shared_ptr<void> destination, size_t bytes, bool blueFlame);
+                std::shared_ptr<void> destination, size_t bytes, bool blueFlame, bool relaxedOrdering = true);
   ~PacketFactory();
   PacketFactory(const PacketFactory&) = delete;
   PacketFactory& operator=(const PacketFactory&) = delete;

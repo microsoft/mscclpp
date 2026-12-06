@@ -124,7 +124,7 @@ struct Registration {
     }
   }
 
-  void initialize(ibv_pd* pd, std::shared_ptr<void> buffer, size_t bytes) {
+  void initialize(ibv_pd* pd, std::shared_ptr<void> buffer, size_t bytes, bool relaxedOrdering) {
     owner = std::move(buffer);
     char path[IBV_SYSFS_PATH_MAX + 1]{};
     checkSystem(mlx5dv_get_data_direct_sysfs_path(pd->context, path, sizeof(path)), "Data Direct device required");
@@ -140,9 +140,9 @@ struct Registration {
     checkDriver(cuMemGetHandleForAddressRange(&fd, address, rounded, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
                                               CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE),
                 "cuMemGetHandleForAddressRange(PCIE)");
-    mr = mlx5dv_reg_dmabuf_mr(pd, 0, rounded, address, fd,
-                              IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_RELAXED_ORDERING,
-                              MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT);
+    const int access =
+        IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | (relaxedOrdering ? IBV_ACCESS_RELAXED_ORDERING : 0);
+    mr = mlx5dv_reg_dmabuf_mr(pd, 0, rounded, address, fd, access, MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT);
     if (!mr) checkSystem(errno ? errno : EIO, "mlx5dv_reg_dmabuf_mr(Data Direct)");
   }
 };
@@ -237,7 +237,8 @@ struct PacketFactory::Impl {
     check(doca_verbs_cq_create(context.get(), attr.get(), cq.out()), "doca_verbs_cq_create");
   }
 
-  void initialize(const std::string& nic, std::shared_ptr<void> send, std::shared_ptr<void> receive, size_t bytes) {
+  void initialize(const std::string& nic, std::shared_ptr<void> send, std::shared_ptr<void> receive, size_t bytes,
+                  bool relaxedOrdering) {
     int count = 0;
     auto* list = ibv_get_device_list(&count);
     if (!list) checkSystem(errno ? errno : EIO, "ibv_get_device_list");
@@ -255,8 +256,8 @@ struct PacketFactory::Impl {
     }
     *verbsPd.out() = ibv_alloc_pd(verbs.get());
     if (!verbsPd.get()) checkSystem(errno ? errno : EIO, "ibv_alloc_pd");
-    source.initialize(verbsPd.get(), std::move(send), bytes);
-    destination.initialize(verbsPd.get(), std::move(receive), bytes);
+    source.initialize(verbsPd.get(), std::move(send), bytes, relaxedOrdering);
+    destination.initialize(verbsPd.get(), std::move(receive), bytes, relaxedOrdering);
     local.address = reinterpret_cast<uint64_t>(destination.owner.get());
     local.bytes = bytes;
     local.key = destination.mr->rkey;
@@ -329,7 +330,7 @@ struct PacketFactory::Impl {
 };
 
 PacketFactory::PacketFactory(const std::string& nic, int port, int gidIndex, std::shared_ptr<void> source,
-                             std::shared_ptr<void> destination, size_t bytes, bool blueFlame)
+                             std::shared_ptr<void> destination, size_t bytes, bool blueFlame, bool relaxedOrdering)
     : impl_(std::make_unique<Impl>()) {
   if (port < 1 || port > 255 || gidIndex < 0 || gidIndex > 255 || !source || !destination || !bytes) {
     throw std::invalid_argument("Invalid packet factory configuration");
@@ -337,7 +338,7 @@ PacketFactory::PacketFactory(const std::string& nic, int port, int gidIndex, std
   impl_->port = port;
   impl_->gidIndex = gidIndex;
   impl_->blueFlame = blueFlame;
-  impl_->initialize(nic, std::move(source), std::move(destination), bytes);
+  impl_->initialize(nic, std::move(source), std::move(destination), bytes, relaxedOrdering);
 }
 
 PacketFactory::~PacketFactory() = default;
