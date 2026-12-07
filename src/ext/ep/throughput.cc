@@ -191,14 +191,16 @@ DispatchHandle MoERuntime::launchThroughputDispatch(const ThroughputDispatchRequ
   EP_HOST_ASSERT(request.input != nullptr || request.numTokens == 0);
   EP_HOST_ASSERT(reinterpret_cast<uintptr_t>(request.input) % alignof(int4) == 0);
   EP_HOST_ASSERT(request.dispatchDataType == DispatchDataType::BF16 ||
-                 request.dispatchDataType == DispatchDataType::FP8_E4M3);
+                 request.dispatchDataType == DispatchDataType::FP8_E4M3 ||
+                 request.dispatchDataType == DispatchDataType::MXFP8_E4M3);
 
   const int elementBytes = dispatchElementBytes(request.dispatchDataType);
   const int hiddenBytes = context.hidden_ * elementBytes;
   if (hiddenBytes % static_cast<int>(sizeof(int4)) != 0) {
     EP_THROW("Throughput dispatch requires the row byte size to be a multiple of int4");
   }
-  if (request.dispatchDataType == DispatchDataType::FP8_E4M3) {
+  if (request.dispatchDataType == DispatchDataType::FP8_E4M3 ||
+      request.dispatchDataType == DispatchDataType::MXFP8_E4M3) {
     EP_HOST_ASSERT(context.hidden_ % dispatchElementsPerScale(request.dispatchDataType) == 0);
     EP_HOST_ASSERT(request.inputScales != nullptr || request.numTokens == 0);
   }

@@ -188,6 +188,31 @@ __global__ void stageThroughputFp8ExpertOutput(Bf16* output, const Fp8E4M3* inpu
   }
 }
 
+__global__ void initializeThroughputMxfp8(Fp8E4M3* input, uint8_t* scales, const Bf16* reference, int numTokens,
+                                          int hidden) {
+  const size_t thread = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t index = thread; index < static_cast<size_t>(numTokens) * hidden; index += stride) {
+    const float value = static_cast<float>(reference[index]);
+    const uint8_t scale = mscclpp::ep::quantizeE8M0Scale(std::abs(value));
+    mscclpp::f32x2 scaled;
+    scaled.data[0] = scaled.data[1] = value * mscclpp::ep::inverseE8M0Scale(scale);
+    input[index] = mscclpp::to<mscclpp::f8_e4m3x2>(scaled).data[0];
+    if (index % 32 == 0) scales[index / 32] = scale;
+  }
+}
+
+__global__ void stageThroughputMxfp8ExpertOutput(Bf16* output, const Fp8E4M3* input, const uint8_t* scales,
+                                                 const float* rowWeights, int rows, int hidden) {
+  const size_t thread = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t index = thread; index < static_cast<size_t>(rows) * hidden; index += stride) {
+    const float weight = rowWeights[index / hidden];
+    output[index] = static_cast<Bf16>(
+        weight == 0.0f ? 0.0f : std::ldexp(fp8ToFloat(input[index]), int{scales[index / 32]} - 127) * weight);
+  }
+}
+
 __global__ void dequantizeExpertMajor(Bf16* output, const Fp8E4M3* input, const float* scales, int rowsPerExpert,
                                       int numLocalExperts, int hidden) {
   const size_t thread = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -713,12 +738,16 @@ void runThroughputCorrectnessCase(mscclpp::Communicator& communicator, int rank,
   }
   const int numTokens = numTokensPerRank[rank];
   const int hidden = testCase.hidden;
-  const bool useFp8 = testCase.dataType == mscclpp::ep::DispatchDataType::FP8_E4M3;
-  const int numScales = useFp8 ? hidden / 128 : 0;
+  const bool mxfp8 = testCase.dataType == mscclpp::ep::DispatchDataType::MXFP8_E4M3;
+  const bool useFp8 = mxfp8 || testCase.dataType == mscclpp::ep::DispatchDataType::FP8_E4M3;
+  const int numScales = useFp8 ? hidden / (mxfp8 ? 32 : 128) : 0;
   // Keep larger synthetic inputs exactly representable after BF16 expert weighting.
-  const int valueModulo = numTokens > CorrectnessTokens ? 32 : 0;
+  const int valueModulo = mxfp8 ? Mxfp8ValueModulo : numTokens > CorrectnessTokens ? 32 : 0;
   const char* layoutName = layout == mscclpp::ep::DispatchLayout::TOKEN_MAJOR ? "token-major" : "rank-major";
-  const std::string label = std::string("throughput/") + layoutName + (useFp8 ? "/fp8-e4m3" : "/bf16");
+  const std::string label = std::string("throughput/") + layoutName +
+                            (mxfp8    ? "/mxfp8"
+                             : useFp8 ? "/fp8-e4m3"
+                                      : "/bf16");
   auto runtime = createThroughputRuntime(communicator, testCase.runtimeCapacity, hidden, layout);
   ASSERT_TRUE(runtime->isAvailable());
   runtime->initialize();
@@ -728,7 +757,12 @@ void runThroughputCorrectnessCase(mscclpp::Communicator& communicator, int rank,
   initializeTestBuffers(buffers, rank, numTokens, hidden, stream, NumExperts, valueModulo);
   mscclpp::GpuBuffer<Fp8E4M3> fp8Input(useFp8 ? static_cast<size_t>(numTokens) * hidden : 1);
   mscclpp::GpuBuffer<float> inputScales(useFp8 ? static_cast<size_t>(numTokens) * numScales : 1);
-  if (useFp8) {
+  mscclpp::GpuBuffer<uint8_t> mxfp8Scales(mxfp8 ? static_cast<size_t>(numTokens) * numScales : 1);
+  if (mxfp8) {
+    initializeThroughputMxfp8<<<numBlocks(static_cast<size_t>(numTokens) * hidden), Threads, 0, stream>>>(
+        fp8Input.data(), mxfp8Scales.data(), buffers.input.data(), numTokens, hidden);
+    MSCCLPP_CUDATHROW(cudaGetLastError());
+  } else if (useFp8) {
     initializeThroughputFp8<<<numBlocks(static_cast<size_t>(numTokens) * hidden), Threads, 0, stream>>>(
         fp8Input.data(), inputScales.data(), buffers.input.data(), numTokens, hidden);
     MSCCLPP_CUDATHROW(cudaGetLastError());
@@ -764,7 +798,9 @@ void runThroughputCorrectnessCase(mscclpp::Communicator& communicator, int rank,
 
   mscclpp::ep::ThroughputDispatchRequest request{
       .input = input,
-      .inputScales = useFp8 ? inputScales.data() : nullptr,
+      .inputScales = mxfp8    ? static_cast<const void*>(mxfp8Scales.data())
+                     : useFp8 ? inputScales.data()
+                              : nullptr,
       .topkIdx = buffers.topkIdx.data(),
       .topkWeights = buffers.topkWeights.data(),
       .numTokens = numTokens,
@@ -779,7 +815,12 @@ void runThroughputCorrectnessCase(mscclpp::Communicator& communicator, int rank,
     const auto handle = runtime->dispatch(mscclpp::ep::DispatchRequest{request});
 
     if (expectation.totalRows > 0) {
-      if (useFp8) {
+      if (mxfp8) {
+        stageThroughputMxfp8ExpertOutput<<<numBlocks(elements), Threads, 0, stream>>>(
+            combineInput, static_cast<const Fp8E4M3*>(dispatchOutput),
+            static_cast<const uint8_t*>(runtime->outputScalesBuffer()), rowWeights.data(), expectation.totalRows,
+            hidden);
+      } else if (useFp8) {
         stageThroughputFp8ExpertOutput<<<numBlocks(elements), Threads, 0, stream>>>(
             combineInput, static_cast<const Fp8E4M3*>(dispatchOutput), receivedScales, rowWeights.data(),
             expectation.totalRows, hidden);
@@ -813,7 +854,9 @@ void runThroughputCorrectnessCase(mscclpp::Communicator& communicator, int rank,
 
   std::vector<int> topkIdx(metadataElements);
   std::vector<float> topkWeights(metadataElements);
-  std::vector<float> scales(static_cast<size_t>(expectation.totalRows) * numScales);
+  const size_t scaleElements = static_cast<size_t>(expectation.totalRows) * numScales;
+  std::vector<float> scales(mxfp8 ? 0 : scaleElements);
+  std::vector<uint8_t> scaleBytes(mxfp8 ? scaleElements : 0);
   if (metadataElements > 0) {
     MSCCLPP_CUDATHROW(
         cudaMemcpy(topkIdx.data(), receivedTopkIdx, metadataElements * sizeof(int), cudaMemcpyDeviceToHost));
@@ -822,6 +865,10 @@ void runThroughputCorrectnessCase(mscclpp::Communicator& communicator, int rank,
   }
   if (!scales.empty()) {
     MSCCLPP_CUDATHROW(cudaMemcpy(scales.data(), receivedScales, scales.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  }
+  if (!scaleBytes.empty()) {
+    MSCCLPP_CUDATHROW(
+        cudaMemcpy(scaleBytes.data(), runtime->outputScalesBuffer(), scaleBytes.size(), cudaMemcpyDeviceToHost));
   }
   int compactRow = 0;
   constexpr int LocalExperts = NumExperts / NumRanks;
@@ -841,8 +888,13 @@ void runThroughputCorrectnessCase(mscclpp::Communicator& communicator, int rank,
         EXPECT_EQ(topkWeights[index], localExpert >= 0 ? 1.0f / NumTopk : 0.0f);
       }
       for (int scale = 0; scale < numScales; ++scale) {
-        EXPECT_EQ(scales[static_cast<size_t>(row) * numScales + scale],
-                  testTokenValue(source, numTokensPerRank[source], token, valueModulo));
+        const float value = testTokenValue(source, numTokensPerRank[source], token, valueModulo);
+        const size_t index = static_cast<size_t>(row) * numScales + scale;
+        if (mxfp8) {
+          EXPECT_EQ(scaleBytes[index], mscclpp::test::referenceScale(std::abs(value)));
+        } else {
+          EXPECT_EQ(scales[index], value);
+        }
       }
     }
   }
@@ -1279,8 +1331,15 @@ TEST(MoERuntimeTest, DispatchCombineCorrectness) {
 
 TEST(MoERuntimeTest, ThroughputCorrectness) {
   using namespace mscclpp::ep;
+  // Exceed the capped launch grid for both MXFP8 initialization and expert-output staging.
+  runThroughputCorrectnessCase(*communicator, gEnv->rank, dispatchBlocks_, combineBlocks_, DispatchLayout::RANK_MAJOR,
+                               {.usePreparation = true,
+                                .numTokens = 129,
+                                .hidden = 9216,
+                                .runtimeCapacity = 160,
+                                .dataType = DispatchDataType::MXFP8_E4M3});
   for (const auto layout : {DispatchLayout::TOKEN_MAJOR, DispatchLayout::RANK_MAJOR}) {
-    for (const auto dataType : {DispatchDataType::BF16, DispatchDataType::FP8_E4M3}) {
+    for (const auto dataType : {DispatchDataType::BF16, DispatchDataType::FP8_E4M3, DispatchDataType::MXFP8_E4M3}) {
       runThroughputCorrectnessCase(*communicator, gEnv->rank, dispatchBlocks_, combineBlocks_, layout,
                                    {.runtimeCapacity = 2 * CorrectnessTokens, .dataType = dataType});
       runThroughputCorrectnessCase(
@@ -1295,6 +1354,11 @@ TEST(MoERuntimeTest, ThroughputCorrectness) {
       }
       runThroughputCorrectnessCase(*communicator, gEnv->rank, 3, combineBlocks_, layout,
                                    {.numTokens = 67, .hidden = 9216, .runtimeCapacity = 96, .dataType = dataType});
+    }
+    for (const int hidden : {32, 96, 2080}) {
+      runThroughputCorrectnessCase(
+          *communicator, gEnv->rank, dispatchBlocks_, combineBlocks_, layout,
+          {.usePreparation = true, .hidden = hidden, .dataType = DispatchDataType::MXFP8_E4M3});
     }
     for (const int tokens : {1025, 4097}) {
       runThroughputCorrectnessCase(*communicator, gEnv->rank, 24, combineBlocks_, layout,

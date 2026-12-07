@@ -10,6 +10,7 @@ from .bench_common import (
     sum_matching_kernel_us,
     validate_combine_output_mpi,
 )
+from .quantization import dequantize_mxfp8, quantize_mxfp8
 
 
 def parse_kineto_kernels(key_averages):
@@ -63,17 +64,8 @@ def _expected_output(x, topk_idx, topk_weights, config, num_ranks):
         scaled = (x_float * static_scale).clamp(-448.0, 448.0)
         x_float = (scaled.to(torch.float8_e4m3fn).float() / static_scale).to(torch.bfloat16).float()
     elif quant is not None and quant.format == ep.DispatchDataType.MXFP8_E4M3:
-        blocks = x_float.reshape(x.size(0), x.size(1) // 32, 32)
-        amax = blocks.abs().amax(dim=-1)
-        bits = amax.view(torch.int32)
-        exponent = (bits >> 23) & 0xFF
-        scale = (exponent - 8 + ((bits & 0x7FFFFF) > 0x600000).to(torch.int32)).clamp(1, 254)
-        scale = torch.where(amax == 0, torch.full_like(scale, 127), scale)
-        inv_bits = torch.where(scale == 254, torch.full_like(scale, 0x00400000), (254 - scale) << 23)
-        inv_scale = inv_bits.view(torch.float32)
-        q = (blocks * inv_scale.unsqueeze(-1)).to(torch.float8_e4m3fn).float()
-        dequant_scale = torch.ldexp(torch.ones_like(inv_scale), scale - 127)
-        x_float = (q * dequant_scale.unsqueeze(-1)).reshape(x.shape).to(torch.bfloat16).float()
+        q, scales = quantize_mxfp8(x)
+        x_float = dequantize_mxfp8(q, scales).to(torch.bfloat16).float()
     elif quant is not None and quant.format == ep.DispatchDataType.FP8_E4M3:
         blocks = x_float.reshape(x.size(0), x.size(1) // 128, 128)
         amax = blocks.abs().amax(dim=-1).clamp(min=1e-4)
@@ -192,7 +184,10 @@ def setup_mscclpp(args, comm, rank, num_ranks, inputs):
         preparation = moe.prepare(topk_idx, output_count=output_count)
     dispatch_input = x
     dispatch_quant = None
-    if not latency and quant is not None and quant.format == ep.DispatchDataType.FP8_E4M3:
+    if not latency and quant is not None and quant.format == ep.DispatchDataType.MXFP8_E4M3:
+        dispatch_input, block_scales = quantize_mxfp8(x)
+        dispatch_quant = ep.QuantConfig(format=ep.DispatchDataType.MXFP8_E4M3, block_scales=block_scales)
+    elif not latency and quant is not None and quant.format == ep.DispatchDataType.FP8_E4M3:
         if args.hidden % 128 != 0:
             raise ValueError("MSCCL++ throughput FP8 dispatch requires hidden to be a multiple of 128")
         x_blocks = x.float().view(args.num_tokens, args.hidden // 128, 128)
@@ -288,7 +283,7 @@ def setup_mscclpp(args, comm, rank, num_ranks, inputs):
         mode_tag = "prequantized" if quant.input_mode == ep.QuantConfig.InputMode.PREQUANTIZED else "fused-quant"
         effective_disp = f"FP8 E4M3 Static ({mode_tag})"
     elif quant.format == ep.DispatchDataType.MXFP8_E4M3:
-        effective_disp = "MXFP8 E4M3 (fused-quant)"
+        effective_disp = f"MXFP8 E4M3 ({'fused-quant' if latency else 'prequantized'})"
     else:
         mode_tag = "fused-quant" if latency else "prequantized"
         effective_disp = f"FP8 E4M3 ({mode_tag})"

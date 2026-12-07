@@ -227,20 +227,29 @@ class RequestBuilder:
         active = verify_active_capacity(runtime_max_tokens_per_rank, config.max_tokens_per_rank)
         data_type, input_scales, _, _, _ = resolve_dispatch_format(config, quant)
         num_tokens = self._validate_dispatch_input(input, topk_ids, weights, payload_dtype(data_type), active)
-        if data_type == DispatchDataType.FP8_E4M3:
+        mxfp8 = data_type == DispatchDataType.MXFP8_E4M3
+        scale_block_size = 32 if mxfp8 else 128
+        scale_dtype = torch.uint8 if mxfp8 else torch.float32
+        if data_type in (DispatchDataType.FP8_E4M3, DispatchDataType.MXFP8_E4M3):
             if input_scales is None:
                 raise ValueError("throughput FP8 dispatch requires quant.block_scales")
-            self._check(input_scales, "quant.block_scales", (num_tokens, config.hidden_size // 128), torch.float32, 4)
+            self._check(
+                input_scales,
+                "quant.block_scales",
+                (num_tokens, config.hidden_size // scale_block_size),
+                scale_dtype,
+                1 if mxfp8 else 4,
+            )
         output_shape = dispatch_shape(config, self._runtime.num_ranks, active)
         tokens = self._dispatch_buffer(output_buffer, output_shape, payload_dtype(data_type), runtime_owned=True)
         recv_ids, recv_weights = self._routing_views(output_shape)
         scales = (
             self._view(
                 self._runtime.output_scales_buffer_ptr(),
-                output_shape[:-1] + (config.hidden_size // 128,),
-                torch.float32,
+                output_shape[:-1] + (config.hidden_size // scale_block_size,),
+                scale_dtype,
             )
-            if data_type == DispatchDataType.FP8_E4M3
+            if data_type in (DispatchDataType.FP8_E4M3, DispatchDataType.MXFP8_E4M3)
             else None
         )
         combine_input = self._view(
