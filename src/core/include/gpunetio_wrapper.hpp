@@ -59,10 +59,8 @@ namespace mscclpp {
 /// libmscclpp does not link the DOCA GPUNetIO host library. It is loaded with `dlopen(RTLD_NOW | RTLD_LOCAL)` on the
 /// first call, so its `doca_*` symbols never enter the global symbol scope and cannot clash with another DOCA library
 /// in the process (e.g. the DOCA SDK or MRC's `libdoca_verbs.so`). The library is looked up in this order:
-///   1. `MSCCLPP_GPUNETIO_SO`, if set.
-///   2. `libmscclpp_gpunetio.so.<SOVERSION>` in the directory containing libmscclpp.
-///   3. `libmscclpp_gpunetio.so.<SOVERSION>` and `libmscclpp_gpunetio.so` through the dynamic loader search path.
-///   4. `libmscclpp_gpunetio.so.<SOVERSION>` in the library directory of the configured install prefix.
+///   1. `libmscclpp_gpunetio.so.<SOVERSION>` in the directory containing libmscclpp.
+///   2. `libmscclpp_gpunetio.so.<SOVERSION>` through the dynamic loader search path (RPATH, LD_LIBRARY_PATH, ...).
 struct GpuNetIo {
   /// Function pointers to the loaded library, one per entry of MSCCLPP_GPUNETIO_FUNCS.
   struct Table {

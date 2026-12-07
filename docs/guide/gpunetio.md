@@ -24,23 +24,20 @@ The GPUNetIO license is installed to `share/licenses/mscclpp/gpunetio`.
 ## Runtime Library Loading
 
 `libmscclpp` does not link the GPUNetIO host library and does not export any `doca_*` symbol. The first
-`EndpointConfig::Ib::Mode::Device` endpoint loads it with `dlopen(RTLD_NOW | RTLD_LOCAL)`, in the same way
-`MSCCLPP_IBV_SO` selects libibverbs. The library is looked up in this order:
+`EndpointConfig::Ib::Mode::Device` endpoint loads it with `dlopen(RTLD_NOW | RTLD_LOCAL)`. The library is looked up
+in this order:
 
-1. The path in `MSCCLPP_GPUNETIO_SO`, if set. It must provide the open-source DOCA GPUNetIO host API that MSCCL++ is
-   built against (`doca_verbs_dev_open`, `doca_gpu_verbs_create_qp_hl`, ...).
-2. `libmscclpp_gpunetio.so.<SOVERSION>` in the directory that contains `libmscclpp.so`. With the static
+1. `libmscclpp_gpunetio.so.<SOVERSION>` in the directory that contains `libmscclpp.so`. With the static
    `libmscclpp.a`, this is the directory of the binary that links it.
-3. `libmscclpp_gpunetio.so.<SOVERSION>`, then `libmscclpp_gpunetio.so`, through the dynamic loader search path.
-4. `libmscclpp_gpunetio.so.<SOVERSION>` in the `lib` directory of the install prefix configured at build time.
+2. `libmscclpp_gpunetio.so.<SOVERSION>` through the dynamic loader search path (`RPATH`, `LD_LIBRARY_PATH`, ...).
 
-Binaries that link the static `libmscclpp.a` from the build tree get the build-tree library directory in their
-runtime search path automatically. Installed static consumers find the library through step 4, provided it is
-installed to the configured prefix. Otherwise, add its directory to the binary's `RPATH` or `LD_LIBRARY_PATH`, or set
-`MSCCLPP_GPUNETIO_SO`.
+Only the versioned name is used, so an ABI-incompatible copy from another MSCCL++ installation is never loaded by
+accident. Binaries that link the static `libmscclpp.a` from the build tree get the build-tree library directory in
+their runtime search path automatically. Other static consumers must install the library next to the binary or add
+its directory to the binary's `RPATH` or `LD_LIBRARY_PATH`.
 
-Applications that do not use the Device mode never load the library. `libmscclpp_gpunetio.so` exports only the public
-DOCA GPUNetIO and DOCA Verbs host API and is linked with `-Bsymbolic`; its internal ibverbs, mlx5dv, CUDA driver and
+Applications that do not use the Device mode never load the library. `libmscclpp_gpunetio.so` exports only the DOCA
+GPUNetIO and DOCA Verbs host functions that `libmscclpp` calls and is linked with `-Bsymbolic`; its internal ibverbs, mlx5dv, CUDA driver and
 DOCA SDK wrappers are local. Together with `RTLD_LOCAL`, this lets MSCCL++ coexist with another DOCA library in the
 same process, such as the DOCA SDK or MRC's `libdoca_verbs.so`: neither copy resolves the other's symbols, so no
 `LD_PRELOAD` is needed.

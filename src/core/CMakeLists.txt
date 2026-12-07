@@ -35,14 +35,8 @@ if(MSCCLPP_USE_IB)
     if(MSCCLPP_USE_CUDA)
         # Only the GPUNetIO headers are used at build time; libmscclpp_gpunetio is dlopen'ed at runtime.
         target_link_libraries(mscclpp_obj PUBLIC mscclpp_gpunetio_headers)
-        # The installed library directory is a last-resort search location, mainly for consumers of the static
-        # libmscclpp that are not installed next to libmscclpp_gpunetio.
-        cmake_path(ABSOLUTE_PATH INSTALL_PREFIX BASE_DIRECTORY "${CMAKE_INSTALL_PREFIX}" NORMALIZE
-            OUTPUT_VARIABLE _mscclpp_install_dir)
-        cmake_path(APPEND _mscclpp_install_dir "lib" OUTPUT_VARIABLE _mscclpp_install_libdir)
         target_compile_definitions(mscclpp_obj PRIVATE
-            MSCCLPP_GPUNETIO_LIB_NAME="$<TARGET_SONAME_FILE_NAME:mscclpp_gpunetio>"
-            MSCCLPP_GPUNETIO_INSTALL_LIBDIR="${_mscclpp_install_libdir}")
+            MSCCLPP_GPUNETIO_LIB_NAME="$<TARGET_SONAME_FILE_NAME:mscclpp_gpunetio>")
     endif()
 endif()
 

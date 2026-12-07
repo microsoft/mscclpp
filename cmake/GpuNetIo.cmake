@@ -66,38 +66,35 @@ set_target_properties(mscclpp_gpunetio PROPERTIES
     VERSION ${MSCCLPP_VERSION}
     SOVERSION ${MSCCLPP_SOVERSION})
 
-# Export only the public DOCA GPUNetIO/Verbs host API declared in the GPUNetIO headers. Internal helpers (the
-# ibverbs/mlx5dv/CUDA/DOCA SDK wrappers, e.g. doca_verbs_wrapper_ibv_open_device or cuCtxGetCurrent) stay local, and
-# -Bsymbolic binds the library's own references to its own definitions, so the vendored copy can neither interpose
-# nor be interposed by another DOCA library loaded in the same process (e.g. the DOCA SDK or MRC's libdoca_verbs.so).
-file(GLOB _gpunetio_api_headers ${GPUNETIO_HOME}/include/*.h ${GPUNETIO_HOME}/include/host/*.h)
+# Export only the DOCA GPUNetIO/Verbs host functions that libmscclpp calls, i.e. the MSCCLPP_GPUNETIO_FUNCS list in
+# src/core/include/gpunetio_wrapper.hpp (the single source of truth). Everything else, including the internal
+# ibverbs/mlx5dv/CUDA/DOCA SDK wrappers, stays local, and -Bsymbolic binds the library's own references to its own
+# definitions, so the vendored copy can neither interpose nor be interposed by another DOCA library loaded in the same
+# process (e.g. the DOCA SDK or MRC's libdoca_verbs.so). --no-undefined-version makes the linker fail if any listed
+# function is not defined.
+set(_gpunetio_funcs_header ${PROJECT_SOURCE_DIR}/src/core/include/gpunetio_wrapper.hpp)
+file(READ ${_gpunetio_funcs_header} _gpunetio_funcs_content)
+string(REGEX MATCHALL "[ \t]X\\(doca_[a-z0-9_]+\\)" _gpunetio_func_entries "${_gpunetio_funcs_content}")
 set(_gpunetio_api_symbols "")
-foreach(_header ${_gpunetio_api_headers})
-    file(STRINGS ${_header} _lines REGEX "doca_[a-z0-9_]+[ \t]*\\(")
-    foreach(_line ${_lines})
-        string(REGEX MATCHALL "doca_[a-z0-9_]+[ \t]*\\(" _matches "${_line}")
-        foreach(_match ${_matches})
-            string(REGEX REPLACE "[ \t]*\\($" "" _symbol "${_match}")
-            list(APPEND _gpunetio_api_symbols ${_symbol})
-        endforeach()
-    endforeach()
+foreach(_entry ${_gpunetio_func_entries})
+    string(REGEX REPLACE "^[ \t]X\\((doca_[a-z0-9_]+)\\)$" "\\1" _symbol "${_entry}")
+    list(APPEND _gpunetio_api_symbols ${_symbol})
 endforeach()
-list(REMOVE_DUPLICATES _gpunetio_api_symbols)
-list(SORT _gpunetio_api_symbols)
 list(LENGTH _gpunetio_api_symbols _gpunetio_api_count)
 if(_gpunetio_api_count EQUAL 0)
-    message(FATAL_ERROR "No DOCA GPUNetIO API symbols found in ${GPUNETIO_HOME}/include")
+    message(FATAL_ERROR "No MSCCLPP_GPUNETIO_FUNCS entries found in ${_gpunetio_funcs_header}")
 endif()
 list(JOIN _gpunetio_api_symbols ";\n    " _gpunetio_api_list)
 set(_gpunetio_version_script ${CMAKE_CURRENT_BINARY_DIR}/mscclpp_gpunetio.map)
 file(CONFIGURE OUTPUT ${_gpunetio_version_script} CONTENT "{\n  global:\n    ${_gpunetio_api_list};\n  local:\n    *;\n};\n")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_gpunetio_funcs_header})
 include(CheckLinkerFlag)
-check_linker_flag(CXX "-Wl,--undefined-version" MSCCLPP_LINKER_SUPPORTS_UNDEFINED_VERSION)
+check_linker_flag(CXX "-Wl,--no-undefined-version" MSCCLPP_LINKER_SUPPORTS_NO_UNDEFINED_VERSION)
 target_link_options(mscclpp_gpunetio PRIVATE
     "-Wl,--version-script=${_gpunetio_version_script}"
     "-Wl,-Bsymbolic"
     "-Wl,--no-undefined"
-    $<$<BOOL:${MSCCLPP_LINKER_SUPPORTS_UNDEFINED_VERSION}>:-Wl,--undefined-version>)
+    $<$<BOOL:${MSCCLPP_LINKER_SUPPORTS_NO_UNDEFINED_VERSION}>:-Wl,--no-undefined-version>)
 set_property(TARGET mscclpp_gpunetio APPEND PROPERTY LINK_DEPENDS ${_gpunetio_version_script})
 
 install(DIRECTORY ${GPUNETIO_HOME}/include/ DESTINATION include)

@@ -7,14 +7,13 @@
 
 #include <dlfcn.h>
 
-#include <mscclpp/env.hpp>
 #include <mutex>
 #include <string>
 
 #include "logger.hpp"
 
-#if !defined(MSCCLPP_GPUNETIO_LIB_NAME) || !defined(MSCCLPP_GPUNETIO_INSTALL_LIBDIR)
-#error "MSCCLPP_GPUNETIO_LIB_NAME and MSCCLPP_GPUNETIO_INSTALL_LIBDIR must be defined by the build system"
+#if !defined(MSCCLPP_GPUNETIO_LIB_NAME)
+#error "MSCCLPP_GPUNETIO_LIB_NAME must be defined by the build system"
 #endif
 
 namespace mscclpp {
@@ -41,16 +40,6 @@ void* tryOpen(const std::string& path, std::string& errors) {
 
 void* openGpuNetIoLibrary() {
   std::string errors;
-  const std::string& userPath = env()->gpunetioSo;
-  if (!userPath.empty()) {
-    void* handle = tryOpen(userPath, errors);
-    if (!handle) {
-      THROW(NET, Error, ErrorCode::SystemError,
-            "Failed to load the DOCA GPUNetIO library specified by MSCCLPP_GPUNETIO_SO:", errors);
-    }
-    return handle;
-  }
-
   // Prefer the copy installed next to libmscclpp, so a GPUNetIO library elsewhere in the loader path is not used by
   // accident. When libmscclpp is linked statically, this is the directory of the consumer binary instead.
   Dl_info info;
@@ -62,16 +51,13 @@ void* openGpuNetIoLibrary() {
       if (handle) return handle;
     }
   }
-  for (const char* name : {MSCCLPP_GPUNETIO_LIB_NAME, "libmscclpp_gpunetio.so"}) {
-    void* handle = tryOpen(name, errors);
-    if (handle) return handle;
-  }
-  // Last resort: the library directory of the configured install prefix.
-  void* handle = tryOpen(std::string(MSCCLPP_GPUNETIO_INSTALL_LIBDIR "/") + MSCCLPP_GPUNETIO_LIB_NAME, errors);
+  // Only the versioned name: an unversioned one could pick up an ABI-incompatible copy from another installation.
+  void* handle = tryOpen(MSCCLPP_GPUNETIO_LIB_NAME, errors);
   if (handle) return handle;
   THROW(NET, Error, ErrorCode::SystemError,
         "IB Device mode requires the DOCA GPUNetIO host library, which could not be loaded. Install ",
-        MSCCLPP_GPUNETIO_LIB_NAME, " next to libmscclpp or set MSCCLPP_GPUNETIO_SO. Tried:", errors);
+        MSCCLPP_GPUNETIO_LIB_NAME,
+        " next to libmscclpp, or add its directory to RPATH or LD_LIBRARY_PATH. Tried:", errors);
 }
 
 }  // namespace

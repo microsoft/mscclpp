@@ -120,13 +120,6 @@ class Env {
   /// Default is 0. Used when `EndpointConfig::Ib::gidIndex` is -1 (unspecified).
   const int ibGidIndex;
 
-  // New members must be appended here to keep the offsets of existing members (and thus the ABI) unchanged.
-
-  /// Env name: `MSCCLPP_GPUNETIO_SO`. The path to the DOCA GPUNetIO host library used by the IB Device mode
-  /// (`EndpointConfig::Ib::Mode::Device`). The library must provide the open-source DOCA GPUNetIO host API that
-  /// MSCCL++ is built against. If unset, it will use `libmscclpp_gpunetio.so` built and installed with MSCCL++.
-  const std::string gpunetioSo;
-
  private:
   Env();
 
