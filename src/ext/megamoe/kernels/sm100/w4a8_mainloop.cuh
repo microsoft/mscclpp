@@ -201,9 +201,10 @@ struct W4A8Mainloop {
   static Params to_underlying_arguments(const ProblemShape& shape, const Arguments& args, void*) {
     auto [m, n, k, experts] = shape;
     Params params{};
-    params.tmaLoadA = hal::makeDataMap<4, true, 128>(args.ptr_A, m, k, experts);
+    params.tmaLoadA = hal::makeDataMap<4, true, 128>(args.ptr_A, m, k, experts, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
     params.tmaLoadB = hal::makeActivationSubtileMap<1, ClusterSize, TileN>(args.ptr_B, n, k, experts);
-    params.tmaLoadSFA = hal::makeW4ScaleMap<TileK, ClusterSize, true, 1>(args.ptr_SFA, m, k, experts);
+    params.tmaLoadSFA = hal::makeW4ScaleMap<TileK, ClusterSize, true, 1>(args.ptr_SFA, m, k, experts,
+                                                                         CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
     params.tmaLoadSFB = hal::makeW4ScaleMap<TileK, ClusterSize, false, NumSfbRowAtoms>(args.ptr_SFB, n, k, experts);
     params.subtileTmaB = SubtileTmaB::make(shape, args);
     params.layout_SFA = args.layout_SFA;

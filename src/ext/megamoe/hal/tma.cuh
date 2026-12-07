@@ -39,14 +39,15 @@ struct TmaTile4 {
 template <unsigned Rank>
 CUtensorMap encodeTensorMap(const void* input, CUtensorMapDataType format, const cuuint64_t (&extent)[Rank],
                             const cuuint64_t (&strideBytes)[Rank - 1], const cuuint32_t (&box)[Rank],
-                            CUtensorMapSwizzle swizzle, cuuint64_t planeBytes, int contiguousPlanes) {
+                            CUtensorMapSwizzle swizzle, cuuint64_t planeBytes, int contiguousPlanes,
+                            CUtensorMapL2promotion l2Promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
   static_assert(Rank == 3 || Rank == 4);
   assert((reinterpret_cast<uintptr_t>(input) & 15) == 0);
   for (auto d : extent) assert(d > 0 && d <= (1ull << 32));
   for (auto d : strideBytes) assert(d % 16 == 0 && d < (1ull << 40));
   CUtensorMap map{};
   const cudaError_t err = korpa::sm100::tmap_encode_host<static_cast<int>(Rank)>(
-      &map, const_cast<void*>(input), format, extent, strideBytes, box, swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+      &map, const_cast<void*>(input), format, extent, strideBytes, box, swizzle, l2Promotion);
   if (err != cudaSuccess) {
     throw std::runtime_error("MegaMoE TMA descriptor initialization failed (rank=" + std::to_string(Rank) +
                              ", format=" + std::to_string(int(format)) + ", box=" + std::to_string(box[0]) + "x" +
@@ -60,7 +61,8 @@ CUtensorMap encodeTensorMap(const void* input, CUtensorMapDataType format, const
 
 // A/B use K-major rows. Only weights advance across experts.
 template <int ElementBits, bool Weight, int CtaRows>
-CUtensorMap makeDataMap(const void* input, int rows, int width, int experts) {
+CUtensorMap makeDataMap(const void* input, int rows, int width, int experts,
+                        CUtensorMapL2promotion l2Promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
   static_assert(ElementBits == 4 || ElementBits == 8 || ElementBits == 16);
   static_assert(CtaRows >= 1 && CtaRows <= 256);
   constexpr auto format = ElementBits == 4   ? CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B
@@ -73,7 +75,7 @@ CUtensorMap makeDataMap(const void* input, int rows, int width, int experts) {
   // W4 expands each FP4 nibble to one byte in SMEM; its box is 128 elements like E4M3.
   constexpr cuuint32_t box[] = {ElementBits == 16 ? 64u : 128u, uint32_t(CtaRows), 1u};
   return encodeTensorMap(input, format, extent, stride, box, CU_TENSOR_MAP_SWIZZLE_128B, planeBytes,
-                         Weight ? experts : 1);
+                         Weight ? experts : 1, l2Promotion);
 }
 
 template <int ElementBytes, int ClusterSize, int SubtileRows>
@@ -88,7 +90,8 @@ CUtensorMap makeActivationSubtileMap(const void* input, int rows, int width, int
 // the first box spans at most 256 pairs. For NumRowAtoms == 2 (TileN in {192, 256}), C2 splits one row-atom per CTA
 // with multicast, while C1 loads both row-atoms in one 4D box.
 template <int TileK, int ClusterSize, bool Weight, int NumRowAtoms = 1>
-CUtensorMap makeW4ScaleMap(const void* input, int rows, int width, int experts) {
+CUtensorMap makeW4ScaleMap(const void* input, int rows, int width, int experts,
+                           CUtensorMapL2promotion l2Promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
   static_assert(NumRowAtoms == 1 || (!Weight && NumRowAtoms == 2));
   assert(rows % 128 == 0 && width % 128 == 0);
   const cuuint64_t rowBlocks = rows / 128;
@@ -100,7 +103,7 @@ CUtensorMap makeW4ScaleMap(const void* input, int rows, int width, int experts) 
     const cuuint64_t stride[] = {512, kBlocks * 512, 0};
     constexpr cuuint32_t box[] = {256u, tileKBlocks, ClusterSize == 1 ? 2u : 1u, 1u};
     return encodeTensorMap(input, CU_TENSOR_MAP_DATA_TYPE_UINT16, extent, stride, box, CU_TENSOR_MAP_SWIZZLE_NONE,
-                           planeBytes, 1);
+                           planeBytes, 1, l2Promotion);
   } else {
     constexpr int blocksPerCta = TileK / 128 / (Weight ? 1 : ClusterSize);
     constexpr bool KFirst = TileK > 128;
@@ -109,7 +112,7 @@ CUtensorMap makeW4ScaleMap(const void* input, int rows, int width, int experts) 
     constexpr cuuint32_t box[] = {TileK == 128 && !Weight ? 256u / ClusterSize : 256u,
                                   blocksPerCta > 0 ? uint32_t(blocksPerCta) : 1u, 1u, 1u};
     return encodeTensorMap(input, CU_TENSOR_MAP_DATA_TYPE_UINT16, extent, stride, box, CU_TENSOR_MAP_SWIZZLE_NONE,
-                           planeBytes, Weight ? experts : 1);
+                           planeBytes, Weight ? experts : 1, l2Promotion);
   }
 }
 
