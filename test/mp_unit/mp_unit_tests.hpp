@@ -178,7 +178,7 @@ class PortChannelOneToOneTest : public CommunicatorTestBase {
   void setupMeshConnections(std::vector<TestPortChannel>& portChannels, bool useIPC, bool useIb, bool useEthernet,
                             void* sendBuff, size_t sendBuffBytes, void* recvBuff = nullptr, size_t recvBuffBytes = 0,
                             IbMode ibMode = IbMode::Default);
-  void testPingPong(PingPongTestParams params);
+  void testPingPong(PingPongTestParams params, int nTries = 1000, bool smallOnly = false);
   void testPingPongPerf(PingPongTestParams params);
   void testPacketPingPong(bool useIbOnly, IbMode ibMode = IbMode::Default,
                           Concurrency concurrency = Concurrency::Exclusive);

@@ -111,6 +111,12 @@ IbMr::IbMr(ibv_pd* pd, void* buff, std::size_t size, bool isDataDirect) : mr_(nu
       fd = -1;
     }
     bool usedPcieFlag = (fd >= 0);
+#if defined(MSCCLPP_GPUNETIO_SDK)
+    if (isDataDirect && !usedPcieFlag) {
+      THROW(NET, Error, ErrorCode::InvalidUsage,
+            "SDK Data Direct registration requires PCIe DMA-BUF mapping; CUDA status ", static_cast<int>(cuRes));
+    }
+#endif
 #endif  // CUDA_VERSION >= 12080
     if (fd < 0) {
       MSCCLPP_CUTHROW(cuMemGetHandleForAddressRange(&fd, addr, rangeSize, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0));
@@ -124,7 +130,19 @@ IbMr::IbMr(ibv_pd* pd, void* buff, std::size_t size, bool isDataDirect) : mr_(nu
 
 #if defined(MSCCLPP_USE_MLX5DV)
     if (isDataDirect) {
+#if defined(MSCCLPP_GPUNETIO_SDK)
+      // Data Direct rejects nonzero DMA-BUF offsets, including sub-page tokens and scratch buffers.
+      mr_ = MLX5DV::mlx5dv_reg_dmabuf_mr(pd, 0, rangeSize, addr, fd, accessFlags);
+#else
       mr_ = MLX5DV::mlx5dv_reg_dmabuf_mr(pd, offsetInDmaBuf, size, buffIntPtr, fd, accessFlags);
+#endif
+#if defined(MSCCLPP_GPUNETIO_SDK)
+      if (mr_ == nullptr) {
+        const int error = errno;
+        ::close(fd);
+        THROW(NET, IbError, error, "SDK Data Direct MR registration failed; refusing ordinary-MR fallback");
+      }
+#endif
     }
 #endif
     if (mr_ == nullptr) {
@@ -182,6 +200,7 @@ IbMrInfo IbMr::getInfo() const {
 const void* IbMr::getBuff() const { return buff_; }
 
 uint32_t IbMr::getLkey() const { return mr_->lkey; }
+ibv_pd* IbMr::getPd() const { return mr_->pd; }
 
 IbQp::IbQp(ibv_context* ctx, ibv_pd* pd, int portNum, int gidIndex, int maxSendCqSize, int maxSendCqPollNum,
            int maxSendWr, int maxRecvWr, int maxWrPerSend, bool noAtomic)
@@ -878,7 +897,18 @@ IbEndpoint::IbEndpoint(std::shared_ptr<RdmaProvider> provider, IbCtx& context, E
     config.maxWriteQueueSize = config.ib.maxCqSize;
   }
 
-  if (config.ib.mode == EndpointConfig::Ib::Mode::Device) {
+  using Mode = EndpointConfig::Ib::Mode;
+  immediate_ = config.ib.mode == Mode::DeviceNoAtomic || config.ib.mode == Mode::DeviceNoAtomicNative;
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  if (config.ib.mode == Mode::Device) {
+    THROW(NET, Error, ErrorCode::InvalidUsage, "Atomic Device mode requires the default OSS provider");
+  }
+#else
+  if (immediate_) {
+    THROW(NET, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires the opt-in SDK provider");
+  }
+#endif
+  if (config.ib.mode == Mode::Device || immediate_) {
     if (config.device.type != DeviceType::GPU) {
       THROW(NET, Error, ErrorCode::InvalidUsage, "IB Device mode requires a GPU endpoint");
     }
@@ -886,6 +916,7 @@ IbEndpoint::IbEndpoint(std::shared_ptr<RdmaProvider> provider, IbCtx& context, E
       config.ib.gidIndex = env()->ibGidIndex;
     }
     gpuNetIoQp_ = std::make_shared<GpuNetIoQp>(context, config.device.id, config.ib.port, config.ib.gidIndex);
+    noAtomic_ = immediate_;
     std::memcpy(&info_, &gpuNetIoQp_->info(), sizeof(info_));
     return;
   }
@@ -912,19 +943,27 @@ IbEndpoint::IbEndpoint(std::shared_ptr<RdmaProvider> provider, IbCtx& context, E
   std::memcpy(&info_, &qp_->getInfo(), sizeof(info_));
 }
 
-IbEndpoint::IbEndpoint(const IbQpInfo& info, bool noAtomic) : noAtomic_(noAtomic) {
+IbEndpoint::IbEndpoint(const IbQpInfo& info, bool noAtomic, bool immediate)
+    : noAtomic_(noAtomic), immediate_(immediate) {
   std::memcpy(&info_, &info, sizeof(info_));
 }
 
 void IbEndpoint::serialize(std::vector<char>& data) const {
   detail::serialize(data, info_);
   detail::serialize(data, noAtomic_);
+  if (immediate_) detail::serialize(data, uint32_t{0x494d0001});
 }
 
 std::shared_ptr<BaseConnection> IbEndpoint::createConnection(std::shared_ptr<Context> context, const Endpoint& local,
                                                              const Endpoint& remote) const {
   if (!isLocal()) {
     THROW(CONN, Error, ErrorCode::InvalidUsage, "Cannot create a connection from a remote IB endpoint");
+  }
+  using Mode = EndpointConfig::Ib::Mode;
+  const bool remoteImmediate =
+      remote.config().ib.mode == Mode::DeviceNoAtomic || remote.config().ib.mode == Mode::DeviceNoAtomicNative;
+  if (immediate_ != remoteImmediate) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires a matching immediate-protocol peer");
   }
   if (gpuNetIoQp_) {
     return std::make_shared<GpuNetIoConnection>(std::move(context), local, remote);
@@ -959,12 +998,19 @@ const IbMemory& getIbMemory(const TransportInfo& info) {
 }
 
 std::vector<char>::const_iterator deserializeIbEndpoint(const std::vector<char>::const_iterator& pos,
-                                                        std::shared_ptr<RdmaEndpoint>& endpoint) {
+                                                        std::shared_ptr<RdmaEndpoint>& endpoint, bool immediate) {
   IbQpInfo info;
   bool noAtomic;
   auto it = detail::deserialize(pos, info);
   it = detail::deserialize(it, noAtomic);
-  endpoint = std::make_shared<IbEndpoint>(info, noAtomic);
+  if (immediate) {
+    uint32_t protocol;
+    it = detail::deserialize(it, protocol);
+    if (protocol != 0x494d0001 || !noAtomic) {
+      THROW(CONN, Error, ErrorCode::InvalidUsage, "Unsupported DeviceNoAtomic protocol version/capabilities");
+    }
+  }
+  endpoint = std::make_shared<IbEndpoint>(info, noAtomic, immediate);
   return it;
 }
 

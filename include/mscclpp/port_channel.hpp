@@ -165,7 +165,8 @@ struct BasePortChannel {
   /// @throws Error with InvalidUsage for unassigned, mismatched or moved semaphore state.
   template <PortChannelBackend Backend>
   DeviceHandle<Backend> deviceHandle() const
-    requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device);
+    requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device ||
+             Backend == PortChannelBackend::DeviceNoAtomic);
 };
 
 /// Port channel.
@@ -242,7 +243,8 @@ struct PortChannel : public BasePortChannel {
   /// or unassigned, mismatched or moved semaphore state.
   template <PortChannelBackend Backend>
   DeviceHandle<Backend> deviceHandle() const
-    requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device);
+    requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device ||
+             Backend == PortChannelBackend::DeviceNoAtomic);
 };
 
 /// @deprecated Use BasePortChannel instead.

@@ -63,7 +63,12 @@ MSCCLPP_API_CPP PortChannel::PortChannel(std::shared_ptr<PortDevice2DeviceSemaph
                                          RegisteredMemory src)
     : BasePortChannel(std::move(semaphore)),
       binding_(std::in_place_type<DeviceBinding>, std::move(dst), std::move(src)) {
-  deviceHandle<PortChannelBackend::Device>();  // Resolve and validate both registrations before publishing the channel.
+  auto& conn = BaseConnection::getImpl(std::get<DeviceState>(state_).semaphore->connection());
+  if (conn->isImmediateBackend()) {
+    deviceHandle<PortChannelBackend::DeviceNoAtomic>();
+  } else {
+    deviceHandle<PortChannelBackend::Device>();
+  }
 }
 
 MSCCLPP_API_CPP PortChannel::PortChannel(SemaphoreId semaphoreId, const Semaphore& semaphore,
@@ -246,16 +251,23 @@ ProxyHandlerResult ProxyService::handleTrigger(ProxyTrigger trigger) {
 
 template <PortChannelBackend Backend>
 MSCCLPP_API_CPP BasePortChannelDeviceHandle<Backend> BasePortChannel::deviceHandle() const
-  requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device)
+  requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device ||
+           Backend == PortChannelBackend::DeviceNoAtomic)
 {
-  if constexpr (Backend == PortChannelBackend::Device) {
+  if constexpr (Backend != PortChannelBackend::Host) {
     const auto* device = std::get_if<DeviceState>(&state_);
     if (!device || !device->semaphore) {
       THROW(CONN, Error, ErrorCode::InvalidUsage, "Device extraction requires initialized Device owner state");
     }
     const auto semaphoreHandle = device->semaphore->deviceHandle();
     auto& conn = BaseConnection::getImpl(device->semaphore->connection());
-    return BasePortChannelDeviceHandle<Backend>(semaphoreHandle, conn->getDeviceBackendInfo());
+    if constexpr (Backend == PortChannelBackend::DeviceNoAtomic) {
+      auto immediate = conn->getImmediateBackendInfo();
+      immediate.counters = semaphoreHandle.expectedInboundToken;
+      return {immediate, semaphoreHandle.remoteInboundToken};
+    } else {
+      return BasePortChannelDeviceHandle<Backend>(semaphoreHandle, conn->getDeviceBackendInfo());
+    }
   } else {
     const auto* host = std::get_if<HostState>(&state_);
     if (!host || !host->semaphore || !host->proxy) {
@@ -269,18 +281,24 @@ MSCCLPP_API_CPP BasePortChannelDeviceHandle<Backend> BasePortChannel::deviceHand
 
 template <PortChannelBackend Backend>
 MSCCLPP_API_CPP PortChannelDeviceHandle<Backend> PortChannel::deviceHandle() const
-  requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device)
+  requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device ||
+           Backend == PortChannelBackend::DeviceNoAtomic)
 {
   const auto base = BasePortChannel::deviceHandle<Backend>();
-  if constexpr (Backend == PortChannelBackend::Device) {
+  if constexpr (Backend != PortChannelBackend::Host) {
     const auto* regions = std::get_if<DeviceBinding>(&binding_);
     if (!regions) {
       THROW(CONN, Error, ErrorCode::InvalidUsage, "Device extraction requires initialized Device bindings");
     }
     const auto& device = std::get<DeviceState>(state_);
     auto& conn = BaseConnection::getImpl(device.semaphore->connection());
-    return PortChannelDeviceHandle<Backend>(base.semaphore_, base.device_, conn->getDeviceMemoryInfo(regions->dst),
-                                            conn->getDeviceMemoryInfo(regions->src));
+    if constexpr (Backend == PortChannelBackend::DeviceNoAtomic) {
+      return {base, conn->getDeviceMemoryInfo(regions->dst), conn->getDeviceMemoryInfo(regions->src),
+              regions->dst.size(), regions->src.size()};
+    } else {
+      return PortChannelDeviceHandle<Backend>(base.semaphore_, base.device_, conn->getDeviceMemoryInfo(regions->dst),
+                                              conn->getDeviceMemoryInfo(regions->src));
+    }
   } else {
     const auto* ids = std::get_if<HostBinding>(&binding_);
     if (!ids) {
@@ -298,6 +316,10 @@ BasePortChannel::deviceHandle<PortChannelBackend::Device>() const;
 template PortChannelDeviceHandle<PortChannelBackend::Host> PortChannel::deviceHandle<PortChannelBackend::Host>() const;
 template PortChannelDeviceHandle<PortChannelBackend::Device> PortChannel::deviceHandle<PortChannelBackend::Device>()
     const;
+template BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
+BasePortChannel::deviceHandle<PortChannelBackend::DeviceNoAtomic>() const;
+template PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
+PortChannel::deviceHandle<PortChannelBackend::DeviceNoAtomic>() const;
 
 void ProxyService::progressFlushes() {
   for (auto it = pendingFlushPos_.begin(); it != pendingFlushPos_.end();) {

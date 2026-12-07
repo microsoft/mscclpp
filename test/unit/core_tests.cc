@@ -362,7 +362,11 @@ TEST(RdmaProviderTest, DeviceModeRequiresGpuEndpoint) {
   }
   auto context = Context::create();
   EndpointConfig config(Transport::RDMA0, DeviceType::CPU);
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  config.ib.mode = EndpointConfig::Ib::Mode::DeviceNoAtomic;
+#else
   config.ib.mode = EndpointConfig::Ib::Mode::Device;
+#endif
   try {
     context->createEndpoint(config);
     FAIL() << "Expected IB Device mode to reject a CPU endpoint";
@@ -372,6 +376,26 @@ TEST(RdmaProviderTest, DeviceModeRequiresGpuEndpoint) {
   }
 }
 
+#if defined(MSCCLPP_GPUNETIO_SDK)
+TEST(RdmaProviderTest, SdkProviderRejectsAtomicDeviceMode) {
+  using namespace mscclpp;
+  if (getIBDeviceCount() == 0) {
+    SKIP_TEST() << "Requires an IB device";
+  }
+  auto context = Context::create();
+  EndpointConfig config(Transport::RDMA0, Device(DeviceType::GPU, 0));
+  config.ib.mode = EndpointConfig::Ib::Mode::Device;
+  try {
+    context->createEndpoint(config);
+    FAIL() << "Expected the SDK provider to reject the OSS atomic protocol";
+  } catch (const Error& error) {
+    EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
+    EXPECT_TRUE(std::string(error.what()).find("Atomic Device mode requires the default OSS provider") !=
+                std::string::npos);
+  }
+}
+#endif
+
 #if !defined(__HIP_PLATFORM_AMD__)
 TEST(RdmaProviderTest, DeviceConnectionUsesProviderResources) {
   using namespace mscclpp;
@@ -380,9 +404,15 @@ TEST(RdmaProviderTest, DeviceConnectionUsesProviderResources) {
   }
   {
     IbCtx ibContext(getIBDeviceName(Transport::RDMA0));
+#if defined(MSCCLPP_GPUNETIO_SDK)
+    if (!ibContext.isMlx5() || !ibContext.isDataDirect()) {
+      SKIP_TEST() << "Requires an mlx5 Data Direct device";
+    }
+#else
     if (!ibContext.supportsRdmaAtomics()) {
       SKIP_TEST() << "Requires an IB device with RDMA atomics";
     }
+#endif
   }
   MSCCLPP_CUDATHROW(cudaSetDevice(0));
   int major = 0;
@@ -392,7 +422,11 @@ TEST(RdmaProviderTest, DeviceConnectionUsesProviderResources) {
   }
   auto context = Context::create();
   EndpointConfig config(Transport::RDMA0, Device(DeviceType::GPU, 0));
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  config.ib.mode = EndpointConfig::Ib::Mode::DeviceNoAtomic;
+#else
   config.ib.mode = EndpointConfig::Ib::Mode::Device;
+#endif
   auto endpoint = context->createEndpoint(config);
   ASSERT_TRUE(RdmaTestAccess::getImpl(endpoint).rdmaEndpoint_->isLocal());
   auto remote = Endpoint::deserialize(endpoint.serialize());
@@ -400,7 +434,12 @@ TEST(RdmaProviderTest, DeviceConnectionUsesProviderResources) {
   auto connection = context->connect(endpoint, remote);
   auto& connImpl = RdmaTestAccess::getImpl(connection);
   ASSERT_TRUE(connImpl->isDeviceBackend());
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  ASSERT_TRUE(connImpl->isImmediateBackend());
+  ASSERT_NE(connImpl->getImmediateBackendInfo().qp, nullptr);
+#else
   ASSERT_NE(connImpl->getDeviceBackendInfo().qp, nullptr);
+#endif
 
   auto buffer = detail::gpuCallocShared<uint64_t>();
   auto memory = context->registerMemory(buffer.get(), sizeof(uint64_t), Transport::RDMA0);

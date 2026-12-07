@@ -5,6 +5,7 @@
 
 #include "api.h"
 #include "context.hpp"
+#include "ib.hpp"
 #include "logger.hpp"
 #include "serialization.hpp"
 #include "socket.h"
@@ -38,6 +39,11 @@ Endpoint::Impl::Impl(const std::vector<char>& serialization) {
   it = detail::deserialize(it, hostHash_);
   it = detail::deserialize(it, pidHash_);
   if (getRdmaTransports().has(config_.transport)) {
+    using Mode = EndpointConfig::Ib::Mode;
+    if ((config_.ib.mode == Mode::DeviceNoAtomic || config_.ib.mode == Mode::DeviceNoAtomicNative) &&
+        static_cast<size_t>(serialization.end() - it) != sizeof(IbQpInfo) + sizeof(bool) + sizeof(uint32_t)) {
+      THROW(CONN, Error, ErrorCode::InvalidUsage, "Invalid DeviceNoAtomic protocol record length");
+    }
     it = detail::deserialize(it, config_, rdmaEndpoint_);
   } else if (config_.transport == Transport::Ethernet) {
     it = detail::deserialize(it, socketAddress_);

@@ -399,10 +399,12 @@ struct EndpointConfig {
   struct Ib {
     /// RDMA mode for signaling, used to select between different implementations.
     enum class Mode {
-      Default,       // Use the MSCCLPP_IBV_MODE environment variable (or "host" if unset).
-      Host,          // Use the host stack with RDMA atomics.
-      HostNoAtomic,  // Use the host stack with write-with-immediate signaling (no RDMA atomics).
-      Device         // GPU-initiated RDMA: PortChannel device operations post work requests directly from the GPU
+      Default,              // Use the MSCCLPP_IBV_MODE environment variable (or "host" if unset).
+      Host,                 // Use the host stack with RDMA atomics.
+      HostNoAtomic,         // Use the host stack with write-with-immediate signaling (no RDMA atomics).
+      Device,               // GPU-initiated RDMA with atomic signaling.
+      DeviceNoAtomic,       ///< SDK GPU-initiated WRITE_WITH_IMM; one semaphore/owner per QP, DUMP visibility.
+      DeviceNoAtomicNative  ///< Same protocol with explicitly hardware-qualified native payload visibility.
     };
 
     static constexpr int DefaultPort = -1;

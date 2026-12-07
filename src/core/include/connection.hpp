@@ -55,6 +55,9 @@ class BaseConnection {
 
   /// Whether this connection executes PortChannel operations directly on the device rather than via the host proxy.
   virtual bool isDeviceBackend() const { return false; }
+  virtual bool isImmediateBackend() const { return false; }
+  virtual void bindDeviceSemaphore() {}
+  virtual detail::GpuNetIoImmediateDeviceHandle getImmediateBackendInfo() const { return {}; }
 
   /// Create the device backend handle for a PortChannel on this connection.
   virtual DeviceBackendHandle getDeviceBackendInfo() const { return {}; }

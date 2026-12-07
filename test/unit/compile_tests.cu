@@ -36,6 +36,8 @@ __global__ void kernelScopeHandleTypes() {
                                mscclpp::PortChannelDeviceHandle<Backend::Host>>);
   static_assert(std::is_same_v<mscclpp::DeviceHandle<mscclpp::PortChannel, Backend::Device>,
                                mscclpp::PortChannelDeviceHandle<Backend::Device>>);
+  static_assert(std::is_same_v<mscclpp::DeviceHandle<mscclpp::PortChannel, Backend::DeviceNoAtomic>,
+                               mscclpp::PortChannelDeviceHandle<Backend::DeviceNoAtomic>>);
   (void)channels;
 }
 
@@ -62,6 +64,11 @@ static_assert(matchesExtraction<const mscclpp::BasePortChannel&, mscclpp::BasePo
 static_assert(matchesExtraction<mscclpp::PortChannel, mscclpp::PortChannelDeviceHandle<Backend::Host>, Backend::Host>);
 static_assert(matchesExtraction<const mscclpp::PortChannel&&, mscclpp::PortChannelDeviceHandle<Backend::Device>,
                                 Backend::Device>);
+static_assert(
+    matchesExtraction<const mscclpp::BasePortChannel&, mscclpp::BasePortChannelDeviceHandle<Backend::DeviceNoAtomic>,
+                      Backend::DeviceNoAtomic>);
+static_assert(matchesExtraction<const mscclpp::PortChannel&&, mscclpp::PortChannelDeviceHandle<Backend::DeviceNoAtomic>,
+                                Backend::DeviceNoAtomic>);
 
 template <class T>
 constexpr bool rejectsFixedSelectors =
@@ -71,7 +78,7 @@ template <class T>
 constexpr bool rejectsPortSelectors =
     rejectsExtraction<T> && rejectsExtraction<T, 0> && rejectsExtraction<T, true> &&
     rejectsExtraction<T, OtherBackend::Host> && rejectsExtraction<T, static_cast<Backend>(-1)> &&
-    rejectsExtraction<T, static_cast<Backend>(2)> && rejectsExtraction<T, Backend::Host, Backend::Device>;
+    rejectsExtraction<T, static_cast<Backend>(3)> && rejectsExtraction<T, Backend::Host, Backend::Device>;
 static_assert(rejectsFixedSelectors<mscclpp::BaseMemoryChannel>);
 static_assert(rejectsFixedSelectors<mscclpp::MemoryChannel>);
 static_assert(rejectsFixedSelectors<mscclpp::SwitchChannel>);

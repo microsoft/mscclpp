@@ -178,7 +178,7 @@ void PortChannelOneToOneTest::setupMeshConnections(std::vector<TestPortChannel>&
       continue;
     }
     auto sema = communicator->buildSemaphore(connectionFutures[r].get(), r).get();
-    if (ibMode == IbMode::Device) {
+    if (ibMode == IbMode::Device || ibMode == IbMode::DeviceNoAtomic || ibMode == IbMode::DeviceNoAtomicNative) {
       portChannels.emplace_back(mscclpp::PortChannel(std::make_shared<mscclpp::PortDevice2DeviceSemaphore>(sema),
                                                      remoteMemFutures[r].get(), sendBufRegMem));
     } else {
@@ -194,6 +194,7 @@ void PortChannelOneToOneTest::setupMeshConnections(std::vector<TestPortChannel>&
 union ConstPortChannelStorage {
   mscclpp::PortChannelDeviceHandle<mscclpp::PortChannelBackend::Host> host;
   mscclpp::PortChannelDeviceHandle<mscclpp::PortChannelBackend::Device> device;
+  mscclpp::PortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic> immediate;
   constexpr ConstPortChannelStorage() : host{} {}
 };
 
@@ -228,15 +229,27 @@ template <mscclpp::PortChannelBackend Backend, Concurrency Mode = Backend == msc
 __device__ TestPortChannelHandle<Backend, Mode> getPortChannel(const ConstPortChannelStorage& storage) {
   if constexpr (Backend == mscclpp::PortChannelBackend::Device) {
     return {storage.device};
+  } else if constexpr (Backend == mscclpp::PortChannelBackend::DeviceNoAtomic) {
+    return {storage.immediate};
   } else {
     return {storage.host};
   }
 }
 
+inline bool isImmediateMode(IbMode mode) {
+  return mode == IbMode::DeviceNoAtomic || mode == IbMode::DeviceNoAtomicNative;
+}
+
 // Returns the kernel instantiation for the channel backend and queue pair concurrency scope.
 template <typename Kernel>
-Kernel selectKernel(IbMode ibMode, Concurrency concurrency, Kernel host, Kernel exclusive, Kernel block,
-                    Kernel device) {
+Kernel selectKernel(IbMode ibMode, Concurrency concurrency, Kernel host, Kernel exclusive, Kernel block, Kernel device,
+                    Kernel immediate = nullptr) {
+  if (ibMode == IbMode::DeviceNoAtomic || ibMode == IbMode::DeviceNoAtomicNative) {
+    if (concurrency != Concurrency::Exclusive || !immediate) {
+      throw std::runtime_error("DeviceNoAtomic requires an exclusive-owner kernel");
+    }
+    return immediate;
+  }
   if (ibMode != IbMode::Device) return host;
   if (concurrency == Concurrency::Block) return block;
   if (concurrency == Concurrency::Device) return device;
@@ -252,6 +265,9 @@ inline void copyChannelToSymbol(const TestPortChannel& ch, [[maybe_unused]] IbMo
   if (ibMode == IbMode::Device) {
     auto handle = ch.deviceHandle<mscclpp::PortChannelBackend::Device>();
     MSCCLPP_CUDATHROW(cudaMemcpyToSymbol(symbol, &handle, sizeof(handle)));
+  } else if (ibMode == IbMode::DeviceNoAtomic || ibMode == IbMode::DeviceNoAtomicNative) {
+    auto handle = ch.deviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>();
+    MSCCLPP_CUDATHROW(cudaMemcpyToSymbol(symbol, &handle, sizeof(handle)));
   } else {
     auto handle = ch.deviceHandle<mscclpp::PortChannelBackend::Host>();
     MSCCLPP_CUDATHROW(cudaMemcpyToSymbol(symbol, &handle, sizeof(handle)));
@@ -263,6 +279,12 @@ template <mscclpp::PortChannelBackend Backend = mscclpp::PortChannelBackend::Hos
                                                                           : Concurrency::Exclusive>
 __global__ void kernelProxyPingPong(int* buff, int rank, int nElem, bool waitWithPoll, int nTries, int* ret) {
   auto portChan = getPortChannel<Backend, Mode>(gChannelOneToOneTestConstPortChans);
+  mscclpp::test::proxyPingPong(portChan, buff, rank, nElem, waitWithPoll, nTries, ret);
+}
+
+__global__ __launch_bounds__(1024) void kernelImmediatePingPong(int* buff, int rank, int nElem, bool waitWithPoll,
+                                                                int nTries, int* ret) {
+  auto portChan = getPortChannel<mscclpp::PortChannelBackend::DeviceNoAtomic>(gChannelOneToOneTestConstPortChans);
   mscclpp::test::proxyPingPong(portChan, buff, rank, nElem, waitWithPoll, nTries, ret);
 }
 
@@ -304,8 +326,9 @@ uint64_t pathHostClock() {
 }
 #endif
 
-void PortChannelOneToOneTest::testPingPong(PingPongTestParams params) {
+void PortChannelOneToOneTest::testPingPong(PingPongTestParams params, int nTries, bool smallOnly) {
   if (gEnv->rank >= numRanksToUse) return;
+  const bool immediate = params.ibMode == IbMode::DeviceNoAtomic || params.ibMode == IbMode::DeviceNoAtomicNative;
 
   const int nElem = 4 * 1024 * 1024;
 
@@ -317,16 +340,17 @@ void PortChannelOneToOneTest::testPingPong(PingPongTestParams params) {
   ASSERT_EQ(portChannels.size(), 1);
   copyChannelToSymbol(portChannels[0], params.ibMode);
 
-  proxyService->startProxy();
+  if (!immediate) proxyService->startProxy();
 
   std::shared_ptr<int> ret = mscclpp::detail::gpuCallocHostShared<int>();
 
-  const int nTries = 1000;
   auto kernel = selectKernel(params.ibMode, params.concurrency, kernelProxyPingPong<>,
                              kernelProxyPingPong<kDeviceBackend, Concurrency::Exclusive>,
                              kernelProxyPingPong<kDeviceBackend, Concurrency::Block>,
-                             kernelProxyPingPong<kDeviceBackend, Concurrency::Device>);
-  for (int nElem : {1, 1024, 1024 * 1024, 4 * 1024 * 1024}) {
+                             kernelProxyPingPong<kDeviceBackend, Concurrency::Device>, kernelImmediatePingPong);
+  const std::vector<int> sizes =
+      smallOnly ? std::vector<int>{1} : std::vector<int>{1, 1024, 1024 * 1024, 4 * 1024 * 1024};
+  for (int nElem : sizes) {
     *ret = 0;
     kernel<<<1, 1024>>>(buff.get(), gEnv->rank, nElem, params.waitWithPoll, nTries, ret.get());
     MSCCLPP_CUDATHROW(cudaGetLastError());
@@ -336,11 +360,12 @@ void PortChannelOneToOneTest::testPingPong(PingPongTestParams params) {
     communicator->bootstrap()->barrier();
   }
 
-  proxyService->stopProxy();
+  if (!immediate) proxyService->stopProxy();
 }
 
 void PortChannelOneToOneTest::testPingPongPerf(PingPongTestParams params) {
   if (gEnv->rank >= numRanksToUse) return;
+  const bool immediate = params.ibMode == IbMode::DeviceNoAtomic || params.ibMode == IbMode::DeviceNoAtomicNative;
 
   const int nElem = 4 * 1024 * 1024;
 
@@ -352,7 +377,7 @@ void PortChannelOneToOneTest::testPingPongPerf(PingPongTestParams params) {
   ASSERT_EQ(portChannels.size(), 1);
   copyChannelToSymbol(portChannels[0], params.ibMode);
 
-  proxyService->startProxy();
+  if (!immediate) proxyService->startProxy();
 
   std::shared_ptr<int> ret = mscclpp::detail::gpuCallocHostShared<int>();
 
@@ -366,12 +391,13 @@ void PortChannelOneToOneTest::testPingPongPerf(PingPongTestParams params) {
   auto kernel = selectKernel(params.ibMode, params.concurrency, kernelProxyPingPong<>,
                              kernelProxyPingPong<kDeviceBackend, Concurrency::Exclusive>,
                              kernelProxyPingPong<kDeviceBackend, Concurrency::Block>,
-                             kernelProxyPingPong<kDeviceBackend, Concurrency::Device>);
+                             kernelProxyPingPong<kDeviceBackend, Concurrency::Device>, kernelImmediatePingPong);
 
   // Warm-up
   kernel<<<1, 1024>>>(buff.get(), gEnv->rank, 1, params.waitWithPoll, nTries, ret.get());
   MSCCLPP_CUDATHROW(cudaGetLastError());
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  if (immediate) EXPECT_EQ(*ret, 0);
 
 #if defined(MSCCLPP_PATH_PROFILE)
   EXPECT_EQ(*ret, 0);
@@ -416,8 +442,9 @@ void PortChannelOneToOneTest::testPingPongPerf(PingPongTestParams params) {
     ::mscclpp::test::reportPerfResult("latency", (float)timer.elapsed() / (float)nTries, "us/iter");
 #endif
   }
+  if (immediate) EXPECT_EQ(*ret, 0);
 
-  proxyService->stopProxy();
+  if (!immediate) proxyService->stopProxy();
 #if defined(MSCCLPP_PATH_PROFILE)
   if (pathProfile) {
     mscclpp::test::PathProfileData captured{};
@@ -451,6 +478,150 @@ void PortChannelOneToOneTest::testPingPongPerf(PingPongTestParams params) {
   }
 #endif
 }
+
+#if defined(MSCCLPP_GPUNETIO_SDK)
+__global__ __launch_bounds__(1024) void kernelImmediateByteOperations(uint8_t* buffer, int rank, int* ret) {
+  if (threadIdx.x != 0) return;
+  auto channel = getPortChannel<mscclpp::PortChannelBackend::DeviceNoAtomic>(gChannelOneToOneTestConstPortChans);
+  for (int operation = 0; operation < 7; ++operation) {
+    uint64_t source = 0, destination = 0, bytes = 0;
+    if (operation == 0) {
+      source = 3;
+      destination = 7;
+      bytes = 13;
+    }
+    if (operation == 1) {
+      source = 43;
+      destination = 63;
+      bytes = 17;
+    }
+    if (operation == 2) {
+      source = 23;
+      destination = 17;
+      bytes = 1;
+    }
+    if (operation == 6) {
+      source = 27;
+      destination = 31;
+      bytes = 3;
+    }
+    if (rank == 0) {
+      if (operation == 0) {
+        channel.put(destination, source, bytes);
+        channel.signal();
+      } else if (operation == 4 || operation == 5) {
+        if (operation == 5) channel.put(512, 512, 0);
+        channel.signal();
+      } else {
+        channel.putWithSignalAndFlush(destination, source, bytes);
+      }
+      channel.flush();
+      channel.wait();
+    } else {
+      channel.wait();
+      for (uint64_t index = 0; index < bytes; ++index) {
+        uint32_t value;
+        asm volatile("ld.global.cg.u8 %0, [%1];" : "=r"(value) : "l"(buffer + destination + index) : "memory");
+        if (value != static_cast<uint8_t>(source + index + 1)) *ret = operation + 1;
+      }
+      channel.signal();
+      channel.flush();
+    }
+  }
+}
+
+TEST(PortChannelOneToOneTest, DeviceNoAtomicByteSignalsAndSequenceWrap) {
+  REQUIRE_IBVERBS;
+  if (gEnv->rank >= numRanksToUse) return;
+  auto allocation = mscclpp::GpuBuffer<uint8_t>(1024).memory();
+  std::shared_ptr<uint8_t> buffer(allocation, allocation.get() + 19);
+  std::vector<uint8_t> initial(512);
+  if (gEnv->rank == 0) {
+    for (size_t index = 0; index < initial.size(); ++index) initial[index] = static_cast<uint8_t>(index + 1);
+  }
+  MSCCLPP_CUDATHROW(cudaMemcpy(buffer.get(), initial.data(), initial.size(), cudaMemcpyHostToDevice));
+  std::vector<TestPortChannel> channels;
+  setupMeshConnections(channels, false, true, false, buffer.get(), 512, nullptr, 0, IbMode::DeviceNoAtomic);
+  ASSERT_EQ(channels.size(), 1);
+  auto handle = channels[0].deviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>();
+  const std::array<uint64_t, 2> seed{UINT32_MAX - 2ULL, UINT32_MAX - 2ULL};
+  MSCCLPP_CUDATHROW(cudaMemcpy(handle.immediate_.counters, seed.data(), sizeof(seed), cudaMemcpyHostToDevice));
+  copyChannelToSymbol(channels[0], IbMode::DeviceNoAtomic);
+  auto ret = mscclpp::detail::gpuCallocHostShared<int>();
+  communicator->bootstrap()->barrier();
+  kernelImmediateByteOperations<<<1, 1024>>>(buffer.get(), gEnv->rank, ret.get());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  EXPECT_EQ(*ret, 0);
+  std::array<uint64_t, 2> counters{};
+  MSCCLPP_CUDATHROW(cudaMemcpy(counters.data(), handle.immediate_.counters, sizeof(counters), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(counters[0], seed[0] + 7);
+  EXPECT_EQ(counters[1], seed[1] + 7);
+  communicator->bootstrap()->barrier();
+}
+
+TEST(PortChannelOneToOneTest, DeviceNoAtomicRejectsMixedPeer) {
+  REQUIRE_IBVERBS;
+  if (gEnv->rank >= numRanksToUse) return;
+  mscclpp::EndpointConfig config;
+  config.transport = ibTransport;
+  config.ib.gidIndex = std::stoi(gEnv->args["ib_gid_index"]);
+  config.ib.mode = gEnv->rank == 0 ? IbMode::DeviceNoAtomic : IbMode::HostNoAtomic;
+  EXPECT_TRUE(rejectsInvalidUsage([&] { communicator->connect(config, 1 - gEnv->rank).get(); },
+                                  "matching immediate-protocol peer"));
+}
+
+TEST(PortChannelOneToOneTest, DeviceNoAtomicRejectsDuplicateBindingAndInvalidProtocol) {
+  REQUIRE_IBVERBS;
+  if (gEnv->rank >= numRanksToUse) return;
+  mscclpp::EndpointConfig config;
+  config.transport = ibTransport;
+  config.ib.gidIndex = std::stoi(gEnv->args["ib_gid_index"]);
+  config.ib.mode = IbMode::DeviceNoAtomic;
+  auto connection = communicator->connect(config, 1 - gEnv->rank).get();
+  auto semaphore = communicator->buildSemaphore(connection, 1 - gEnv->rank).get();
+  auto owner = std::make_shared<mscclpp::PortDevice2DeviceSemaphore>(semaphore);
+  EXPECT_TRUE(
+      rejectsInvalidUsage([&] { mscclpp::PortDevice2DeviceSemaphore duplicate(semaphore); }, "one semaphore binding"));
+  EXPECT_TRUE(rejectsInvalidUsage([&] { connection.flush(); }, "GPU-initiated"));
+  auto foreignContext = mscclpp::Context::create();
+  auto foreignBuffer = mscclpp::GpuBuffer<uint64_t>(8).memory();
+  auto foreignMemory = foreignContext->registerMemory(foreignBuffer.get(), 64, ibTransport);
+  EXPECT_TRUE(rejectsInvalidUsage([&] { mscclpp::PortChannel foreign(owner, semaphore.remoteMemory(), foreignMemory); },
+                                  "different protection domain"));
+  auto endpoint = communicator->context()->createEndpoint(config);
+  auto invalid = endpoint.serialize();
+  invalid.back() ^= 1;
+  EXPECT_TRUE(rejectsInvalidUsage([&] { mscclpp::Endpoint::deserialize(invalid); }, "protocol version/capabilities"));
+  invalid.pop_back();
+  EXPECT_TRUE(rejectsInvalidUsage([&] { mscclpp::Endpoint::deserialize(invalid); }, "protocol record length"));
+}
+
+TEST(PortChannelOneToOneTest, PingPongIbDeviceNoAtomicMode) {
+  REQUIRE_IBVERBS;
+  testPingPong({false, true, false, false, IbMode::DeviceNoAtomic});
+}
+TEST(PortChannelOneToOneTest, PingPongIbDeviceNoAtomicNativeMode) {
+  REQUIRE_IBVERBS;
+  testPingPong({false, true, false, false, IbMode::DeviceNoAtomicNative});
+}
+TEST(PortChannelOneToOneTest, PingPongIbDeviceNoAtomicNativeWithPoll) {
+  REQUIRE_IBVERBS;
+  testPingPong({false, true, false, true, IbMode::DeviceNoAtomicNative});
+}
+TEST(PortChannelOneToOneTest, PingPongIbDeviceNoAtomicNativeStress) {
+  REQUIRE_IBVERBS;
+  testPingPong({false, true, false, false, IbMode::DeviceNoAtomicNative}, 20000);
+}
+PERF_TEST(PortChannelOneToOneTest, PingPongPerfIbDeviceNoAtomicMode) {
+  REQUIRE_IBVERBS;
+  testPingPongPerf({false, true, false, false, IbMode::DeviceNoAtomic});
+}
+PERF_TEST(PortChannelOneToOneTest, PingPongPerfIbDeviceNoAtomicNativeMode) {
+  REQUIRE_IBVERBS;
+  testPingPongPerf({false, true, false, false, IbMode::DeviceNoAtomicNative});
+}
+#endif
 
 TEST(PortChannelOneToOneTest, PingPong) {
   REQUIRE_CUDA_IPC_AVAILABLE;
@@ -572,12 +743,16 @@ __device__ mscclpp::DeviceSyncer gChannelOneToOneTestPortChansSyncer;
 template <bool CheckCorrectness, mscclpp::PortChannelBackend Backend = mscclpp::PortChannelBackend::Host,
           Concurrency Mode = Backend == mscclpp::PortChannelBackend::Host ? Concurrency::Device
                                                                           : Concurrency::Exclusive>
-__global__ void kernelProxyLLPingPong(int* buff, mscclpp::LLPacket* putPktBuf, mscclpp::LLPacket* getPktBuf, int rank,
-                                      int nElem, int nTries, int* ret) {
+__global__ __launch_bounds__(1024) void kernelProxyLLPingPong(int* buff, mscclpp::LLPacket* putPktBuf,
+                                                              mscclpp::LLPacket* getPktBuf, int rank, int nElem,
+                                                              int nTries, int* ret) {
   if (rank > 1) return;
   auto portChan = getPortChannel<Backend, Mode>(gChannelOneToOneTestConstPortChans);
-  mscclpp::test::packetPingPong<CheckCorrectness>(portChan, gChannelOneToOneTestPortChansSyncer, buff, putPktBuf,
-                                                  getPktBuf, rank, nElem, nTries, ret);
+  mscclpp::test::packetPingPong<CheckCorrectness, Backend == mscclpp::PortChannelBackend::DeviceNoAtomic>(
+      portChan, gChannelOneToOneTestPortChansSyncer, buff, putPktBuf, getPktBuf, rank, nElem, nTries, ret);
+  if constexpr (Backend == mscclpp::PortChannelBackend::DeviceNoAtomic) {
+    if (threadIdx.x == 0) portChan.flush();
+  }
 }
 
 void PortChannelOneToOneTest::testPacketPingPong(bool useIb, IbMode ibMode, Concurrency concurrency) {
@@ -601,7 +776,7 @@ void PortChannelOneToOneTest::testPacketPingPong(bool useIb, IbMode ibMode, Conc
   mscclpp::DeviceSyncer syncer = {};
   MSCCLPP_CUDATHROW(cudaMemcpyToSymbol(gChannelOneToOneTestPortChansSyncer, &syncer, sizeof(mscclpp::DeviceSyncer)));
 
-  proxyService->startProxy();
+  if (!isImmediateMode(ibMode)) proxyService->startProxy();
 
   std::shared_ptr<int> ret = mscclpp::detail::gpuCallocHostShared<int>();
 
@@ -609,18 +784,20 @@ void PortChannelOneToOneTest::testPacketPingPong(bool useIb, IbMode ibMode, Conc
   auto kernel = selectKernel(ibMode, concurrency, kernelProxyLLPingPong<true>,
                              kernelProxyLLPingPong<true, kDeviceBackend, Concurrency::Exclusive>,
                              kernelProxyLLPingPong<true, kDeviceBackend, Concurrency::Block>,
-                             kernelProxyLLPingPong<true, kDeviceBackend, Concurrency::Device>);
+                             kernelProxyLLPingPong<true, kDeviceBackend, Concurrency::Device>,
+                             kernelProxyLLPingPong<true, mscclpp::PortChannelBackend::DeviceNoAtomic>);
   // The least nelem is 2 for packet ping pong
   for (int nElem : {2, 1024, 1024 * 1024, 4 * 1024 * 1024}) {
     *ret = 0;
     kernel<<<1, 1024>>>(buff.get(), putPacketBuffer.get(), getPacketBuffer.get(), gEnv->rank, nElem, nTries, ret.get());
     MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
     EXPECT_EQ(*ret, 0);
+    if (isImmediateMode(ibMode)) communicator->bootstrap()->barrier();
   }
 
   communicator->bootstrap()->barrier();
 
-  proxyService->stopProxy();
+  if (!isImmediateMode(ibMode)) proxyService->stopProxy();
 }
 
 void PortChannelOneToOneTest::testPacketPingPongPerf(bool useIb, IbMode ibMode, Concurrency concurrency) {
@@ -644,14 +821,15 @@ void PortChannelOneToOneTest::testPacketPingPongPerf(bool useIb, IbMode ibMode, 
   mscclpp::DeviceSyncer syncer = {};
   MSCCLPP_CUDATHROW(cudaMemcpyToSymbol(gChannelOneToOneTestPortChansSyncer, &syncer, sizeof(mscclpp::DeviceSyncer)));
 
-  proxyService->startProxy();
+  if (!isImmediateMode(ibMode)) proxyService->startProxy();
 
   const std::string testName = ::mscclpp::test::currentTestName();
   const int nTries = 1000000;
   auto kernel = selectKernel(ibMode, concurrency, kernelProxyLLPingPong<false>,
                              kernelProxyLLPingPong<false, kDeviceBackend, Concurrency::Exclusive>,
                              kernelProxyLLPingPong<false, kDeviceBackend, Concurrency::Block>,
-                             kernelProxyLLPingPong<false, kDeviceBackend, Concurrency::Device>);
+                             kernelProxyLLPingPong<false, kDeviceBackend, Concurrency::Device>,
+                             kernelProxyLLPingPong<false, mscclpp::PortChannelBackend::DeviceNoAtomic>);
 
   // Warm-up
   kernel<<<1, 1024>>>(buff.get(), putPacketBuffer.get(), getPacketBuffer.get(), gEnv->rank, 2, nTries, nullptr);
@@ -670,7 +848,7 @@ void PortChannelOneToOneTest::testPacketPingPongPerf(bool useIb, IbMode ibMode, 
     ::mscclpp::test::reportPerfResult("latency", (float)timer.elapsed() / (float)nTries, "us/iter");
   }
 
-  proxyService->stopProxy();
+  if (!isImmediateMode(ibMode)) proxyService->stopProxy();
 }
 
 TEST(PortChannelOneToOneTest, PacketPingPong) {
@@ -717,7 +895,7 @@ TEST(PortChannelOneToOneTest, PacketPingPongIbHostNoAtomicMode) {
 // Bandwidth test: bidirectional bulk transfer matching the tutorial pattern.
 // Both ranks do signal+wait+putWithSignal+wait per iteration.
 template <mscclpp::PortChannelBackend Backend = mscclpp::PortChannelBackend::Host>
-__global__ void kernelBandwidthBidir(int* buff, int nElem, int nIters, int rank) {
+__global__ __launch_bounds__(1024) void kernelBandwidthBidir(int* buff, int nElem, int nIters, int rank) {
   auto portChan = getPortChannel<Backend>(gChannelOneToOneTestConstPortChans);
   if (threadIdx.x != 0) return;
   const uint64_t srcOffset = rank * nElem * sizeof(int);
@@ -728,6 +906,7 @@ __global__ void kernelBandwidthBidir(int* buff, int nElem, int nIters, int rank)
     portChan.putWithSignal(dstOffset, srcOffset, nElem * sizeof(int));
     portChan.wait();
   }
+  if constexpr (Backend == mscclpp::PortChannelBackend::DeviceNoAtomic) portChan.flush();
 }
 
 void PortChannelOneToOneTest::testBandwidth(PingPongTestParams params) {
@@ -744,12 +923,14 @@ void PortChannelOneToOneTest::testBandwidth(PingPongTestParams params) {
   ASSERT_EQ(portChannels.size(), 1);
   copyChannelToSymbol(portChannels[0], params.ibMode);
 
-  proxyService->startProxy();
+  if (!isImmediateMode(params.ibMode)) proxyService->startProxy();
 
   const std::string testName = ::mscclpp::test::currentTestName();
   const int nIters = 1000;
-  auto kernel = (params.ibMode == IbMode::Device) ? kernelBandwidthBidir<mscclpp::PortChannelBackend::Device>
-                                                  : kernelBandwidthBidir<>;
+  auto kernel =
+      selectKernel(params.ibMode, params.concurrency, kernelBandwidthBidir<>, kernelBandwidthBidir<kDeviceBackend>,
+                   kernelBandwidthBidir<kDeviceBackend>, kernelBandwidthBidir<kDeviceBackend>,
+                   kernelBandwidthBidir<mscclpp::PortChannelBackend::DeviceNoAtomic>);
 
   for (int nElem : {256, 16 * 1024, 256 * 1024, 1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024}) {
     // Warm-up
@@ -775,7 +956,7 @@ void PortChannelOneToOneTest::testBandwidth(PingPongTestParams params) {
     }
   }
 
-  proxyService->stopProxy();
+  if (!isImmediateMode(params.ibMode)) proxyService->stopProxy();
 }
 
 PERF_TEST(PortChannelOneToOneTest, Bandwidth) {
@@ -1019,6 +1200,8 @@ TEST(PortChannelOneToOneTest, AccumulateIbHostNoAtomicRejected) {
 static constexpr int kMaxQps = 4;
 __constant__ mscclpp::PortChannelDeviceHandle<mscclpp::PortChannelBackend::Host> gMultiQpPortChans[kMaxQps];
 __constant__ mscclpp::PortChannelDeviceHandle<mscclpp::PortChannelBackend::Device> gMultiQpDevicePortChans[kMaxQps];
+__constant__ mscclpp::PortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>
+    gMultiQpImmediatePortChans[kMaxQps];
 
 inline void copyMultiQpChannelsToSymbol(const std::vector<TestPortChannel>& portChannels, IbMode ibMode) {
   const int numQps = static_cast<int>(portChannels.size());
@@ -1029,6 +1212,11 @@ inline void copyMultiQpChannelsToSymbol(const std::vector<TestPortChannel>& port
       handles.push_back(ch.deviceHandle<mscclpp::PortChannelBackend::Device>());
     }
     MSCCLPP_CUDATHROW(cudaMemcpyToSymbol(gMultiQpDevicePortChans, handles.data(), numQps * sizeof(handles[0])));
+  } else if (isImmediateMode(ibMode)) {
+    std::vector<mscclpp::PortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>> handles;
+    for (const auto& ch : portChannels)
+      handles.push_back(ch.deviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>());
+    MSCCLPP_CUDATHROW(cudaMemcpyToSymbol(gMultiQpImmediatePortChans, handles.data(), numQps * sizeof(handles[0])));
   } else {
     std::vector<mscclpp::PortChannelDeviceHandle<mscclpp::PortChannelBackend::Host>> handles;
     for (const auto& ch : portChannels) handles.push_back(ch.deviceHandle<mscclpp::PortChannelBackend::Host>());
@@ -1042,6 +1230,8 @@ template <mscclpp::PortChannelBackend Backend, Concurrency Mode = Backend == msc
 __device__ TestPortChannelHandle<Backend, Mode> getMultiQpPortChannel(int q) {
   if constexpr (Backend == mscclpp::PortChannelBackend::Device) {
     return {gMultiQpDevicePortChans[q]};
+  } else if constexpr (Backend == mscclpp::PortChannelBackend::DeviceNoAtomic) {
+    return {gMultiQpImmediatePortChans[q]};
   } else {
     return {gMultiQpPortChans[q]};
   }
@@ -1070,6 +1260,7 @@ __global__ void kernelMultiQpBandwidth(int nElemPerChan, int nIters, int numQps)
     portChan.wait();
     __syncthreads();
   }
+  if constexpr (Backend == mscclpp::PortChannelBackend::DeviceNoAtomic) portChan.flush();
 }
 
 // Multi-QP setup helper: bootstrap N parallel IB connections + port channels in two
@@ -1107,7 +1298,7 @@ void PortChannelOneToOneTest::setupMultiQpChannels(int numQps, size_t elemsPerCh
     auto conn = connFutures[q].get();
     remoteMems[q] = remoteMemFutures[q].get();
     auto sema = communicator->buildSemaphore(conn, peer, tagBase + 2 * numQps + q).get();
-    if (ibMode == IbMode::Device) {
+    if (ibMode == IbMode::Device || isImmediateMode(ibMode)) {
       portChannels.emplace_back(mscclpp::PortChannel(std::make_shared<mscclpp::PortDevice2DeviceSemaphore>(sema),
                                                      remoteMems[q], localMems[q]));
     } else {
@@ -1121,6 +1312,7 @@ void PortChannelOneToOneTest::setupMultiQpChannels(int numQps, size_t elemsPerCh
 void PortChannelOneToOneTest::testMultiQpBandwidth(IbMode ibMode, int numQps, Concurrency concurrency,
                                                    int threadsPerQp) {
   ASSERT_LE(threadsPerQp, kMaxMultiQpThreadsPerQp);
+  if (isImmediateMode(ibMode)) ASSERT_EQ(threadsPerQp, 1);
   if (gEnv->rank >= numRanksToUse) return;
 
   const int rank = communicator->bootstrap()->getRank();
@@ -1134,14 +1326,15 @@ void PortChannelOneToOneTest::testMultiQpBandwidth(IbMode ibMode, int numQps, Co
 
   copyMultiQpChannelsToSymbol(portChannels, ibMode);
 
-  proxyService->startProxy();
+  if (!isImmediateMode(ibMode)) proxyService->startProxy();
 
   const std::string testName = ::mscclpp::test::currentTestName();
   const std::string qpLabel = std::to_string(numQps) + " QP" + (numQps > 1 ? "s" : "");
   auto kernel = selectKernel(ibMode, concurrency, kernelMultiQpBandwidth<>,
                              kernelMultiQpBandwidth<kDeviceBackend, Concurrency::Exclusive>,
                              kernelMultiQpBandwidth<kDeviceBackend, Concurrency::Block>,
-                             kernelMultiQpBandwidth<kDeviceBackend, Concurrency::Device>);
+                             kernelMultiQpBandwidth<kDeviceBackend, Concurrency::Device>,
+                             kernelMultiQpBandwidth<mscclpp::PortChannelBackend::DeviceNoAtomic>);
   const int numThreads = numQps * threadsPerQp;
 
   for (int nElemPerChan :
@@ -1173,7 +1366,7 @@ void PortChannelOneToOneTest::testMultiQpBandwidth(IbMode ibMode, int numQps, Co
     }
   }
 
-  proxyService->stopProxy();
+  if (!isImmediateMode(ibMode)) proxyService->stopProxy();
 
   for (auto& m : localMems) registeredMemories.push_back(m);
   for (auto& m : remoteMems) registeredMemories.push_back(m);
@@ -1254,6 +1447,7 @@ __global__ void kernelMultiQpFlushStress(int nElemPerChan, int nIters, int numQp
 void PortChannelOneToOneTest::testMultiQpFlushStress(IbMode ibMode, int numQps, Concurrency concurrency,
                                                      int threadsPerQp) {
   ASSERT_LE(threadsPerQp, kMaxMultiQpThreadsPerQp);
+  if (isImmediateMode(ibMode)) ASSERT_EQ(threadsPerQp, 1);
   if (gEnv->rank >= numRanksToUse) return;
 
   const int rank = communicator->bootstrap()->getRank();
@@ -1267,13 +1461,14 @@ void PortChannelOneToOneTest::testMultiQpFlushStress(IbMode ibMode, int numQps, 
 
   copyMultiQpChannelsToSymbol(portChannels, ibMode);
 
-  proxyService->startProxy();
+  if (!isImmediateMode(ibMode)) proxyService->startProxy();
 
   const std::string qpLabel = std::to_string(numQps) + " QP" + (numQps > 1 ? "s" : "");
   auto kernel = selectKernel(ibMode, concurrency, kernelMultiQpFlushStress<>,
                              kernelMultiQpFlushStress<kDeviceBackend, Concurrency::Exclusive>,
                              kernelMultiQpFlushStress<kDeviceBackend, Concurrency::Block>,
-                             kernelMultiQpFlushStress<kDeviceBackend, Concurrency::Device>);
+                             kernelMultiQpFlushStress<kDeviceBackend, Concurrency::Device>,
+                             kernelMultiQpFlushStress<mscclpp::PortChannelBackend::DeviceNoAtomic>);
   const int numThreads = numQps * threadsPerQp;
 
   for (int nElemPerChan : {256, 4 * 1024, 64 * 1024, 256 * 1024, 1024 * 1024, 4 * 1024 * 1024, 8 * 1024 * 1024}) {
@@ -1301,7 +1496,7 @@ void PortChannelOneToOneTest::testMultiQpFlushStress(IbMode ibMode, int numQps, 
     }
   }
 
-  proxyService->stopProxy();
+  if (!isImmediateMode(ibMode)) proxyService->stopProxy();
 
   for (auto& m : localMems) registeredMemories.push_back(m);
   for (auto& m : remoteMems) registeredMemories.push_back(m);
@@ -1348,6 +1543,54 @@ PERF_TEST(PortChannelOneToOneTest, MultiQpFlushStressIbHostNoAtomicMode) {
   REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
   testMultiQpFlushStress(IbMode::HostNoAtomic, /*numQps=*/4);
 }
+
+#if defined(MSCCLPP_GPUNETIO_SDK)
+#define SDK_PORT_CHANNEL_TESTS(Suffix, Mode)                          \
+  TEST(PortChannelOneToOneTest, PacketPingPongIb##Suffix) {           \
+    REQUIRE_IBVERBS;                                                  \
+    testPacketPingPong(true, Mode);                                   \
+  }                                                                   \
+  PERF_TEST(PortChannelOneToOneTest, PacketPingPongPerfIb##Suffix) {  \
+    REQUIRE_IBVERBS;                                                  \
+    testPacketPingPongPerf(true, Mode);                               \
+  }                                                                   \
+  PERF_TEST(PortChannelOneToOneTest, BandwidthIb##Suffix) {           \
+    REQUIRE_IBVERBS;                                                  \
+    testBandwidth({false, true, false, false, Mode});                 \
+  }                                                                   \
+  PERF_TEST(PortChannelOneToOneTest, SingleQpBandwidthIb##Suffix) {   \
+    REQUIRE_IBVERBS;                                                  \
+    testMultiQpBandwidth(Mode, 1);                                    \
+  }                                                                   \
+  PERF_TEST(PortChannelOneToOneTest, TwoQpBandwidthIb##Suffix) {      \
+    REQUIRE_IBVERBS;                                                  \
+    testMultiQpBandwidth(Mode, 2);                                    \
+  }                                                                   \
+  PERF_TEST(PortChannelOneToOneTest, ThreeQpBandwidthIb##Suffix) {    \
+    REQUIRE_IBVERBS;                                                  \
+    testMultiQpBandwidth(Mode, 3);                                    \
+  }                                                                   \
+  PERF_TEST(PortChannelOneToOneTest, MultiQpBandwidthIb##Suffix) {    \
+    REQUIRE_IBVERBS;                                                  \
+    testMultiQpBandwidth(Mode, 4);                                    \
+  }                                                                   \
+  PERF_TEST(PortChannelOneToOneTest, SingleQpFlushStressIb##Suffix) { \
+    REQUIRE_IBVERBS;                                                  \
+    testMultiQpFlushStress(Mode, 1);                                  \
+  }                                                                   \
+  PERF_TEST(PortChannelOneToOneTest, TwoQpFlushStressIb##Suffix) {    \
+    REQUIRE_IBVERBS;                                                  \
+    testMultiQpFlushStress(Mode, 2);                                  \
+  }                                                                   \
+  PERF_TEST(PortChannelOneToOneTest, MultiQpFlushStressIb##Suffix) {  \
+    REQUIRE_IBVERBS;                                                  \
+    testMultiQpFlushStress(Mode, 4);                                  \
+  }
+
+SDK_PORT_CHANNEL_TESTS(DeviceNoAtomicMode, IbMode::DeviceNoAtomic)
+SDK_PORT_CHANNEL_TESTS(DeviceNoAtomicNativeMode, IbMode::DeviceNoAtomicNative)
+#undef SDK_PORT_CHANNEL_TESTS
+#endif
 
 // Same-channel concurrent-flush kernel: N GPU threads on the same PortChannel each call
 // putWithSignalAndFlush in lockstep. Stresses the FIFO-position-based wait target so that
