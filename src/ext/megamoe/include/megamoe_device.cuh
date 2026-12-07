@@ -65,12 +65,11 @@ constexpr bool W4NetAgent = W4NetAgentWarp < W4NumWarps;
 // When the idle warps past the dispatch warps form whole warpgroups that can keep W4NetAgentRegisters, enough for
 // GPUNetIO posting, the agent also returns results during the GEMM; otherwise its CTA returns them afterwards.
 constexpr int W4NetAgentRegisters = KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
-constexpr bool W4NetAgentPosts = W4NetAgent && !W4OffloadOutputStore && W4NetAgentWarp % 4 == 0 &&
-                                 W4EpilogueWarps * 32 * W4EpilogueRegisters + 128 * W4TransferRegisters +
-                                         W4DispatchWarps * 32 * MinTransferRegisters +
-                                         (W4NumWarps - W4NetAgentWarp) * 32 * W4NetAgentRegisters <=
-                                     KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads *
-                                         KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
+constexpr bool W4NetAgentPosts =
+    W4NetAgent && !W4OffloadOutputStore && W4NetAgentWarp % 4 == 0 &&
+    W4EpilogueWarps * 32 * W4EpilogueRegisters + 128 * W4TransferRegisters +
+            W4DispatchWarps * 32 * MinTransferRegisters + (W4NumWarps - W4NetAgentWarp) * 32 * W4NetAgentRegisters <=
+        KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads * KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
 
 template <class Schedule, int LocalMode, class KernelParams>
 constexpr bool UseOutputOffload =
