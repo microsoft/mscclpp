@@ -198,6 +198,39 @@
       {
         "match": {
           "world_size": 32,
+          "max_tokens": 256,
+          "hidden": 4096,
+          "intermediate": 6656,
+          "local_experts": 4,
+          "top_k": 8,
+          "gate_up_clamp": "negative"
+        },
+        "config": {
+          "tile_n": 192,
+          "tile_k": 128,
+          "load_stages": 6,
+          "num_warps": 16,
+          "transfer_registers": 128,
+          "load_warps": 2,
+          "epilogue_tokens": 32,
+          "epilogue_warps": 4,
+          "epilogue_registers": 224,
+          "dispatch_chunk": 4096,
+          "dispatch_warps": 4,
+          "dispatch_stages": 1,
+          "fixed_token_count": false,
+          "expert_major_tasks": false,
+          "cache_weights": false,
+          "cluster_size": 2,
+          "adaptive_cache_weights": false,
+          "balanced_token_tiles": true,
+          "offload_output_store": true,
+          "spread_cluster_scheduling": true
+        }
+      },
+      {
+        "match": {
+          "world_size": 32,
           "max_tokens": 320,
           "hidden": 4096,
           "intermediate": 6656,
@@ -225,6 +258,39 @@
           "adaptive_cache_weights": false,
           "balanced_token_tiles": true,
           "offload_output_store": true,
+          "spread_cluster_scheduling": true
+        }
+      },
+      {
+        "match": {
+          "world_size": 32,
+          "max_tokens": 512,
+          "hidden": 4096,
+          "intermediate": 6656,
+          "local_experts": 4,
+          "top_k": 8,
+          "gate_up_clamp": "negative"
+        },
+        "config": {
+          "tile_n": 192,
+          "tile_k": 128,
+          "load_stages": 6,
+          "num_warps": 16,
+          "transfer_registers": 128,
+          "load_warps": 2,
+          "epilogue_tokens": 32,
+          "epilogue_warps": 8,
+          "epilogue_registers": 176,
+          "dispatch_chunk": 4096,
+          "dispatch_warps": 4,
+          "dispatch_stages": 1,
+          "fixed_token_count": false,
+          "expert_major_tasks": false,
+          "cache_weights": false,
+          "cluster_size": 2,
+          "adaptive_cache_weights": false,
+          "balanced_token_tiles": true,
+          "offload_output_store": false,
           "spread_cluster_scheduling": true
         }
       },
@@ -264,6 +330,39 @@
       {
         "match": {
           "world_size": 32,
+          "max_tokens": 1024,
+          "hidden": 4096,
+          "intermediate": 6656,
+          "local_experts": 4,
+          "top_k": 8,
+          "gate_up_clamp": "negative"
+        },
+        "config": {
+          "tile_n": 192,
+          "tile_k": 128,
+          "load_stages": 6,
+          "num_warps": 16,
+          "transfer_registers": 128,
+          "load_warps": 2,
+          "epilogue_tokens": 32,
+          "epilogue_warps": 8,
+          "epilogue_registers": 176,
+          "dispatch_chunk": 4096,
+          "dispatch_warps": 4,
+          "dispatch_stages": 1,
+          "fixed_token_count": false,
+          "expert_major_tasks": false,
+          "cache_weights": false,
+          "cluster_size": 2,
+          "adaptive_cache_weights": false,
+          "balanced_token_tiles": true,
+          "offload_output_store": false,
+          "spread_cluster_scheduling": true
+        }
+      },
+      {
+        "match": {
+          "world_size": 32,
           "max_tokens": 1280,
           "hidden": 4096,
           "intermediate": 6656,
@@ -279,8 +378,8 @@
           "transfer_registers": 128,
           "load_warps": 2,
           "epilogue_tokens": 32,
-          "epilogue_warps": 4,
-          "epilogue_registers": 224,
+          "epilogue_warps": 8,
+          "epilogue_registers": 176,
           "dispatch_chunk": 4096,
           "dispatch_warps": 4,
           "dispatch_stages": 1,
@@ -290,17 +389,17 @@
           "cluster_size": 2,
           "adaptive_cache_weights": false,
           "balanced_token_tiles": true,
-          "offload_output_store": true,
+          "offload_output_store": false,
           "spread_cluster_scheduling": true
         }
       }
     ],
     "provenance": {
       "created_at": "2026-12-04",
-      "measured_at": "2026-12-04",
+      "measured_at": "2026-12-05",
       "hardware": "NVIDIA GB200 NVL32 EP32 H4096/I6656",
-      "source": "standalone CUDA MegaMoE TileN sweep (N128 vs N192 vs N256 across load_stages and dispatch_chunk) on 32x GB200 NVLink fabric",
-      "scope": "unclamped EP32 E128/top-8 (4 local experts/rank) large-batch ragged buckets max_tokens 320/640/1280 (mean 256/512/1024 tokens/rank) across uniform, mild-uneven, and strong-uneven routing"
+      "source": "standalone CUDA MegaMoE TileN=192 and epilogue_warps=8 A/B sweeps via moe_bench on 32x GB200 NVLink fabric",
+      "scope": "unclamped EP32 E128/top-8 (4 local experts/rank) uniform (256/512/1024) and ragged (320/640/1280) buckets; epilogue_warps=8 / 176 regs enabled at 512/1024/1280"
     }
   }
 }

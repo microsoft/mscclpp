@@ -89,8 +89,8 @@ def test_packaged_profiles_contain_gb300_and_gb200_ep32_token_buckets():
         }
         assert entry["config"]["tile_n"] == 128
     gb200_entries = profile["GB200"]["entries"]
-    assert len(gb200_entries) == 3
-    assert {entry["match"]["max_tokens"] for entry in gb200_entries} == {320, 640, 1280}
+    assert len(gb200_entries) == 6
+    assert {entry["match"]["max_tokens"] for entry in gb200_entries} == {256, 320, 512, 640, 1024, 1280}
     for entry in gb200_entries:
         assert entry["match"] == {
             "world_size": 32,
@@ -104,9 +104,21 @@ def test_packaged_profiles_contain_gb300_and_gb200_ep32_token_buckets():
         assert entry["config"]["tile_n"] == 192
 
 
-@pytest.mark.parametrize("max_tokens", [320, 640, 1280])
+@pytest.mark.parametrize(
+    "max_tokens,epilogue_warps,epilogue_registers,offload_output_store",
+    [
+        (256, 4, 224, True),
+        (320, 4, 224, True),
+        (512, 8, 176, False),
+        (640, 4, 224, True),
+        (1024, 8, 176, False),
+        (1280, 8, 176, False),
+    ],
+)
 @pytest.mark.parametrize("device_name", ["GB200", "NVIDIA GB200"])
-def test_packaged_gb200_ep32_n192_policy(max_tokens, device_name):
+def test_packaged_gb200_ep32_n192_policy(
+    max_tokens, epilogue_warps, epilogue_registers, offload_output_store, device_name
+):
     config = _config(tokens=max_tokens, num_experts=4 * 32)
     assert resolve_w4a8_kernel_config(config, device_name=device_name) == W4A8KernelConfig(
         tile_n=192,
@@ -116,8 +128,8 @@ def test_packaged_gb200_ep32_n192_policy(max_tokens, device_name):
         transfer_registers=128,
         load_warps=2,
         epilogue_tokens=32,
-        epilogue_warps=4,
-        epilogue_registers=224,
+        epilogue_warps=epilogue_warps,
+        epilogue_registers=epilogue_registers,
         dispatch_chunk=4096,
         dispatch_warps=4,
         dispatch_stages=1,
@@ -127,7 +139,7 @@ def test_packaged_gb200_ep32_n192_policy(max_tokens, device_name):
         cluster_size=2,
         adaptive_cache_weights=False,
         balanced_token_tiles=True,
-        offload_output_store=True,
+        offload_output_store=offload_output_store,
         spread_cluster_scheduling=True,
     )
 
