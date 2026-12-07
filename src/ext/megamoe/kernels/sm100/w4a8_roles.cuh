@@ -261,12 +261,11 @@ MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, bool hasNetwork, Ro
     using LaunchConfig = KernelLaunchConfig<WeightDtype::Mxfp4>;
     constexpr int AgentThreads = W4NetAgentPosts ? LaunchConfig::NumThreads - W4NetAgentWarp * WARP_SIZE : 0;
     constexpr int DispatchThreads = LaunchConfig::NumThreads - Types::EpilogueWarps * WARP_SIZE - 128 - AgentThreads;
-    constexpr int AvailDispatchRegs =
-        ((LaunchConfig::NumThreads * LaunchConfig::EntryRegisters -
-          Types::EpilogueWarps * WARP_SIZE * Types::EpilogueRegisters - 128 * Types::TransferRegisters -
-          AgentThreads * W4NetAgentRegisters) /
-         DispatchThreads) &
-        ~7;
+    constexpr int AvailDispatchRegs = ((LaunchConfig::NumThreads * LaunchConfig::EntryRegisters -
+                                        Types::EpilogueWarps * WARP_SIZE * Types::EpilogueRegisters -
+                                        128 * Types::TransferRegisters - AgentThreads * W4NetAgentRegisters) /
+                                       DispatchThreads) &
+                                      ~7;
     constexpr int DispatchRoleRegisters = AvailDispatchRegs < MinTransferRegisters
                                               ? MinTransferRegisters
                                               : (AvailDispatchRegs > 80 ? 80 : AvailDispatchRegs);

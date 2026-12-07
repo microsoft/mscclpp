@@ -613,7 +613,8 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
         semaphoreFutures[rank] = p.communicator->buildSemaphore(p.netConnections.back(), rank, BootstrapTag + 4);
         for (int qp = 1; qp < p.netQps; ++qp) {
           p.netConnections.push_back(extraConnectionFutures[qp - 1][rank].get());
-          extraSemaphoreFutures[qp - 1][rank] = p.communicator->buildSemaphore(p.netConnections.back(), rank, BootstrapTag + 4);
+          extraSemaphoreFutures[qp - 1][rank] =
+              p.communicator->buildSemaphore(p.netConnections.back(), rank, BootstrapTag + 4);
         }
         peerPointers[rank] = 0;
         continue;

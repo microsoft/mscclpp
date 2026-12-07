@@ -215,7 +215,7 @@ MSCCLPP_DEVICE_INLINE void netPutChunks(const NetDevice& net, int index, int qp,
   for (int begin = (qp - firstQp) * chunkTokens; begin < nTokens; begin += carriers * chunkTokens) {
     const uint64_t offset = uint64_t(begin) * rowBytes;
     channel.putWithAccumulate<Mode, Slots>(dst + offset, src + offset,
-                                               uint64_t(min(chunkTokens, nTokens - begin)) * rowBytes, counter, 1, qp);
+                                           uint64_t(min(chunkTokens, nTokens - begin)) * rowBytes, counter, 1, qp);
   }
 }
 

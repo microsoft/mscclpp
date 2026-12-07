@@ -548,10 +548,10 @@ void launchStandaloneCombine(const Config& config, void* local, const SymmetricL
     combineLaunch.stream = stream;
     combineLaunch.attrs = combineAttr;
     combineLaunch.numAttrs = 1;
-    MSCCLPP_CUDATHROW(
-        cudaLaunchKernelEx(&combineLaunch, combineStandaloneKernel<Threads, CombineRouteWeights, TriggerNext>, partial,
-                           routeIds, routeWeights, outBf16, tokens, vectors, tokenTaskDivisor, config.topK, net,
-                           config.numExperts / config.worldSize));
+    MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&combineLaunch,
+                                         combineStandaloneKernel<Threads, CombineRouteWeights, TriggerNext>, partial,
+                                         routeIds, routeWeights, outBf16, tokens, vectors, tokenTaskDivisor,
+                                         config.topK, net, config.numExperts / config.worldSize));
   };
 
   auto launchForWeightMode = [&]<int Threads, bool CombineRouteWeights>() {

@@ -63,12 +63,11 @@ constexpr bool W4NetAgent = W4NetAgentWarp < W4NumWarps;
 // When the idle warps past the dispatch warps form whole warpgroups that can keep W4NetAgentRegisters, enough for
 // GPUNetIO posting, the agent also returns results during the GEMM; otherwise its CTA returns them afterwards.
 constexpr int W4NetAgentRegisters = KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
-constexpr bool W4NetAgentPosts = W4NetAgent && !W4OffloadOutputStore && W4NetAgentWarp % 4 == 0 &&
-                                 W4EpilogueWarps * 32 * W4EpilogueRegisters + 128 * W4TransferRegisters +
-                                         W4DispatchWarps * 32 * MinTransferRegisters +
-                                         (W4NumWarps - W4NetAgentWarp) * 32 * W4NetAgentRegisters <=
-                                     KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads *
-                                         KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
+constexpr bool W4NetAgentPosts =
+    W4NetAgent && !W4OffloadOutputStore && W4NetAgentWarp % 4 == 0 &&
+    W4EpilogueWarps * 32 * W4EpilogueRegisters + 128 * W4TransferRegisters +
+            W4DispatchWarps * 32 * MinTransferRegisters + (W4NumWarps - W4NetAgentWarp) * 32 * W4NetAgentRegisters <=
+        KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads * KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
 
 template <class Schedule, int LocalMode, class KernelParams>
 constexpr bool UseOutputOffload =
@@ -441,9 +440,16 @@ MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
   configuration.hidden = Hidden;
   configuration.intermediate = Intermediate;
   using View = KernelParameters<typename KernelParams::Collective, true, ActDtype>;
-  return View{configuration,    parameters.symmetric,      parameters.workspace,      parameters.local,
-              parameters.peers, parameters.fc1TaskDivisor, parameters.fc2TaskDivisor, parameters.fc1,
-              parameters.fc2,   parameters.net};
+  return View{configuration,
+              parameters.symmetric,
+              parameters.workspace,
+              parameters.local,
+              parameters.peers,
+              parameters.fc1TaskDivisor,
+              parameters.fc2TaskDivisor,
+              parameters.fc1,
+              parameters.fc2,
+              parameters.net};
 }
 
 // Routing scratch words ahead of the cached routes: four per-expert arrays, two per-rank arrays, a batch of
