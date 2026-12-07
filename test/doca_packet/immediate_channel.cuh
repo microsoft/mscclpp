@@ -14,6 +14,9 @@ struct ImmediateChannel {
   uint64_t* counters;
   size_t scratchOffset;
   bool nativeVisibility;
+#if defined(MSCCLPP_PATH_PROFILE)
+  PathTrace* profile = nullptr;
+#endif
 
   __device__ __forceinline__ void publishReceives() {
     auto* q = writes.handle.qp;
@@ -42,7 +45,7 @@ struct ImmediateChannel {
     publishReceives();
   }
 
-  __device__ __forceinline__ void completeReceiveDma() {
+  __device__ MSCCLPP_DOCA_DUMP_INLINE void completeReceiveDma() {
     auto* q = consistency.handle.qp;
     const auto index =
         doca_gpu_dev_verbs_reserve_wq_slots<PacketChannel::sharing, DOCA_GPUNETIO_VERBS_QP_SQ, false>(q, 1);
@@ -57,7 +60,7 @@ struct ImmediateChannel {
     consistency.flush();
   }
 
-  __device__ __forceinline__ bool poll() {
+  __device__ __forceinline__ bool poll(MSCCLPP_DOCA_RECEIVE_ARGUMENTS) {
     auto* q = writes.handle.qp;
     const uint64_t ticket = q->cq_rq.cqe_ci;
     const int status =
@@ -65,33 +68,66 @@ struct ImmediateChannel {
     if (status == EBUSY) return false;
     asm volatile("" ::: "memory");
     if (status != 0) {
+#if defined(MSCCLPP_DOCA_STOCK_COLD_PATHS)
+      detail::receiveError(status);
+#else
       printf("Immediate receive CQ error: status=%d\n", status);
       __trap();
+#endif
     }
+    MSCCLPP_PATH_START(profileValidate);
     auto* entry = reinterpret_cast<mlx5_cqe64*>(q->cq_rq.cqe_daddr) + (ticket & q->cq_rq.cqe_mask);
     const auto opcode =
         doca_gpu_dev_verbs_load_relaxed_sys_global(&entry->op_own) >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
     const uint32_t sequence =
         doca_gpu_dev_verbs_bswap32(doca_gpu_dev_verbs_load_relaxed_sys_global(&entry->imm_inval_pkey));
     if (opcode != MLX5_CQE_RESP_WR_IMM || sequence != static_cast<uint32_t>(counters[0] + 1)) {
+#if defined(MSCCLPP_DOCA_STOCK_COLD_PATHS)
+      detail::sequenceError(opcode, sequence, static_cast<uint32_t>(counters[0] + 1));
+#else
       printf("Immediate sequence mismatch: opcode=%u observed=%u expected=%u\n", opcode, sequence,
              static_cast<uint32_t>(counters[0] + 1));
       __trap();
+#endif
     }
+    MSCCLPP_PATH_STOP(profileValidate, ReceiveValidate);
+    MSCCLPP_PATH_START(profilePublish);
+#if defined(MSCCLPP_DOCA_STOCK_NATIVE4) || defined(MSCCLPP_DOCA_STOCK_RECEIVE64)
+    uint64_t batch = q->rq_wqe_num < 32 ? 1 : 16;
+    if (receiveBatchLimit != 16) {
+      const uint64_t rqLimit = q->rq_wqe_num / 2;
+      const uint64_t cqLimit = (static_cast<uint64_t>(q->cq_rq.cqe_mask) + 1) / 2;
+      batch = receiveBatchLimit < rqLimit ? receiveBatchLimit : rqLimit;
+      batch = batch < cqLimit ? batch : cqLimit;
+      if (batch == 0) batch = 1;
+    }
+#else
     const uint64_t batch = q->rq_wqe_num < 32 ? 1 : 16;
+#endif
     if (q->cq_rq.cqe_ci % batch == 0) publishReceives();
+    MSCCLPP_PATH_STOP(profilePublish, ReceivePublish);
+    MSCCLPP_PATH_START(profileSignal);
     // Native mode is an explicit hardware/mapping qualification, not a general CQ-to-payload guarantee.
+#if defined(MSCCLPP_DOCA_STOCK_NATIVE4) || defined(MSCCLPP_DOCA_STOCK_RECEIVE64)
+    if (!forceNative && !nativeVisibility) completeReceiveDma();
+#else
     if (!nativeVisibility) completeReceiveDma();
+#endif
     ++counters[0];
+    MSCCLPP_PATH_STOP(profileSignal, ReceiveSignal);
     return true;
   }
 
-  __device__ __forceinline__ void wait() {
+  __device__ __forceinline__ void wait(MSCCLPP_DOCA_RECEIVE_ARGUMENTS) {
     int spins = 0;
-    while (!poll()) {
+    while (!poll(MSCCLPP_DOCA_RECEIVE_CALL_ARGUMENTS)) {
       if (++spins == 100000000) {
+#if defined(MSCCLPP_DOCA_STOCK_COLD_PATHS)
+        detail::receiveTimeout(counters[0] + 1);
+#else
         printf("Immediate receive timeout: expected=%llu\n", static_cast<unsigned long long>(counters[0] + 1));
         __trap();
+#endif
       }
     }
   }

@@ -44,3 +44,68 @@ target_link_libraries(doca_immediate_ping_pong PRIVATE MPI::MPI_CXX CUDA::cudart
 add_test(NAME doca_immediate_cli_help COMMAND doca_immediate_ping_pong --help)
 add_test(NAME doca_immediate_cli_invalid_visibility COMMAND doca_immediate_ping_pong --visibility invalid)
 set_tests_properties(doca_immediate_cli_invalid_visibility PROPERTIES WILL_FAIL TRUE)
+
+add_executable(mp_unit_doca_ping_pong_tests packet_factory.cc ping_pong_tests.cu ../framework.cc)
+target_include_directories(mp_unit_doca_ping_pong_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(mp_unit_doca_ping_pong_tests SYSTEM PRIVATE ${DOCA_PACKET_INCLUDE})
+target_compile_definitions(mp_unit_doca_ping_pong_tests PRIVATE DOCA_ALLOW_EXPERIMENTAL_API)
+target_link_libraries(mp_unit_doca_ping_pong_tests PRIVATE MPI::MPI_CXX CUDA::cudart CUDA::cuda_driver
+    ${DOCA_PACKET_LIBRARIES} ${DOCA_PACKET_IBVERBS} ${DOCA_PACKET_MLX5})
+add_test(NAME doca_stock_cli_help COMMAND mp_unit_doca_ping_pong_tests --help)
+add_test(NAME doca_stock_cli_invalid_visibility COMMAND ${CMAKE_COMMAND} -E env
+    MSCCLPP_DOCA_STOCK_VISIBILITY=invalid $<TARGET_FILE:mp_unit_doca_ping_pong_tests> --only-perf-tests)
+set_tests_properties(doca_stock_cli_invalid_visibility PROPERTIES WILL_FAIL TRUE)
+
+option(MSCCLPP_BUILD_DOCA_STOCK_EXPERIMENTS "Build independent opt-in stock DOCA latency experiments" OFF)
+if(MSCCLPP_BUILD_DOCA_STOCK_EXPERIMENTS)
+    foreach(experiment native4 parameters owner_local receive64 send16 cold_paths write4)
+        set(target mp_unit_doca_stock_${experiment}_tests)
+        string(TOUPPER "${experiment}" experiment_define)
+        add_executable(${target} packet_factory.cc ping_pong_tests.cu ../framework.cc)
+        target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/include)
+        target_include_directories(${target} SYSTEM PRIVATE ${DOCA_PACKET_INCLUDE})
+        target_compile_definitions(${target} PRIVATE DOCA_ALLOW_EXPERIMENTAL_API MSCCLPP_DOCA_STOCK_${experiment_define})
+        target_link_libraries(${target} PRIVATE MPI::MPI_CXX CUDA::cudart CUDA::cuda_driver
+            ${DOCA_PACKET_LIBRARIES} ${DOCA_PACKET_IBVERBS} ${DOCA_PACKET_MLX5})
+        add_test(NAME doca_stock_${experiment}_cli_help COMMAND ${target} --help)
+    endforeach()
+endif()
+
+option(MSCCLPP_BUILD_DOCA_STOCK_PROFILE "Build the separately instrumented stock DOCA channel profiler" OFF)
+if(MSCCLPP_BUILD_DOCA_STOCK_PROFILE)
+    add_executable(mp_unit_doca_stock_profile_tests packet_factory.cc ping_pong_tests.cu ../framework.cc)
+    target_include_directories(mp_unit_doca_stock_profile_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_include_directories(mp_unit_doca_stock_profile_tests SYSTEM PRIVATE ${DOCA_PACKET_INCLUDE})
+    target_compile_definitions(mp_unit_doca_stock_profile_tests PRIVATE DOCA_ALLOW_EXPERIMENTAL_API MSCCLPP_DOCA_STOCK_PROFILE)
+    target_link_libraries(mp_unit_doca_stock_profile_tests PRIVATE MPI::MPI_CXX CUDA::cudart CUDA::cuda_driver
+        ${DOCA_PACKET_LIBRARIES} ${DOCA_PACKET_IBVERBS} ${DOCA_PACKET_MLX5})
+    add_test(NAME doca_stock_profile_cli_help COMMAND mp_unit_doca_stock_profile_tests --help)
+endif()
+
+option(MSCCLPP_BUILD_DOCA_STOCK_FOLLOWUPS "Build independent stock DOCA CQ, BF-overlap and WQE-template experiments" OFF)
+if(MSCCLPP_BUILD_PATH_PROFILE)
+    add_executable(mp_unit_doca_path_profile_tests packet_factory.cc ping_pong_tests.cu ../framework.cc)
+    target_include_directories(mp_unit_doca_path_profile_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_include_directories(mp_unit_doca_path_profile_tests SYSTEM PRIVATE ${DOCA_PACKET_INCLUDE})
+    target_compile_definitions(mp_unit_doca_path_profile_tests PRIVATE DOCA_ALLOW_EXPERIMENTAL_API
+        MSCCLPP_DOCA_STOCK_PROFILE MSCCLPP_PATH_PROFILE)
+    target_link_libraries(mp_unit_doca_path_profile_tests PRIVATE MPI::MPI_CXX CUDA::cudart CUDA::cuda_driver
+        ${DOCA_PACKET_LIBRARIES} ${DOCA_PACKET_IBVERBS} ${DOCA_PACKET_MLX5})
+    add_test(NAME doca_path_profile_cli_help COMMAND mp_unit_doca_path_profile_tests --help)
+    add_test(NAME doca_path_profile_cli_invalid_level COMMAND ${CMAKE_COMMAND} -E env
+        MSCCLPP_PATH_PROFILE_LEVEL=invalid $<TARGET_FILE:mp_unit_doca_path_profile_tests> --only-perf-tests)
+    set_tests_properties(doca_path_profile_cli_invalid_level PROPERTIES WILL_FAIL TRUE)
+endif()
+if(MSCCLPP_BUILD_DOCA_STOCK_FOLLOWUPS)
+    foreach(experiment cqfast bf_overlap wqe_template)
+        set(target mp_unit_doca_stock_${experiment}_tests)
+        string(TOUPPER "${experiment}" experiment_define)
+        add_executable(${target} packet_factory.cc ping_pong_tests.cu ../framework.cc)
+        target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/include)
+        target_include_directories(${target} SYSTEM PRIVATE ${DOCA_PACKET_INCLUDE})
+        target_compile_definitions(${target} PRIVATE DOCA_ALLOW_EXPERIMENTAL_API MSCCLPP_DOCA_STOCK_${experiment_define})
+        target_link_libraries(${target} PRIVATE MPI::MPI_CXX CUDA::cudart CUDA::cuda_driver
+            ${DOCA_PACKET_LIBRARIES} ${DOCA_PACKET_IBVERBS} ${DOCA_PACKET_MLX5})
+        add_test(NAME doca_stock_${experiment}_cli_help COMMAND ${target} --help)
+    endforeach()
+endif()
