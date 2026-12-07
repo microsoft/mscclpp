@@ -14,7 +14,7 @@
 #include "logger.hpp"
 #include "registered_memory.hpp"
 
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
 #include <infiniband/verbs.h>
 
 #include "common/doca_gpunetio_verbs_dev.h"
@@ -30,7 +30,7 @@
 
 namespace mscclpp {
 
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
 
 GpuNetIoDevice::GpuNetIoDevice(IbCtx& ibCtx) { MSCCLPP_DOCA_THROW(doca_verbs_dev_open(ibCtx.getPd(), &dev_)); }
 
@@ -184,7 +184,7 @@ void GpuNetIoQp::connect(const IbQpInfo& remote) {
   deviceQp_ = devQp;
 }
 
-#else  // !defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#elif !defined(MSCCLPP_GPUNETIO_SDK)
 
 GpuNetIoDevice::GpuNetIoDevice(IbCtx&) {}
 
@@ -211,7 +211,14 @@ GpuNetIoConnection::GpuNetIoConnection(std::shared_ptr<Context> context, const E
     THROW(CONN, Error, ErrorCode::InvalidUsage, "local endpoint was not created in IB Device mode");
   }
   const auto& remoteIb = getIbEndpoint(*getImpl(remoteEndpoint).rdmaEndpoint_);
-  if (remoteIb.noAtomic()) {
+  using Mode = EndpointConfig::Ib::Mode;
+  immediate_ = localEndpoint.config().ib.mode == Mode::DeviceNoAtomic ||
+               localEndpoint.config().ib.mode == Mode::DeviceNoAtomicNative;
+  nativeVisibility_ = localEndpoint.config().ib.mode == Mode::DeviceNoAtomicNative;
+  if (immediate_ != remoteIb.immediate()) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires a matching immediate-protocol peer");
+  }
+  if (!immediate_ && remoteIb.noAtomic()) {
     THROW(CONN, Error, ErrorCode::InvalidUsage,
           "IB Device mode signals with RDMA atomics; the remote endpoint must not use IB HostNoAtomic mode");
   }
@@ -219,6 +226,17 @@ GpuNetIoConnection::GpuNetIoConnection(std::shared_ptr<Context> context, const E
   CudaDeviceGuard deviceGuard(localEndpoint.device().id);
   atomicFetchBuff_ = detail::gpuCallocShared<uint64_t>();
   atomicFetchMem_ = context->registerMemory(atomicFetchBuff_.get(), sizeof(uint64_t), transport_);
+}
+
+void GpuNetIoConnection::bindDeviceSemaphore() {
+  if (immediate_ && semaphoreBound_.exchange(true)) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic allows one semaphore binding per connection lifetime");
+  }
+}
+
+detail::GpuNetIoImmediateDeviceHandle GpuNetIoConnection::getImmediateBackendInfo() const {
+  if (!immediate_) THROW(CONN, Error, ErrorCode::InvalidUsage, "Connection does not use DeviceNoAtomic");
+  return {qp_->deviceQp(), qp_->consistencyQp(), nullptr, getDeviceMemoryInfo(atomicFetchMem_), nativeVisibility_};
 }
 
 static const std::string kGpuNetIoHostOpError =
@@ -240,6 +258,7 @@ void GpuNetIoConnection::accumulate(RegisteredMemory, uint64_t, int64_t) {
 void GpuNetIoConnection::flush(int64_t) { THROW(CONN, Error, ErrorCode::InvalidUsage, kGpuNetIoHostOpError); }
 
 DeviceBackendHandle GpuNetIoConnection::getDeviceBackendInfo() const {
+  if (immediate_) THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires its explicit device handle");
   const auto& fetchMemory = getIbMemory(getImpl(atomicFetchMem_).getTransportInfo(transport_));
 
   DeviceBackendHandle handle = {};
@@ -254,7 +273,13 @@ DeviceMemoryHandle GpuNetIoConnection::getDeviceMemoryInfo(const RegisteredMemor
   const auto& impl = getImpl(memory);
   if (impl.transports.has(transport_)) {
     const auto& ibMemory = getIbMemory(impl.getTransportInfo(transport_));
-    if (ibMemory.isLocal()) return {ibMemory.info().addr, htobe32(ibMemory.mr()->getLkey())};
+    if (ibMemory.isLocal()) {
+      if (immediate_ &&
+          ibMemory.mr()->getPd() != getIbEndpoint(*getImpl(localEndpoint_).rdmaEndpoint_).context().getPd()) {
+        THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic memory belongs to a different protection domain");
+      }
+      return {ibMemory.info().addr, htobe32(ibMemory.mr()->getLkey())};
+    }
   }
   if (impl.transports.has(remoteTransport_)) {
     const auto& ibMemory = getIbMemory(impl.getTransportInfo(remoteTransport_));

@@ -35,7 +35,9 @@ void serialize(std::vector<char>& buffer, const RdmaMemory& memory) { memory.ser
 std::vector<char>::const_iterator deserialize(const std::vector<char>::const_iterator& pos,
                                               const EndpointConfig& config, std::shared_ptr<RdmaEndpoint>& endpoint) {
   if (AllRDMATransports.has(config.transport)) {
-    return deserializeIbEndpoint(pos, endpoint);
+    using Mode = EndpointConfig::Ib::Mode;
+    return deserializeIbEndpoint(
+        pos, endpoint, config.ib.mode == Mode::DeviceNoAtomic || config.ib.mode == Mode::DeviceNoAtomicNative);
   }
   THROW(NET, Error, ErrorCode::InvalidUsage, "Unsupported RDMA transport: ", config.transport);
 }

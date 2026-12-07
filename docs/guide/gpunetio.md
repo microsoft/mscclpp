@@ -20,6 +20,55 @@ cmake -DFETCHCONTENT_SOURCE_DIR_GPUNETIO=/path/to/gpunetio ..
 
 The GPUNetIO license is installed to `share/licenses/mscclpp/gpunetio`.
 
+### Opt-in SDK-backed atomic-free PortChannel
+
+`MSCCLPP_GPUNETIO_SDK=ON` selects the SDK host/device ABI instead of embedding the OSS GPUNetIO sources.
+Use matching DOCA SDK 3.2 headers and runtime libraries on every participant and consumer:
+
+```bash
+cmake -S . -B build-sdk -DMSCCLPP_GPUNETIO_SDK=ON \
+  -DMSCCLPP_DOCA_SDK_ROOT=/path/to/doca -DMSCCLPP_BUILD_TESTS=ON
+cmake --build build-sdk --target mp_unit_tests -j2
+```
+
+Select `EndpointConfig::Ib::Mode::DeviceNoAtomic`, construct a `PortDevice2DeviceSemaphore` and `PortChannel`
+with the real communicator's connection and registered memory, then extract
+`deviceHandle<PortChannelBackend::DeviceNoAtomic>()`. This path uses the Context's existing protection domain,
+registrations, resource ownership and TCP bootstrap; it does not require a host proxy.
+The SDK and OSS provider builds are mutually exclusive. Consumers must inherit the SDK include directories and
+`MSCCLPP_GPUNETIO_SDK` definition from the library target, or supply them explicitly when compiling manually.
+The default OSS build is unchanged; atomic `Mode::Device` is explicitly unavailable in the opt-in SDK build.
+
+The initial SDK mode requires mlx5 Data Direct, CUDA >=12.8 and SM90+. GPU registrations on a Data Direct device
+must use PCIe DMA-BUF mapping and Data Direct MRs; unsupported mappings fail instead of silently falling back.
+One semaphore binding is allowed per connection lifetime, and one GPU owner exclusively posts/progresses each QP.
+Channel copies share that owner and its persistent 64-bit counters; they are not independent QP owners.
+`put`, `signal`, `putWithSignal`, `putWithSignalAndFlush`, `poll`, `wait` and `flush` are supported,
+including signal-only and unaligned byte transfers up to one 32-bit-length work request.
+Accumulation and concurrent posting are not supported. Both peers must negotiate immediate protocol version 1;
+mixed host/atomic peers and invalid protocol records are rejected before kernels run.
+
+Each notification validates the receive opcode and the low 32 bits of the next sequence, including wrap.
+Send completion, BlueFlame shared-source lifetime, receive credits and error/timeout checks remain enforced in Release.
+`DeviceNoAtomic` defaults to a one-byte DUMP on a separate self-connected QP before publishing receive completion.
+`DeviceNoAtomicNative` explicitly selects hardware/allocation-qualified native visibility; a receive CQ alone is
+not a general payload-publication guarantee. Qualify correctness and stress on the actual allocation and hardware
+before using native mode. There is no guarantee that standalone prototype latency survives integration.
+
+The `PingPongIbDeviceNoAtomic*` and `PingPongPerfIbDeviceNoAtomic*` tests run the unchanged stock GPU loop through
+the real library. Additional tests cover byte transfers, signal-only operations, sequence wrap, duplicate bindings
+and protocol rejection. Experimental standalone targets below remain distinct controls, not production channels.
+
+The SDK build also registers `PacketPingPong[Perf]IbDeviceNoAtomic{Mode,NativeMode}`,
+`BandwidthIbDeviceNoAtomic{Mode,NativeMode}`, `{Single,Two,Three,Multi}QpBandwidthIbDeviceNoAtomic{Mode,NativeMode}`
+and `{Single,Two,Multi}QpFlushStressIbDeviceNoAtomic{Mode,NativeMode}` tests. `Multi` uses four QPs.
+Each QP has one GPU owner and its own connection/semaphore; multiple threads on the same QP remain unsupported.
+Packet ping-pong uses LL16 in-band flags and plain writes, not receive notifications, so its DUMP/native endpoint
+choice does not add a receive DUMP. Bandwidth tests report application payload GB/s per direction; multi-QP labels
+show total payload across QPs, not payload per QP. Flush-stress `per-iter/QP` divides wall time by QP count and is
+not an independently measured QP latency. Performance bandwidth loops do not validate payload contents; use
+the packet and full ping-pong correctness tests separately.
+
 ### Isolated MRC packet ping-pong test
 
 The opt-in `doca_packet_ping_pong` target uses the **direct DOCA SDK RCX factory only**. It shares the LL16

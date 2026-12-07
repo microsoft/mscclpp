@@ -251,7 +251,8 @@ MSCCLPP_API_CPP PortDevice2DeviceSemaphore::PortDevice2DeviceSemaphore(const Sem
     THROW(CONN, Error, ErrorCode::InvalidUsage, "remote semaphore token is not addressable in PortChannel device mode");
   }
   CudaDeviceGuard deviceGuard(connection().localDevice().id);
-  expectedInboundToken_ = detail::gpuCallocUnique<uint64_t>();
+  expectedInboundToken_ = detail::gpuCallocUnique<uint64_t>(conn->isImmediateBackend() ? 2 : 1);
+  conn->bindDeviceSemaphore();
 }
 
 MSCCLPP_API_CPP PortDevice2DeviceSemaphore::PortDevice2DeviceSemaphore(Communicator& communicator,

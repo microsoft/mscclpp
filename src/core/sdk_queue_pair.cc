@@ -1,7 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#include "packet_factory.hpp"
+#if defined(MSCCLPP_GPUNETIO_SDK) || defined(MSCCLPP_DOCA_PACKET_FACTORY)
+#include "sdk_queue_pair.hpp"
 
 #include <cuda.h>
 #include <doca_dev.h>
@@ -28,7 +29,7 @@
 #error "The packet test requires CUDA >= 12.8 and Data Direct-capable mlx5 headers"
 #endif
 
-namespace mscclpp::test {
+namespace mscclpp::detail {
 namespace {
 
 void check(doca_error_t status, const char* operation) {
@@ -188,13 +189,15 @@ std::shared_ptr<void> allocatePacketBuffer(size_t bytes) {
   return std::shared_ptr<void>(owner, reinterpret_cast<void*>(aligned));
 }
 
-struct PacketFactory::Impl {
+struct SdkQueuePair::Impl {
   static constexpr uint32_t depth = 1024;
   int port = 0;
   int gidIndex = 0;
   bool blueFlame = false;
   bool connected = false;
   PacketPeer local;
+  ibv_pd* domain = nullptr;
+  int gpuId = -1;
   Resource<ibv_context> verbs{"ibv_close_device", [](ibv_context* ptr) {
                                 return ibv_close_device(ptr) == 0 ? DOCA_SUCCESS : DOCA_ERROR_DRIVER;
                               }};
@@ -239,30 +242,35 @@ struct PacketFactory::Impl {
 
   void initialize(const std::string& nic, std::shared_ptr<void> send, std::shared_ptr<void> receive, size_t bytes,
                   bool relaxedOrdering) {
-    int count = 0;
-    auto* list = ibv_get_device_list(&count);
-    if (!list) checkSystem(errno ? errno : EIO, "ibv_get_device_list");
-    for (int i = 0; i < count; ++i) {
-      if (nic == ibv_get_device_name(list[i])) {
-        *verbs.out() = ibv_open_device(list[i]);
-        break;
+    if (!domain) {
+      int count = 0;
+      auto* list = ibv_get_device_list(&count);
+      if (!list) checkSystem(errno ? errno : EIO, "ibv_get_device_list");
+      for (int i = 0; i < count; ++i) {
+        if (nic == ibv_get_device_name(list[i])) {
+          *verbs.out() = ibv_open_device(list[i]);
+          break;
+        }
       }
+      const int openError = errno;
+      ibv_free_device_list(list);
+      if (!verbs.get()) {
+        throw std::runtime_error("Cannot open requested NIC " + nic + ": " +
+                                 std::strerror(openError ? openError : ENODEV));
+      }
+      *verbsPd.out() = ibv_alloc_pd(verbs.get());
+      if (!verbsPd.get()) checkSystem(errno ? errno : EIO, "ibv_alloc_pd");
+      domain = verbsPd.get();
     }
-    const int openError = errno;
-    ibv_free_device_list(list);
-    if (!verbs.get()) {
-      throw std::runtime_error("Cannot open requested NIC " + nic + ": " +
-                               std::strerror(openError ? openError : ENODEV));
+    if (send && receive) {
+      source.initialize(domain, std::move(send), bytes, relaxedOrdering);
+      destination.initialize(domain, std::move(receive), bytes, relaxedOrdering);
+      local.address = reinterpret_cast<uint64_t>(destination.owner.get());
+      local.bytes = bytes;
+      local.key = destination.mr->rkey;
     }
-    *verbsPd.out() = ibv_alloc_pd(verbs.get());
-    if (!verbsPd.get()) checkSystem(errno ? errno : EIO, "ibv_alloc_pd");
-    source.initialize(verbsPd.get(), std::move(send), bytes, relaxedOrdering);
-    destination.initialize(verbsPd.get(), std::move(receive), bytes, relaxedOrdering);
-    local.address = reinterpret_cast<uint64_t>(destination.owner.get());
-    local.bytes = bytes;
-    local.key = destination.mr->rkey;
     ibv_port_attr portAttr{};
-    if (ibv_query_port(verbs.get(), port, &portAttr) != 0) checkSystem(errno ? errno : EIO, "ibv_query_port");
+    if (ibv_query_port(domain->context, port, &portAttr) != 0) checkSystem(errno ? errno : EIO, "ibv_query_port");
     if (portAttr.state != IBV_PORT_ACTIVE) throw std::runtime_error("Requested NIC port is not active");
     if (portAttr.active_mtu < IBV_MTU_256 || portAttr.active_mtu > IBV_MTU_4096) {
       throw std::runtime_error("Unsupported active MTU");
@@ -271,12 +279,12 @@ struct PacketFactory::Impl {
     local.lid = portAttr.lid;
     local.linkLayer = portAttr.link_layer;
     ibv_gid gid{};
-    if (ibv_query_gid(verbs.get(), port, gidIndex, &gid) != 0) checkSystem(errno ? errno : EIO, "ibv_query_gid");
+    if (ibv_query_gid(domain->context, port, gidIndex, &gid) != 0) checkSystem(errno ? errno : EIO, "ibv_query_gid");
     std::copy(std::begin(gid.raw), std::end(gid.raw), local.gid.begin());
     if (std::all_of(local.gid.begin(), local.gid.end(), [](auto byte) { return byte == 0; })) {
       throw std::runtime_error("Requested GID is unassigned");
     }
-    check(doca_verbs_bridge_verbs_context_import(verbs.get(), DOCA_VERBS_CONTEXT_CREATE_FLAGS_NONE, context.out()),
+    check(doca_verbs_bridge_verbs_context_import(domain->context, DOCA_VERBS_CONTEXT_CREATE_FLAGS_NONE, context.out()),
           "doca_verbs_bridge_verbs_context_import");
     Resource<doca_verbs_device_attr> attributes{"doca_verbs_device_attr_free", doca_verbs_device_attr_free};
     Resource<doca_verbs_device_advanced_transport_attr> advanced{"advanced transport destroy",
@@ -287,10 +295,12 @@ struct PacketFactory::Impl {
           "extract advanced transport attributes");
     check(doca_verbs_device_advanced_transport_attr_get_is_rcx_supported(advanced.get(), 0), "RCX subtype 0 required");
     check(doca_verbs_bridge_verbs_context_get_default_doca_dev(context.get(), device.out()), "get SDK device");
-    check(doca_verbs_bridge_verbs_pd_import(verbsPd.get(), pd.out()), "doca_verbs_bridge_verbs_pd_import");
+    check(doca_verbs_bridge_verbs_pd_import(domain, pd.out()), "doca_verbs_bridge_verbs_pd_import");
     int currentDevice = 0;
     char pci[32]{};
     checkCuda(cudaGetDevice(&currentDevice), "cudaGetDevice");
+    if (gpuId >= 0 && gpuId != currentDevice)
+      throw std::invalid_argument("SDK queue pair GPU does not match current GPU");
     checkCuda(cudaDeviceGetPCIBusId(pci, sizeof(pci), currentDevice), "cudaDeviceGetPCIBusId");
     check(doca_gpu_create(pci, gpu.out()), "doca_gpu_create");
     check(doca_uar_create(device.get(),
@@ -329,8 +339,8 @@ struct PacketFactory::Impl {
   }
 };
 
-PacketFactory::PacketFactory(const std::string& nic, int port, int gidIndex, std::shared_ptr<void> source,
-                             std::shared_ptr<void> destination, size_t bytes, bool blueFlame, bool relaxedOrdering)
+SdkQueuePair::SdkQueuePair(const std::string& nic, int port, int gidIndex, std::shared_ptr<void> source,
+                           std::shared_ptr<void> destination, size_t bytes, bool blueFlame, bool relaxedOrdering)
     : impl_(std::make_unique<Impl>()) {
   if (port < 1 || port > 255 || gidIndex < 0 || gidIndex > 255 || !source || !destination || !bytes) {
     throw std::invalid_argument("Invalid packet factory configuration");
@@ -341,14 +351,27 @@ PacketFactory::PacketFactory(const std::string& nic, int port, int gidIndex, std
   impl_->initialize(nic, std::move(source), std::move(destination), bytes, relaxedOrdering);
 }
 
-PacketFactory::~PacketFactory() = default;
+SdkQueuePair::SdkQueuePair(ibv_pd* pd, int gpuId, int port, int gidIndex, bool blueFlame)
+    : impl_(std::make_unique<Impl>()) {
+  if (!pd || gpuId < 0 || port < 1 || port > 255 || gidIndex < 0 || gidIndex > 255) {
+    throw std::invalid_argument("Invalid borrowed SDK queue pair configuration");
+  }
+  impl_->domain = pd;
+  impl_->gpuId = gpuId;
+  impl_->port = port;
+  impl_->gidIndex = gidIndex;
+  impl_->blueFlame = blueFlame;
+  impl_->initialize({}, {}, {}, 0, false);
+}
 
-PacketPeer PacketFactory::peer() const { return impl_->local; }
+SdkQueuePair::~SdkQueuePair() = default;
 
-PacketHandle PacketFactory::connect(const PacketPeer& remote) {
+PacketPeer SdkQueuePair::peer() const { return impl_->local; }
+
+PacketHandle SdkQueuePair::connect(const PacketPeer& remote) {
   auto& p = *impl_;
-  if (p.connected || !remote.qpn || remote.qpn > 0xffffff || remote.linkLayer != p.local.linkLayer || !remote.address ||
-      remote.bytes != p.local.bytes ||
+  if (p.connected || !remote.qpn || remote.qpn > 0xffffff || remote.linkLayer != p.local.linkLayer ||
+      (p.source.owner && (!remote.address || remote.bytes != p.local.bytes)) ||
       std::all_of(remote.gid.begin(), remote.gid.end(), [](auto byte) { return byte == 0; })) {
     throw std::invalid_argument("Invalid RCX peer or repeated connection");
   }
@@ -416,10 +439,14 @@ PacketHandle PacketFactory::connect(const PacketPeer& remote) {
     throw std::runtime_error("SDK query did not confirm write-only RCX RTS");
   }
   p.connected = true;
-  return {p.gpuQp,           reinterpret_cast<uint64_t>(p.source.owner.get()),
-          remote.address,    remote.bytes,
-          p.source.mr->lkey, remote.key,
+  return {p.gpuQp,
+          reinterpret_cast<uint64_t>(p.source.owner.get()),
+          remote.address,
+          remote.bytes,
+          p.source.mr ? p.source.mr->lkey : 0,
+          remote.key,
           p.blueFlame};
 }
 
-}  // namespace mscclpp::test
+}  // namespace mscclpp::detail
+#endif

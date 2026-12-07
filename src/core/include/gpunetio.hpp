@@ -14,8 +14,11 @@
 #include "connection.hpp"
 #include "context.hpp"
 #include "ib.hpp"
+#if defined(MSCCLPP_GPUNETIO_SDK)
+#include "sdk_queue_pair.hpp"
+#endif
 
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
 extern "C" {
 #include "host/doca_gpunetio.h"
 #include "host/doca_gpunetio_high_level.h"
@@ -31,7 +34,7 @@ struct GpuNetIoDevice {
   explicit GpuNetIoDevice(IbCtx& ibCtx);
   ~GpuNetIoDevice();
 
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
   doca_gpu_t* gpu(int gpuId);
 
   std::mutex mutex_;
@@ -56,13 +59,18 @@ class GpuNetIoQp {
 
   /// The GPU-resident QP (`doca_gpu_dev_verbs_qp*`) used by device code.
   void* deviceQp() const { return deviceQp_; }
+  void* consistencyQp() const { return consistencyQp_; }
 
  private:
   GpuNetIoDevice* device_ = nullptr;
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  std::unique_ptr<detail::SdkQueuePair> sdkQp_;
+  std::unique_ptr<detail::SdkQueuePair> sdkConsistencyQp_;
+#elif defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
   doca_gpu_verbs_qp_hl* qp_ = nullptr;
 #endif
   void* deviceQp_ = nullptr;
+  void* consistencyQp_ = nullptr;
   int gpuId_ = 0;
   int port_ = 0;
   int gidIndex_ = 0;
@@ -81,6 +89,9 @@ class GpuNetIoConnection : public BaseConnection {
   Transport remoteTransport() const override { return remoteTransport_; }
 
   bool isDeviceBackend() const override { return true; }
+  bool isImmediateBackend() const override { return immediate_; }
+  void bindDeviceSemaphore() override;
+  detail::GpuNetIoImmediateDeviceHandle getImmediateBackendInfo() const override;
 
   DeviceBackendHandle getDeviceBackendInfo() const override;
 
@@ -98,6 +109,9 @@ class GpuNetIoConnection : public BaseConnection {
   std::shared_ptr<GpuNetIoQp> qp_;
   std::shared_ptr<uint64_t> atomicFetchBuff_;
   RegisteredMemory atomicFetchMem_;
+  bool immediate_ = false;
+  bool nativeVisibility_ = false;
+  std::atomic<bool> semaphoreBound_{false};
 };
 
 }  // namespace mscclpp
