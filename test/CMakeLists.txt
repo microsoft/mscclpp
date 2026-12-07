@@ -58,6 +58,9 @@ add_test(NAME unit_tests COMMAND unit_tests)
 
 # Multi-process unit tests
 add_executable(mp_unit_tests)
+if(MSCCLPP_BUILD_PATH_PROFILE)
+    target_compile_definitions(mp_unit_tests PRIVATE MSCCLPP_PATH_PROFILE)
+endif()
 target_link_libraries(mp_unit_tests ${TEST_LIBS_COMMON} test_framework MPI::MPI_CXX)
 target_include_directories(mp_unit_tests ${TEST_INC_COMMON} ${TEST_INC_INTERNAL})
 add_subdirectory(mp_unit)

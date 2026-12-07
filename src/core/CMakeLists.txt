@@ -11,6 +11,10 @@ endif()
 
 
 add_library(mscclpp_obj OBJECT ${SOURCES})
+option(MSCCLPP_BUILD_PATH_PROFILE "Build opt-in matched host/native pathway diagnostics" OFF)
+if(MSCCLPP_BUILD_PATH_PROFILE)
+    target_compile_definitions(mscclpp_obj PRIVATE MSCCLPP_PATH_PROFILE)
+endif()
 
 target_include_directories(mscclpp_obj
     SYSTEM PRIVATE

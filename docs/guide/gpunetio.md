@@ -127,6 +127,105 @@ has 4 RDMA data bytes plus immediate metadata, not a separate 8-byte token WRITE
 The output retains the full-RTT-like `us_per_ping_pong_iteration` unit and labels visibility policy
 and network-write/DUMP counts separately.
 
+### Stock PingPongPerf adapter
+
+`mp_unit_doca_ping_pong_tests` uses the repository test framework and the **unchanged stock
+ping-pong device loop**, shared with `mp_unit_tests` through `test/ping_pong.cuh`. Its channel
+setup supplies the `putWithSignal`/`wait`/`poll`/`flush` implementation. SDK ABI isolation still
+requires a separate executable; this does not add general MRC PortChannel or accumulation support.
+
+```bash
+cmake --build build-packet --target mp_unit_doca_ping_pong_tests -j2
+mpirun -np 2 --host NODE0,NODE1 build-packet/bin/mp_unit_doca_ping_pong_tests --exclude-perf-tests
+mpirun -np 2 --host NODE0,NODE1 build-packet/bin/mp_unit_doca_ping_pong_tests \
+  --filter PortChannelOneToOneTest.PingPongPerfIbDocaMrcMode
+```
+
+Defaults are visible CUDA device 0, `mlx5_2`, port 1/GID 3, BlueFlame on and conservative DUMP
+visibility. Export `CUDA_VISIBLE_DEVICES` and `MSCCLPP_DOCA_STOCK_NIC` on both ranks as needed.
+`MSCCLPP_DOCA_STOCK_BF=on|off` controls BlueFlame; `MSCCLPP_DOCA_STOCK_VISIBILITY=dump|native`
+selects visibility. Native mode retains the same explicit hardware/mapping qualification boundary.
+
+Performance keeps the stock 4-byte payload, 1024 threads, 1000 warmup and 1000 measured iterations,
+mapped-host result flag, and rank-0 steady-clock timing **including the closing MPI barrier**.
+That rendezvous uses MPI rather than the stock fixture's core-library TCP bootstrap barrier.
+The stock loop's validation, poll limit, barriers and lack of explicit producer fences are preserved.
+The adapter kernel has a 1024-thread launch bound to keep the SDK path within the register budget.
+Result checks and final queue accounting occur outside the captured timing. Correctness and poll
+tests cover 4 B, 4 KiB, 4 MiB and 16 MiB; a separate 20000-iteration-per-size stress test crosses the
+16-bit receive doorbell boundary without changing performance settings.
+
+The adapter uses a 16 MiB CUDA allocation plus scratch with mandatory strict PCIe Data Direct
+registration, not the stock fixture's NVLS-capable `GpuBuffer` allocation. Report this allocation
+difference when comparing HostNoAtomic. `us_per_iteration` is approximately full RTT and must not
+be doubled. These fixed-1000, closing-barrier-inclusive results are not the earlier prototype's
+100000-iteration, maximum-rank, result-readback-inclusive measurements.
+
+#### Independent stock-loop experiments
+
+`MSCCLPP_BUILD_DOCA_STOCK_EXPERIMENTS=ON` adds seven separate
+`mp_unit_doca_stock_<experiment>_tests` targets; the option defaults off and the
+ordinary stock target remains the baseline. Each executable enables only one change:
+
+| Experiment | Implementation change |
+| --- | --- |
+| `native4` | Compile-time native visibility, 4-byte payload and normal-wait specialization |
+| `parameters` | Kernel-parameter channel handles instead of constant-memory storage |
+| `owner_local` | Owner-private send/receive counters, written back at kernel exit |
+| `receive64` | Capacity-bounded receive CQ/RQ publication batches of up to 64 |
+| `send16` | Capacity-bounded send-CQ consumer publication batches of up to 16 |
+| `cold_paths` | Outlined DUMP and diagnostic/error paths |
+| `write4` | Direct four-byte inline WRITE-with-Immediate WQE preparation |
+
+```bash
+cmake -S . -B build-packet -DMSCCLPP_BUILD_DOCA_STOCK_EXPERIMENTS=ON
+cmake --build build-packet --target mp_unit_doca_stock_native4_tests -j2
+```
+
+These targets retain the baseline loop, thread count, validation and timing.
+`native4` uses its specialized kernel only for native-visibility, four-byte,
+normal-wait launches. Larger payloads, poll and conservative visibility retain
+their generic paths. Every `flush` still waits for local send completion;
+batching defers only doorbell-record publication, and final drain publishes the tails.
+Owner-local state requires one exclusive progress owner and no concurrent state
+observer; device faults can bypass its final write-back. NIC-visible queues,
+CQEs, doorbells and payload buffers remain in their original memory.
+
+`MSCCLPP_BUILD_DOCA_STOCK_PROFILE=ON` adds `mp_unit_doca_stock_profile_tests`.
+It samples every 32nd measured `putWithSignal`, `flush` and `wait`, with timestamp-pair
+calibration and per-rank host launch/barrier timestamps. Warmup is uninstrumented.
+This executable is diagnostic only: instrumentation changes its kernel footprint.
+The first sampled operation must be accounted once rather than extrapolated as a
+steady-state sample. GPU timestamps bracket thread 0, and overlapping rank durations
+must not be added together. Cross-host wall-clock comparisons require clock-sync evidence.
+
+`MSCCLPP_BUILD_PATH_PROFILE=ON` additionally enables matched pathway diagnostics
+in `mp_unit_tests`' stock HostNoAtomic performance test and adds
+`mp_unit_doca_path_profile_tests` for the native Lean baseline. Select
+`MSCCLPP_PATH_PROFILE_LEVEL=0|1|2`: disabled diagnostics, full-operation GPU
+totals, or GPU subphase samples plus CPU proxy/verbs/forwarding totals.
+Subphase samples use period 31 to cover the 16-receive publication cadence.
+Both retain the original stock loop, allocation policies and completion waits;
+HostNoAtomic retains its TCP bootstrap barriers and Lean retains MPI barriers.
+Host/GPU timestamps and first-operation totals distinguish startup from steady
+state without comparing absolute clocks across nodes. All diagnostic output
+and readback follow captured timing. Compare against separate uninstrumented
+controls: profiling can perturb register pressure, polling and scheduling, and
+overlapping CPU and GPU durations must not be added.
+
+`MSCCLPP_BUILD_DOCA_STOCK_FOLLOWUPS=ON` adds three more independent targets:
+`mp_unit_doca_stock_cqfast_tests`, `mp_unit_doca_stock_bf_overlap_tests` and
+`mp_unit_doca_stock_wqe_template_tests`. The CQ variant caches immutable queue
+metadata and exclusive-owner progress, retaining system-scope acquire ordering,
+receive opcode/sequence checks and error reporting. Hardware-visible objects
+stay in their original memory. The BF variant delays its source-consumption
+wait until after send-CQ polling, but `flush` completes both and a subsequent post
+waits before reusing shared WQE storage. Its private pending state must not be
+copied while a source transfer is outstanding. The template variant initializes
+the fixed four-byte BF header on first use and patches the index, sequence and
+payload thereafter; other sizes and regular doorbells use the original path.
+Both posting variants retain the complete global SQ mirror and publication ordering.
+
 ## Requirements
 
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR

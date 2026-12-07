@@ -9,6 +9,7 @@
 #include "atomic.hpp"
 #include "connection.hpp"
 #include "logger.hpp"
+#include "path_cpu_profile.hpp"
 #include "proxy_impl.hpp"
 
 namespace mscclpp {
@@ -171,6 +172,7 @@ void ProxyService::drainPendingOperations() {
 }
 
 ProxyHandlerResult ProxyService::handleTrigger(ProxyTrigger trigger) {
+  MSCCLPP_PATH_CPU_SCOPE(profileHandler, Handler);
   // The proxy is the sole FIFO consumer and processes in strict push order, so the FIFO's
   // tail (between poll() and pop()) matches the value GPU's fifo_.push() returned for this
   // trigger — use it directly as our per-trigger sequence number.
@@ -300,6 +302,7 @@ template PortChannelDeviceHandle<PortChannelBackend::Device> PortChannel::device
 void ProxyService::progressFlushes() {
   for (auto it = pendingFlushPos_.begin(); it != pendingFlushPos_.end();) {
     if (it->first->progressFlush()) {
+      MSCCLPP_PATH_CPU_SCOPE(profileFlushPublish, FlushPublish);
       // CQ drained: publish pos+1 to unblock GPU waiters whose own pos <= recorded pos.
       atomicStore(it->first->getFlushDonePtr(), it->second + 1, memoryOrderRelease);
       it = pendingFlushPos_.erase(it);

@@ -12,10 +12,15 @@
 #include <vector>
 
 #include "../packet_ping_pong.cuh"
+#include "../ping_pong.cuh"
 #include "connection.hpp"
 #include "gdr.hpp"
 #include "mp_unit_tests.hpp"
 #include "utils_internal.hpp"
+#if defined(MSCCLPP_PATH_PROFILE)
+#include "../path_profile.cuh"
+#include "path_cpu_profile.hpp"
+#endif
 
 // Skip the current test if the given IB mode will require GDRCopy on CUDA but it is unavailable.
 // On CUDA, HostNoAtomic requires GDRCopy for BAR1 signal forwarding. When IbMode::Host or
@@ -258,81 +263,46 @@ template <mscclpp::PortChannelBackend Backend = mscclpp::PortChannelBackend::Hos
                                                                           : Concurrency::Exclusive>
 __global__ void kernelProxyPingPong(int* buff, int rank, int nElem, bool waitWithPoll, int nTries, int* ret) {
   auto portChan = getPortChannel<Backend, Mode>(gChannelOneToOneTestConstPortChans);
-  volatile int* sendBuff = (volatile int*)buff;
-  int flusher = 0;
-  int rank1Offset = 10000000;
-  for (int i = 0; i < nTries; i++) {
-    if (rank == 0) {
-      if (i > 0) {
-        if (threadIdx.x == 0) {
-          if (waitWithPoll) {
-            int spin = 1000000;
-            while (!portChan.poll() && spin > 0) {
-              spin--;
-            }
-            if (spin == 0) {
-              // printf("rank 0 ERROR: poll timeout\n");
-              *ret = 1;
-            }
-          } else {
-            portChan.wait();
-          }
-        }
-        __syncthreads();
-        for (int j = threadIdx.x; j < nElem; j += blockDim.x) {
-          if (sendBuff[j] != rank1Offset + i - 1 + j) {
-            // printf("rank 0 ERROR: sendBuff[%d] = %d, expected %d\n", j, sendBuff[j], rank1Offset + i - 1 + j);
-            *ret = 1;
-            break;
-          }
-        }
-      }
-      for (int j = threadIdx.x; j < nElem; j += blockDim.x) {
-        sendBuff[j] = i + j;
-      }
-      __syncthreads();
-      // __threadfence_system(); // not necessary if we make sendBuff volatile
-      if (threadIdx.x == 0) portChan.putWithSignal(0, nElem * sizeof(int));
-    }
-    if (rank == 1) {
-      if (threadIdx.x == 0) {
-        if (waitWithPoll) {
-          int spin = 1000000;
-          while (!portChan.poll() && spin > 0) {
-            spin--;
-          }
-          if (spin == 0) {
-            // printf("rank 0 ERROR: poll timeout\n");
-            *ret = 1;
-          }
-        } else {
-          portChan.wait();
-        }
-      }
-      __syncthreads();
-      for (int j = threadIdx.x; j < nElem; j += blockDim.x) {
-        if (sendBuff[j] != i + j) {
-          // printf("rank 1 ERROR: sendBuff[%d] = %d, expected %d\n", j, sendBuff[j], i + j);
-          *ret = 1;
-          break;
-        }
-      }
-      if (i < nTries - 1) {
-        for (int j = threadIdx.x; j < nElem; j += blockDim.x) {
-          sendBuff[j] = rank1Offset + i + j;
-        }
-        __syncthreads();
-        // __threadfence_system(); // not necessary if we make sendBuff volatile
-        if (threadIdx.x == 0) portChan.putWithSignal(0, nElem * sizeof(int));
-      }
-    }
-    flusher++;
-    if (flusher == 1) {
-      if (threadIdx.x == 0) portChan.flush();
-      flusher = 0;
-    }
-  }
+  mscclpp::test::proxyPingPong(portChan, buff, rank, nElem, waitWithPoll, nTries, ret);
 }
+
+#if defined(MSCCLPP_PATH_PROFILE)
+template <typename Channel>
+struct PathHostChannel : mscclpp::test::PathProfileChannel<Channel> {
+  __device__ __forceinline__ void flush() {
+    using mscclpp::test::PathStage;
+    const auto begin = this->trace.begin(PathStage::Flush);
+    if (this->trace.level == 2) {
+      const auto pushBegin = this->trace.beginDetail();
+      const auto pos =
+          this->channel.chan.fifo_.push({mscclpp::TriggerFlush, 0, 0, 0, 0, 0, this->channel.chan.semaphoreId_});
+      this->trace.endDetail(PathStage::HostFlushPush, pushBegin);
+      const auto waitBegin = this->trace.beginDetail();
+      mscclpp::detail::waitFlush(this->channel.chan.flushDonePos_, pos, 1000000);
+      this->trace.endDetail(PathStage::HostFlushWait, waitBegin);
+    } else {
+      this->channel.flush();
+    }
+    this->trace.end(PathStage::Flush, begin);
+  }
+};
+
+__global__ __launch_bounds__(1024) void kernelPathHostPingPong(int* buff, int rank, bool waitWithPoll, int nTries,
+                                                               int* ret, mscclpp::test::PathProfileData* data,
+                                                               int level) {
+  auto original =
+      getPortChannel<mscclpp::PortChannelBackend::Host, Concurrency::Device>(gChannelOneToOneTestConstPortChans);
+  PathHostChannel<decltype(original)> channel{{original, {data, level}}};
+  if (threadIdx.x == 0) channel.trace.beginRegion();
+  mscclpp::test::proxyPingPong(channel, buff, rank, 1, waitWithPoll, nTries, ret);
+  if (threadIdx.x == 0) channel.trace.finishRegion();
+}
+
+uint64_t pathHostClock() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+#endif
 
 void PortChannelOneToOneTest::testPingPong(PingPongTestParams params) {
   if (gEnv->rank >= numRanksToUse) return;
@@ -388,6 +358,11 @@ void PortChannelOneToOneTest::testPingPongPerf(PingPongTestParams params) {
 
   const std::string testName = ::mscclpp::test::currentTestName();
   const int nTries = 1000;
+#if defined(MSCCLPP_PATH_PROFILE)
+  const bool pathProfile = params.ibMode == IbMode::HostNoAtomic;
+  const int pathLevel = mscclpp::test::pathProfileLevel();
+  auto pathData = mscclpp::detail::gpuCallocShared<mscclpp::test::PathProfileData>();
+#endif
   auto kernel = selectKernel(params.ibMode, params.concurrency, kernelProxyPingPong<>,
                              kernelProxyPingPong<kDeviceBackend, Concurrency::Exclusive>,
                              kernelProxyPingPong<kDeviceBackend, Concurrency::Block>,
@@ -398,21 +373,83 @@ void PortChannelOneToOneTest::testPingPongPerf(PingPongTestParams params) {
   MSCCLPP_CUDATHROW(cudaGetLastError());
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
 
+#if defined(MSCCLPP_PATH_PROFILE)
+  EXPECT_EQ(*ret, 0);
+  mscclpp_path_cpu_reset(pathProfile && pathLevel == 2);
+  const auto barrierBegin = pathHostClock();
+#endif
   communicator->bootstrap()->barrier();
+#if defined(MSCCLPP_PATH_PROFILE)
+  const auto barrierEnd = pathHostClock();
+#endif
 
   // Measure latency
   mscclpp::Timer timer;
-  kernel<<<1, 1024>>>(buff.get(), gEnv->rank, 1, params.waitWithPoll, nTries, ret.get());
+#if defined(MSCCLPP_PATH_PROFILE)
+  const auto submitBegin = pathHostClock();
+  if (pathProfile) {
+    kernelPathHostPingPong<<<1, 1024>>>(buff.get(), gEnv->rank, params.waitWithPoll, nTries, ret.get(), pathData.get(),
+                                        pathLevel);
+  } else
+#endif
+    kernel<<<1, 1024>>>(buff.get(), gEnv->rank, 1, params.waitWithPoll, nTries, ret.get());
   MSCCLPP_CUDATHROW(cudaGetLastError());
+#if defined(MSCCLPP_PATH_PROFILE)
+  const auto submitEnd = pathHostClock();
+#endif
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
 
+#if defined(MSCCLPP_PATH_PROFILE)
+  const auto synchronizeEnd = pathHostClock();
+#endif
   communicator->bootstrap()->barrier();
+#if defined(MSCCLPP_PATH_PROFILE)
+  const auto closingEnd = pathHostClock();
+  const float measuredLatency = static_cast<float>(timer.elapsed()) / nTries;
+  EXPECT_EQ(*ret, 0);
+#endif
 
   if (gEnv->rank == 0) {
+#if defined(MSCCLPP_PATH_PROFILE)
+    ::mscclpp::test::reportPerfResult("latency", measuredLatency, "us/iter");
+#else
     ::mscclpp::test::reportPerfResult("latency", (float)timer.elapsed() / (float)nTries, "us/iter");
+#endif
   }
 
   proxyService->stopProxy();
+#if defined(MSCCLPP_PATH_PROFILE)
+  if (pathProfile) {
+    mscclpp::test::PathProfileData captured{};
+    MSCCLPP_CUDATHROW(cudaMemcpy(&captured, pathData.get(), sizeof(captured), cudaMemcpyDeviceToHost));
+    mscclpp::test::reportPathProfile(captured, gEnv->rank, pathLevel);
+    std::ostringstream host;
+    host << "PATH_HOST rank=" << gEnv->rank << " pathway=host level=" << pathLevel << " barrier=tcp_bootstrap"
+         << " barrier_begin_ns=" << barrierBegin << " barrier_end_ns=" << barrierEnd
+         << " submit_begin_ns=" << submitBegin << " submit_end_ns=" << submitEnd
+         << " synchronize_end_ns=" << synchronizeEnd << " closing_end_ns=" << closingEnd
+         << " us_per_iteration=" << measuredLatency << " payload_bytes=4 threads=1024 iterations=1000 warmup=1000";
+    std::cout << host.str() << std::endl;
+    mscclpp::detail::path_cpu::Data cpu{};
+    mscclpp_path_cpu_read(&cpu);
+    if (cpu.eventCount > mscclpp::detail::path_cpu::capacity) {
+      throw std::runtime_error("CPU path profile event capacity exceeded");
+    }
+    for (uint32_t stage = 0; stage < mscclpp::detail::path_cpu::stages; ++stage) {
+      std::ostringstream line;
+      line << "PATH_CPU_SUMMARY rank=" << gEnv->rank << " stage=" << stage << " calls=" << cpu.calls[stage]
+           << " total_ns=" << cpu.totals[stage];
+      std::cout << line.str() << std::endl;
+    }
+    for (uint32_t index = 0; index < cpu.eventCount; ++index) {
+      const auto& event = cpu.events[index];
+      std::ostringstream line;
+      line << "PATH_CPU_EVENT rank=" << gEnv->rank << " event=" << index << " stage=" << event.stage
+           << " ordinal=" << event.ordinal << " begin_ns=" << event.begin << " end_ns=" << event.end;
+      std::cout << line.str() << std::endl;
+    }
+  }
+#endif
 }
 
 TEST(PortChannelOneToOneTest, PingPong) {
