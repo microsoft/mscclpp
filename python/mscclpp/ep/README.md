@@ -376,3 +376,7 @@ NVLink path (`EP_DISABLE_GIN=1`). A captured graph contains
 pair. The harness replays the graph directly as one operation during warmup,
 timing, and profiling, while Kineto attributes kernel times to each phase.
 Capture errors stop the benchmark rather than silently falling back.
+
+For end-to-end MoE layer benchmarking (combining EP communication with expert
+MLP compute such as FlashInfer MXFP8/MXFP4, or fused single-kernel backends like
+MegaMoE), see `python/mscclpp_benchmark/moe_bench/README.md` (`python -m mscclpp_benchmark.moe_bench`).
