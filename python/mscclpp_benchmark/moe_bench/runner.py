@@ -79,9 +79,18 @@ class _TorchDistOps:
         return out
 
 
+_L2_FLUSH_BYTES = 256 * 1024 * 1024
+
+
 class _TorchEventFactory:
-    def __init__(self, stream: Any) -> None:
+    def __init__(self, stream: Any, *, device: Any = None, flush_l2: bool = False) -> None:
         self.stream = stream
+        self._device = device
+        self._l2_buf: Any = None
+        if flush_l2:
+            import torch
+
+            self._l2_buf = torch.empty(_L2_FLUSH_BYTES, dtype=torch.uint8, device=device or "cuda")
 
     def make_event(self) -> Any:
         import torch
@@ -89,6 +98,13 @@ class _TorchEventFactory:
         ev = torch.cuda.Event(enable_timing=True)
         ev.record(self.stream)
         return ev
+
+    def flush_l2(self) -> None:
+        if self._l2_buf is None:
+            import torch
+
+            self._l2_buf = torch.empty(_L2_FLUSH_BYTES, dtype=torch.uint8, device=self._device or "cuda")
+        self._l2_buf.zero_()
 
     def synchronize(self) -> None:
         self.stream.synchronize()
@@ -104,6 +120,7 @@ def execute_timed_loop(
     event_factory: Any,
     dist_ops: Any,
     has_layer_graph: bool,
+    flush_l2_fn: Any = None,
 ) -> tuple[list[float], list[dict[str, float]] | None, Any]:
     """Run warmup and pipelined GPU timed loop with ZERO per-iteration barriers or syncs."""
     iters, batch = config.iterations, config.effective_graph_batch if has_layer_graph else 1
@@ -121,9 +138,15 @@ def execute_timed_loop(
     if has_layer_graph and config.graph_timing == "steady-state":
         backend.replay_graph()
 
+    flush_l2 = None
+    if config.flush_l2:
+        flush_l2 = flush_l2_fn if flush_l2_fn is not None else getattr(event_factory, "flush_l2", None)
+
     # Pipelined timed loop: no dist.barrier() and no stream.synchronize() per iteration.
     stream = event_factory.stream
     for ev in event_sets:
+        if flush_l2 is not None:
+            flush_l2()
         if has_layer_graph:
             ev[0].record(stream)
             last_out = backend.replay_graph()
@@ -198,7 +221,7 @@ def run_benchmark(
     if event_factory is None:
         import torch
 
-        event_factory = _TorchEventFactory(torch.cuda.current_stream())
+        event_factory = _TorchEventFactory(torch.cuda.current_stream(), device=device, flush_l2=config.flush_l2)
 
     owned = backend is None
     backend = create_layer_backend(config.backend, config, rank, device) if owned else backend
@@ -266,6 +289,7 @@ def run_benchmark(
                 "graph_mode": config.graph,
                 "graph_batch": config.effective_graph_batch,
                 "graph_timing": config.graph_timing if has_layer_graph else None,
+                "flush_l2": config.flush_l2,
             },
         }
         summary = summarize_run(

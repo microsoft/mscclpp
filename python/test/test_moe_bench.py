@@ -838,3 +838,94 @@ def test_balanced_expert_placement_behavior_and_noise():
     )
     cfg_cli = config_from_args(args, world_size=4, gpus_per_node=4)
     assert cfg_cli.expert_placement == "balanced" and cfg_cli.placement_noise == pytest.approx(0.2)
+
+
+def test_flush_l2_validation_and_cli():
+    with pytest.raises(ValueError, match="flush_l2 must be a boolean"):
+        MoEBenchConfig(flush_l2=1).validate()  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="--flush-l2 with --graph layer requires --graph-batch 1"):
+        MoEBenchConfig(graph="layer", graph_batch=2, flush_l2=True).validate()
+    MoEBenchConfig(graph="layer", graph_batch=1, flush_l2=True).validate()
+    MoEBenchConfig(graph="none", graph_batch=10, flush_l2=True).validate()
+    MoEBenchConfig(graph="mlp", graph_batch=10, flush_l2=True).validate()
+
+    parser = build_parser()
+    assert config_from_args(parser.parse_args([]), world_size=1, gpus_per_node=1).flush_l2 is False
+    cfg_on = config_from_args(
+        parser.parse_args(["--flush-l2", "--graph", "layer", "--graph-batch", "1"]), world_size=1, gpus_per_node=1
+    )
+    assert cfg_on.flush_l2 is True
+    cfg_off = config_from_args(parser.parse_args(["--no-flush-l2"]), world_size=1, gpus_per_node=1)
+    assert cfg_off.flush_l2 is False
+
+
+@pytest.mark.parametrize("graph_mode", ["layer", "none"])
+def test_flush_l2_runs_strictly_before_start_event(graph_mode):
+    trace: list[str] = []
+    clock = [0.0]
+
+    class _TracingEvent(_FakeEvent):
+        def __init__(self, idx: int) -> None:
+            super().__init__(clock)
+            self._idx = idx
+
+        def record(self, stream=None) -> None:
+            trace.append(f"ev{self._idx}")
+            super().record(stream)
+
+    class _TracingFactory(_SpyEventFactory):
+        def __init__(self) -> None:
+            super().__init__(clock)
+            self.flush_calls = 0
+            self._next_idx = 0
+
+        def make_event(self) -> _TracingEvent:
+            ev = _TracingEvent(self._next_idx)
+            self._next_idx += 1
+            return ev
+
+        def flush_l2(self) -> None:
+            self.flush_calls += 1
+            trace.append("flush")
+            # Advancing clock during flush must not leak into timed [ev0, ev1] latency.
+            clock[0] += 0.250
+
+    for flush_enabled in (False, True):
+        trace.clear()
+        clock[0] = 0.0
+        cfg = _cfg(graph=graph_mode, graph_batch=1, warmup=2, iterations=4, flush_l2=flush_enabled)
+        inputs = np.ones((4, 128), dtype=np.float32)
+        ids = np.zeros((4, 2), dtype=np.int64)
+        weights = np.full((4, 2), 0.5, dtype=np.float32)
+        layer = _MockLayer(cfg, 0, None, clock=clock)
+        layer.setup(inputs, ids, weights)
+        has_graph = layer.capture_graph(cfg.graph, cfg.effective_graph_batch)
+        ef = _TracingFactory()
+        totals_us, _, _ = execute_timed_loop(
+            layer, inputs, ids, weights, cfg, event_factory=ef, dist_ops=_SpyDistOps(), has_layer_graph=has_graph
+        )
+        expected_flushes = cfg.iterations if flush_enabled else 0
+        assert ef.flush_calls == expected_flushes
+        expected_us = 40.0 if has_graph else 50.0
+        assert totals_us == pytest.approx([expected_us] * cfg.iterations)
+        if flush_enabled:
+            ev_stride = 2 if has_graph else 4
+            assert trace.count("flush") == cfg.iterations
+            for i in range(cfg.iterations):
+                pos = i * (ev_stride + 1)
+                assert trace[pos] == "flush"
+                assert trace[pos + 1] == f"ev{i * ev_stride}"
+
+    # Verify metadata records flush_l2 accurately through run_benchmark (with CPU mock factory without flush_l2).
+    meta_clock = [0.0]
+    cfg_meta = _cfg(graph="layer", graph_batch=1, warmup=1, iterations=2, flush_l2=True)
+    summary = run_benchmark(
+        cfg_meta,
+        rank=0,
+        backend=_MockLayer(cfg_meta, 0, None, clock=meta_clock),
+        inputs=np.ones((4, 128), dtype=np.float32),
+        event_factory=_SpyEventFactory(meta_clock),
+        dist_ops=_SpyDistOps(),
+    )
+    assert summary["metadata"]["timing_methodology"]["flush_l2"] is True
+    assert summary["config"]["flush_l2"] is True

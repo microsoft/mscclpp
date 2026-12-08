@@ -69,6 +69,7 @@ class MoEBenchConfig:
     graph: str = "layer"
     graph_batch: int = 10
     graph_timing: str = "isolated"
+    flush_l2: bool = False
     warmup: int = 10
     iterations: int = 50
     seed: int = 42
@@ -162,6 +163,12 @@ class MoEBenchConfig:
             raise ValueError("Invalid graph, graph_batch, or graph_timing setting")
         if self.graph != "layer" and self.graph_timing != "isolated":
             raise ValueError("--graph-timing steady-state requires --graph layer")
+        if not isinstance(self.flush_l2, bool):
+            raise ValueError(f"flush_l2 must be a boolean; got {self.flush_l2!r}")
+        if self.flush_l2 and self.graph == "layer" and self.graph_batch > 1:
+            raise ValueError(
+                "--flush-l2 with --graph layer requires --graph-batch 1 so L2 is flushed before every timed call"
+            )
         if self.warmup < 0 or self.iterations < 1 or self.frame < 0 or not 0 <= self.seed < 2**63:
             raise ValueError("Invalid warmup, iterations, frame, or seed")
         if type(self.bootstrap_retries) is not int or self.bootstrap_retries < 1:
@@ -282,6 +289,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--graph", choices=("none", "mlp", "layer"), default="layer")
     p.add_argument("--graph-batch", type=int, default=10)
     p.add_argument("--graph-timing", choices=("isolated", "steady-state"), default="isolated")
+    p.add_argument(
+        "--flush-l2",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Flush GPU L2 cache with a 256 MB zero-fill before each timed iteration (outside timed events)",
+    )
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--iterations", type=int, default=50)
     p.add_argument("--seed", type=int, default=42)

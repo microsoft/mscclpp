@@ -83,6 +83,7 @@ Same-GPU: 26.0% | Same-node: 100.0% | Idle receivers: 0 | Busiest: rank 1 (1.07x
 | `--compute`, `--weight-dtype`, `--activation-dtype` | `flashinfer`, `mxfp4`, `mxfp8` | `megamoe` supports `(mxfp4, mxfp8\|fp8_static)` and `(mxfp8, bf16)`; `--activation-scale` must be finite `> 0` and only for `fp8_static` |
 | `--input-mode`, `--combine-route-weights` / `--no-combine-route-weights`, `--sm-margin`, `--gate-up-clamp`, `--w4-profile`, `--cache-dir`, `--bootstrap-port`, `--bootstrap-retries` | `staged`, `false`, `32`, `-1.0`, `None`, `None`, `None`, `3` | MegaMoE options; omit `--w4-profile` for builtin AOT kernels; `--bootstrap-retries` sets bounded `TcpBootstrap.initialize` attempts (`>= 1`) |
 | `--graph`, `--graph-batch`, `--graph-timing` | `layer`, `10`, `isolated` | `graph` in `{none, mlp, layer}` (`megamoe` disallows `mlp`); `steady-state` requires `--graph layer` |
+| `--flush-l2` / `--no-flush-l2` | `false` | Zero-fills a 256 MB GPU buffer before each timed iteration (outside the timed event window) for cold-L2 measurement; with `--graph layer`, requires `--graph-batch 1` |
 | `--warmup`, `--iterations`, `--seed` | `10`, `50`, `42` | `warmup >= 0`, `iterations >= 1` |
 | `--check` / `--no-check`, `--rtol`, `--atol` | `false`, `0.05`, `0.01` | Verifies initial input, mutated input, and post-timing replay with BF16 partial rounding slack (`2^-6`) |
 | `--json-output` | `None` | Writes the structured JSON summary from rank 0 |
@@ -102,7 +103,7 @@ Same-GPU: 26.0% | Same-node: 100.0% | Idle receivers: 0 | Busiest: rank 1 (1.07x
 
 ## Timing Methodology & JSON Output
 
-- Iterations are pipelined back-to-back on one non-default CUDA stream with pre-materialized CUDA events and no per-iteration barriers or stream synchronizations.
+- Iterations are pipelined back-to-back on one non-default CUDA stream with pre-materialized CUDA events and no per-iteration barriers or stream synchronizations. When `--flush-l2` is enabled, a 256 MB GPU buffer is zero-filled on the same stream immediately before each iteration's start event so L2 eviction runs outside the timed window.
 - `--graph none` and `--graph mlp` report per-phase (`dispatch`, `compute`, `combine`) timings for unfused backends; `--graph layer` captures `--graph-batch` calls per replay and reports normalized per-call total latency.
 - `--json-output` writes `schema_version: 1` with top-level keys `config`, `metadata`, `latency` (`slowest_rank` median/p95/mean/min/max, `throughput_tokens_per_s`, `slowest_rank_samples_us`, `phases`), `stability`, `traffic` (`route_matrix`, `token_matrix`, `per_rank`), `expert_load`, `correctness`, and `ranks`. All numeric fields are finite JSON numbers (non-finite metrics serialize as `null`).
 - Stability checks (`stability.split_prefix_pass`, evaluated when `iterations >= 4`) pass when split-half median drift `<= 5%`, 75%-prefix median drift `<= 5%`, and split-half p95 drift `<= 10%`.
