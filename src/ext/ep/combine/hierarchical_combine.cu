@@ -30,20 +30,33 @@ MSCCLPP_DEVICE_INLINE bool useBf16InterDomainCombine(const HierarchicalDeviceCon
   return hierarchicalCtx.combineInterDomainDtype_ == mscclpp::DataType::BFLOAT16;
 }
 
+// Lane c of every warp holds tokenIdx's compact slot on connection c, or -1; a warp covers every connection.
+MSCCLPP_DEVICE_INLINE int loadLaneRemoteTokenIdx(const HierarchicalDeviceContext& hierarchicalCtx, int tokenIdx) {
+  static_assert(HierarchicalMaxRemoteDomains <= WARP_SIZE);
+  const int laneIdx = getLaneId();
+  return laneIdx < hierarchicalCtx.numConnections() ? hierarchicalCtx.combineRemoteTokenIndices(tokenIdx)[laneIdx] : -1;
+}
+
+// Add every remote domain's partial sum for tokenIdx to the local FP32 sum in ascending domain order and store BF16.
+// laneRemoteTokenIdx comes from loadLaneRemoteTokenIdx; the whole warp must call this together.
 template <int Hidden>
-MSCCLPP_DEVICE_INLINE void combineStoreFinalVector(void* output, mscclpp::f32x8 sum, int tokenIdx, int remoteTokenIdx,
-                                                   int vectorIdx, const DeviceContext* context) {
+MSCCLPP_DEVICE_INLINE void combineStoreFinalVector(void* output, mscclpp::f32x8 sum, int tokenIdx, int vectorIdx,
+                                                   int laneRemoteTokenIdx, const DeviceContext* context) {
   constexpr int NHiddenVectors = Hidden / mscclpp::f32x8::Size;
   constexpr int NPairsPerVector = mscclpp::f32x8::Size / mscclpp::f32x2::Size;
+  // Callers stride vectors by whole warps, so every lane reaches the shuffles below.
+  static_assert(NHiddenVectors % WARP_SIZE == 0);
   const auto& hierarchicalCtx = context->hierarchicalCtx_;
-  if (remoteTokenIdx >= 0) {
+  const bool bf16InterDomain = useBf16InterDomainCombine(hierarchicalCtx);
+  auto* sumPairs = reinterpret_cast<mscclpp::f32x2*>(&sum);
+  for (int connection = 0; connection < hierarchicalCtx.numConnections(); ++connection) {
+    const int remoteTokenIdx = __shfl_sync(0xffffffff, laneRemoteTokenIdx, connection);
+    if (remoteTokenIdx < 0) continue;
     const size_t remoteVecIdx = static_cast<size_t>(remoteTokenIdx) * NHiddenVectors + vectorIdx;
+    const uint8_t* recvSlab = hierarchicalCtx.combineRecvSlab(connection);
     const mscclpp::f32x8 partial =
-        useBf16InterDomainCombine(hierarchicalCtx)
-            ? mscclpp::to<mscclpp::f32x8>(
-                  reinterpret_cast<const mscclpp::bf16x8*>(hierarchicalCtx.combineRecvBuffer_)[remoteVecIdx])
-            : reinterpret_cast<const mscclpp::f32x8*>(hierarchicalCtx.combineRecvBuffer_)[remoteVecIdx];
-    auto* sumPairs = reinterpret_cast<mscclpp::f32x2*>(&sum);
+        bf16InterDomain ? mscclpp::to<mscclpp::f32x8>(reinterpret_cast<const mscclpp::bf16x8*>(recvSlab)[remoteVecIdx])
+                        : reinterpret_cast<const mscclpp::f32x8*>(recvSlab)[remoteVecIdx];
     const auto* partialPairs = reinterpret_cast<const mscclpp::f32x2*>(&partial);
 #pragma unroll
     for (int pairIdx = 0; pairIdx < NPairsPerVector; ++pairIdx) {
@@ -54,28 +67,49 @@ MSCCLPP_DEVICE_INLINE void combineStoreFinalVector(void* output, mscclpp::f32x8 
       mscclpp::to<mscclpp::bf16x8>(sum);
 }
 
+// Whether every remote domain's partial sum for tokenIdx has landed.
+MSCCLPP_DEVICE_INLINE bool pollRemotePartials(const TransportView& transport,
+                                              const HierarchicalDeviceContext& hierarchicalCtx, int tokenIdx) {
+  const int* remoteTokenIndices = hierarchicalCtx.combineRemoteTokenIndices(tokenIdx);
+  for (int connection = 0; connection < hierarchicalCtx.numConnections(); ++connection) {
+    const int remoteTokenIdx = remoteTokenIndices[connection];
+    if (remoteTokenIdx >= 0 && !makeCombineGateway(transport, hierarchicalCtx, connection, 0).poll(remoteTokenIdx)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Lane c of the calling warp waits for connection c's partial sum of the token (laneRemoteTokenIdx as above).
+MSCCLPP_DEVICE_INLINE void waitRemotePartials(const TransportView& transport,
+                                              const HierarchicalDeviceContext& hierarchicalCtx,
+                                              int laneRemoteTokenIdx) {
+  if (laneRemoteTokenIdx >= 0) makeCombineGateway(transport, hierarchicalCtx, getLaneId(), 0).wait(laneRemoteTokenIdx);
+}
+
 template <int Hidden, int StageSlots>
 MSCCLPP_DEVICE_INLINE void combineFinalize(void* output, int tokenIdx, const DeviceContext* context,
-                                           const Gateway& gateway, const HierarchicalCombineGroup<StageSlots>& group) {
+                                           const TransportView& transport,
+                                           const HierarchicalCombineGroup<StageSlots>& group) {
   constexpr int NHiddenVectors = Hidden / mscclpp::f32x8::Size;
   const auto& hierarchicalCtx = context->hierarchicalCtx_;
-  const int remoteTokenIdx = hierarchicalCtx.combineRemoteTokenIndices_[tokenIdx];
-  if (group.threadIdx == 0 && remoteTokenIdx >= 0) gateway.wait(remoteTokenIdx);
+  const int laneRemoteTokenIdx = loadLaneRemoteTokenIdx(hierarchicalCtx, tokenIdx);
+  if (group.warpIdx == 0) waitRemotePartials(transport, hierarchicalCtx, laneRemoteTokenIdx);
   group.sync();
   const auto* local = reinterpret_cast<const mscclpp::f32x8*>(hierarchicalCtx.combineLocalBuffer_ +
                                                               static_cast<size_t>(tokenIdx) * Hidden);
   for (int vectorIdx = group.threadIdx; vectorIdx < NHiddenVectors; vectorIdx += HierarchicalCombineGroupThreads) {
-    combineStoreFinalVector<Hidden>(output, local[vectorIdx], tokenIdx, remoteTokenIdx, vectorIdx, context);
+    combineStoreFinalVector<Hidden>(output, local[vectorIdx], tokenIdx, vectorIdx, laneRemoteTokenIdx, context);
   }
 }
 
 template <CombineMode Mode>
-MSCCLPP_DEVICE_INLINE IntraDomainRoute resolveGatewayRoute(int tokenIdx, int laneIdx, const Workload& workload,
-                                                           const DeviceContext* context) {
+MSCCLPP_DEVICE_INLINE IntraDomainRoute resolveGatewayRoute(int connection, int tokenIdx, int laneIdx,
+                                                           const Workload& workload, const DeviceContext* context) {
   constexpr bool IsDirectSend = Mode == CombineMode::DIRECT_SEND;
   const int nTopk = workload.numTopk_;
   if (laneIdx >= nTopk) return {};
-  const auto& cached = context->hierarchicalCtx_.combineRoutes_[static_cast<size_t>(tokenIdx) * nTopk + laneIdx];
+  const auto& cached = context->hierarchicalCtx_.combineRoutes(connection, tokenIdx, nTopk)[laneIdx];
   const int nLocalExperts = workload.numExperts_ / context->numRanks_;
   const int peerRank =
       cached.expertIdx >= 0 && cached.expertIdx < workload.numExperts_ ? cached.expertIdx / nLocalExperts : -1;
@@ -253,10 +287,11 @@ MSCCLPP_DEVICE_INLINE void reduceIntraDomainToken(
   }
 }
 
-// Gateway path: reduce local-domain contributions for a paired remote token and write into combineSendBuffer_.
+// Gateway path: reduce local-domain contributions for a token that the connection's rail peer sent and write the
+// partial sum into the connection's combine send slab.
 template <CombineMode Mode, int Hidden, DispatchDataType DispatchType, int MaxNTopk, int StageSlots,
           typename LoadReadyFn>
-MSCCLPP_DEVICE_INLINE void combineGatewayToken(void* dst, const void* expertOutput, int tokenIdx,
+MSCCLPP_DEVICE_INLINE void combineGatewayToken(void* dst, const void* expertOutput, int connection, int tokenIdx,
                                                const Workload& workload, const DeviceContext* context,
                                                const TransportView& transport, const Gateway& gateway,
                                                const WorkspaceView& workspace, uint32_t flag, float dequantScale,
@@ -265,7 +300,8 @@ MSCCLPP_DEVICE_INLINE void combineGatewayToken(void* dst, const void* expertOutp
   constexpr int NHiddenVectors = Hidden / mscclpp::f32x8::Size;
   constexpr int MaxVectorsPerThread = configCellDiv(NHiddenVectors, HierarchicalCombineGroupThreads);
   const IntraDomainRoute laneRoute =
-      group.warpIdx == 0 ? resolveGatewayRoute<Mode>(tokenIdx, getLaneId(), workload, context) : IntraDomainRoute{};
+      group.warpIdx == 0 ? resolveGatewayRoute<Mode>(connection, tokenIdx, getLaneId(), workload, context)
+                         : IntraDomainRoute{};
   mscclpp::f32x8 tokenSum[MaxVectorsPerThread];
   reduceIntraDomainToken<Mode, Hidden, DispatchType, MaxNTopk>(tokenSum, gateway.peerRank(), laneRoute, expertOutput,
                                                                workload, transport, workspace, flag, dequantScale,
@@ -290,9 +326,9 @@ template <CombineMode Mode, int Hidden, DispatchDataType DispatchType, int MaxNT
 MSCCLPP_DEVICE_INLINE void combineLocalTokens(void* output, const void* expertOutput, const int64_t* topkIndices,
                                               const float* topkWeights, const Workload& workload,
                                               const DeviceContext* context, const TransportView& transport,
-                                              const Gateway& gateway, const WorkspaceView& workspace, uint32_t flag,
-                                              float dequantScale, const HierarchicalCombineGroup<StageSlots>& group,
-                                              int localWorkerIdx, int nLocalWorkers) {
+                                              const WorkspaceView& workspace, uint32_t flag, float dequantScale,
+                                              const HierarchicalCombineGroup<StageSlots>& group, int localWorkerIdx,
+                                              int nLocalWorkers) {
   constexpr int NHiddenVectors = Hidden / mscclpp::f32x8::Size;
   constexpr int MaxVectorsPerThread = configCellDiv(NHiddenVectors, HierarchicalCombineGroupThreads);
   const auto& hierarchicalCtx = context->hierarchicalCtx_;
@@ -301,7 +337,7 @@ MSCCLPP_DEVICE_INLINE void combineLocalTokens(void* output, const void* expertOu
   auto flushPending = [&] {
     const int nPending = group.control.nPendingTokens;
     for (int idx = 0; idx < nPending; ++idx) {
-      combineFinalize<Hidden>(output, group.control.pendingTokens[idx], context, gateway, group);
+      combineFinalize<Hidden>(output, group.control.pendingTokens[idx], context, transport, group);
     }
     if (nPending > 0 && group.threadIdx == 0) group.control.nPendingTokens = 0;
   };
@@ -318,14 +354,13 @@ MSCCLPP_DEVICE_INLINE void combineLocalTokens(void* output, const void* expertOu
         tokenSum, context->rank_, laneRoute, expertOutput, workload, transport, workspace, flag, dequantScale, group,
         [&] {
           if (overlapRemote) {
-            const int remoteTokenIdx = hierarchicalCtx.combineRemoteTokenIndices_[tokenIdx];
-            group.control.interDomainTokenReady = remoteTokenIdx < 0 || gateway.poll(remoteTokenIdx);
+            group.control.interDomainTokenReady = pollRemotePartials(transport, hierarchicalCtx, tokenIdx);
           }
         });
 
     if (overlapRemote && !group.control.interDomainTokenReady) {
-      // Remote RDMA partial is still in flight; stash local FP32 sum so earlier pending tokens or the next local token
-      // can proceed without blocking on this RDMA chunk.
+      // A remote RDMA partial is still in flight; stash the local FP32 sum so earlier pending tokens or the next local
+      // token can proceed without blocking on that RDMA chunk.
       auto* localScratch = reinterpret_cast<mscclpp::f32x8*>(hierarchicalCtx.combineLocalBuffer_ +
                                                              static_cast<size_t>(tokenIdx) * Hidden);
 #pragma unroll
@@ -342,16 +377,16 @@ MSCCLPP_DEVICE_INLINE void combineLocalTokens(void* output, const void* expertOu
       continue;
     }
 
-    const int remoteTokenIdx = hierarchicalCtx.combineRemoteTokenIndices_[tokenIdx];
-    if (!overlapRemote && remoteTokenIdx >= 0) {
-      if (group.threadIdx == 0) gateway.wait(remoteTokenIdx);
+    const int laneRemoteTokenIdx = loadLaneRemoteTokenIdx(hierarchicalCtx, tokenIdx);
+    if (!overlapRemote) {
+      if (group.warpIdx == 0) waitRemotePartials(transport, hierarchicalCtx, laneRemoteTokenIdx);
       group.sync();
     }
 #pragma unroll
     for (int stepIdx = 0; stepIdx < MaxVectorsPerThread; ++stepIdx) {
       const int vectorIdx = group.threadIdx + stepIdx * HierarchicalCombineGroupThreads;
       if (vectorIdx < NHiddenVectors) {
-        combineStoreFinalVector<Hidden>(output, tokenSum[stepIdx], tokenIdx, remoteTokenIdx, vectorIdx, context);
+        combineStoreFinalVector<Hidden>(output, tokenSum[stepIdx], tokenIdx, vectorIdx, laneRemoteTokenIdx, context);
       }
     }
     if (hasNextToken) group.sync();
@@ -364,6 +399,8 @@ MSCCLPP_DEVICE_INLINE void combineControl(const DeviceContext* context, const Tr
   const int peerIdx = threadIdx.x;
   const int nRanks = context->numRanks_;
   const auto& hierarchicalCtx = context->hierarchicalCtx_;
+  const int nConnections = hierarchicalCtx.numConnections();
+  auto* scratch = hierarchicalCtx.dispatchScratch_;
   if (peerIdx < nRanks && transport.isIntraDomainPeer(peerIdx)) {
     if (!transport.isSelf(peerIdx)) {
       transport.baseMemoryChannels_[peerIdx].signal();
@@ -372,23 +409,25 @@ MSCCLPP_DEVICE_INLINE void combineControl(const DeviceContext* context, const Tr
     mscclpp::atomicStore<uint32_t, mscclpp::scopeDevice>(workspace.combineRankReadyFlags_ + peerIdx, flag,
                                                          mscclpp::memoryOrderRelease);
   }
-  // Combine resets the dispatch send counters and waits for the peer to finish forwarding this round.
+  // Combine resets the dispatch send counters and waits for every rail peer to finish forwarding this round.
   for (int idx = threadIdx.x; idx < nRanks; idx += blockDim.x) {
     workspace.dispatchRankPayloadSlots_[idx] = 0;
     workspace.dispatchRankPayloadCompletions_[idx] = 0;
   }
   if (threadIdx.x == 0) {
-    hierarchicalCtx.dispatchScratch_->nRemoteTokens = 0;
-    hierarchicalCtx.dispatchScratch_->nCompletedForwarders = 0;
-    hierarchicalCtx.dispatchScratch_->forwardComplete = 0;
+    scratch->nCompletedForwarders = 0;
+    scratch->forwardComplete = 0;
   }
-  const Gateway dispatchGateway(
-      transport, hierarchicalCtx.gatewayRank_, hierarchicalCtx.nTokensPerChunk_, 0, hierarchicalCtx.dispatchSendBuffer_,
-      hierarchicalCtx.dispatchRecvBuffer_, hierarchicalCtx.dispatchControl_->qpSignals,
-      hierarchicalCtx.dispatchScratch_->chunkReadySignals, &hierarchicalCtx.dispatchControl_->completionSignal);
-  dispatchGateway.reset<Gateway::Scope::ThreadGroup>(hierarchicalCtx.maxTokensPerRank_, static_cast<int>(threadIdx.x),
-                                                     static_cast<int>(blockDim.x), /*resetRecv=*/false);
-  if (threadIdx.x == 0) dispatchGateway.waitForwardComplete();
+  for (int connection = threadIdx.x; connection < nConnections; connection += blockDim.x)
+    scratch->nRemoteTokens[connection] = 0;
+  for (int connection = 0; connection < nConnections; ++connection) {
+    makeDispatchGateway(transport, hierarchicalCtx, connection, 0)
+        .reset<Gateway::Scope::ThreadGroup>(hierarchicalCtx.maxTokensPerRank_, static_cast<int>(threadIdx.x),
+                                            static_cast<int>(blockDim.x), /*resetRecv=*/false);
+  }
+  for (int connection = threadIdx.x; connection < nConnections; connection += blockDim.x) {
+    makeDispatchGateway(transport, hierarchicalCtx, connection, 0).waitForwardComplete();
+  }
 }
 
 #endif
@@ -405,11 +444,9 @@ __global__ __launch_bounds__(CombineNThreads, 1) void hierarchicalCombineKernel(
     extern __shared__ __align__(128) uint8_t sharedMemory[];
     const TransportView transport(context);
     const auto& hierarchicalCtx = context->hierarchicalCtx_;
+    const int nConnections = hierarchicalCtx.numConnections();
     const size_t wireElemBytes = useBf16InterDomainCombine(hierarchicalCtx) ? sizeof(Bf16) : sizeof(float);
-    Gateway gateway(transport, hierarchicalCtx.gatewayRank_, hierarchicalCtx.nTokensPerChunk_,
-                    static_cast<size_t>(Hidden) * wireElemBytes, hierarchicalCtx.combineSendBuffer_,
-                    hierarchicalCtx.combineRecvBuffer_, hierarchicalCtx.combineControl_->qpSignals,
-                    hierarchicalCtx.combineChunkReady_, nullptr, hierarchicalCtx.combineChunkLoadReady_);
+    const size_t tokenBytes = static_cast<size_t>(Hidden) * wireElemBytes;
     const WorkspaceView workspace(context->workspace_, context->numRanks_, workload.numExperts_);
     const uint32_t flag = getDispatchFlag(workspace);
     constexpr int StageSlots = hierarchicalCombineGroupStageSlots<Hidden, DispatchType, MaxNTopk>();
@@ -437,24 +474,33 @@ __global__ __launch_bounds__(CombineNThreads, 1) void hierarchicalCombineKernel(
 
     if (blockIdx.x == 0) {
       combineControl(context, transport, workspace, flag);
+      // Lane l of the chanId-th warp after the intra-domain barrier warps posts connection l's channel chanId.
       const int chanId = warpIdx - configCellDiv(context->numRanks_, WARP_SIZE);
+      const int connection = getLaneId();
       const int nQps = transport.portChannelCtx_->numQpsPerPeer;
-      if (chanId >= 0 && chanId < nQps && getLaneId() == 0) {
-        gateway.postChunks(chanId, *hierarchicalCtx.nIncomingTokens_, /*flushChannel=*/true);
+      if (chanId >= 0 && chanId < nQps && connection < nConnections) {
+        auto gateway = makeCombineGateway(transport, hierarchicalCtx, connection, tokenBytes);
+        gateway.postChunks(chanId, hierarchicalCtx.nIncomingTokens_[connection], /*flushChannel=*/true);
       }
       __syncthreads();
     } else {
-      // Reserve block 0 for control and QP posting; stripe each warp group across the remaining blocks first.
+      // Reserve block 0 for control and QP posting; stripe each warp group across the remaining blocks first. Every
+      // block uses the same interleaved connection order because wave pacing waits on other blocks' loads of the same
+      // connection. Rotating the first connection by domain makes slot s target remote domain
+      // (domainIdx + 1 + s) % numDomains, so domains start with distinct destinations instead of all sending to the
+      // lowest domain first.
       const int nGatewayBlocks = static_cast<int>(gridDim.x) - 1;
       const int tokenIdx = groupIdx * nGatewayBlocks + (static_cast<int>(blockIdx.x) - 1);
       const int tokenStride = nGatewayBlocks * HierarchicalCombineNWarpGroups;
-      gateway.reduce<Gateway::Scope::ThreadGroup>(
-          tokenIdx, tokenStride, *hierarchicalCtx.nIncomingTokens_, group.threadIdx, HierarchicalCombineGroupThreads,
+      Gateway::reduce<Gateway::Scope::ThreadGroup>(
+          tokenIdx, tokenStride, nConnections, hierarchicalCtx.domainIdx_ % nConnections,
+          hierarchicalCtx.nIncomingTokens_, group.threadIdx, HierarchicalCombineGroupThreads,
+          [&](int connection) { return makeCombineGateway(transport, hierarchicalCtx, connection, tokenBytes); },
           [&] { group.sync(); },
-          [&](uint8_t* dst, int idx, auto&& markLoadReady) {
-            combineGatewayToken<Mode, Hidden, DispatchType, MaxNTopk>(dst, expertOutput, idx, workload, context,
-                                                                      transport, gateway, workspace, flag, dequantScale,
-                                                                      group, markLoadReady);
+          [&](int connection, const Gateway& gateway, uint8_t* dst, int idx, auto&& markLoadReady) {
+            combineGatewayToken<Mode, Hidden, DispatchType, MaxNTopk>(dst, expertOutput, connection, idx, workload,
+                                                                      context, transport, gateway, workspace, flag,
+                                                                      dequantScale, group, markLoadReady);
           });
     }
 
@@ -465,8 +511,8 @@ __global__ __launch_bounds__(CombineNThreads, 1) void hierarchicalCombineKernel(
     const int revBlockIdx = blockIdx.x == 0 ? nLocalBlocks - 1 : nLocalBlocks - 1 - static_cast<int>(blockIdx.x);
     const int localWorkerIdx = (HierarchicalCombineNWarpGroups - 1 - groupIdx) * nLocalBlocks + revBlockIdx;
     combineLocalTokens<Mode, Hidden, DispatchType, MaxNTopk>(output, expertOutput, topkIndices, topkWeights, workload,
-                                                             context, transport, gateway, workspace, flag, dequantScale,
-                                                             group, localWorkerIdx, nLocalWorkers);
+                                                             context, transport, workspace, flag, dequantScale, group,
+                                                             localWorkerIdx, nLocalWorkers);
     __syncthreads();
     if (group.threadIdx == 0) group.control.barrier.invalidate();
   }

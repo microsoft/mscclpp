@@ -26,13 +26,20 @@ struct alignas(16) GpuNetIoWqeSlot {
   uint64_t storage[8];
 };
 
+// Extra per-block shared bytes that gpuNetIoWqeSlot() reserves to move its slots off a 64-byte-aligned offset.
+constexpr uint32_t GpuNetIoWqeSlotSkewBytes = alignof(GpuNetIoWqeSlot);
+
 #if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && MSCCLPP_BULK_AVAILABLE
 template <uint32_t MaxExclusiveThreadsPerBlock>
 MSCCLPP_DEVICE_INLINE doca_gpu_dev_verbs_wqe* gpuNetIoWqeSlot(uint32_t slotIdx) {
   static_assert(MaxExclusiveThreadsPerBlock > 0 && MaxExclusiveThreadsPerBlock <= 1024);
   static_assert(sizeof(GpuNetIoWqeSlot) == sizeof(doca_gpu_dev_verbs_wqe));
-  __shared__ GpuNetIoWqeSlot slots[MaxExclusiveThreadsPerBlock];
-  return reinterpret_cast<doca_gpu_dev_verbs_wqe*>(slots[slotIdx].storage);
+  constexpr uint32_t SlotBytes = sizeof(GpuNetIoWqeSlot);
+  // BlueFlame posts staged from 64-byte-aligned shared offsets run as slowly as doorbell posts (measured on H200 with
+  // ConnectX-7). The compiler picks this array's offset, so apply the skew only when the array starts 64-byte aligned.
+  __shared__ alignas(GpuNetIoWqeSlot) uint8_t slots[MaxExclusiveThreadsPerBlock * SlotBytes + GpuNetIoWqeSlotSkewBytes];
+  const uint32_t skew = (__cvta_generic_to_shared(slots) % 64 == 0) ? GpuNetIoWqeSlotSkewBytes : 0;
+  return reinterpret_cast<doca_gpu_dev_verbs_wqe*>(slots + skew + slotIdx * SlotBytes);
 }
 #endif
 

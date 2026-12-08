@@ -9,8 +9,8 @@ Input tensors and synthetic BF16 expert output are prepared outside the timed lo
 NCCL-EP runs first, matching the ordering in the feature/ep benchmark.
 
 Launch with mpirun and mpi4py. MSCCL++ requires CUDA SM90+; its hierarchical latency
-rank-major path supports two equal IPC domains connected by GPUNetIO. Both latency and throughput support CUDA graph
-replay. See python/mscclpp/ep/README.md for dependencies,
+rank-major path supports 2-32 equal IPC domains (up to 128 ranks) connected by GPUNetIO.
+Both latency and throughput support CUDA graph replay. See python/mscclpp/ep/README.md for dependencies,
 launch examples, layouts, and timing limitations.
 """
 

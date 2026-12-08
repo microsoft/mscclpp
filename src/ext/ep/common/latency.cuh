@@ -183,8 +183,12 @@ MSCCLPP_HOST_DEVICE_INLINE int dispatchSharedSendSlots(int nRanks) {
 
 MSCCLPP_HOST_DEVICE_INLINE constexpr size_t dispatchSharedControlBytes(int nRanks, bool hierarchical = false) {
   constexpr int NSendSlots = DispatchMaxNWarpGroups * WARP_SIZE;
-  const int counts = nRanks + (hierarchical ? 1 : 0);
-  const int nSlots = counts > NSendSlots ? counts : NSendSlots;
+  // Hierarchical dispatch appends per-connection remote token counts after the per-rank counts. Its producers also
+  // reuse the region before receiving, as per-group scratch for each token's remote indices.
+  constexpr int NProduceScratchSlots = HierarchicalMaxProduceGroups * HierarchicalMaxRemoteDomains;
+  const int counts = nRanks + (hierarchical ? HierarchicalMaxRemoteDomains : 0);
+  int nSlots = counts > NSendSlots ? counts : NSendSlots;
+  if (hierarchical && nSlots < NProduceScratchSlots) nSlots = NProduceScratchSlots;
   return configAlign<size_t>(static_cast<size_t>(nSlots) * sizeof(int), BufferAlignmentBytes);
 }
 
