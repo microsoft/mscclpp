@@ -31,7 +31,7 @@ from mscclpp_benchmark.moe_bench.backends.unfused import UnfusedMoELayer
 from mscclpp_benchmark.moe_bench.config import ROUTING_PRESETS
 from mscclpp_benchmark.moe_bench.reference import CHECK_ATOL, CHECK_RTOL, ROUNDING_SLACK, compare_outputs
 from mscclpp_benchmark.moe_bench.results import stability_diagnostics
-from mscclpp_benchmark.moe_bench.routing import generate_routing, send_counts, traffic_summary
+from mscclpp_benchmark.moe_bench.routing import generate_routing, load_summary, send_counts, traffic_summary
 from mscclpp_benchmark.moe_bench.runner import (
     detect_distributed_env,
     execute_timed_loop,
@@ -719,3 +719,122 @@ def test_timed_loop_runner_stability_and_cuda_inputs(tmp_path, monkeypatch):
     )
     assert seen["device"] == "cuda:2" and seen["ids"].device == "cuda:2" and seen["ids"].dtype == "torch.int64"
     assert seen["weights"].device == "cuda:2" and seen["weights"].dtype == "torch.float32"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"routing": "lognormal", "expert_placement": "invalid"}, "expert_placement"),
+        ({"routing": "lognormal", "placement_noise": -0.1}, "placement_noise"),
+        ({"routing": "lognormal", "placement_noise": float("nan")}, "placement_noise"),
+        ({"routing": "lognormal", "placement_noise": True}, "placement_noise"),
+        ({"routing": "balanced", "expert_placement": "balanced"}, "expert_placement='balanced'"),
+        (
+            {"world_size": 4, "gpus_per_node": 4, "routing": "hot_last_rank", "expert_placement": "balanced"},
+            "expert_placement='balanced'",
+        ),
+        (
+            {"world_size": 4, "gpus_per_node": 4, "routing": "idle_half", "expert_placement": "balanced"},
+            "expert_placement='balanced'",
+        ),
+        (
+            {"world_size": 4, "gpus_per_node": 4, "routing": "local_heavy", "expert_placement": "balanced"},
+            "expert_placement='balanced'",
+        ),
+        (
+            {"world_size": 4, "gpus_per_node": 4, "routing": "remote_heavy", "expert_placement": "balanced"},
+            "expert_placement='balanced'",
+        ),
+        (
+            {"world_size": 8, "gpus_per_node": 4, "routing": "intra_node_heavy", "expert_placement": "balanced"},
+            "expert_placement='balanced'",
+        ),
+        (
+            {"world_size": 8, "gpus_per_node": 4, "routing": "cross_node_heavy", "expert_placement": "balanced"},
+            "expert_placement='balanced'",
+        ),
+    ],
+)
+def test_expert_placement_validation(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        MoEBenchConfig(**kwargs).validate()
+
+
+def test_balanced_expert_placement_behavior_and_noise():
+    def _collect_load(cfg: MoEBenchConfig):
+        counts = np.zeros(cfg.num_experts, dtype=np.int64)
+        for r in range(cfg.world_size):
+            plan = generate_routing(cfg, r)
+            assert plan.topk_ids.shape == (cfg.tokens_per_rank, cfg.top_k)
+            assert (plan.topk_ids >= 0).all() and (plan.topk_ids < cfg.num_experts).all()
+            assert (np.diff(np.sort(plan.topk_ids, axis=1), axis=1) > 0).all()
+            assert np.allclose(plan.topk_weights.sum(axis=1), 1.0, atol=1e-6)
+            assert np.array_equal(plan.topk_ids, generate_routing(cfg, r).topk_ids)
+            counts += np.bincount(plan.topk_ids.ravel(), minlength=cfg.num_experts)
+        return load_summary(counts.tolist(), cfg.world_size)
+
+    # Lognormal (sigma=1.2): balanced placement slashes rank imbalance while preserving heavy expert skew.
+    base = dict(
+        world_size=16,
+        gpus_per_node=8,
+        tokens_per_rank=128,
+        experts_per_rank=8,
+        top_k=8,
+        routing="lognormal",
+        lognormal_sigma=1.2,
+        seed=42,
+    )
+    ld_default = _collect_load(MoEBenchConfig(**base, expert_placement="default"))
+    ld_bal_0 = _collect_load(MoEBenchConfig(**base, expert_placement="balanced", placement_noise=0.0))
+    ld_bal_15 = _collect_load(MoEBenchConfig(**base, expert_placement="balanced", placement_noise=0.15))
+    ld_bal_50 = _collect_load(MoEBenchConfig(**base, expert_placement="balanced", placement_noise=0.5))
+
+    assert ld_bal_15["rank_max_over_mean"] < ld_default["rank_max_over_mean"]
+    assert ld_bal_0["rank_max_over_mean"] <= ld_bal_50["rank_max_over_mean"]
+    mean_exp = sum(ld_bal_15["assignments_per_expert"]) / (16 * 8)
+    assert ld_bal_15["max_expert_routes"] / mean_exp > 2.5
+
+    # Works across all 4 popularity-profile presets and world_size=1 (including top_k == num_experts with zero tail).
+    for preset in ("zipf", "zipf_skewed", "hot_experts", "lognormal"):
+        _collect_load(
+            MoEBenchConfig(
+                world_size=8,
+                gpus_per_node=4,
+                tokens_per_rank=32,
+                experts_per_rank=4,
+                top_k=4,
+                routing=preset,
+                expert_placement="balanced",
+                placement_noise=0.15,
+                seed=7,
+            )
+        )
+        _collect_load(
+            MoEBenchConfig(
+                world_size=1,
+                gpus_per_node=1,
+                tokens_per_rank=16,
+                experts_per_rank=4,
+                top_k=4,
+                routing=preset,
+                expert_placement="balanced",
+                placement_noise=0.15,
+                seed=7,
+            )
+        )
+
+    # CLI flags parse cleanly into MoEBenchConfig.
+    args = build_parser().parse_args(
+        [
+            "--routing",
+            "lognormal",
+            "--lognormal-sigma",
+            "1.2",
+            "--expert-placement",
+            "balanced",
+            "--placement-noise",
+            "0.2",
+        ]
+    )
+    cfg_cli = config_from_args(args, world_size=4, gpus_per_node=4)
+    assert cfg_cli.expert_placement == "balanced" and cfg_cli.placement_noise == pytest.approx(0.2)

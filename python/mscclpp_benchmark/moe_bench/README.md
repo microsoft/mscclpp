@@ -37,6 +37,11 @@ torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
   --routing zipf_skewed --volume ragged --graph layer --graph-batch 4 --check \
   --json-output out/megamoe.json
 
+# Skewed lognormal expert popularity with load-balanced rank placement
+torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
+  --backend unfused --comm mscclpp-ep --routing lognormal --lognormal-sigma 1.2 \
+  --expert-placement balanced --placement-noise 0.15 --tokens 128 --json-output out/eplb.json
+
 # Multi-node launch via srun or mpirun (export MASTER_ADDR reachable by all nodes)
 MASTER_ADDR=<head-node-ip> MASTER_PORT=29500 \
   srun --nodes=4 --ntasks-per-node=8 python -m mscclpp_benchmark.moe_bench \
@@ -73,6 +78,7 @@ Same-GPU: 26.0% | Same-node: 100.0% | Idle receivers: 0 | Busiest: rank 1 (1.07x
 | `--tokens`, `--hidden`, `--intermediate` | `128`, `4096`, `4608` | `flashinfer` requires `hidden` and `intermediate` divisible by 128 |
 | `--experts-per-rank`, `--num-experts`, `--top-k` | `16`, `None`, `8` | `num_experts = experts_per_rank * world_size`; `--num-experts` must divide evenly by `world_size` |
 | `--routing`, `--volume`, `--frame` | `balanced`, `uniform`, `0` | `--volume ragged` shifts top/bottom quarters by `±max(1, tokens // 4)` while conserving total tokens |
+| `--expert-placement`, `--placement-noise` | `default`, `0.15` | `balanced` assigns skewed popularity-profile experts (`zipf`, `zipf_skewed`, `hot_experts`, `lognormal`) across ranks to reduce per-rank load imbalance while preserving per-expert skew; `--placement-noise` (`>= 0`) controls estimation noise (`0` = exact load packing) |
 | `--comm`, `--comm-mode`, `--layout`, `--combine-mode` | `mscclpp-ep`, `latency`, auto, `rank_local_reduce` | `direct_send` requires `mscclpp-ep` + `latency` + `expert_major`; `nccl-ep` throughput requires even `capacity_tokens` and `--graph mlp\|none` |
 | `--compute`, `--weight-dtype`, `--activation-dtype` | `flashinfer`, `mxfp4`, `mxfp8` | `megamoe` supports `(mxfp4, mxfp8\|fp8_static)` and `(mxfp8, bf16)`; `--activation-scale` must be finite `> 0` and only for `fp8_static` |
 | `--input-mode`, `--combine-route-weights` / `--no-combine-route-weights`, `--sm-margin`, `--gate-up-clamp`, `--w4-profile`, `--cache-dir`, `--bootstrap-port`, `--bootstrap-retries` | `staged`, `false`, `32`, `-1.0`, `None`, `None`, `None`, `3` | MegaMoE options; omit `--w4-profile` for builtin AOT kernels; `--bootstrap-retries` sets bounded `TcpBootstrap.initialize` attempts (`>= 1`) |

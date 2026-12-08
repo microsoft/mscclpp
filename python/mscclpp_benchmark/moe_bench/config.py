@@ -43,6 +43,8 @@ class MoEBenchConfig:
     activation: str = "swiglu"
     routing: str = "balanced"
     volume: str = "uniform"
+    expert_placement: str = "default"
+    placement_noise: float = 0.15
     zipf_alpha: float = 1.2
     lognormal_sigma: float = 0.85
     hot_mass: float = 0.8
@@ -119,6 +121,25 @@ class MoEBenchConfig:
             or self.volume not in ("uniform", "ragged")
         ):
             raise ValueError("Invalid activation, routing preset, or volume mode")
+        if self.expert_placement not in ("default", "balanced"):
+            raise ValueError(f"expert_placement must be 'default' or 'balanced'; got {self.expert_placement!r}")
+        if (
+            isinstance(self.placement_noise, bool)
+            or not isinstance(self.placement_noise, (int, float))
+            or not math.isfinite(self.placement_noise)
+            or self.placement_noise < 0.0
+        ):
+            raise ValueError(f"placement_noise must be finite and >= 0; got {self.placement_noise!r}")
+        if self.expert_placement == "balanced" and self.routing not in (
+            "zipf",
+            "zipf_skewed",
+            "hot_experts",
+            "lognormal",
+        ):
+            raise ValueError(
+                f"expert_placement='balanced' is supported only for popularity-profile presets "
+                f"(zipf, zipf_skewed, hot_experts, lognormal); got routing={self.routing!r}"
+            )
         if not (
             math.isfinite(self.zipf_alpha)
             and self.zipf_alpha >= 0
@@ -225,6 +246,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--top-k", type=int, default=8)
     p.add_argument("--routing", choices=ROUTING_PRESETS, default="balanced")
     p.add_argument("--volume", choices=("uniform", "ragged"), default="uniform")
+    p.add_argument(
+        "--expert-placement",
+        choices=("default", "balanced"),
+        default="default",
+        help="Expert-to-rank placement for skewed popularity profiles (balanced uses noisy LPT packing)",
+    )
+    p.add_argument(
+        "--placement-noise",
+        type=float,
+        default=0.15,
+        help="Log-normal load estimation noise sigma for --expert-placement balanced (0 = ideal packing)",
+    )
     p.add_argument("--zipf-alpha", type=float, default=1.2)
     p.add_argument("--lognormal-sigma", type=float, default=0.85)
     p.add_argument("--hot-mass", type=float, default=0.8)
