@@ -6,6 +6,7 @@
 #include <array>
 #include <cstring>
 #include <mscclpp/core.hpp>
+#include <mscclpp/gpunetio_immediate_device.hpp>
 #include <sstream>
 
 #include "../framework.hpp"
@@ -61,6 +62,23 @@ class OpaqueRdmaProvider : public mscclpp::RdmaProvider {
 };
 
 }  // namespace
+
+TEST(GpuImmediateProtocolTest, AcknowledgmentWindowAndWrap) {
+  using Handle = mscclpp::detail::GpuNetIoImmediateDeviceHandle;
+  uint64_t next = 0;
+  EXPECT_TRUE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 6, 5, 9, next));
+  EXPECT_EQ(next, 6);
+  const uint64_t beforeWrap = Handle::sequenceMask - 1ULL;
+  EXPECT_TRUE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 2, beforeWrap, beforeWrap + 4, next));
+  EXPECT_EQ(next, beforeWrap + 4);
+  EXPECT_TRUE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 69, 5, 69, next));
+  EXPECT_EQ(next, 69);
+  EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::commandTag | 6, 5, 9, next));
+  EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 5, 5, 9, next));
+  EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 10, 5, 9, next));
+  EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 6, 9, 5, next));
+  EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 6, 5, 5 + Handle::compactWindow + 1, next));
+}
 
 class LocalCommunicatorTest : public ::mscclpp::test::TestCase {
  protected:
