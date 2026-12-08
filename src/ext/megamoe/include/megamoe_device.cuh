@@ -16,6 +16,7 @@
 #include "hal/primitives.cuh"
 #include "hal/tcgen05.cuh"
 #include "megamoe_kernel.hpp"
+#include "megamoe_net.cuh"
 #include "megamoe_trace.cuh"
 
 namespace mscclpp::megamoe {
@@ -56,14 +57,55 @@ struct KernelLaunchConfig<WeightDtype::Mxfp8, Local> {
                 256 * ComputeRegisters + (NumThreads - 256) * MinTransferRegisters <= NumThreads * EntryRegisters);
 };
 
+// With an inter-rack path, the first idle warp past the dispatch warps runs the network agent (megamoe_net.cuh).
+constexpr int W4NetAgentWarp = W4A8WarpSchedule::DispatchEnd;
+constexpr bool W4NetAgent = W4NetAgentWarp < W4NumWarps;
+// When the idle warps past the dispatch warps form whole warpgroups that can keep W4NetAgentRegisters, enough for
+// GPUNetIO posting, the agent also returns results during the GEMM; otherwise its CTA returns them afterwards.
+constexpr int W4NetAgentRegisters = KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
+constexpr bool W4NetAgentPosts =
+    W4NetAgent && !W4OffloadOutputStore && W4NetAgentWarp % 4 == 0 &&
+    W4EpilogueWarps * 32 * W4EpilogueRegisters + 128 * W4TransferRegisters +
+            W4DispatchWarps * 32 * MinTransferRegisters + (W4NumWarps - W4NetAgentWarp) * 32 * W4NetAgentRegisters <=
+        KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads * KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
+
+template <class Schedule, int LocalMode, class KernelParams>
+constexpr bool UseOutputOffload =
+    (LocalMode == 0) && KernelParams::WeightMxfp4 &&
+    (KernelParams::Tiles::K >= 256 || KernelParams::Collective::OffloadOutputStore) &&
+    (KernelParams::Collective::DispatchWarps >= 4) && (KernelParams::Collective::EpilogueTokens == 32) &&
+    ((Schedule::EpilogueEnd - Schedule::EpilogueBegin) == 4) && ((Schedule::NumWarps - Schedule::DispatchEnd) >= 4);
+
 struct Control {
   uint64_t epoch;
   int numTokenTiles;
   uint32_t residentGridSyncState;
+  // Token tiles [netFirstTileIdx, netEndTileIdx) hold the network segments (routeSegmentAt); both are numTokenTiles
+  // without a network path.
+  int netFirstTileIdx;
+  int netEndTileIdx;
 };
+
+// With an inter-rack path, each local expert's rows form two segments: rows of sources in the local rack, then rows of
+// network sources. Segment s holds local expert s % nLocalExperts (megamoe_net.hpp).
+__host__ __device__ constexpr int routeSegments(int nLocalExperts, bool net) {
+  return net ? 2 * nLocalExperts : nLocalExperts;
+}
+
+// Route segment at layout position `position`: tiles and dispatch take the local-rack segments of the first
+// `leadExperts` experts, then every network segment, then the remaining local-rack segments. The lead covers the
+// arrival of the network rows, after which the network rows go through FC1 and FC2 first, so their rack partial sums
+// leave while the local-rack rows run (SequentialTaskSchedulePolicy). `netExperts` is 0 without a network path.
+__host__ __device__ constexpr int routeSegmentAt(int position, int leadExperts, int netExperts) {
+  if (!netExperts || position < leadExperts) return position;
+  if (position < leadExperts + netExperts) return netExperts + position - leadExperts;
+  return position - netExperts;
+}
 
 // Routing exchanges a rank's routes in chunks of one route per kernel thread; even an empty batch has one chunk.
 constexpr int RouteChunk = KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads;
+// Network messages size their per-chunk count tables for the smallest routing chunk.
+static_assert(RouteChunk >= NetMinRouteChunk);
 
 __host__ __device__ constexpr int numRouteChunks(int routes) {
   return routes > RouteChunk ? routes / RouteChunk + (routes % RouteChunk != 0) : 1;
@@ -369,6 +411,7 @@ struct KernelParameters {
   Resource<hal::TaskDivmod> fc2TaskDivisor;
   Resource<typename Types::Mainloop::Params> fc1;
   Resource<typename Types::Mainloop::Params> fc2;
+  Resource<NetDevice> net;
 };
 
 struct KernelThreadLocation {
@@ -397,9 +440,16 @@ MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
   configuration.hidden = Hidden;
   configuration.intermediate = Intermediate;
   using View = KernelParameters<typename KernelParams::Collective, true, ActDtype>;
-  return View{configuration,    parameters.symmetric,      parameters.workspace,      parameters.local,
-              parameters.peers, parameters.fc1TaskDivisor, parameters.fc2TaskDivisor, parameters.fc1,
-              parameters.fc2};
+  return View{configuration,
+              parameters.symmetric,
+              parameters.workspace,
+              parameters.local,
+              parameters.peers,
+              parameters.fc1TaskDivisor,
+              parameters.fc2TaskDivisor,
+              parameters.fc1,
+              parameters.fc2,
+              parameters.net};
 }
 
 // Routing scratch words ahead of the cached routes: four per-expert arrays, two per-rank arrays, a batch of
@@ -441,7 +491,8 @@ MSCCLPP_DEVICE_INLINE bool syncPeerPartialOutputs(const KernelParams& params, bo
   if (blockIdx.x == 0 && threadIdx.x == 0) {
     *at<uint64_t>(params.local, params.symmetric.epoch) = params.workspace.control->epoch;
   }
-  if (threadIdx.x < params.config.worldSize) {
+  // Network peers return their results over the rail instead (megamoe_net.hpp).
+  if (threadIdx.x < params.config.worldSize && !params.net.isNet(threadIdx.x)) {
     // Only CTA0 consumes the peer notification; followers observe the same epoch.
     if (blockIdx.x == 0) {
       signalAndWait(params, threadIdx.x);

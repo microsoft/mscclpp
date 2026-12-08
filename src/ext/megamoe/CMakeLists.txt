@@ -85,6 +85,8 @@ install(FILES
     include/megamoe_kernel.hpp
     include/megamoe_mma.cuh
     include/megamoe_routing.cuh
+    include/megamoe_net.hpp
+    include/megamoe_net.cuh
     include/megamoe_specialization.hpp
     include/megamoe_tasks.cuh
     include/megamoe_trace.cuh

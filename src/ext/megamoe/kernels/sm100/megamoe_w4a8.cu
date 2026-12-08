@@ -51,10 +51,15 @@ __global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
   initW4A8StaticScaleStage<ActDtype, Types>(sharedStorage);
 
   // 3. Execute warp-specialized roles.
-  dispatchW4A8WarpRole<Types>(threadLoc.warpIdx, [&]<WarpRole Role>() {
+  dispatchW4A8WarpRole<Types>(threadLoc.warpIdx, params.net.nNet != 0, [&]<WarpRole Role>() {
     if constexpr (Role == WarpRole::Dispatch) {
       runDispatchRole<Hidden, Types::DispatchChunk, Types::DispatchStages>(params, sharedStorage, threadLoc.warpIdx,
                                                                            nTokens, input, inputScales, scores);
+    } else if constexpr (Role == WarpRole::NetAgent || Role == WarpRole::NetAgentPosting) {
+      // CTA i < nNet serves the rail peer of remote rack i: an idle warp past the dispatch warps runs its network
+      // agent during the GEMM, which also returns the source's results when its warpgroup can post.
+      if (int(blockIdx.x) < params.net.nNet)
+        netAgent(params.net, blockIdx.x, params.workspace.control->epoch, Role == WarpRole::NetAgentPosting);
     } else if constexpr (Role == WarpRole::OutputOffload) {
       runOutputStoreOffloadRole<Schedule>(params, sharedStorage, threadLoc.warpIdx, threadLoc.laneIdx, Hidden, output,
                                           nTokens);
