@@ -56,10 +56,13 @@ struct KernelLaunchConfig<WeightDtype::Mxfp8, Local> {
                 256 * ComputeRegisters + (NumThreads - 256) * MinTransferRegisters <= NumThreads * EntryRegisters);
 };
 
+constexpr uint64_t BulkReduceRingDepth = 2;
+
 struct Control {
   uint64_t epoch;
   int numTokenTiles;
   uint32_t residentGridSyncState;
+  int slotDirtyTokens[BulkReduceRingDepth];
 };
 
 // Routing exchanges a rank's routes in chunks of one route per kernel thread; even an empty batch has one chunk.
@@ -99,54 +102,66 @@ struct alignas(8) TokenTile {
 
 static_assert(sizeof(TokenTile) == sizeof(uint2));
 
-// Partitions an expert's routed tokens into greedy full TileN tiles followed by one tail tile.
-template <int TileN_>
+// Partitions an expert's routed tokens into greedy full MaxTokensPerTile tiles followed by one tail tile,
+// placing each tile at a TileN-row workspace pitch.
+template <int TileN_, int MaxTokensPerTile_ = TileN_>
 struct GreedyTokenTilePolicy {
   static constexpr int TileN = TileN_;
-  static constexpr bool HasUniformFullTiles = true;
+  static constexpr int MaxTokensPerTile = MaxTokensPerTile_;
+  static constexpr bool HasUniformFullTiles = (MaxTokensPerTile == TileN);
+  static_assert(MaxTokensPerTile > 0 && MaxTokensPerTile <= TileN);
 
-  __host__ __device__ static constexpr int numTiles(int nExpertTokens) { return (nExpertTokens + TileN - 1) / TileN; }
+  __host__ __device__ static constexpr int numTiles(int nExpertTokens) {
+    return (nExpertTokens + MaxTokensPerTile - 1) / MaxTokensPerTile;
+  }
 
-  __host__ __device__ static constexpr int numTokensPerTile(int) { return TileN; }
+  __host__ __device__ static constexpr int numTokensPerTile(int) { return MaxTokensPerTile; }
 
   __host__ __device__ static constexpr int numTokensInTile(int nExpertTokens, int tileIdxInExpert, int) {
-    const int remaining = nExpertTokens - tileIdxInExpert * TileN;
-    return remaining < TileN ? remaining : TileN;
+    const int remaining = nExpertTokens - tileIdxInExpert * MaxTokensPerTile;
+    return remaining < MaxTokensPerTile ? remaining : MaxTokensPerTile;
   }
 
   __host__ __device__ static constexpr int routeIdx(int firstTileIdx, int, int tokenIdxInExpert) {
-    return firstTileIdx * TileN + tokenIdxInExpert;
+    if constexpr (HasUniformFullTiles) return firstTileIdx * TileN + tokenIdxInExpert;
+    const int tileInExpert = tokenIdxInExpert / MaxTokensPerTile;
+    const int tokenInTile = tokenIdxInExpert - tileInExpert * MaxTokensPerTile;
+    return (firstTileIdx + tileInExpert) * TileN + tokenInTile;
   }
 
   template <int DispatchWarps>
   __host__ __device__ static constexpr int numDispatchGroupsPerTile(int) {
-    return (TileN + DispatchWarps - 1) / DispatchWarps;
+    return (MaxTokensPerTile + DispatchWarps - 1) / DispatchWarps;
   }
 
   template <int DispatchWarps>
   __host__ __device__ static constexpr int numDispatchGroups(int nExpertTokens) {
-    constexpr int groupsPerTile = (TileN + DispatchWarps - 1) / DispatchWarps;
-    const int nFullTiles = nExpertTokens / TileN;
-    const int nTailTokens = nExpertTokens - nFullTiles * TileN;
+    constexpr int groupsPerTile = (MaxTokensPerTile + DispatchWarps - 1) / DispatchWarps;
+    const int nFullTiles = nExpertTokens / MaxTokensPerTile;
+    const int nTailTokens = nExpertTokens - nFullTiles * MaxTokensPerTile;
     return nFullTiles * groupsPerTile + (nTailTokens + DispatchWarps - 1) / DispatchWarps;
   }
 };
 
-// Evenly partitions multi-tile experts into TokenAlignment-aligned tiles while keeping the total tile count unchanged.
-template <int TileN_, int TokenAlignment = 32>
+// Evenly partitions multi-tile experts into TokenAlignment-aligned tiles capped at MaxTokensPerTile while placing
+// each tile at a TileN-row workspace pitch.
+template <int TileN_, int MaxTokensPerTile_ = TileN_, int TokenAlignment = 32>
 struct BalancedTokenTilePolicy {
   static constexpr int TileN = TileN_;
+  static constexpr int MaxTokensPerTile = MaxTokensPerTile_;
   static constexpr bool HasUniformFullTiles = false;
-  static_assert(TileN % TokenAlignment == 0);
+  static_assert(MaxTokensPerTile > 0 && MaxTokensPerTile <= TileN && MaxTokensPerTile % TokenAlignment == 0);
 
-  __host__ __device__ static constexpr int numTiles(int nExpertTokens) { return (nExpertTokens + TileN - 1) / TileN; }
+  __host__ __device__ static constexpr int numTiles(int nExpertTokens) {
+    return (nExpertTokens + MaxTokensPerTile - 1) / MaxTokensPerTile;
+  }
 
   __host__ __device__ static constexpr int numTokensPerTile(int nExpertTokens) {
     const int nTiles = numTiles(nExpertTokens);
-    if (nTiles <= 1) return TileN;
+    if (nTiles <= 1) return MaxTokensPerTile;
     const int perTile = (nExpertTokens + nTiles - 1) / nTiles;
     const int aligned = (perTile + TokenAlignment - 1) & ~(TokenAlignment - 1);
-    return aligned < TileN ? aligned : TileN;
+    return aligned < MaxTokensPerTile ? aligned : MaxTokensPerTile;
   }
 
   __host__ __device__ static constexpr int numTokensInTile(int nExpertTokens, int tileIdxInExpert,
@@ -180,8 +195,10 @@ struct BalancedTokenTilePolicy {
 
 template <class KernelParams>
 using SelectTokenTilePolicy =
-    std::conditional_t<KernelParams::Collective::BalancedTokenTiles, BalancedTokenTilePolicy<KernelParams::Tiles::N>,
-                       GreedyTokenTilePolicy<KernelParams::Tiles::N>>;
+    std::conditional_t<KernelParams::Collective::BalancedTokenTiles,
+                       BalancedTokenTilePolicy<KernelParams::Tiles::N, KernelParams::Collective::EffectiveTileN,
+                                               KernelParams::Collective::BalancedTokenAlignment>,
+                       GreedyTokenTilePolicy<KernelParams::Tiles::N, KernelParams::Collective::EffectiveTileN>>;
 
 struct Task {
   bool isFc1;
@@ -251,8 +268,7 @@ struct DispatchStorage {
   alignas(128) uint8_t tiles[Types::DispatchWarps][NumStages][Types::DispatchChunk];
   BulkBarrier barriers[Types::DispatchWarps][NumStages];
   alignas(128) uint8_t scales[Types::DispatchWarps][NumStages][ScaleStageBytes];
-  uint32_t arrivals;
-  uint32_t publishedPhase;
+  uint32_t liveRows[2][Types::DispatchWarps];
 };
 
 struct EmptyStorage {};
@@ -367,6 +383,7 @@ struct KernelParameters {
   const uint64_t* peers;
   Resource<hal::TaskDivmod> fc1TaskDivisor;
   Resource<hal::TaskDivmod> fc2TaskDivisor;
+  Resource<hal::TaskDivmod> stepTaskDivisor;
   Resource<typename Types::Mainloop::Params> fc1;
   Resource<typename Types::Mainloop::Params> fc2;
 };
@@ -397,8 +414,15 @@ MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
   configuration.hidden = Hidden;
   configuration.intermediate = Intermediate;
   using View = KernelParameters<typename KernelParams::Collective, true, ActDtype>;
-  return View{configuration,    parameters.symmetric,      parameters.workspace,      parameters.local,
-              parameters.peers, parameters.fc1TaskDivisor, parameters.fc2TaskDivisor, parameters.fc1,
+  return View{configuration,
+              parameters.symmetric,
+              parameters.workspace,
+              parameters.local,
+              parameters.peers,
+              parameters.fc1TaskDivisor,
+              parameters.fc2TaskDivisor,
+              parameters.stepTaskDivisor,
+              parameters.fc1,
               parameters.fc2};
 }
 
@@ -428,6 +452,11 @@ MSCCLPP_DEVICE_INLINE void signalAndWait(const KernelParams& params, int peer) {
                          at<uint64_t>(params.local, params.symmetric.expectedPeerSignals) + peer);
 }
 
+__host__ __device__ constexpr bool useBulkReduceCombine(const Config& c) {
+  return !c.computeOnly && !c.combineRouteWeights && c.topK >= int(BulkReduceRingDepth) && c.maxTokens >= 512 &&
+         c.weightDtype == WeightDtype::Mxfp4 && c.activationDtype == ActivationDtype::Mxfp8;
+}
+
 // Synchronizes the resident grid and waits until all peer ranks have completed their partial-output stores for this
 // epoch. Returns false for follower CTAs without downstream work so they can exit early after the grid barrier.
 template <class KernelParams>
@@ -438,19 +467,21 @@ MSCCLPP_DEVICE_INLINE bool syncPeerPartialOutputs(const KernelParams& params, bo
     traceKernel(KernelTracePhase::OutputJoin, false);
     return false;
   }
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    *at<uint64_t>(params.local, params.symmetric.epoch) = params.workspace.control->epoch;
-  }
-  if (threadIdx.x < params.config.worldSize) {
-    // Only CTA0 consumes the peer notification; followers observe the same epoch.
-    if (blockIdx.x == 0) {
+  const uint64_t epoch = params.workspace.control->epoch;
+  if (blockIdx.x == 0) {
+    if (threadIdx.x < params.config.worldSize && threadIdx.x != params.config.rank) {
       signalAndWait(params, threadIdx.x);
-    } else if (threadIdx.x != params.config.rank) {
-      hal::waitAtLeast<uint64_t, scopeSystem>(at<uint64_t>(params.local, params.symmetric.peerSignals) + threadIdx.x,
-                                              params.workspace.control->epoch);
     }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      hal::storeRelease<uint64_t, scopeDevice>(at<uint64_t>(params.local, params.symmetric.epoch), epoch);
+    }
+  } else {
+    if (threadIdx.x == 0) {
+      hal::waitAtLeast<uint64_t, scopeDevice>(at<uint64_t>(params.local, params.symmetric.epoch), epoch);
+    }
+    __syncthreads();
   }
-  __syncthreads();
   traceKernel(KernelTracePhase::OutputJoin, false);
   return true;
 }

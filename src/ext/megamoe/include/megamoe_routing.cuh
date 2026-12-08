@@ -375,6 +375,7 @@ template <class KernelParams>
 __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingScratch* scratch = nullptr) {
   using PartitionPolicy = SelectTokenTilePolicy<KernelParams>;
   constexpr int RoutingTileN = PartitionPolicy::TileN;
+  constexpr int MaxTokensPerTile = PartitionPolicy::MaxTokensPerTile;
   constexpr bool ExpertMajor = KernelParams::Collective::ExpertMajorTasks;
 
   const auto& workspace = params.workspace;
@@ -405,14 +406,14 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingS
       }
     }
 
-    const bool weightEvictNormal = numExpertTokens > RoutingTileN;
+    const bool weightEvictNormal = numExpertTokens > MaxTokensPerTile;
     for (int tileInExpert = blockIdx.x; tileInExpert < numExpertTiles; tileInExpert += gridDim.x) {
       int tileGroupSizeLog2 = 0;
       int tileIdxInGroup = 0;
       if constexpr (ExpertMajor) {
-        constexpr int MaxGroupTiles = 512 / RoutingTileN > 4 ? 512 / RoutingTileN : 4;
+        constexpr int MaxGroupTiles = 512 / MaxTokensPerTile > 4 ? 512 / MaxTokensPerTile : 4;
         constexpr int MaxTileGroupSizeLog2 = floorLog2(MaxGroupTiles);
-        computeTileGroupInfo<MaxGroupTiles, MaxTileGroupSizeLog2>(tileInExpert, numExpertTokens / RoutingTileN,
+        computeTileGroupInfo<MaxGroupTiles, MaxTileGroupSizeLog2>(tileInExpert, numExpertTokens / MaxTokensPerTile,
                                                                   tileGroupSizeLog2, tileIdxInGroup);
       }
       const int numTokensInTile = PartitionPolicy::numTokensInTile(numExpertTokens, tileInExpert, maxTokensPerTile);

@@ -104,17 +104,25 @@ struct LaggedInterleavedTaskSchedulePolicy {
     }
     if (taskOrdinal < steadyEndOrdinal) {
       const int steadyOffset = taskOrdinal - prologueTasks;
-      const int stepIdx = steadyOffset / tasksPerStep;
-      const int stepRem = steadyOffset - stepIdx * tasksPerStep;
+      int stepIdx = 0;
+      int stepRem = 0;
+      params.stepTaskDivisor(stepIdx, stepRem, steadyOffset);
       if (stepRem < nFc1Tiles) {
         return ScheduledTaskCoord{true, TileLag + stepIdx, stepRem};
       }
-      return ScheduledTaskCoord{false, stepIdx, stepRem - nFc1Tiles};
+      int mTileIdx = stepRem - nFc1Tiles;
+      if ((nFc2Tiles & (nFc2Tiles - 1)) == 0) {
+        mTileIdx ^= (params.config.rank & (nFc2Tiles - 1));
+      }
+      return ScheduledTaskCoord{false, stepIdx, mTileIdx};
     }
     const int tailOrdinal = taskOrdinal - steadyEndOrdinal;
     int tailTileOffset = 0;
     int mTileIdx = 0;
     params.fc2TaskDivisor(tailTileOffset, mTileIdx, tailOrdinal);
+    if ((nFc2Tiles & (nFc2Tiles - 1)) == 0) {
+      mTileIdx ^= (params.config.rank & (nFc2Tiles - 1));
+    }
     return ScheduledTaskCoord{false, nSteadySteps + tailTileOffset, mTileIdx};
   }
 };
@@ -139,7 +147,9 @@ constexpr int InterleavePrologueRows = DefaultInterleaveTileLag * 128;
 constexpr int InterleaveMinRowsPerExpert = 2 * 128;
 
 template <class KernelParams>
-constexpr int InterleaveTileLag = (InterleavePrologueRows + KernelParams::Tiles::N - 1) / KernelParams::Tiles::N;
+constexpr int InterleaveTileLag = (KernelParams::WeightMxfp4 && KernelParams::Tiles::N == 256)
+                                      ? 8
+                                      : (InterleavePrologueRows + KernelParams::Tiles::N - 1) / KernelParams::Tiles::N;
 
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE bool shouldInterleaveTasks(int nTokenTiles, int nLocalExperts) {

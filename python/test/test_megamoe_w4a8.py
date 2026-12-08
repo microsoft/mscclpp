@@ -91,6 +91,7 @@ def test_packaged_profiles_contain_gb300_and_gb200_ep32_token_buckets():
     gb200_entries = profile["GB200"]["entries"]
     assert len(gb200_entries) == 3
     assert {entry["match"]["max_tokens"] for entry in gb200_entries} == {320, 640, 1280}
+    expected_tile_n = {320: 192, 640: 192, 1280: 256}
     for entry in gb200_entries:
         assert entry["match"] == {
             "world_size": 32,
@@ -101,26 +102,33 @@ def test_packaged_profiles_contain_gb300_and_gb200_ep32_token_buckets():
             "top_k": 8,
             "gate_up_clamp": "negative",
         }
-        assert entry["config"]["tile_n"] == 192
+        assert entry["config"]["tile_n"] == expected_tile_n[entry["match"]["max_tokens"]]
 
 
-@pytest.mark.parametrize("max_tokens", [320, 640, 1280])
+@pytest.mark.parametrize(
+    "max_tokens,tile_n,load_stages,dispatch_chunk,dispatch_stages",
+    [
+        (320, 192, 6, 4096, 1),
+        (640, 192, 6, 4096, 1),
+        (1280, 256, 5, 2048, 2),
+    ],
+)
 @pytest.mark.parametrize("device_name", ["GB200", "NVIDIA GB200"])
-def test_packaged_gb200_ep32_n192_policy(max_tokens, device_name):
+def test_packaged_gb200_ep32_policy(max_tokens, tile_n, load_stages, dispatch_chunk, dispatch_stages, device_name):
     config = _config(tokens=max_tokens, num_experts=4 * 32)
     assert resolve_w4a8_kernel_config(config, device_name=device_name) == W4A8KernelConfig(
-        tile_n=192,
+        tile_n=tile_n,
         tile_k=128,
-        load_stages=6,
+        load_stages=load_stages,
         num_warps=16,
         transfer_registers=128,
         load_warps=2,
         epilogue_tokens=32,
         epilogue_warps=4,
         epilogue_registers=224,
-        dispatch_chunk=4096,
+        dispatch_chunk=dispatch_chunk,
         dispatch_warps=4,
-        dispatch_stages=1,
+        dispatch_stages=dispatch_stages,
         fixed_token_count=False,
         expert_major_tasks=False,
         cache_weights=False,

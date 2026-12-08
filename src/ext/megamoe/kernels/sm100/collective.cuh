@@ -22,12 +22,18 @@ struct ProblemShape {
   int l;
 };
 
-// SM10x SMs provide 512 TMEM columns per SM; reserve 64 columns for block-scaled SFA/SFB staging so accumulator stages
-// scale uniformly across TileN in {128, 192, 256} (3 stages for N128, 2 for N192, 1 for N256).
-constexpr int numAccumStages(int tileN) {
+// Effective token-tile cap and TMEM accumulator stride: decouple from the 256-row workspace pitch
+// so TileN=256 retains double-buffered AccumStages=2 while fitting 2 * EffectiveTileN + scale columns <= 512.
+constexpr int effectiveTileN(int tileN) { return tileN == 256 ? 240 : tileN; }
+
+// SM10x SMs provide 512 TMEM columns per SM; place block-scaled SFA/SFB columns immediately after the
+// accumulator stages so EffectiveTileN in {224, 240} under TileN=256 retains AccumStages=2.
+constexpr int numAccumStages(int tileN, int tileK = 128) {
   constexpr int TmemColumns = hal::ActiveArch::TmemColumns;
-  constexpr int ScaleFactorReserveCols = 64;
-  const int stages = (TmemColumns - ScaleFactorReserveCols) / tileN;
+  const int effN = effectiveTileN(tileN);
+  const int numSfbRowAtoms = (tileN + 127) / 128;
+  const int scaleCols = (tileK / 32) * (1 + numSfbRowAtoms);
+  const int stages = (TmemColumns - scaleCols) / effN;
   return stages < 1 ? 1 : (stages > 3 ? 3 : stages);
 }
 
@@ -57,6 +63,8 @@ struct W8A16CollectiveTypesT {
   static constexpr bool SpreadClusterScheduling = false;
   static constexpr bool WeightMxfp4 = false;
   static constexpr bool LocalExpert = Local;
+  static constexpr int EffectiveTileN = 128;
+  static constexpr int BalancedTokenAlignment = 32;
   using WarpSchedule = W8A16WarpSchedule<Local>;
   using Tiles = TileConfig<128, 128>;
   using Mainloop = W8A16Mainloop;
@@ -88,7 +96,9 @@ struct W4A8CollectiveTypesT {
   static constexpr bool WeightMxfp4 = true;
   static constexpr bool LocalExpert = false;
   static constexpr int ClusterSize = W4ClusterSize;
-  static constexpr int AccumStages = numAccumStages(TileN_);
+  static constexpr int EffectiveTileN = effectiveTileN(TileN_);
+  static constexpr int BalancedTokenAlignment = (EffectiveTileN % 32 == 0) ? 32 : 16;
+  static constexpr int AccumStages = numAccumStages(TileN_, TileK_);
   using WarpSchedule = W4A8WarpScheduleT<NumWarps, EpilogueWarps, DispatchWarps>;
   using Tiles = TileConfig<TileN_, TileK_>;
   using Mainloop = W4A8Mainloop<TileN_, TileK_, LoadStages_, W4ClusterSize, BalancedTokenTiles>;

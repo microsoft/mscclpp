@@ -161,10 +161,6 @@ MSCCLPP_DEVICE_INLINE void initDispatchStorage(Storage& sharedStorage, int warpI
 #if MSCCLPP_BULK_AVAILABLE
   if (warpIdx >= Schedule::DispatchBegin && warpIdx < Schedule::DispatchEnd) {
     const int localWarp = warpIdx - Schedule::DispatchBegin;
-    if (laneIdx == 0 && localWarp == 0) {
-      sharedStorage.dispatch.arrivals = 0;
-      sharedStorage.dispatch.publishedPhase = 0;
-    }
     constexpr int NumBarriers = std::extent_v<decltype(sharedStorage.dispatch.barriers), 1>;
     static_assert(NumBarriers >= DispatchStages && NumBarriers <= WARP_SIZE);
     if (laneIdx < NumBarriers) sharedStorage.dispatch.barriers[localWarp][laneIdx].relaxedInit();
@@ -310,48 +306,44 @@ MSCCLPP_DEVICE_INLINE void transferDispatchRowChunk(const KernelParams& params, 
 #endif
 }
 
+constexpr uint32_t DispatchPublishBarrier = hal::FirstUserBarrierId + 2u;
+
 template <class Types, class DispatchStorage>
-MSCCLPP_DEVICE_INLINE void publishDispatchChunk(DispatchStorage& dispatch, int localWarp, int* readyFlag, bool hasRow,
-                                                uint32_t phase) {
+MSCCLPP_DEVICE_INLINE void publishDispatchChunk(DispatchStorage& dispatch, int localWarp, int laneIdx, int* readyFlag,
+                                                bool hasRow, uint32_t slot) {
 #if MSCCLPP_BULK_AVAILABLE
-  // Every warp arrives, including padded rows; only live rows contribute to readiness.
-  constexpr uint32_t Arrival = 1u << 16;
-  const uint32_t contribution = Arrival + uint32_t(hasRow);
-  hal::atomicAddSharedRelease(&dispatch.arrivals, contribution);
-  if (localWarp == 0) {
-    uint32_t ready;
-    POLL_MAYBE_JAILBREAK((ready = atomicLoad<uint32_t, cuda::thread_scope_block>(
-                              &dispatch.arrivals, memoryOrderAcquire)) < Types::DispatchWarps * Arrival,
-                         SpinLimit);
-    const uint32_t nLiveRows = ready & (Arrival - 1);
+  // Every dispatch warp arrives, including padded rows; only live rows contribute to readiness.
+  if (laneIdx == 0) dispatch.liveRows[slot][localWarp] = uint32_t(hasRow);
+  hal::namedBarrierSync(Types::DispatchWarps * WARP_SIZE, DispatchPublishBarrier);
+  if (localWarp == 0 && laneIdx == 0) {
+    uint32_t nLiveRows = 0;
+#pragma unroll
+    for (int w = 0; w < Types::DispatchWarps; ++w) {
+      nLiveRows += dispatch.liveRows[slot][w];
+    }
     if (nLiveRows) hal::atomicAddGlobalRelease(readyFlag, nLiveRows);
-    hal::atomicResetSharedRelaxed(&dispatch.arrivals);
-    atomicStore<uint32_t, cuda::thread_scope_block>(&dispatch.publishedPhase, phase, memoryOrderRelease);
-  } else {
-    // Wait for the leader before reusing the shared counter for the next chunk.
-    POLL_MAYBE_JAILBREAK(
-        (atomicLoad<uint32_t, cuda::thread_scope_block>(&dispatch.publishedPhase, memoryOrderAcquire) != phase),
-        SpinLimit);
   }
 #endif
 }
 
 template <class Policy, class Types, class DispatchStorage>
-concept DispatchPublishPolicy =
-    requires(DispatchStorage& dispatch, int localWarp, int* readyFlag, bool hasRow, uint32_t& publicationPhase) {
-      { Policy::SkipInactiveRowEarly } -> std::convertible_to<bool>;
-      Policy::template publishChunk<Types>(dispatch, localWarp, readyFlag, hasRow, publicationPhase);
-    };
+concept DispatchPublishPolicy = requires(DispatchStorage& dispatch, int localWarp, int laneIdx, int* readyFlag,
+                                         bool hasRow, uint32_t& publicationPhase) {
+  { Policy::SkipInactiveRowEarly } -> std::convertible_to<bool>;
+  Policy::template publishChunk<Types>(dispatch, localWarp, laneIdx, readyFlag, hasRow, publicationPhase);
+};
 
-// Coalesces chunk-readiness arrivals of all CTA dispatch warps in shared memory before one leader updates global state.
+// Coalesces chunk-readiness arrivals of all CTA dispatch warps via a hardware named barrier before one leader updates
+// global state.
 struct CoalescedDispatchPublishPolicy {
   static constexpr bool SkipInactiveRowEarly = false;
 
   template <class Types, class DispatchStorage>
-  MSCCLPP_DEVICE_INLINE static void publishChunk(DispatchStorage& dispatch, int localWarp, int* readyFlag, bool hasRow,
-                                                 uint32_t& publicationPhase) {
+  MSCCLPP_DEVICE_INLINE static void publishChunk(DispatchStorage& dispatch, int localWarp, int laneIdx, int* readyFlag,
+                                                 bool hasRow, uint32_t& publicationPhase) {
+    const uint32_t slot = publicationPhase & 1u;
     publicationPhase ^= 1u;
-    publishDispatchChunk<Types>(dispatch, localWarp, readyFlag, hasRow, publicationPhase);
+    publishDispatchChunk<Types>(dispatch, localWarp, laneIdx, readyFlag, hasRow, slot);
   }
 };
 
@@ -360,8 +352,9 @@ struct PerWarpDispatchPublishPolicy {
   static constexpr bool SkipInactiveRowEarly = true;
 
   template <class Types, class DispatchStorage>
-  MSCCLPP_DEVICE_INLINE static void publishChunk(DispatchStorage&, int, int* readyFlag, bool hasRow, uint32_t&) {
-    if (hasRow) hal::atomicAddGlobalRelease(readyFlag);
+  MSCCLPP_DEVICE_INLINE static void publishChunk(DispatchStorage&, int, int laneIdx, int* readyFlag, bool hasRow,
+                                                 uint32_t&) {
+    if (laneIdx == 0 && hasRow) hal::atomicAddGlobalRelease(readyFlag);
   }
 };
 
@@ -431,11 +424,9 @@ MSCCLPP_DEVICE_INLINE void stageExpertTokensWithPolicy(const KernelParams& param
             params, sharedStorage, localWarp, laneIdx, rowIdx, chunkIdx, nChunks, hidden, rowBytes, loadPhaseBits,
             nRuntimeTokens, directInput, directInputScale);
       }
-      if (laneIdx == 0) {
-        int* readyFlag = inputChunkReadyFlag<Types>(workspace, hidden, tileIdx, chunkIdx);
-        PublishPolicy::template publishChunk<Types>(sharedStorage.dispatch, localWarp, readyFlag, hasRow,
-                                                    publicationPhase);
-      }
+      int* readyFlag = laneIdx == 0 ? inputChunkReadyFlag<Types>(workspace, hidden, tileIdx, chunkIdx) : nullptr;
+      PublishPolicy::template publishChunk<Types>(sharedStorage.dispatch, localWarp, laneIdx, readyFlag, hasRow,
+                                                  publicationPhase);
       __syncwarp();
     }
   }

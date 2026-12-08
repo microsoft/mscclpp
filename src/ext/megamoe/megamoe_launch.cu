@@ -65,6 +65,7 @@ Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   bytes = 0;
   const bool isW4 = c.weightDtype == WeightDtype::Mxfp4;
   const size_t tileN = isW4 ? W4TileN : 128;
+  const size_t effectiveTileN = isW4 ? W4A8CollectiveTypes::EffectiveTileN : 128;
   const size_t tokenStride = isW4 ? W4TokenStride : 128;
   constexpr size_t ScaleAtomRows = 128;
   const size_t rowsAlign = isW4 ? std::lcm(tileN, ScaleAtomRows) : tileN;
@@ -73,7 +74,8 @@ Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   const size_t routes = size_t(c.worldSize) * c.maxTokens * c.topK;
   const int inputChunks =
       isW4 ? numInputChunks<W4A8CollectiveTypes>(c.hidden) : numInputChunks<W8A16CollectiveTypesT<false>>(c.hidden);
-  const size_t rows = aligned(routes + experts * (tileN - 1), rowsAlign);
+  const size_t maxTiles = (routes + experts * (effectiveTileN - 1)) / effectiveTileN;
+  const size_t rows = aligned(maxTiles * tileN, rowsAlign);
   const size_t activationRows = rows / tileN * tokenStride;
   if (activationRows > size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument("MegaMoE activation workspace exceeds 32-bit row indexing");
@@ -235,8 +237,11 @@ P makeParameters(const Config& c, void* symmetric, const uint64_t* peers, void* 
   p.symmetric = getSymmetricLayout(c);
   p.local = symmetric;
   p.peers = peers;
-  p.fc1TaskDivisor = hal::TaskDivmod(2 * c.intermediate / P::Tiles::M);
-  p.fc2TaskDivisor = hal::TaskDivmod((c.hidden + P::Tiles::M - 1) / P::Tiles::M);
+  const int nFc1Tiles = 2 * c.intermediate / P::Tiles::M;
+  const int nFc2Tiles = (c.hidden + P::Tiles::M - 1) / P::Tiles::M;
+  p.fc1TaskDivisor = hal::TaskDivmod(nFc1Tiles);
+  p.fc2TaskDivisor = hal::TaskDivmod(nFc2Tiles);
+  p.stepTaskDivisor = hal::TaskDivmod(nFc1Tiles + nFc2Tiles);
   size_t bytes;
   p.workspace = workspaceLayout(c, workspace, bytes);
   int experts = c.numExperts / c.worldSize;
@@ -604,7 +609,8 @@ void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, cons
   MSCCLPP_CUDATHROW(cudaLaunchKernelEx(
       &launch, w4a8KernelEntry(params.config, capture == cudaStreamCaptureStatusActive), params, tokens,
       static_cast<__bfloat16*>(output), kernelEntrySignal, directInput, directInputScales, ids, scores));
-  if (params.config.weightDtype == WeightDtype::Mxfp4 && params.config.activationDtype == ActivationDtype::Mxfp8) {
+  if (params.config.weightDtype == WeightDtype::Mxfp4 && params.config.activationDtype == ActivationDtype::Mxfp8 &&
+      !useBulkReduceCombine(params.config)) {
     launchStandaloneCombine(params.config, params.local, params.symmetric, plan->ctas, ids, scores, tokens, output,
                             stream, triggerNextQuantize);
   }

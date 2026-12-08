@@ -76,9 +76,13 @@ struct W4A8Mainloop {
   static_assert(TileN == 128 || TileN == 192 || TileN == 256);
   static_assert(TileK == 128 || TileK == 256 || TileK == 512);
 
-  static constexpr int CtaTileN = TileN / ClusterSize;
+  static constexpr int EffectiveTileN = effectiveTileN(TileN);
+  static constexpr int CtaTileN = EffectiveTileN / ClusterSize;
   static constexpr int NumSfbRowAtoms = (TileN + 127) / 128;
-  static constexpr int AccumStages = numAccumStages(TileN);
+  static constexpr int AccumStages = numAccumStages(TileN, TileK);
+  static_assert(EffectiveTileN <= TileN && EffectiveTileN % 16 == 0);
+  static_assert(EffectiveTileN % ClusterSize == 0);
+  static_assert(AccumStages * EffectiveTileN + (TileK / 32) * (1 + NumSfbRowAtoms) <= hal::ActiveArch::TmemColumns);
   // FP4 expands to one byte per element in SMEM.
   static constexpr int WeightStageBytes = 128 * TileK;
   static constexpr int ActivationStageBytes = CtaTileN * TileK;
@@ -118,7 +122,7 @@ struct W4A8Mainloop {
 
   static constexpr uint32_t WeightTransactionBytes = ClusterSize * (WeightStageBytes / 2 + SfaStageBytes);
   static constexpr uint32_t SfbTransactionBytes = ClusterSize * SfbStageBytes;
-  static constexpr uint32_t ActivationTransactionBytes = TileN * TileK + SfbTransactionBytes;
+  static constexpr uint32_t ActivationTransactionBytes = EffectiveTileN * TileK + SfbTransactionBytes;
   static constexpr uint32_t TmaTransactionBytes = WeightTransactionBytes + ActivationTransactionBytes;
 
   template <int... SubTileNs>
@@ -155,11 +159,13 @@ struct W4A8Mainloop {
 #endif
   };
 
-  using SubtileTmaB =
-      std::conditional_t<TileN == 256, SubtileActivationTmaSet<32, 64, 96, 128, 160, 192>,
-                         std::conditional_t<TileN == 192, SubtileActivationTmaSet<32, 64, 96, 128, 160>,
-                                            std::conditional_t<BalancedTokenTiles, SubtileActivationTmaSet<32, 64, 96>,
-                                                               SubtileActivationTmaSet<32, 64>>>>;
+  using SubtileTmaB = std::conditional_t<
+      TileN == 256,
+      std::conditional_t<(EffectiveTileN > 224), SubtileActivationTmaSet<32, 64, 96, 128, 160, 192, 224>,
+                         SubtileActivationTmaSet<32, 64, 96, 128, 160, 192>>,
+      std::conditional_t<TileN == 192, SubtileActivationTmaSet<32, 64, 96, 128, 160>,
+                         std::conditional_t<BalancedTokenTiles, SubtileActivationTmaSet<32, 64, 96>,
+                                            SubtileActivationTmaSet<32, 64>>>>;
 
   struct alignas(128) Params {
     CUtensorMap tmaLoadA;
@@ -202,7 +208,7 @@ struct W4A8Mainloop {
     auto [m, n, k, experts] = shape;
     Params params{};
     params.tmaLoadA = hal::makeDataMap<4, true, 128>(args.ptr_A, m, k, experts, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-    params.tmaLoadB = hal::makeActivationSubtileMap<1, ClusterSize, TileN>(args.ptr_B, n, k, experts);
+    params.tmaLoadB = hal::makeDataMap<8, false, CtaTileN>(args.ptr_B, n, k, experts);
     params.tmaLoadSFA = hal::makeW4ScaleMap<TileK, ClusterSize, true, 1>(args.ptr_SFA, m, k, experts,
                                                                          CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
     params.tmaLoadSFB = hal::makeW4ScaleMap<TileK, ClusterSize, false, NumSfbRowAtoms>(args.ptr_SFB, n, k, experts);
@@ -215,7 +221,7 @@ struct W4A8Mainloop {
 #if defined(__CUDACC__)
   // Accumulator slots precede both scale fragments in TMEM.
   MSCCLPP_DEVICE_INLINE static MmaParams mmaInit(uint32_t accumulators, TensorStorage& shared) {
-    const uint32_t scaleA = hal::accumulatorStage<TileN>(accumulators, AccumStages);
+    const uint32_t scaleA = hal::accumulatorStage<EffectiveTileN>(accumulators, AccumStages);
     return {uint32_t(__cvta_generic_to_shared(shared.smem_A)),
             uint32_t(__cvta_generic_to_shared(shared.smem_B)),
             uint32_t(__cvta_generic_to_shared(shared.smem_SFA)),

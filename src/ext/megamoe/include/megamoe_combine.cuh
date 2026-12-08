@@ -243,6 +243,65 @@ MSCCLPP_DEVICE_INLINE void completeStandaloneCombineEpoch(const KernelParams& pa
   traceKernel(KernelTracePhase::OutputJoin, false);
 }
 
+template <int Hidden = 0, bool DeferredZero = false, class KernelParams>
+__device__ void joinAndCopyZeroReducedOutputs(const KernelParams& params, int nTokens, __bfloat16* output) {
+  if (!syncPeerPartialOutputs(params, nTokens > 0)) return;
+  const size_t ringSlot = size_t(params.workspace.control->epoch & (BulkReduceRingDepth - 1u));
+  if constexpr (DeferredZero) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      params.workspace.control->slotDirtyTokens[ringSlot] = nTokens;
+    }
+  }
+  if (nTokens <= 0) return;
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    hal::triggerProgrammaticLaunchCompletion();
+  }
+  traceKernel(KernelTracePhase::Combine, true);
+  constexpr int Elements = mscclpp::bf16x8::Size;
+  const int hidden = Hidden > 0 ? Hidden : params.config.hidden;
+  const int vectorsPerToken = hidden / Elements;
+  const size_t totalVectors = size_t(nTokens) * size_t(vectorsPerToken);
+  const size_t slotBaseElem = ringSlot * size_t(params.config.maxTokens) * size_t(hidden);
+  auto* partial = reinterpret_cast<uint4*>(at<__bfloat16>(params.local, params.symmetric.partialOutput) + slotBaseElem);
+  const uint4 zeroVec = make_uint4(0u, 0u, 0u, 0u);
+  const size_t tid = size_t(blockIdx.x) * KernelParams::ThreadCount + size_t(threadIdx.x);
+  const size_t stride = size_t(gridDim.x) * KernelParams::ThreadCount;
+  const bool aligned = (reinterpret_cast<uintptr_t>(output) & 15u) == 0u;
+  if (aligned) {
+    auto* outVec = reinterpret_cast<uint4*>(output);
+    size_t idx = tid;
+    for (; idx + stride < totalVectors; idx += 2 * stride) {
+      const uint4 v0 = __ldcg(partial + idx);
+      const uint4 v1 = __ldcg(partial + idx + stride);
+      if constexpr (!DeferredZero) {
+        __stcs(partial + idx, zeroVec);
+        __stcs(partial + idx + stride, zeroVec);
+      }
+      __stcs(outVec + idx, v0);
+      __stcs(outVec + idx + stride, v1);
+    }
+    if (idx < totalVectors) {
+      const uint4 v0 = __ldcg(partial + idx);
+      if constexpr (!DeferredZero) {
+        __stcs(partial + idx, zeroVec);
+      }
+      __stcs(outVec + idx, v0);
+    }
+  } else {
+    for (size_t idx = tid; idx < totalVectors; idx += stride) {
+      const uint4 val = __ldcg(partial + idx);
+      if constexpr (!DeferredZero) {
+        __stcs(partial + idx, zeroVec);
+      }
+      const auto unpacked = mscclpp::bit_cast<mscclpp::bf16x8>(val);
+      __bfloat16* dst = output + idx * Elements;
+#pragma unroll
+      for (int e = 0; e < Elements; ++e) dst[e] = unpacked.data[e];
+    }
+  }
+  traceKernel(KernelTracePhase::Combine, false);
+}
+
 template <int Hidden = 0, class KernelParams>
 __device__ void joinAndCombineOutputs(const KernelParams& params, int nTokens, __bfloat16* output) {
   if (params.config.computeOnly) return;

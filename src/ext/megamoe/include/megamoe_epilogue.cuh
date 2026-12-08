@@ -384,6 +384,19 @@ MSCCLPP_DEVICE_INLINE void storeOutputChunk(const KernelParams& params, const Ta
       bulkStoreCommit();
       return;
     }
+    if constexpr (KernelParams::WeightMxfp4 && KernelParams::Activation == ActivationDtype::Mxfp8) {
+      if (useBulkReduceCombine(params.config)) {
+        const size_t ringSlot = size_t(params.workspace.control->epoch & (BulkReduceRingDepth - 1u));
+        auto* output = peerAt<__bfloat16>(params, route.srcRank, params.symmetric.partialOutput);
+        const size_t offset =
+            (ringSlot * size_t(params.config.maxTokens) + size_t(route.tokenIdx)) * size_t(params.config.hidden) +
+            feature;
+        bulkReduceStore<__nv_bfloat16>(output + offset, sharedStorage.epilogue.packed + tokenIdx * PackedRowStride,
+                                       CtaTileM * sizeof(__bfloat16));
+        bulkStoreCommit();
+        return;
+      }
+    }
     __bfloat16* output;
     size_t offset;
     if (!params.config.combineRouteWeights && KernelParams::Activation != ActivationDtype::Fp8Static &&
@@ -425,6 +438,37 @@ MSCCLPP_DEVICE_INLINE void runOutputStoreOffloadRole(const KernelParams& params,
     if (warpIdx < OffloadBegin || warpIdx >= Schedule::NumWarps) return;
     using Tiles = typename KernelParams::Tiles;
     constexpr int CtaTileM = Tiles::CtaM;
+    const bool useBulkReduce = (KernelParams::WeightMxfp4 && KernelParams::Activation == ActivationDtype::Mxfp8) &&
+                               useBulkReduceCombine(params.config);
+    const uint64_t epoch = params.workspace.control->epoch;
+    const size_t reduceSlotBase = useBulkReduce ? size_t(epoch & (BulkReduceRingDepth - 1u)) *
+                                                      size_t(params.config.maxTokens) * size_t(params.config.hidden)
+                                                : 0;
+    if (useBulkReduce) {
+      const size_t prevSlot = size_t((epoch ^ 1u) & (BulkReduceRingDepth - 1u));
+      const int dirtyTokens = params.workspace.control->slotDirtyTokens[prevSlot];
+      if (dirtyTokens > 0) {
+        constexpr int Elements = mscclpp::bf16x8::Size;
+        constexpr int OffloadThreadsPerCta = 4 * WARP_SIZE;
+        const size_t vectorsPerToken = size_t(hidden / Elements);
+        const size_t totalVectors = size_t(dirtyTokens) * vectorsPerToken;
+        const size_t prevSlotBaseElem = prevSlot * size_t(params.config.maxTokens) * size_t(params.config.hidden);
+        auto* prevPartial =
+            reinterpret_cast<uint4*>(at<__bfloat16>(params.local, params.symmetric.partialOutput) + prevSlotBaseElem);
+        const uint4 zeroVec = make_uint4(0u, 0u, 0u, 0u);
+        const size_t localTid = size_t((warpIdx - OffloadBegin) * WARP_SIZE + laneIdx);
+        const size_t tid = size_t(blockIdx.x) * OffloadThreadsPerCta + localTid;
+        const size_t stride = size_t(gridDim.x) * OffloadThreadsPerCta;
+        size_t idx = tid;
+        for (; idx + stride < totalVectors; idx += 2 * stride) {
+          prevPartial[idx] = zeroVec;
+          prevPartial[idx + stride] = zeroVec;
+        }
+        if (idx < totalVectors) {
+          prevPartial[idx] = zeroVec;
+        }
+      }
+    }
     hal::namedBarrierArrive(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
     while (true) {
       hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
@@ -453,6 +497,12 @@ MSCCLPP_DEVICE_INLINE void runOutputStoreOffloadRole(const KernelParams& params,
                 (size_t(route.tokenIdx) * params.config.topK + route.slotIdx) * params.config.hidden + feature;
             bulkStore(out + offset, sharedStorage.epilogue.packedFp8 + tokenIdx * PackedFp8RowStride,
                       CtaTileM * sizeof(uint8_t));
+            bulkStoreCommit();
+          } else if (useBulkReduce) {
+            auto* out = peerAt<__bfloat16>(params, route.srcRank, params.symmetric.partialOutput);
+            const size_t offset = reduceSlotBase + size_t(route.tokenIdx) * size_t(params.config.hidden) + feature;
+            bulkReduceStore<__nv_bfloat16>(out + offset, sharedStorage.epilogue.packed + tokenIdx * PackedRowStride,
+                                           CtaTileM * sizeof(__bfloat16));
             bulkStoreCommit();
           } else {
             __bfloat16* out;
@@ -497,7 +547,7 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
   int warpIdx = threadIdx.x / WARP_SIZE;
   int laneIdx = threadIdx.x % WARP_SIZE;
   static_assert(CtaTileM == 128 && (KernelTileN == 128 || KernelTileN == 192 || KernelTileN == 256));
-  const uint32_t matrix = hal::accumulatorStage<KernelTileN>(accumulators, state.index());
+  const uint32_t matrix = hal::accumulatorStage<KernelParams::Collective::EffectiveTileN>(accumulators, state.index());
   traceKernel(KernelTracePhase::EpilogueReady, true, int(task.isFc1));
   pipeline.consumerWait(state);
   traceKernel(KernelTracePhase::EpilogueReady, false, int(task.isFc1));
@@ -509,7 +559,21 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
       uint32_t values[ReadTokens];
       if (readerGroup * ReadTokens < validRows) {
         const uint32_t address = matrix + tokenOffset + readerGroup * ReadTokens + uint32_t((warpIdx % 4 * 32) << 16);
-        hal::loadFc1Accumulators<ReadTokens>(address, values);
+        if constexpr (ReadTokens == 32) {
+          if (validRows - readerGroup * ReadTokens <= 16) {
+            uint32_t low[16];
+            hal::loadFc1Accumulators<16>(address, low);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+              values[i] = low[i];
+              values[i + 16] = 0u;
+            }
+          } else {
+            hal::loadFc1Accumulators<ReadTokens>(address, values);
+          }
+        } else {
+          hal::loadFc1Accumulators<ReadTokens>(address, values);
+        }
       }
       hal::fenceTmemLoad();
       if (lastChunk) pipeline.consumerRelease(state);
@@ -524,10 +588,30 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
     uint32_t accumulator[2][ReadTokens / 2];
     if (readerGroup * ReadTokens < validRows) {
       uint32_t address = matrix + tokenOffset + readerGroup * ReadTokens;
+      if constexpr (ReadTokens == 32) {
+        if (validRows - readerGroup * ReadTokens <= 16) {
 #pragma unroll
-      for (int half = 0; half < 2; ++half)
-        hal::loadFc2Accumulators<ReadTokens / 8>(address + uint32_t((warpIdx % 4 * 32 + half * 16) << 16),
-                                                 accumulator[half]);
+          for (int half = 0; half < 2; ++half) {
+            uint32_t low[8];
+            hal::loadFc2Accumulators<2>(address + uint32_t((warpIdx % 4 * 32 + half * 16) << 16), low);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              accumulator[half][i] = low[i];
+              accumulator[half][i + 8] = 0u;
+            }
+          }
+        } else {
+#pragma unroll
+          for (int half = 0; half < 2; ++half)
+            hal::loadFc2Accumulators<ReadTokens / 8>(address + uint32_t((warpIdx % 4 * 32 + half * 16) << 16),
+                                                     accumulator[half]);
+        }
+      } else {
+#pragma unroll
+        for (int half = 0; half < 2; ++half)
+          hal::loadFc2Accumulators<ReadTokens / 8>(address + uint32_t((warpIdx % 4 * 32 + half * 16) << 16),
+                                                   accumulator[half]);
+      }
     }
     hal::fenceTmemLoad();
     if (lastChunk) pipeline.consumerRelease(state);

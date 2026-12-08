@@ -293,6 +293,11 @@ MSCCLPP_DEVICE_INLINE void finishW4A8KernelStage(const KernelParams& params, Sto
   }
   if (params.config.computeOnly) return;
   if constexpr (KernelParams::WeightMxfp4 && KernelParams::Activation == ActivationDtype::Mxfp8) {
+    if (useBulkReduceCombine(params.config)) {
+      constexpr bool DeferredZero = UseOutputOffload<Schedule, 0, KernelParams>;
+      joinAndCopyZeroReducedOutputs<Hidden, DeferredZero>(params, nTokens, output);
+      return;
+    }
     completeStandaloneCombineEpoch(params, nTokens);
     return;
   }
