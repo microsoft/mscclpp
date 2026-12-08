@@ -141,6 +141,7 @@ template <class T>
 using DeviceHandle = mscclpp::DeviceHandle<T>;
 
 using IbMode = mscclpp::EndpointConfig::Ib::Mode;
+using ReceiveVisibility = mscclpp::ReceiveVisibility;
 using Concurrency = mscclpp::PortChannelDeviceHandle<>::Concurrency;
 using TestPortChannel = mscclpp::PortChannel;
 
@@ -170,6 +171,7 @@ class PortChannelOneToOneTest : public CommunicatorTestBase {
     IbMode ibMode;
     // Concurrency scope of callers accessing device-mode queue pairs.
     Concurrency concurrency = Concurrency::Exclusive;
+    ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit;
   };
 
   void SetUp() override;
@@ -177,16 +179,19 @@ class PortChannelOneToOneTest : public CommunicatorTestBase {
 
   void setupMeshConnections(std::vector<TestPortChannel>& portChannels, bool useIPC, bool useIb, bool useEthernet,
                             void* sendBuff, size_t sendBuffBytes, void* recvBuff = nullptr, size_t recvBuffBytes = 0,
-                            IbMode ibMode = IbMode::Default);
+                            IbMode ibMode = IbMode::Default,
+                            ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit);
   void testPingPong(PingPongTestParams params, int nTries = 1000, bool smallOnly = false);
   void testPingPongPerf(PingPongTestParams params);
   void testPacketPingPong(bool useIbOnly, IbMode ibMode = IbMode::Default,
-                          Concurrency concurrency = Concurrency::Exclusive);
+                          Concurrency concurrency = Concurrency::Exclusive,
+                          ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit);
   void testPacketPingPongPerf(bool useIbOnly, IbMode ibMode = IbMode::Default,
-                              Concurrency concurrency = Concurrency::Exclusive);
+                              Concurrency concurrency = Concurrency::Exclusive,
+                              ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit);
   void testAccumulate(bool useIPC, bool useIb, bool useEthernet, IbMode ibMode = IbMode::Default,
                       Concurrency concurrency = Concurrency::Exclusive);
-  void testImmediateAccumulate(IbMode ibMode);
+  void testImmediateAccumulate(ReceiveVisibility receiveVisibility);
   void testImmediateAccumulatePerf(bool pingPong, bool compact = true, bool deferAcknowledgments = true);
   void testAccumulateRejected(mscclpp::Transport transport, IbMode ibMode, int tag, const char* backendMessage,
                               bool checkHugeOffset);
@@ -195,11 +200,12 @@ class PortChannelOneToOneTest : public CommunicatorTestBase {
                             std::vector<std::shared_ptr<int>>& sendBuffs,
                             std::vector<mscclpp::RegisteredMemory>& localMems,
                             std::vector<mscclpp::RegisteredMemory>& remoteMems,
-                            std::vector<TestPortChannel>& portChannels);
+                            std::vector<TestPortChannel>& portChannels,
+                            ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit);
   void testMultiQpBandwidth(IbMode ibMode, int numQps, Concurrency concurrency = Concurrency::Exclusive,
-                            int threadsPerQp = 1);
+                            int threadsPerQp = 1, ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit);
   void testMultiQpFlushStress(IbMode ibMode, int numQps, Concurrency concurrency = Concurrency::Exclusive,
-                              int threadsPerQp = 1);
+                              int threadsPerQp = 1, ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit);
   void testSameChanConcurrentFlush(IbMode ibMode, Concurrency concurrency = Concurrency::Device);
 
   std::shared_ptr<mscclpp::ProxyService> proxyService;

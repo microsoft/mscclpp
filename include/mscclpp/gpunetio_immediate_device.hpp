@@ -62,7 +62,7 @@ struct GpuNetIoImmediateDeviceHandle {
   void* consistencyQp = nullptr;
   uint64_t* counters = nullptr;
   GpuNetIoMemoryDeviceHandle scratch{};
-  bool nativeVisibility = false;
+  bool implicitVisibility = false;
   GpuNetIoMemoryDeviceHandle localControl{};
   GpuNetIoMemoryDeviceHandle remoteControl{};
   const ImmediateRegion* regions = nullptr;
@@ -173,7 +173,7 @@ struct GpuNetIoImmediateDeviceHandle {
 
   __device__ __noinline__ void receiveCommand(uint32_t immediate) {
     auto* state = mailbox();
-    // Command metadata is DMA-written even in Native mode; keep its visibility conservative.
+    // Command metadata is DMA-written even with Implicit payload visibility; keep its visibility conservative.
     completeReceiveDma();
     auto* command = &state->receive;
     const uint64_t sequence = doca_gpu_dev_verbs_load_relaxed_sys_global(&command->sequence);
@@ -223,7 +223,7 @@ struct GpuNetIoImmediateDeviceHandle {
       immediateRequire(state->receiveTarget != 0 && state->received != UINT64_MAX &&
                            (immediate & sequenceMask) == ((state->received + 1) & sequenceMask),
                        "Immediate compact accumulation sequence/binding mismatch");
-      if (!nativeVisibility) completeReceiveDma();
+      if (!implicitVisibility) completeReceiveDma();
       applyAccumulation(state->receiveTarget, 1, state->received + 1, !deferCompactAcknowledgments);
     } else if (tag == acknowledgmentTag) {
       uint64_t acknowledged = 0;
@@ -233,7 +233,7 @@ struct GpuNetIoImmediateDeviceHandle {
     } else {
       immediateRequire(tag == 0 && immediate == ((counters[0] + state->pendingSignals + 1) & sequenceMask),
                        "Immediate receive sequence mismatch");
-      if (!nativeVisibility) completeReceiveDma();
+      if (!implicitVisibility) completeReceiveDma();
       ++state->pendingSignals;
     }
     return true;

@@ -391,6 +391,12 @@ struct Device {
   int id;
 };
 
+/// Payload receive visibility policy for the DeviceNoAtomic backend.
+enum class ReceiveVisibility {
+  Explicit,  ///< Establish payload visibility with DUMP (default).
+  Implicit   ///< Rely on hardware/allocation-qualified visibility; general-command metadata still uses DUMP.
+};
+
 /// Configuration for creating communication endpoints.
 struct EndpointConfig {
   /// Configuration options that control RDMA queue pair behavior and performance characteristics.
@@ -399,12 +405,11 @@ struct EndpointConfig {
   struct Ib {
     /// RDMA mode for signaling, used to select between different implementations.
     enum class Mode {
-      Default,              // Use the MSCCLPP_IBV_MODE environment variable (or "host" if unset).
-      Host,                 // Use the host stack with RDMA atomics.
-      HostNoAtomic,         // Use the host stack with write-with-immediate signaling (no RDMA atomics).
-      Device,               // GPU-initiated RDMA with atomic signaling.
-      DeviceNoAtomic,       ///< SDK GPU-initiated WRITE_WITH_IMM; one semaphore/owner per QP, DUMP visibility.
-      DeviceNoAtomicNative  ///< Same protocol with explicitly hardware-qualified native payload visibility.
+      Default,        // Use the MSCCLPP_IBV_MODE environment variable (or "host" if unset).
+      Host,           // Use the host stack with RDMA atomics.
+      HostNoAtomic,   // Use the host stack with write-with-immediate signaling (no RDMA atomics).
+      Device,         // GPU-initiated RDMA with atomic signaling.
+      DeviceNoAtomic  ///< SDK GPU-initiated WRITE_WITH_IMM; one semaphore/owner per QP.
     };
 
     static constexpr int DefaultPort = -1;
@@ -433,6 +438,8 @@ struct EndpointConfig {
     int maxWrPerSend;
     /// Signaling mode. When set to Default, uses the MSCCLPP_IBV_MODE environment variable.
     Mode mode;
+    /// Payload visibility policy for DeviceNoAtomic. Implicit is rejected for other modes/transports.
+    ReceiveVisibility receiveVisibility;
 
     /// Constructor.
     /// @param deviceIndex Device index.
@@ -444,9 +451,11 @@ struct EndpointConfig {
     /// @param maxRecvWr Maximum outstanding receive work requests (for HostNoAtomic mode).
     /// @param maxWrPerSend Maximum work requests per send operation.
     /// @param mode Signaling mode (Default uses MSCCLPP_IBV_MODE env variable).
+    /// @param receiveVisibility DeviceNoAtomic payload visibility policy (Explicit by default).
     Ib(int deviceIndex = -1, int port = DefaultPort, int gidIndex = DefaultGidIndex, int maxCqSize = DefaultMaxCqSize,
        int maxCqPollNum = DefaultMaxCqPollNum, int maxSendWr = DefaultMaxSendWr, int maxRecvWr = DefaultMaxRecvWr,
-       int maxWrPerSend = DefaultMaxWrPerSend, Mode mode = Mode::Default)
+       int maxWrPerSend = DefaultMaxWrPerSend, Mode mode = Mode::Default,
+       ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit)
         : deviceIndex(deviceIndex),
           port(port),
           gidIndex(gidIndex),
@@ -455,7 +464,8 @@ struct EndpointConfig {
           maxSendWr(maxSendWr),
           maxRecvWr(maxRecvWr),
           maxWrPerSend(maxWrPerSend),
-          mode(mode) {}
+          mode(mode),
+          receiveVisibility(receiveVisibility) {}
   };
 
   /// Communication transport type (e.g., CudaIpc, RDMA0-RDMA7, Ethernet).

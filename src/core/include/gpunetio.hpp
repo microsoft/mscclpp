@@ -110,7 +110,7 @@ class GpuNetIoConnection : public BaseConnection {
   std::shared_ptr<uint64_t> atomicFetchBuff_;
   RegisteredMemory atomicFetchMem_;
   bool immediate_ = false;
-  bool nativeVisibility_ = false;
+  bool implicitVisibility_ = false;
   std::atomic<bool> semaphoreBound_{false};
 #if defined(MSCCLPP_GPUNETIO_SDK)
   mutable std::mutex immediateRegistryMutex_;

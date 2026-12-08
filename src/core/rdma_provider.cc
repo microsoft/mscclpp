@@ -36,8 +36,7 @@ std::vector<char>::const_iterator deserialize(const std::vector<char>::const_ite
                                               const EndpointConfig& config, std::shared_ptr<RdmaEndpoint>& endpoint) {
   if (AllRDMATransports.has(config.transport)) {
     using Mode = EndpointConfig::Ib::Mode;
-    return deserializeIbEndpoint(
-        pos, endpoint, config.ib.mode == Mode::DeviceNoAtomic || config.ib.mode == Mode::DeviceNoAtomicNative);
+    return deserializeIbEndpoint(pos, endpoint, config.ib.mode == Mode::DeviceNoAtomic);
   }
   THROW(NET, Error, ErrorCode::InvalidUsage, "Unsupported RDMA transport: ", config.transport);
 }

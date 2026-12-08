@@ -898,7 +898,7 @@ IbEndpoint::IbEndpoint(std::shared_ptr<RdmaProvider> provider, IbCtx& context, E
   }
 
   using Mode = EndpointConfig::Ib::Mode;
-  immediate_ = config.ib.mode == Mode::DeviceNoAtomic || config.ib.mode == Mode::DeviceNoAtomicNative;
+  immediate_ = config.ib.mode == Mode::DeviceNoAtomic;
 #if defined(MSCCLPP_GPUNETIO_SDK)
   if (config.ib.mode == Mode::Device) {
     THROW(NET, Error, ErrorCode::InvalidUsage, "Atomic Device mode requires the default OSS provider");
@@ -960,8 +960,7 @@ std::shared_ptr<BaseConnection> IbEndpoint::createConnection(std::shared_ptr<Con
     THROW(CONN, Error, ErrorCode::InvalidUsage, "Cannot create a connection from a remote IB endpoint");
   }
   using Mode = EndpointConfig::Ib::Mode;
-  const bool remoteImmediate =
-      remote.config().ib.mode == Mode::DeviceNoAtomic || remote.config().ib.mode == Mode::DeviceNoAtomicNative;
+  const bool remoteImmediate = remote.config().ib.mode == Mode::DeviceNoAtomic;
   if (immediate_ != remoteImmediate) {
     THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires a matching immediate-protocol peer");
   }

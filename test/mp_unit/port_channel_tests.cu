@@ -127,7 +127,8 @@ void PortChannelOneToOneTest::TearDown() { CommunicatorTestBase::TearDown(); }
 
 void PortChannelOneToOneTest::setupMeshConnections(std::vector<TestPortChannel>& portChannels, bool useIPC, bool useIb,
                                                    bool useEthernet, void* sendBuff, size_t sendBuffBytes,
-                                                   void* recvBuff, size_t recvBuffBytes, IbMode ibMode) {
+                                                   void* recvBuff, size_t recvBuffBytes, IbMode ibMode,
+                                                   ReceiveVisibility receiveVisibility) {
   const int rank = communicator->bootstrap()->getRank();
   const int worldSize = communicator->bootstrap()->getNranks();
   const bool isInPlace = (recvBuff == nullptr);
@@ -160,6 +161,7 @@ void PortChannelOneToOneTest::setupMeshConnections(std::vector<TestPortChannel>&
       cfg.transport = ibTransport;
       cfg.ib.gidIndex = std::stoi(gEnv->args["ib_gid_index"]);
       cfg.ib.mode = ibMode;
+      cfg.ib.receiveVisibility = receiveVisibility;
     } else if (useEthernet) {
       cfg.transport = mscclpp::Transport::Ethernet;
     }
@@ -178,7 +180,7 @@ void PortChannelOneToOneTest::setupMeshConnections(std::vector<TestPortChannel>&
       continue;
     }
     auto sema = communicator->buildSemaphore(connectionFutures[r].get(), r).get();
-    if (ibMode == IbMode::Device || ibMode == IbMode::DeviceNoAtomic || ibMode == IbMode::DeviceNoAtomicNative) {
+    if (ibMode == IbMode::Device || ibMode == IbMode::DeviceNoAtomic) {
       portChannels.emplace_back(mscclpp::PortChannel(std::make_shared<mscclpp::PortDevice2DeviceSemaphore>(sema),
                                                      remoteMemFutures[r].get(), sendBufRegMem));
     } else {
@@ -236,15 +238,13 @@ __device__ TestPortChannelHandle<Backend, Mode> getPortChannel(const ConstPortCh
   }
 }
 
-inline bool isImmediateMode(IbMode mode) {
-  return mode == IbMode::DeviceNoAtomic || mode == IbMode::DeviceNoAtomicNative;
-}
+inline bool isImmediateMode(IbMode mode) { return mode == IbMode::DeviceNoAtomic; }
 
 // Returns the kernel instantiation for the channel backend and queue pair concurrency scope.
 template <typename Kernel>
 Kernel selectKernel(IbMode ibMode, Concurrency concurrency, Kernel host, Kernel exclusive, Kernel block, Kernel device,
                     Kernel immediate = nullptr) {
-  if (ibMode == IbMode::DeviceNoAtomic || ibMode == IbMode::DeviceNoAtomicNative) {
+  if (ibMode == IbMode::DeviceNoAtomic) {
     if (concurrency != Concurrency::Exclusive || !immediate) {
       throw std::runtime_error("DeviceNoAtomic requires an exclusive-owner kernel");
     }
@@ -265,7 +265,7 @@ inline void copyChannelToSymbol(const TestPortChannel& ch, [[maybe_unused]] IbMo
   if (ibMode == IbMode::Device) {
     auto handle = ch.deviceHandle<mscclpp::PortChannelBackend::Device>();
     MSCCLPP_CUDATHROW(cudaMemcpyToSymbol(symbol, &handle, sizeof(handle)));
-  } else if (ibMode == IbMode::DeviceNoAtomic || ibMode == IbMode::DeviceNoAtomicNative) {
+  } else if (ibMode == IbMode::DeviceNoAtomic) {
     auto handle = ch.deviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>();
     MSCCLPP_CUDATHROW(cudaMemcpyToSymbol(symbol, &handle, sizeof(handle)));
   } else {
@@ -328,14 +328,14 @@ uint64_t pathHostClock() {
 
 void PortChannelOneToOneTest::testPingPong(PingPongTestParams params, int nTries, bool smallOnly) {
   if (gEnv->rank >= numRanksToUse) return;
-  const bool immediate = params.ibMode == IbMode::DeviceNoAtomic || params.ibMode == IbMode::DeviceNoAtomicNative;
+  const bool immediate = isImmediateMode(params.ibMode);
 
   const int nElem = 4 * 1024 * 1024;
 
   std::vector<TestPortChannel> portChannels;
   std::shared_ptr<int> buff = mscclpp::GpuBuffer<int>(nElem).memory();
   setupMeshConnections(portChannels, params.useIPC, params.useIB, params.useEthernet, buff.get(), nElem * sizeof(int),
-                       nullptr, 0, params.ibMode);
+                       nullptr, 0, params.ibMode, params.receiveVisibility);
 
   ASSERT_EQ(portChannels.size(), 1);
   copyChannelToSymbol(portChannels[0], params.ibMode);
@@ -365,14 +365,14 @@ void PortChannelOneToOneTest::testPingPong(PingPongTestParams params, int nTries
 
 void PortChannelOneToOneTest::testPingPongPerf(PingPongTestParams params) {
   if (gEnv->rank >= numRanksToUse) return;
-  const bool immediate = params.ibMode == IbMode::DeviceNoAtomic || params.ibMode == IbMode::DeviceNoAtomicNative;
+  const bool immediate = isImmediateMode(params.ibMode);
 
   const int nElem = 4 * 1024 * 1024;
 
   std::vector<TestPortChannel> portChannels;
   std::shared_ptr<int> buff = mscclpp::GpuBuffer<int>(nElem).memory();
   setupMeshConnections(portChannels, params.useIPC, params.useIB, params.useEthernet, buff.get(), nElem * sizeof(int),
-                       nullptr, 0, params.ibMode);
+                       nullptr, 0, params.ibMode, params.receiveVisibility);
 
   ASSERT_EQ(portChannels.size(), 1);
   copyChannelToSymbol(portChannels[0], params.ibMode);
@@ -680,7 +680,7 @@ __global__ void kernelImmediateAccumulate(uint8_t* source, uint8_t* destination,
       auto* consistency = static_cast<doca_gpu_dev_verbs_qp*>(channel.immediate_.consistencyQp);
       const auto dumps = consistency->sq_rsvd_index;
       channel.wait();
-      if (channel.immediate_.nativeVisibility && consistency->sq_rsvd_index - dumps > 3) *ret = 6;
+      if (channel.immediate_.implicitVisibility && consistency->sq_rsvd_index - dumps > 3) *ret = 6;
       expected[0] += 8192;
       expected[1] += 4096;
       for (int word = 0; word < 2; ++word) {
@@ -695,7 +695,7 @@ __global__ void kernelImmediateAccumulate(uint8_t* source, uint8_t* destination,
   channel.flushAccumulates<exclusive>();
 }
 
-void PortChannelOneToOneTest::testImmediateAccumulate(IbMode mode) {
+void PortChannelOneToOneTest::testImmediateAccumulate(ReceiveVisibility receiveVisibility) {
   REQUIRE_IBVERBS;
   if (gEnv->rank >= numRanksToUse) return;
   auto source = mscclpp::GpuBuffer<uint8_t>(1024).memory();
@@ -703,9 +703,12 @@ void PortChannelOneToOneTest::testImmediateAccumulate(IbMode mode) {
   const std::array<uint64_t, 2> initial{UINT64_MAX - 2, UINT64_MAX - 2};
   MSCCLPP_CUDATHROW(cudaMemcpy(destination.get(), initial.data(), sizeof(initial), cudaMemcpyHostToDevice));
   std::vector<TestPortChannel> channels;
-  setupMeshConnections(channels, false, true, false, source.get(), 1024, destination.get(), 1024, mode);
+  constexpr auto mode = IbMode::DeviceNoAtomic;
+  setupMeshConnections(channels, false, true, false, source.get(), 1024, destination.get(), 1024, mode,
+                       receiveVisibility);
   ASSERT_EQ(channels.size(), 1);
   auto handle = channels[0].deviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>();
+  EXPECT_EQ(handle.immediate_.implicitVisibility, receiveVisibility == ReceiveVisibility::Implicit);
   copyChannelToSymbol(channels[0], mode);
   communicator->bootstrap()->barrier();
   if (gEnv->rank == 0) {
@@ -740,10 +743,16 @@ void PortChannelOneToOneTest::testImmediateAccumulate(IbMode mode) {
   communicator->bootstrap()->barrier();
 }
 
-TEST(PortChannelOneToOneTest, AccumulateIbDeviceNoAtomicMode) { testImmediateAccumulate(IbMode::DeviceNoAtomic); }
+TEST(PortChannelOneToOneTest, AccumulateIbDeviceNoAtomicExplicitVisibility) {
+  testImmediateAccumulate(ReceiveVisibility::Explicit);
+}
 
-TEST(PortChannelOneToOneTest, AccumulateIbDeviceNoAtomicNativeMode) {
-  testImmediateAccumulate(IbMode::DeviceNoAtomicNative);
+TEST(PortChannelOneToOneTest, AccumulateIbDeviceNoAtomicImplicitVisibility) {
+  testImmediateAccumulate(ReceiveVisibility::Implicit);
+}
+
+TEST(PortChannelOneToOneTest, DeviceNoAtomicMixedReceiveVisibility) {
+  testImmediateAccumulate(gEnv->rank == 0 ? ReceiveVisibility::Explicit : ReceiveVisibility::Implicit);
 }
 
 __device__ void waitImmediatePerfCounter(
@@ -779,16 +788,18 @@ __global__ void kernelImmediateAccumulatePerf(uint64_t* counter, int rank, int i
 void PortChannelOneToOneTest::testImmediateAccumulatePerf(bool pingPong, bool compact, bool deferAcknowledgments) {
   REQUIRE_IBVERBS;
   if (gEnv->rank >= numRanksToUse) return;
-  constexpr auto mode = IbMode::DeviceNoAtomicNative;
+  constexpr auto mode = IbMode::DeviceNoAtomic;
   constexpr int warmup = 100;
   constexpr int measured = 2000;
   auto counter = mscclpp::GpuBuffer<uint64_t>(1).memory();
   MSCCLPP_CUDATHROW(cudaMemset(counter.get(), 0, sizeof(uint64_t)));
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
   std::vector<TestPortChannel> channels;
-  setupMeshConnections(channels, false, true, false, counter.get(), sizeof(uint64_t), nullptr, 0, mode);
+  setupMeshConnections(channels, false, true, false, counter.get(), sizeof(uint64_t), nullptr, 0, mode,
+                       ReceiveVisibility::Implicit);
   ASSERT_EQ(channels.size(), 1);
   auto handle = channels[0].deviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>();
+  EXPECT_TRUE(handle.immediate_.implicitVisibility);
   handle.immediate_.compactAccumulate = compact;
   handle.immediate_.deferCompactAcknowledgments = deferAcknowledgments;
   MSCCLPP_CUDATHROW(cudaMemcpyToSymbol(gChannelOneToOneTestConstPortChans, &handle, sizeof(handle)));
@@ -828,27 +839,27 @@ void PortChannelOneToOneTest::testImmediateAccumulatePerf(bool pingPong, bool co
   }
 }
 
-PERF_TEST(PortChannelOneToOneTest, AccumulatePingPongPerfIbDeviceNoAtomicNativeMode) {
+PERF_TEST(PortChannelOneToOneTest, AccumulatePingPongPerfIbDeviceNoAtomicImplicitVisibility) {
   testImmediateAccumulatePerf(true);
 }
 
-PERF_TEST(PortChannelOneToOneTest, AccumulateThroughputPerfIbDeviceNoAtomicNativeMode) {
+PERF_TEST(PortChannelOneToOneTest, AccumulateThroughputPerfIbDeviceNoAtomicImplicitVisibility) {
   testImmediateAccumulatePerf(false);
 }
 
-PERF_TEST(PortChannelOneToOneTest, AccumulateGeneralPingPongPerfIbDeviceNoAtomicNativeMode) {
+PERF_TEST(PortChannelOneToOneTest, AccumulateGeneralPingPongPerfIbDeviceNoAtomicImplicitVisibility) {
   testImmediateAccumulatePerf(true, false);
 }
 
-PERF_TEST(PortChannelOneToOneTest, AccumulateGeneralThroughputPerfIbDeviceNoAtomicNativeMode) {
+PERF_TEST(PortChannelOneToOneTest, AccumulateGeneralThroughputPerfIbDeviceNoAtomicImplicitVisibility) {
   testImmediateAccumulatePerf(false, false);
 }
 
-PERF_TEST(PortChannelOneToOneTest, AccumulateImmediateAckPingPongPerfIbDeviceNoAtomicNativeMode) {
+PERF_TEST(PortChannelOneToOneTest, AccumulateImmediateAckPingPongPerfIbDeviceNoAtomicImplicitVisibility) {
   testImmediateAccumulatePerf(true, true, false);
 }
 
-PERF_TEST(PortChannelOneToOneTest, AccumulateImmediateAckThroughputPerfIbDeviceNoAtomicNativeMode) {
+PERF_TEST(PortChannelOneToOneTest, AccumulateImmediateAckThroughputPerfIbDeviceNoAtomicImplicitVisibility) {
   testImmediateAccumulatePerf(false, true, false);
 }
 
@@ -878,29 +889,32 @@ TEST(PortChannelOneToOneTest, DeviceNoAtomicRejectsDuplicateBindingAndInvalidPro
   EXPECT_TRUE(rejectsInvalidUsage([&] { mscclpp::Endpoint::deserialize(invalid); }, "protocol record length"));
 }
 
-TEST(PortChannelOneToOneTest, PingPongIbDeviceNoAtomicMode) {
+TEST(PortChannelOneToOneTest, PingPongIbDeviceNoAtomicExplicitVisibility) {
   REQUIRE_IBVERBS;
   testPingPong({false, true, false, false, IbMode::DeviceNoAtomic});
 }
-TEST(PortChannelOneToOneTest, PingPongIbDeviceNoAtomicNativeMode) {
+TEST(PortChannelOneToOneTest, PingPongIbDeviceNoAtomicImplicitVisibility) {
   REQUIRE_IBVERBS;
-  testPingPong({false, true, false, false, IbMode::DeviceNoAtomicNative});
+  testPingPong(
+      {false, true, false, false, IbMode::DeviceNoAtomic, Concurrency::Exclusive, ReceiveVisibility::Implicit});
 }
-TEST(PortChannelOneToOneTest, PingPongIbDeviceNoAtomicNativeWithPoll) {
+TEST(PortChannelOneToOneTest, PingPongIbDeviceNoAtomicImplicitWithPoll) {
   REQUIRE_IBVERBS;
-  testPingPong({false, true, false, true, IbMode::DeviceNoAtomicNative});
+  testPingPong({false, true, false, true, IbMode::DeviceNoAtomic, Concurrency::Exclusive, ReceiveVisibility::Implicit});
 }
-TEST(PortChannelOneToOneTest, PingPongIbDeviceNoAtomicNativeStress) {
+TEST(PortChannelOneToOneTest, PingPongIbDeviceNoAtomicImplicitStress) {
   REQUIRE_IBVERBS;
-  testPingPong({false, true, false, false, IbMode::DeviceNoAtomicNative}, 20000);
+  testPingPong({false, true, false, false, IbMode::DeviceNoAtomic, Concurrency::Exclusive, ReceiveVisibility::Implicit},
+               20000);
 }
-PERF_TEST(PortChannelOneToOneTest, PingPongPerfIbDeviceNoAtomicMode) {
+PERF_TEST(PortChannelOneToOneTest, PingPongPerfIbDeviceNoAtomicExplicitVisibility) {
   REQUIRE_IBVERBS;
   testPingPongPerf({false, true, false, false, IbMode::DeviceNoAtomic});
 }
-PERF_TEST(PortChannelOneToOneTest, PingPongPerfIbDeviceNoAtomicNativeMode) {
+PERF_TEST(PortChannelOneToOneTest, PingPongPerfIbDeviceNoAtomicImplicitVisibility) {
   REQUIRE_IBVERBS;
-  testPingPongPerf({false, true, false, false, IbMode::DeviceNoAtomicNative});
+  testPingPongPerf(
+      {false, true, false, false, IbMode::DeviceNoAtomic, Concurrency::Exclusive, ReceiveVisibility::Implicit});
 }
 #endif
 
@@ -1036,7 +1050,8 @@ __global__ __launch_bounds__(1024) void kernelProxyLLPingPong(int* buff, mscclpp
   }
 }
 
-void PortChannelOneToOneTest::testPacketPingPong(bool useIb, IbMode ibMode, Concurrency concurrency) {
+void PortChannelOneToOneTest::testPacketPingPong(bool useIb, IbMode ibMode, Concurrency concurrency,
+                                                 ReceiveVisibility receiveVisibility) {
   if (gEnv->rank >= numRanksToUse) return;
 
   const int nElem = 4 * 1024 * 1024;
@@ -1049,7 +1064,7 @@ void PortChannelOneToOneTest::testPacketPingPong(bool useIb, IbMode ibMode, Conc
   auto getPacketBuffer = mscclpp::GpuBuffer<mscclpp::LLPacket>(nPacket).memory();
 
   setupMeshConnections(portChannels, !useIb, useIb, false, putPacketBuffer.get(), nPacket * sizeof(mscclpp::LLPacket),
-                       getPacketBuffer.get(), nPacket * sizeof(mscclpp::LLPacket), ibMode);
+                       getPacketBuffer.get(), nPacket * sizeof(mscclpp::LLPacket), ibMode, receiveVisibility);
 
   ASSERT_EQ(portChannels.size(), 1);
   copyChannelToSymbol(portChannels[0], ibMode);
@@ -1081,7 +1096,8 @@ void PortChannelOneToOneTest::testPacketPingPong(bool useIb, IbMode ibMode, Conc
   if (!isImmediateMode(ibMode)) proxyService->stopProxy();
 }
 
-void PortChannelOneToOneTest::testPacketPingPongPerf(bool useIb, IbMode ibMode, Concurrency concurrency) {
+void PortChannelOneToOneTest::testPacketPingPongPerf(bool useIb, IbMode ibMode, Concurrency concurrency,
+                                                     ReceiveVisibility receiveVisibility) {
   if (gEnv->rank >= numRanksToUse) return;
 
   const int nElem = 4 * 1024 * 1024;
@@ -1094,7 +1110,7 @@ void PortChannelOneToOneTest::testPacketPingPongPerf(bool useIb, IbMode ibMode, 
   auto getPacketBuffer = mscclpp::GpuBuffer<mscclpp::LLPacket>(nPacket).memory();
 
   setupMeshConnections(portChannels, !useIb, useIb, false, putPacketBuffer.get(), nPacket * sizeof(mscclpp::LLPacket),
-                       getPacketBuffer.get(), nPacket * sizeof(mscclpp::LLPacket), ibMode);
+                       getPacketBuffer.get(), nPacket * sizeof(mscclpp::LLPacket), ibMode, receiveVisibility);
 
   ASSERT_EQ(portChannels.size(), 1);
   copyChannelToSymbol(portChannels[0], ibMode);
@@ -1199,7 +1215,7 @@ void PortChannelOneToOneTest::testBandwidth(PingPongTestParams params) {
   std::vector<TestPortChannel> portChannels;
   std::shared_ptr<int> buff = mscclpp::GpuBuffer<int>(bufElem).memory();
   setupMeshConnections(portChannels, params.useIPC, params.useIB, params.useEthernet, buff.get(), bufElem * sizeof(int),
-                       nullptr, 0, params.ibMode);
+                       nullptr, 0, params.ibMode, params.receiveVisibility);
 
   ASSERT_EQ(portChannels.size(), 1);
   copyChannelToSymbol(portChannels[0], params.ibMode);
@@ -1551,7 +1567,8 @@ void PortChannelOneToOneTest::setupMultiQpChannels(int numQps, size_t elemsPerCh
                                                    std::vector<std::shared_ptr<int>>& sendBuffs,
                                                    std::vector<mscclpp::RegisteredMemory>& localMems,
                                                    std::vector<mscclpp::RegisteredMemory>& remoteMems,
-                                                   std::vector<TestPortChannel>& portChannels) {
+                                                   std::vector<TestPortChannel>& portChannels,
+                                                   ReceiveVisibility receiveVisibility) {
   const int peer = 1 - communicator->bootstrap()->getRank();
   sendBuffs.assign(numQps, nullptr);
   localMems.assign(numQps, mscclpp::RegisteredMemory{});
@@ -1569,6 +1586,7 @@ void PortChannelOneToOneTest::setupMultiQpChannels(int numQps, size_t elemsPerCh
     cfg.transport = ibTransport;
     cfg.ib.gidIndex = std::stoi(gEnv->args["ib_gid_index"]);
     cfg.ib.mode = ibMode;
+    cfg.ib.receiveVisibility = receiveVisibility;
 
     connFutures[q] = communicator->connect(cfg, peer, tagBase + q);
     communicator->sendMemory(localMems[q], peer, tagBase + numQps + q);
@@ -1590,8 +1608,8 @@ void PortChannelOneToOneTest::setupMultiQpChannels(int numQps, size_t elemsPerCh
   }
 }
 
-void PortChannelOneToOneTest::testMultiQpBandwidth(IbMode ibMode, int numQps, Concurrency concurrency,
-                                                   int threadsPerQp) {
+void PortChannelOneToOneTest::testMultiQpBandwidth(IbMode ibMode, int numQps, Concurrency concurrency, int threadsPerQp,
+                                                   ReceiveVisibility receiveVisibility) {
   ASSERT_LE(threadsPerQp, kMaxMultiQpThreadsPerQp);
   if (isImmediateMode(ibMode)) ASSERT_EQ(threadsPerQp, 1);
   if (gEnv->rank >= numRanksToUse) return;
@@ -1603,7 +1621,8 @@ void PortChannelOneToOneTest::testMultiQpBandwidth(IbMode ibMode, int numQps, Co
   std::vector<mscclpp::RegisteredMemory> localMems;
   std::vector<mscclpp::RegisteredMemory> remoteMems;
   std::vector<TestPortChannel> portChannels;
-  setupMultiQpChannels(numQps, maxElemPerChan, ibMode, /*tagBase=*/100, sendBuffs, localMems, remoteMems, portChannels);
+  setupMultiQpChannels(numQps, maxElemPerChan, ibMode, /*tagBase=*/100, sendBuffs, localMems, remoteMems, portChannels,
+                       receiveVisibility);
 
   copyMultiQpChannelsToSymbol(portChannels, ibMode);
 
@@ -1726,7 +1745,7 @@ __global__ void kernelMultiQpFlushStress(int nElemPerChan, int nIters, int numQp
 }
 
 void PortChannelOneToOneTest::testMultiQpFlushStress(IbMode ibMode, int numQps, Concurrency concurrency,
-                                                     int threadsPerQp) {
+                                                     int threadsPerQp, ReceiveVisibility receiveVisibility) {
   ASSERT_LE(threadsPerQp, kMaxMultiQpThreadsPerQp);
   if (isImmediateMode(ibMode)) ASSERT_EQ(threadsPerQp, 1);
   if (gEnv->rank >= numRanksToUse) return;
@@ -1738,7 +1757,8 @@ void PortChannelOneToOneTest::testMultiQpFlushStress(IbMode ibMode, int numQps, 
   std::vector<mscclpp::RegisteredMemory> localMems;
   std::vector<mscclpp::RegisteredMemory> remoteMems;
   std::vector<TestPortChannel> portChannels;
-  setupMultiQpChannels(numQps, maxElemPerChan, ibMode, /*tagBase=*/400, sendBuffs, localMems, remoteMems, portChannels);
+  setupMultiQpChannels(numQps, maxElemPerChan, ibMode, /*tagBase=*/400, sendBuffs, localMems, remoteMems, portChannels,
+                       receiveVisibility);
 
   copyMultiQpChannelsToSymbol(portChannels, ibMode);
 
@@ -1826,50 +1846,50 @@ PERF_TEST(PortChannelOneToOneTest, MultiQpFlushStressIbHostNoAtomicMode) {
 }
 
 #if defined(MSCCLPP_GPUNETIO_SDK)
-#define SDK_PORT_CHANNEL_TESTS(Suffix, Mode)                          \
-  TEST(PortChannelOneToOneTest, PacketPingPongIb##Suffix) {           \
-    REQUIRE_IBVERBS;                                                  \
-    testPacketPingPong(true, Mode);                                   \
-  }                                                                   \
-  PERF_TEST(PortChannelOneToOneTest, PacketPingPongPerfIb##Suffix) {  \
-    REQUIRE_IBVERBS;                                                  \
-    testPacketPingPongPerf(true, Mode);                               \
-  }                                                                   \
-  PERF_TEST(PortChannelOneToOneTest, BandwidthIb##Suffix) {           \
-    REQUIRE_IBVERBS;                                                  \
-    testBandwidth({false, true, false, false, Mode});                 \
-  }                                                                   \
-  PERF_TEST(PortChannelOneToOneTest, SingleQpBandwidthIb##Suffix) {   \
-    REQUIRE_IBVERBS;                                                  \
-    testMultiQpBandwidth(Mode, 1);                                    \
-  }                                                                   \
-  PERF_TEST(PortChannelOneToOneTest, TwoQpBandwidthIb##Suffix) {      \
-    REQUIRE_IBVERBS;                                                  \
-    testMultiQpBandwidth(Mode, 2);                                    \
-  }                                                                   \
-  PERF_TEST(PortChannelOneToOneTest, ThreeQpBandwidthIb##Suffix) {    \
-    REQUIRE_IBVERBS;                                                  \
-    testMultiQpBandwidth(Mode, 3);                                    \
-  }                                                                   \
-  PERF_TEST(PortChannelOneToOneTest, MultiQpBandwidthIb##Suffix) {    \
-    REQUIRE_IBVERBS;                                                  \
-    testMultiQpBandwidth(Mode, 4);                                    \
-  }                                                                   \
-  PERF_TEST(PortChannelOneToOneTest, SingleQpFlushStressIb##Suffix) { \
-    REQUIRE_IBVERBS;                                                  \
-    testMultiQpFlushStress(Mode, 1);                                  \
-  }                                                                   \
-  PERF_TEST(PortChannelOneToOneTest, TwoQpFlushStressIb##Suffix) {    \
-    REQUIRE_IBVERBS;                                                  \
-    testMultiQpFlushStress(Mode, 2);                                  \
-  }                                                                   \
-  PERF_TEST(PortChannelOneToOneTest, MultiQpFlushStressIb##Suffix) {  \
-    REQUIRE_IBVERBS;                                                  \
-    testMultiQpFlushStress(Mode, 4);                                  \
+#define SDK_PORT_CHANNEL_TESTS(Suffix, Visibility)                                                          \
+  TEST(PortChannelOneToOneTest, PacketPingPongIb##Suffix) {                                                 \
+    REQUIRE_IBVERBS;                                                                                        \
+    testPacketPingPong(true, IbMode::DeviceNoAtomic, Concurrency::Exclusive, Visibility);                   \
+  }                                                                                                         \
+  PERF_TEST(PortChannelOneToOneTest, PacketPingPongPerfIb##Suffix) {                                        \
+    REQUIRE_IBVERBS;                                                                                        \
+    testPacketPingPongPerf(true, IbMode::DeviceNoAtomic, Concurrency::Exclusive, Visibility);               \
+  }                                                                                                         \
+  PERF_TEST(PortChannelOneToOneTest, BandwidthIb##Suffix) {                                                 \
+    REQUIRE_IBVERBS;                                                                                        \
+    testBandwidth({false, true, false, false, IbMode::DeviceNoAtomic, Concurrency::Exclusive, Visibility}); \
+  }                                                                                                         \
+  PERF_TEST(PortChannelOneToOneTest, SingleQpBandwidthIb##Suffix) {                                         \
+    REQUIRE_IBVERBS;                                                                                        \
+    testMultiQpBandwidth(IbMode::DeviceNoAtomic, 1, Concurrency::Exclusive, 1, Visibility);                 \
+  }                                                                                                         \
+  PERF_TEST(PortChannelOneToOneTest, TwoQpBandwidthIb##Suffix) {                                            \
+    REQUIRE_IBVERBS;                                                                                        \
+    testMultiQpBandwidth(IbMode::DeviceNoAtomic, 2, Concurrency::Exclusive, 1, Visibility);                 \
+  }                                                                                                         \
+  PERF_TEST(PortChannelOneToOneTest, ThreeQpBandwidthIb##Suffix) {                                          \
+    REQUIRE_IBVERBS;                                                                                        \
+    testMultiQpBandwidth(IbMode::DeviceNoAtomic, 3, Concurrency::Exclusive, 1, Visibility);                 \
+  }                                                                                                         \
+  PERF_TEST(PortChannelOneToOneTest, MultiQpBandwidthIb##Suffix) {                                          \
+    REQUIRE_IBVERBS;                                                                                        \
+    testMultiQpBandwidth(IbMode::DeviceNoAtomic, 4, Concurrency::Exclusive, 1, Visibility);                 \
+  }                                                                                                         \
+  PERF_TEST(PortChannelOneToOneTest, SingleQpFlushStressIb##Suffix) {                                       \
+    REQUIRE_IBVERBS;                                                                                        \
+    testMultiQpFlushStress(IbMode::DeviceNoAtomic, 1, Concurrency::Exclusive, 1, Visibility);               \
+  }                                                                                                         \
+  PERF_TEST(PortChannelOneToOneTest, TwoQpFlushStressIb##Suffix) {                                          \
+    REQUIRE_IBVERBS;                                                                                        \
+    testMultiQpFlushStress(IbMode::DeviceNoAtomic, 2, Concurrency::Exclusive, 1, Visibility);               \
+  }                                                                                                         \
+  PERF_TEST(PortChannelOneToOneTest, MultiQpFlushStressIb##Suffix) {                                        \
+    REQUIRE_IBVERBS;                                                                                        \
+    testMultiQpFlushStress(IbMode::DeviceNoAtomic, 4, Concurrency::Exclusive, 1, Visibility);               \
   }
 
-SDK_PORT_CHANNEL_TESTS(DeviceNoAtomicMode, IbMode::DeviceNoAtomic)
-SDK_PORT_CHANNEL_TESTS(DeviceNoAtomicNativeMode, IbMode::DeviceNoAtomicNative)
+SDK_PORT_CHANNEL_TESTS(DeviceNoAtomicExplicitVisibility, ReceiveVisibility::Explicit)
+SDK_PORT_CHANNEL_TESTS(DeviceNoAtomicImplicitVisibility, ReceiveVisibility::Implicit)
 #undef SDK_PORT_CHANNEL_TESTS
 #endif
 
