@@ -571,6 +571,233 @@ TEST(PortChannelOneToOneTest, DeviceNoAtomicRejectsMixedPeer) {
                                   "matching immediate-protocol peer"));
 }
 
+__global__ void kernelImmediateAccumulateLocalFlush() {
+  auto channel = getPortChannel<mscclpp::PortChannelBackend::DeviceNoAtomic>(gChannelOneToOneTestConstPortChans).chan;
+  channel.accumulate<Concurrency::Exclusive>(0, 0);
+  channel.flush<Concurrency::Exclusive>();
+}
+
+__global__ void kernelImmediateAccumulateFinishZero(int rank) {
+  auto channel = getPortChannel<mscclpp::PortChannelBackend::DeviceNoAtomic>(gChannelOneToOneTestConstPortChans).chan;
+  if (rank == 0) {
+    channel.flushAccumulates<Concurrency::Exclusive>();
+  } else {
+    auto* state = reinterpret_cast<mscclpp::detail::ImmediateMailbox*>(channel.immediate_.localControl.addr);
+    int spins = 0;
+    while (state->received == 0) {
+      channel.progress();
+      mscclpp::detail::immediateRequire(++spins != 100000000, "Immediate accumulation test progress timeout");
+    }
+    channel.flush<Concurrency::Exclusive>();
+  }
+}
+
+__global__ void kernelImmediateAccumulate(uint8_t* source, uint8_t* destination, int rank, int* ret) {
+  constexpr auto exclusive = Concurrency::Exclusive;
+  auto channel = getPortChannel<mscclpp::PortChannelBackend::DeviceNoAtomic>(gChannelOneToOneTestConstPortChans).chan;
+  const int64_t deltas[]{0, 1, (int64_t{3} << 32) + 7, -1, -(int64_t{1} << 32), -32};
+  uint64_t expected[2]{UINT64_MAX - 2, UINT64_MAX - 2};
+  for (int sender = 0; sender < 2; ++sender) {
+    if (rank == sender) {
+      for (int index = 0; index < 132; ++index) channel.accumulate<exclusive>((index % 2) * 8, deltas[index % 6]);
+      channel.signal<exclusive>();
+      channel.flush<exclusive>();
+      channel.wait();
+      channel.flushAccumulates<exclusive>();
+    } else {
+      // Exercise explicit progress without consuming the ordinary notification.
+      auto* state = reinterpret_cast<mscclpp::detail::ImmediateMailbox*>(channel.immediate_.localControl.addr);
+      const auto target = state->received + 132;
+      int spins = 0;
+      while (state->received != target) {
+        channel.progress();
+        mscclpp::detail::immediateRequire(++spins != 100000000, "Immediate accumulation test progress timeout");
+      }
+      channel.wait();
+      for (int index = 0; index < 132; ++index) expected[index % 2] += static_cast<uint64_t>(deltas[index % 6]);
+      for (int word = 0; word < 2; ++word) {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> value(
+            *reinterpret_cast<uint64_t*>(destination + word * 8));
+        if (value.load(cuda::memory_order_acquire) != expected[word]) *ret = 1;
+      }
+      channel.signal<exclusive>();
+      channel.flush<exclusive>();
+    }
+  }
+  for (int iteration = 0; iteration < 24; ++iteration) {
+    const int sender = iteration % 2;
+    const auto delta = deltas[iteration % 6];
+    if (rank == sender) {
+      for (int byte = 0; byte < 64; ++byte) source[512 + byte] = static_cast<uint8_t>(iteration + byte + 1);
+      __threadfence_system();
+      channel.putWithAccumulate<exclusive>(128, 512, iteration == 0 ? 0 : 64, 0, delta);
+      channel.signal<exclusive>();
+      channel.flush<exclusive>();
+      channel.wait();
+      // Local completion permits source reuse even when application ACKs have not yet been consumed.
+      for (int byte = 0; byte < 64; ++byte) source[512 + byte] = 0xee;
+      channel.flushAccumulates<exclusive>();
+    } else {
+      channel.wait();
+      expected[0] += static_cast<uint64_t>(delta);
+      cuda::atomic_ref<uint64_t, cuda::thread_scope_system> value(*reinterpret_cast<uint64_t*>(destination));
+      if (value.load(cuda::memory_order_acquire) != expected[0]) *ret = 2;
+      if (iteration != 0) {
+        for (int byte = 0; byte < 64; ++byte) {
+          uint32_t observed;
+          asm volatile("ld.global.cg.u8 %0, [%1];" : "=r"(observed) : "l"(destination + 128 + byte) : "memory");
+          if (observed != static_cast<uint8_t>(iteration + byte + 1)) *ret = 3;
+        }
+      }
+      channel.signal<exclusive>();
+      channel.flush<exclusive>();
+    }
+  }
+  // Backpressure must preserve ordinary notifications encountered before command ACKs.
+  channel.signal<exclusive>();
+  channel.accumulate<exclusive>(0, 0);
+  channel.accumulate<exclusive>(0, 0);
+  channel.wait();
+  channel.flushAccumulates<exclusive>();
+}
+
+void PortChannelOneToOneTest::testImmediateAccumulate(IbMode mode) {
+  REQUIRE_IBVERBS;
+  if (gEnv->rank >= numRanksToUse) return;
+  auto source = mscclpp::GpuBuffer<uint8_t>(1024).memory();
+  auto destination = mscclpp::GpuBuffer<uint8_t>(1024).memory();
+  const std::array<uint64_t, 2> initial{UINT64_MAX - 2, UINT64_MAX - 2};
+  MSCCLPP_CUDATHROW(cudaMemcpy(destination.get(), initial.data(), sizeof(initial), cudaMemcpyHostToDevice));
+  std::vector<TestPortChannel> channels;
+  setupMeshConnections(channels, false, true, false, source.get(), 1024, destination.get(), 1024, mode);
+  ASSERT_EQ(channels.size(), 1);
+  auto handle = channels[0].deviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>();
+  copyChannelToSymbol(channels[0], mode);
+  communicator->bootstrap()->barrier();
+  if (gEnv->rank == 0) {
+    // Rank 1 provides no GPU progress until this local-only flush returns.
+    kernelImmediateAccumulateLocalFlush<<<1, 1>>>();
+    MSCCLPP_CUDATHROW(cudaGetLastError());
+    MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  }
+  communicator->bootstrap()->barrier();
+  kernelImmediateAccumulateFinishZero<<<1, 1>>>(gEnv->rank);
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  communicator->bootstrap()->barrier();
+  const uint64_t seed = mscclpp::detail::GpuNetIoImmediateDeviceHandle::sequenceMask - 2ULL;
+  auto* state = reinterpret_cast<mscclpp::detail::ImmediateMailbox*>(handle.immediate_.localControl.addr);
+  for (auto* counter : {&state->transmitted, &state->received, &state->acknowledged}) {
+    MSCCLPP_CUDATHROW(cudaMemcpy(counter, &seed, sizeof(seed), cudaMemcpyHostToDevice));
+  }
+  auto ret = mscclpp::detail::gpuCallocHostShared<int>();
+  communicator->bootstrap()->barrier();
+  kernelImmediateAccumulate<<<1, 1>>>(source.get(), destination.get(), gEnv->rank, ret.get());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  EXPECT_EQ(*ret, 0);
+  mscclpp::detail::ImmediateMailbox final{};
+  MSCCLPP_CUDATHROW(cudaMemcpy(&final, state, sizeof(final), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(final.transmitted, seed + 146);
+  EXPECT_EQ(final.received, seed + 146);
+  EXPECT_EQ(final.acknowledged, final.transmitted);
+  EXPECT_EQ(final.pendingSignals, 0);
+  communicator->bootstrap()->barrier();
+}
+
+TEST(PortChannelOneToOneTest, AccumulateIbDeviceNoAtomicMode) { testImmediateAccumulate(IbMode::DeviceNoAtomic); }
+
+TEST(PortChannelOneToOneTest, AccumulateIbDeviceNoAtomicNativeMode) {
+  testImmediateAccumulate(IbMode::DeviceNoAtomicNative);
+}
+
+__device__ void waitImmediatePerfCounter(
+    mscclpp::PortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>& channel, uint64_t* counter,
+    uint64_t target) {
+  cuda::atomic_ref<uint64_t, cuda::thread_scope_system> value(*counter);
+  int spins = 0;
+  while (value.load(cuda::memory_order_acquire) < target) {
+    channel.progress();
+    mscclpp::detail::immediateRequire(++spins != 100000000, "Immediate accumulation performance wait timeout");
+  }
+}
+
+template <bool PingPong>
+__global__ void kernelImmediateAccumulatePerf(uint64_t* counter, int rank, int iterations, uint64_t initial) {
+  auto channel = getPortChannel<mscclpp::PortChannelBackend::DeviceNoAtomic>(gChannelOneToOneTestConstPortChans).chan;
+  if constexpr (PingPong) {
+    for (int iteration = 0; iteration < iterations; ++iteration) {
+      if (rank == 0) channel.accumulate<Concurrency::Exclusive>(0, 1);
+      waitImmediatePerfCounter(channel, counter, initial + iteration + 1);
+      if (rank == 1) channel.accumulate<Concurrency::Exclusive>(0, 1);
+    }
+  } else {
+    if (rank == 0) {
+      for (int iteration = 0; iteration < iterations; ++iteration) channel.accumulate<Concurrency::Exclusive>(0, 1);
+    } else {
+      waitImmediatePerfCounter(channel, counter, initial + iterations);
+    }
+  }
+  channel.flushAccumulates<Concurrency::Exclusive>();
+}
+
+void PortChannelOneToOneTest::testImmediateAccumulatePerf(bool pingPong) {
+  REQUIRE_IBVERBS;
+  if (gEnv->rank >= numRanksToUse) return;
+  constexpr auto mode = IbMode::DeviceNoAtomicNative;
+  constexpr int warmup = 100;
+  constexpr int measured = 2000;
+  auto counter = mscclpp::GpuBuffer<uint64_t>(1).memory();
+  MSCCLPP_CUDATHROW(cudaMemset(counter.get(), 0, sizeof(uint64_t)));
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  std::vector<TestPortChannel> channels;
+  setupMeshConnections(channels, false, true, false, counter.get(), sizeof(uint64_t), nullptr, 0, mode);
+  ASSERT_EQ(channels.size(), 1);
+  copyChannelToSymbol(channels[0], mode);
+  const auto handle = channels[0].deviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>();
+  const auto rank = communicator->bootstrap()->getRank();
+  auto kernel = pingPong ? kernelImmediateAccumulatePerf<true> : kernelImmediateAccumulatePerf<false>;
+  auto validate = [&](uint64_t total) {
+    uint64_t observed = 0;
+    MSCCLPP_CUDATHROW(cudaMemcpy(&observed, counter.get(), sizeof(observed), cudaMemcpyDeviceToHost));
+    const uint64_t expected = (pingPong || rank == 1) ? total : 0;
+    EXPECT_EQ(observed, expected);
+    mscclpp::detail::ImmediateMailbox state{};
+    MSCCLPP_CUDATHROW(cudaMemcpy(&state, reinterpret_cast<void*>(handle.immediate_.localControl.addr), sizeof(state),
+                                 cudaMemcpyDeviceToHost));
+    EXPECT_EQ(state.received, expected);
+    EXPECT_EQ(state.transmitted, (pingPong || rank == 0) ? total : 0);
+    EXPECT_EQ(state.acknowledged, state.transmitted);
+    EXPECT_EQ(state.pendingSignals, 0);
+  };
+  communicator->bootstrap()->barrier();
+  kernel<<<1, 1>>>(counter.get(), rank, warmup, 0);
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  validate(warmup);
+  communicator->bootstrap()->barrier();
+  mscclpp::Timer timer;
+  kernel<<<1, 1>>>(counter.get(), rank, measured, warmup);
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  const double elapsedUs = timer.elapsed();
+  validate(warmup + measured);
+  communicator->bootstrap()->barrier();
+  if (rank == 0) {
+    ::mscclpp::test::reportPerfResult(pingPong ? "request/reply RTT" : "remotely applied addition",
+                                      elapsedUs / measured, pingPong ? "us/RTT" : "us/add");
+    if (!pingPong) ::mscclpp::test::reportPerfResult("remotely applied additions", measured / elapsedUs, "Madd/s");
+  }
+}
+
+PERF_TEST(PortChannelOneToOneTest, AccumulatePingPongPerfIbDeviceNoAtomicNativeMode) {
+  testImmediateAccumulatePerf(true);
+}
+
+PERF_TEST(PortChannelOneToOneTest, AccumulateThroughputPerfIbDeviceNoAtomicNativeMode) {
+  testImmediateAccumulatePerf(false);
+}
+
 TEST(PortChannelOneToOneTest, DeviceNoAtomicRejectsDuplicateBindingAndInvalidProtocol) {
   REQUIRE_IBVERBS;
   if (gEnv->rank >= numRanksToUse) return;

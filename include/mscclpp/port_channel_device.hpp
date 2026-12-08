@@ -627,7 +627,7 @@ struct PortChannelDeviceHandle<PortChannelBackend::Device>
 #endif  // defined(MSCCLPP_DEVICE_COMPILE)
 };
 
-/// Atomic-free device-backend base handle. Accumulation and concurrent QP ownership are unsupported.
+/// Device-backend base handle without NIC atomics. Concurrent QP ownership is unsupported.
 template <>
 struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
   /// Caller concurrency scope; only Exclusive is supported.
@@ -645,6 +645,15 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void flush(int64_t maxSpinCount = 100000000) {
     immediate_.flush<Mode>(maxSpinCount);
+  }
+  /// Progress one receive completion without consuming a semaphore notification.
+  /// Accumulation requires the receiving QP owner to call progress(), poll() or wait().
+  MSCCLPP_DEVICE_INLINE bool progress() { return immediate_.progress(); }
+  /// Wait for peer application of posted accumulations, then drain local sends.
+  /// Unlike flush(), this requires continued progress by the peer's QP owner.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void flushAccumulates(int64_t maxSpinCount = 100000000) {
+    immediate_.flushAccumulates<Mode>(maxSpinCount);
   }
   /// Consume one validated peer notification, if available.
   MSCCLPP_DEVICE_INLINE bool poll() { return immediate_.poll(); }
@@ -697,8 +706,34 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
   MSCCLPP_DEVICE_INLINE void putWithSignalAndFlush(uint64_t offset, uint64_t size) {
     putWithSignalAndFlush<Mode>(offset, offset, size);
   }
+  /// Add a signed delta modulo 2^64 to an aligned remote word using receiver-local GPU atomics.
+  /// One command may be outstanding; slot reuse waits for peer application and local source completion.
+  /// Local flush() alone does not establish peer application. Keep both QP owners progressing.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void accumulate(uint64_t dstOffset, int64_t value) {
+    validateAccumulate(dstOffset);
+    immediate_.reserveCommand();
+    immediate_.submitCommand<Mode>(dstMemory_, dstOffset, value);
+  }
+  /// Put bytes followed by a receiver-applied addition to the bound destination region.
+  /// The receiver establishes payload visibility before release-publishing the addition.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithAccumulate(uint64_t dstOffset, uint64_t srcOffset, uint64_t size,
+                                               uint64_t accOffset, int64_t value) {
+    validate(dstOffset, srcOffset, size);
+    validateAccumulate(accOffset);
+    immediate_.reserveCommand();
+    put<Mode>(dstOffset, srcOffset, size);
+    immediate_.submitCommand<Mode>(dstMemory_, accOffset, value);
+  }
 
  private:
+  MSCCLPP_DEVICE_INLINE void validateAccumulate(uint64_t offset) {
+    detail::immediateRequire(offset <= dstBytes_ && sizeof(uint64_t) <= dstBytes_ - offset &&
+                                 (dstMemory_.addr + offset) % sizeof(uint64_t) == 0,
+                             "Immediate accumulation destination bounds/alignment error");
+  }
+
   MSCCLPP_DEVICE_INLINE void validate(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {
     detail::immediateRequire(dstOffset <= dstBytes_ && size <= dstBytes_ - dstOffset && srcOffset <= srcBytes_ &&
                                  size <= srcBytes_ - srcOffset,

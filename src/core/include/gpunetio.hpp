@@ -112,6 +112,11 @@ class GpuNetIoConnection : public BaseConnection {
   bool immediate_ = false;
   bool nativeVisibility_ = false;
   std::atomic<bool> semaphoreBound_{false};
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  mutable std::mutex immediateRegistryMutex_;
+  mutable std::vector<std::shared_ptr<detail::ImmediateRegion>> immediateRegistries_;
+  mutable std::vector<std::shared_ptr<IbMemory>> immediateMemories_;
+#endif
 };
 
 }  // namespace mscclpp

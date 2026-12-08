@@ -236,7 +236,30 @@ void GpuNetIoConnection::bindDeviceSemaphore() {
 
 detail::GpuNetIoImmediateDeviceHandle GpuNetIoConnection::getImmediateBackendInfo() const {
   if (!immediate_) THROW(CONN, Error, ErrorCode::InvalidUsage, "Connection does not use DeviceNoAtomic");
-  return {qp_->deviceQp(), qp_->consistencyQp(), nullptr, getDeviceMemoryInfo(atomicFetchMem_), nativeVisibility_};
+  detail::GpuNetIoImmediateDeviceHandle handle{qp_->deviceQp(), qp_->consistencyQp(), nullptr,
+                                               getDeviceMemoryInfo(atomicFetchMem_), nativeVisibility_};
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  std::lock_guard<std::mutex> lock(immediateRegistryMutex_);
+  const int gpuId = localEndpoint_.device().id;
+  CudaDeviceGuard guard(gpuId);
+  auto provider = std::static_pointer_cast<IbProvider>(getImpl(*context_).getRdmaProvider(transport_));
+  auto memories = provider->immediateMemorySnapshot(gpuId);
+  if (memories.empty() || memories.size() > 4096) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires 1..4096 registered GPU regions");
+  }
+  std::vector<detail::ImmediateRegion> regions;
+  for (const auto& [memory, bytes] : memories) {
+    regions.push_back({memory->info().addr, bytes, htobe32(memory->info().rkey)});
+  }
+  auto registry = detail::gpuCallocShared<detail::ImmediateRegion>(regions.size());
+  MSCCLPP_CUDATHROW(
+      cudaMemcpy(registry.get(), regions.data(), regions.size() * sizeof(regions[0]), cudaMemcpyHostToDevice));
+  handle.regions = registry.get();
+  handle.regionCount = static_cast<uint32_t>(regions.size());
+  immediateRegistries_.push_back(std::move(registry));
+  for (const auto& [memory, bytes] : memories) immediateMemories_.push_back(memory);
+#endif
+  return handle;
 }
 
 static const std::string kGpuNetIoHostOpError =

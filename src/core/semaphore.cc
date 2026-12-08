@@ -52,11 +52,17 @@ SemaphoreStub::Impl::Impl(const Connection& connection) : connection_(connection
       THROW(CONN, Error, ErrorCode::InvalidUsage, "Local GPU ID is not provided");
     }
     CudaDeviceGuard deviceGuard(localDevice.id);
-    token_ = gpuCallocToken(connection_.context());
+    if (BaseConnection::getImpl(connection_)->isImmediateBackend()) {
+      token_ = detail::gpuCallocShared<uint64_t>(sizeof(detail::ImmediateMailbox) / sizeof(uint64_t));
+    } else {
+      token_ = gpuCallocToken(connection_.context());
+    }
   } else {
     THROW(CONN, Error, ErrorCode::InvalidUsage, "Unsupported local device type");
   }
-  idMemory_ = std::move(connection_.context()->registerMemory(token_.get(), sizeof(uint64_t), connection_.transport()));
+  const size_t bytes =
+      BaseConnection::getImpl(connection_)->isImmediateBackend() ? sizeof(detail::ImmediateMailbox) : sizeof(uint64_t);
+  idMemory_ = std::move(connection_.context()->registerMemory(token_.get(), bytes, connection_.transport()));
 }
 
 SemaphoreStub::Impl::Impl(const RegisteredMemory& idMemory, const Device& device)
@@ -268,6 +274,20 @@ MSCCLPP_API_CPP PortDevice2DeviceSemaphore::DeviceHandle PortDevice2DeviceSemaph
   device.expectedInboundToken = expectedInboundToken_.get();
   device.remoteInboundToken = remoteInboundToken_;
   return device;
+}
+
+MSCCLPP_API_CPP detail::GpuNetIoImmediateDeviceHandle PortDevice2DeviceSemaphore::immediateDeviceHandle() {
+  if (!expectedInboundToken_) THROW(CONN, Error, ErrorCode::InvalidUsage, "PortDevice2DeviceSemaphore was moved from");
+  auto& conn = BaseConnection::getImpl(connection());
+  if (semaphore_.localMemory().size() != sizeof(detail::ImmediateMailbox) ||
+      semaphore_.remoteMemory().size() != sizeof(detail::ImmediateMailbox)) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires matching command mailboxes");
+  }
+  auto handle = conn->getImmediateBackendInfo();
+  handle.counters = expectedInboundToken_.get();
+  handle.localControl = conn->getDeviceMemoryInfo(semaphore_.localMemory());
+  handle.remoteControl = remoteInboundToken_;
+  return handle;
 }
 
 }  // namespace mscclpp
