@@ -262,8 +262,7 @@ MSCCLPP_API_CPP BasePortChannelDeviceHandle<Backend> BasePortChannel::deviceHand
     const auto semaphoreHandle = device->semaphore->deviceHandle();
     auto& conn = BaseConnection::getImpl(device->semaphore->connection());
     if constexpr (Backend == PortChannelBackend::DeviceNoAtomic) {
-      auto immediate = conn->getImmediateBackendInfo();
-      immediate.counters = semaphoreHandle.expectedInboundToken;
+      auto immediate = device->semaphore->immediateDeviceHandle();
       return {immediate, semaphoreHandle.remoteInboundToken};
     } else {
       return BasePortChannelDeviceHandle<Backend>(semaphoreHandle, conn->getDeviceBackendInfo());

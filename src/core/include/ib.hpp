@@ -7,6 +7,7 @@
 #include <list>
 #include <memory>
 #include <mscclpp/core.hpp>
+#include <mutex>
 #include <string>
 
 #include "rdma_provider.hpp"
@@ -239,9 +240,21 @@ class IbProvider final : public RdmaProvider {
   explicit IbProvider(Transport transport);
   std::shared_ptr<RdmaEndpoint> createEndpoint(EndpointConfig& config) override;
   std::shared_ptr<RdmaMemory> registerMemory(void* data, size_t size) override;
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  std::vector<std::pair<std::shared_ptr<IbMemory>, size_t>> immediateMemorySnapshot(int gpuId);
+#endif
 
  private:
   IbCtx context_;
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  struct ImmediateMemory {
+    std::weak_ptr<IbMemory> memory;
+    size_t bytes;
+    int gpuId;
+  };
+  std::mutex immediateMemoryMutex_;
+  std::vector<ImmediateMemory> immediateMemories_;
+#endif
 };
 
 const IbEndpoint& getIbEndpoint(const RdmaEndpoint& endpoint);

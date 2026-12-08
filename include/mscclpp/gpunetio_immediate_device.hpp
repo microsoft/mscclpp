@@ -4,6 +4,7 @@
 #ifndef MSCCLPP_GPUNETIO_IMMEDIATE_DEVICE_HPP_
 #define MSCCLPP_GPUNETIO_IMMEDIATE_DEVICE_HPP_
 
+#include <cstddef>
 #include <cstdio>
 
 #include "gpunetio_device.hpp"
@@ -29,16 +30,48 @@ MSCCLPP_DEVICE_INLINE void immediateRequire(bool condition, const char* message)
 }
 #endif
 
+struct alignas(64) ImmediateCommand {
+  uint64_t sequence;
+  uint64_t target;
+  uint64_t delta;
+  uint32_t key;
+};
+
+struct alignas(64) ImmediateMailbox {
+  uint64_t token;
+  ImmediateCommand receive;
+  ImmediateCommand transmit;
+  uint64_t transmitted;
+  uint64_t received;
+  uint64_t acknowledged;
+  uint64_t pendingSignals;
+};
+
+struct ImmediateRegion {
+  uint64_t address;
+  uint64_t bytes;
+  uint32_t key;
+};
+
 struct GpuNetIoImmediateDeviceHandle {
   void* qp = nullptr;
   void* consistencyQp = nullptr;
   uint64_t* counters = nullptr;
   GpuNetIoMemoryDeviceHandle scratch{};
   bool nativeVisibility = false;
+  GpuNetIoMemoryDeviceHandle localControl{};
+  GpuNetIoMemoryDeviceHandle remoteControl{};
+  const ImmediateRegion* regions = nullptr;
+  uint32_t regionCount = 0;
+
+  static constexpr uint32_t sequenceMask = 0x3fffffff;
+  static constexpr uint32_t commandTag = 0x80000000;
+  static constexpr uint32_t acknowledgmentTag = 0x40000000;
 
 #if defined(MSCCLPP_DEVICE_COMPILE)
 #if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && defined(MSCCLPP_GPUNETIO_SDK)
   static constexpr auto sharing = DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE;
+  enum class ControlOwner { Exclusive };
 
   MSCCLPP_DEVICE_INLINE static uint32_t key(uint32_t networkKey) {
 #if DOCA_GPUNETIO_VERBS_MKEY_SWAPPED == 1
@@ -98,7 +131,41 @@ struct GpuNetIoImmediateDeviceHandle {
     flushQp(q, 100000000);
   }
 
-  MSCCLPP_DEVICE_INLINE bool poll() {
+  MSCCLPP_DEVICE_INLINE ImmediateMailbox* mailbox() const {
+    immediateRequire(localControl.addr != 0 && remoteControl.addr != 0, "Immediate control mailbox is unbound");
+    return reinterpret_cast<ImmediateMailbox*>(localControl.addr);
+  }
+
+  __device__ __noinline__ void receiveCommand(uint32_t immediate) {
+    auto* state = mailbox();
+    // Command metadata is DMA-written even in Native mode; keep its visibility conservative.
+    completeReceiveDma();
+    auto* command = &state->receive;
+    const uint64_t sequence = doca_gpu_dev_verbs_load_relaxed_sys_global(&command->sequence);
+    const uint64_t target = doca_gpu_dev_verbs_load_relaxed_sys_global(&command->target);
+    const uint64_t delta = doca_gpu_dev_verbs_load_relaxed_sys_global(&command->delta);
+    const uint32_t targetKey = doca_gpu_dev_verbs_load_relaxed_sys_global(&command->key);
+    immediateRequire(state->received != UINT64_MAX && sequence == state->received + 1 &&
+                         (immediate & sequenceMask) == (sequence & sequenceMask) && target % sizeof(uint64_t) == 0,
+                     "Immediate accumulation command sequence/alignment mismatch");
+    bool allowed = false;
+    for (uint32_t index = 0; index < regionCount; ++index) {
+      const auto region = regions[index];
+      if (region.key == targetKey && target >= region.address && target - region.address <= region.bytes &&
+          sizeof(uint64_t) <= region.bytes - (target - region.address)) {
+        allowed = true;
+        break;
+      }
+    }
+    immediateRequire(allowed, "Immediate accumulation target is not registered");
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_system> value(*reinterpret_cast<uint64_t*>(target));
+    value.fetch_add(delta, cuda::memory_order_release);
+    state->received = sequence;
+    write<ControlOwner::Exclusive>(remoteControl, 0, scratch, 0, 0, true,
+                                   acknowledgmentTag | static_cast<uint32_t>(sequence & sequenceMask));
+  }
+
+  MSCCLPP_DEVICE_INLINE bool progress() {
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
     const uint64_t ticket = q->cq_rq.cqe_ci;
     const int status = doca_gpu_dev_verbs_poll_one_cq_at<sharing, DOCA_GPUNETIO_VERBS_QP_RQ>(&q->cq_rq, ticket);
@@ -108,13 +175,34 @@ struct GpuNetIoImmediateDeviceHandle {
     auto* entry = reinterpret_cast<mlx5_cqe64*>(q->cq_rq.cqe_daddr) + (ticket & q->cq_rq.cqe_mask);
     const auto opcode =
         doca_gpu_dev_verbs_load_relaxed_sys_global(&entry->op_own) >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
-    const auto sequence =
+    const auto immediate =
         doca_gpu_dev_verbs_bswap32(doca_gpu_dev_verbs_load_relaxed_sys_global(&entry->imm_inval_pkey));
-    immediateRequire(opcode == MLX5_CQE_RESP_WR_IMM && sequence == static_cast<uint32_t>(counters[0] + 1),
-                     "Immediate receive opcode/sequence mismatch");
+    immediateRequire(opcode == MLX5_CQE_RESP_WR_IMM, "Immediate receive opcode mismatch");
     const uint64_t batch = q->rq_wqe_num < 32 ? 1 : 16;
     if (q->cq_rq.cqe_ci % batch == 0) publishReceives(q);
-    if (!nativeVisibility) completeReceiveDma();
+    auto* state = mailbox();
+    const auto tag = immediate & ~sequenceMask;
+    if (tag == commandTag) {
+      receiveCommand(immediate);
+    } else if (tag == acknowledgmentTag) {
+      immediateRequire(state->transmitted != state->acknowledged &&
+                           (immediate & sequenceMask) == (state->transmitted & sequenceMask),
+                       "Immediate accumulation acknowledgment mismatch");
+      state->acknowledged = state->transmitted;
+    } else {
+      immediateRequire(tag == 0 && immediate == ((counters[0] + state->pendingSignals + 1) & sequenceMask),
+                       "Immediate receive sequence mismatch");
+      if (!nativeVisibility) completeReceiveDma();
+      ++state->pendingSignals;
+    }
+    return true;
+  }
+
+  MSCCLPP_DEVICE_INLINE bool poll() {
+    auto* state = mailbox();
+    if (state->pendingSignals == 0) progress();
+    if (state->pendingSignals == 0) return false;
+    --state->pendingSignals;
     ++counters[0];
     return true;
   }
@@ -174,13 +262,14 @@ struct GpuNetIoImmediateDeviceHandle {
   template <auto Mode>
   MSCCLPP_DEVICE_INLINE void write(const GpuNetIoMemoryDeviceHandle& dst, uint64_t dstOffset,
                                    const GpuNetIoMemoryDeviceHandle& src, uint64_t srcOffset, uint64_t size,
-                                   bool notify) {
+                                   bool notify, uint32_t controlImmediate = 0) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
     immediateRequire(size <= UINT32_MAX, "Immediate WRITE exceeds one work request");
     if (!notify && size == 0) return;
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
     if (q->sq_rsvd_index - q->cq_sq.cqe_ci >= q->sq_wqe_num) flushQp(q, 100000000);
-    const uint32_t sequence = notify ? static_cast<uint32_t>(++counters[1]) : 0;
+    const uint32_t sequence =
+        controlImmediate ? controlImmediate : (notify ? static_cast<uint32_t>(++counters[1] & sequenceMask) : 0);
     const auto index = doca_gpu_dev_verbs_reserve_wq_slots<sharing, DOCA_GPUNETIO_VERBS_QP_SQ, false>(q, 1);
     auto* globalWqe = doca_gpu_dev_verbs_get_wqe_ptr(q, index);
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
@@ -211,6 +300,43 @@ struct GpuNetIoImmediateDeviceHandle {
                                  DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
   }
 
+  MSCCLPP_DEVICE_INLINE void reserveCommand(int64_t maxSpinCount = 100000000) {
+    auto* state = mailbox();
+    int64_t spins = 0;
+    while (state->acknowledged != state->transmitted) {
+      progress();
+      immediateRequire(maxSpinCount < 0 || ++spins != maxSpinCount, "Immediate accumulation acknowledgment timeout");
+    }
+    if (state->transmitted != 0) flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
+    immediateRequire(state->transmitted != UINT64_MAX, "Immediate accumulation sequence exhausted");
+  }
+
+  template <auto Mode>
+  MSCCLPP_DEVICE_INLINE void submitCommand(const GpuNetIoMemoryDeviceHandle& dst, uint64_t offset, int64_t delta) {
+    static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
+    auto* state = mailbox();
+    auto* command = &state->transmit;
+    command->sequence = ++state->transmitted;
+    command->target = dst.addr + offset;
+    command->delta = static_cast<uint64_t>(delta);
+    command->key = dst.key;
+    __threadfence_system();
+    write<Mode>(remoteControl, offsetof(ImmediateMailbox, receive), localControl, offsetof(ImmediateMailbox, transmit),
+                sizeof(ImmediateCommand), true, commandTag | static_cast<uint32_t>(state->transmitted & sequenceMask));
+  }
+
+  template <auto Mode>
+  MSCCLPP_DEVICE_INLINE void flushAccumulates(int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
+    auto* state = mailbox();
+    int64_t spins = 0;
+    while (state->acknowledged != state->transmitted) {
+      progress();
+      immediateRequire(maxSpinCount < 0 || ++spins != maxSpinCount, "Immediate accumulation acknowledgment timeout");
+    }
+    flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
+  }
+
   template <auto Mode>
   MSCCLPP_DEVICE_INLINE void flush(int64_t maxSpinCount = 100000000) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
@@ -219,7 +345,7 @@ struct GpuNetIoImmediateDeviceHandle {
 #else
   template <auto Mode>
   MSCCLPP_DEVICE_INLINE void write(const GpuNetIoMemoryDeviceHandle&, uint64_t, const GpuNetIoMemoryDeviceHandle&,
-                                   uint64_t, uint64_t, bool) {
+                                   uint64_t, uint64_t, bool, uint32_t = 0) {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
   }
   template <auto Mode>
@@ -229,6 +355,21 @@ struct GpuNetIoImmediateDeviceHandle {
   MSCCLPP_DEVICE_INLINE bool poll() {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
     return false;
+  }
+  MSCCLPP_DEVICE_INLINE bool progress() {
+    immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
+    return false;
+  }
+  MSCCLPP_DEVICE_INLINE void reserveCommand(int64_t = 100000000) {
+    immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
+  }
+  template <auto Mode>
+  MSCCLPP_DEVICE_INLINE void submitCommand(const GpuNetIoMemoryDeviceHandle&, uint64_t, int64_t) {
+    immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
+  }
+  template <auto Mode>
+  MSCCLPP_DEVICE_INLINE void flushAccumulates(int64_t = 100000000) {
+    immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
   }
   MSCCLPP_DEVICE_INLINE void wait(int64_t = 100000000) {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");

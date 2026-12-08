@@ -951,7 +951,7 @@ IbEndpoint::IbEndpoint(const IbQpInfo& info, bool noAtomic, bool immediate)
 void IbEndpoint::serialize(std::vector<char>& data) const {
   detail::serialize(data, info_);
   detail::serialize(data, noAtomic_);
-  if (immediate_) detail::serialize(data, uint32_t{0x494d0001});
+  if (immediate_) detail::serialize(data, uint32_t{0x494d0002});
 }
 
 std::shared_ptr<BaseConnection> IbEndpoint::createConnection(std::shared_ptr<Context> context, const Endpoint& local,
@@ -978,8 +978,29 @@ std::shared_ptr<RdmaEndpoint> IbProvider::createEndpoint(EndpointConfig& config)
 }
 
 std::shared_ptr<RdmaMemory> IbProvider::registerMemory(void* data, size_t size) {
-  return std::make_shared<IbMemory>(shared_from_this(), context_.registerMr(data, size));
+  auto memory = std::make_shared<IbMemory>(shared_from_this(), context_.registerMr(data, size));
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  std::lock_guard<std::mutex> lock(immediateMemoryMutex_);
+  immediateMemories_.push_back({memory, size, detail::gpuIdFromAddress(data)});
+#endif
+  return memory;
 }
+
+#if defined(MSCCLPP_GPUNETIO_SDK)
+std::vector<std::pair<std::shared_ptr<IbMemory>, size_t>> IbProvider::immediateMemorySnapshot(int gpuId) {
+  std::lock_guard<std::mutex> lock(immediateMemoryMutex_);
+  std::vector<std::pair<std::shared_ptr<IbMemory>, size_t>> result;
+  for (auto it = immediateMemories_.begin(); it != immediateMemories_.end();) {
+    if (auto memory = it->memory.lock()) {
+      if (it->gpuId == gpuId) result.emplace_back(memory, it->bytes);
+      ++it;
+    } else {
+      it = immediateMemories_.erase(it);
+    }
+  }
+  return result;
+}
+#endif
 
 const IbEndpoint& getIbEndpoint(const RdmaEndpoint& endpoint) {
   const auto* ibEndpoint = dynamic_cast<const IbEndpoint*>(&endpoint);
@@ -1006,7 +1027,7 @@ std::vector<char>::const_iterator deserializeIbEndpoint(const std::vector<char>:
   if (immediate) {
     uint32_t protocol;
     it = detail::deserialize(it, protocol);
-    if (protocol != 0x494d0001 || !noAtomic) {
+    if (protocol != 0x494d0002 || !noAtomic) {
       THROW(CONN, Error, ErrorCode::InvalidUsage, "Unsupported DeviceNoAtomic protocol version/capabilities");
     }
   }
