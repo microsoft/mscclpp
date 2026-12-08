@@ -80,6 +80,77 @@ TEST(GpuImmediateProtocolTest, AcknowledgmentWindowAndWrap) {
   EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 6, 5, 5 + Handle::compactWindow + 1, next));
 }
 
+TEST(ReceiveVisibilityTest, PreservesLegacyEndpointWireFormat) {
+  using namespace mscclpp;
+  struct LegacyConfig {
+    Transport transport;
+    Device device;
+    int maxWriteQueueSize;
+    std::array<int, 9> ib;
+  };
+  static_assert(sizeof(LegacyConfig) == detail::endpointModeWireOffset + sizeof(EndpointConfig::Ib::Mode));
+  for (auto mode :
+       {EndpointConfig::Ib::Mode::Default, EndpointConfig::Ib::Mode::Host, EndpointConfig::Ib::Mode::HostNoAtomic,
+        EndpointConfig::Ib::Mode::Device, EndpointConfig::Ib::Mode::DeviceNoAtomic}) {
+    for (auto visibility : {ReceiveVisibility::Explicit, ReceiveVisibility::Implicit}) {
+      if (visibility == ReceiveVisibility::Implicit && mode != EndpointConfig::Ib::Mode::DeviceNoAtomic) continue;
+      EndpointConfig config(Transport::RDMA7, Device(DeviceType::GPU, 2), 13);
+      config.ib.mode = mode;
+      config.ib.gidIndex = 3;
+      if (visibility == ReceiveVisibility::Implicit) config.ib.receiveVisibility = visibility;
+      LegacyConfig legacy;
+      std::memcpy(&legacy, &config, sizeof(legacy));
+      if (visibility == ReceiveVisibility::Implicit) legacy.ib[8] = 5;
+      std::vector<char> expected;
+      detail::serialize(expected, legacy);
+      std::vector<char> bytes;
+      detail::serialize(bytes, config);
+      EXPECT_TRUE(bytes == expected);
+      EndpointConfig decoded;
+      EXPECT_TRUE(detail::deserialize(bytes.cbegin(), decoded) == bytes.cend());
+      EXPECT_TRUE(decoded.ib.mode == mode);
+      EXPECT_TRUE(decoded.ib.receiveVisibility == visibility);
+      if (mode == EndpointConfig::Ib::Mode::DeviceNoAtomic) {
+        detail::serialize(bytes, uint64_t{17});
+        detail::serialize(bytes, uint64_t{19});
+        detail::serialize(bytes, IbQpInfo{});
+        detail::serialize(bytes, true);
+        detail::serialize(bytes, uint32_t{0x494d0003});
+        auto endpoint = Endpoint::deserialize(bytes);
+        EXPECT_TRUE(endpoint.config().ib.mode == mode);
+        EXPECT_TRUE(endpoint.config().ib.receiveVisibility == visibility);
+        EXPECT_TRUE(endpoint.serialize() == bytes);
+      }
+    }
+  }
+}
+
+TEST(ReceiveVisibilityTest, RejectsInvalidPoliciesBeforeEndpointCreation) {
+  using namespace mscclpp;
+  auto context = Context::create();
+  auto rejected = [&](const EndpointConfig& config, const char* message) {
+    try {
+      context->createEndpoint(config);
+      FAIL() << "Expected invalid receive visibility to be rejected";
+    } catch (const Error& error) {
+      EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
+      EXPECT_TRUE(std::string(error.what()).find(message) != std::string::npos);
+    }
+  };
+  EndpointConfig config(Transport::RDMA0, DeviceType::CPU);
+  config.ib.receiveVisibility = ReceiveVisibility::Implicit;
+  for (auto mode : {EndpointConfig::Ib::Mode::Default, EndpointConfig::Ib::Mode::Host,
+                    EndpointConfig::Ib::Mode::HostNoAtomic, EndpointConfig::Ib::Mode::Device}) {
+    config.ib.mode = mode;
+    rejected(config, "Implicit receive visibility requires RDMA DeviceNoAtomic mode");
+  }
+  config.ib.mode = EndpointConfig::Ib::Mode::DeviceNoAtomic;
+  config.transport = Transport::Ethernet;
+  rejected(config, "Implicit receive visibility requires RDMA DeviceNoAtomic mode");
+  config.ib.receiveVisibility = static_cast<ReceiveVisibility>(123);
+  rejected(config, "Invalid receive visibility policy");
+}
+
 class LocalCommunicatorTest : public ::mscclpp::test::TestCase {
  protected:
   void SetUp() override {

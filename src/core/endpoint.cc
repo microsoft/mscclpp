@@ -15,6 +15,7 @@ namespace mscclpp {
 
 Endpoint::Impl::Impl(const EndpointConfig& config, Context::Impl& contextImpl)
     : config_(config), hostHash_(getHostHash()), pidHash_(getPidHash()) {
+  detail::validateReceiveVisibility(config_);
   if (config_.device.type == DeviceType::GPU && config_.device.id < 0) {
     MSCCLPP_CUDATHROW(cudaGetDevice(&(config_.device.id)));
   }
@@ -40,7 +41,7 @@ Endpoint::Impl::Impl(const std::vector<char>& serialization) {
   it = detail::deserialize(it, pidHash_);
   if (getRdmaTransports().has(config_.transport)) {
     using Mode = EndpointConfig::Ib::Mode;
-    if ((config_.ib.mode == Mode::DeviceNoAtomic || config_.ib.mode == Mode::DeviceNoAtomicNative) &&
+    if (config_.ib.mode == Mode::DeviceNoAtomic &&
         static_cast<size_t>(serialization.end() - it) != sizeof(IbQpInfo) + sizeof(bool) + sizeof(uint32_t)) {
       THROW(CONN, Error, ErrorCode::InvalidUsage, "Invalid DeviceNoAtomic protocol record length");
     }

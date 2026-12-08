@@ -212,9 +212,8 @@ GpuNetIoConnection::GpuNetIoConnection(std::shared_ptr<Context> context, const E
   }
   const auto& remoteIb = getIbEndpoint(*getImpl(remoteEndpoint).rdmaEndpoint_);
   using Mode = EndpointConfig::Ib::Mode;
-  immediate_ = localEndpoint.config().ib.mode == Mode::DeviceNoAtomic ||
-               localEndpoint.config().ib.mode == Mode::DeviceNoAtomicNative;
-  nativeVisibility_ = localEndpoint.config().ib.mode == Mode::DeviceNoAtomicNative;
+  immediate_ = localEndpoint.config().ib.mode == Mode::DeviceNoAtomic;
+  implicitVisibility_ = localEndpoint.config().ib.receiveVisibility == ReceiveVisibility::Implicit;
   if (immediate_ != remoteIb.immediate()) {
     THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires a matching immediate-protocol peer");
   }
@@ -237,7 +236,7 @@ void GpuNetIoConnection::bindDeviceSemaphore() {
 detail::GpuNetIoImmediateDeviceHandle GpuNetIoConnection::getImmediateBackendInfo() const {
   if (!immediate_) THROW(CONN, Error, ErrorCode::InvalidUsage, "Connection does not use DeviceNoAtomic");
   detail::GpuNetIoImmediateDeviceHandle handle{qp_->deviceQp(), qp_->consistencyQp(), nullptr,
-                                               getDeviceMemoryInfo(atomicFetchMem_), nativeVisibility_};
+                                               getDeviceMemoryInfo(atomicFetchMem_), implicitVisibility_};
 #if defined(MSCCLPP_GPUNETIO_SDK)
   std::lock_guard<std::mutex> lock(immediateRegistryMutex_);
   const int gpuId = localEndpoint_.device().id;

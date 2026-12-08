@@ -39,6 +39,21 @@ The SDK and OSS provider builds are mutually exclusive. Consumers must inherit t
 `MSCCLPP_GPUNETIO_SDK` definition from the library target, or supply them explicitly when compiling manually.
 The default OSS build is unchanged; atomic `Mode::Device` is explicitly unavailable in the opt-in SDK build.
 
+Receive visibility is a separate per-endpoint policy, not another backend:
+
+```cpp
+mscclpp::EndpointConfig config;
+config.transport = mscclpp::Transport::RDMA0;
+config.ib.mode = mscclpp::EndpointConfig::Ib::Mode::DeviceNoAtomic;
+config.ib.receiveVisibility = mscclpp::ReceiveVisibility::Explicit;  // Default: DUMP-based payload visibility.
+// On hardware/allocations qualified for implicit visibility:
+// config.ib.receiveVisibility = mscclpp::ReceiveVisibility::Implicit;
+```
+
+`DeviceNoAtomicNative` is replaced by `DeviceNoAtomic` plus `ReceiveVisibility::Implicit`.
+Implicit visibility is rejected for other modes/transports. Each peer chooses its own local receive policy;
+the endpoint wire encoding and immediate protocol remain compatible with the previous version-3 implementation.
+
 The initial SDK mode requires mlx5 Data Direct, CUDA >=12.8 and SM90+. GPU registrations on a Data Direct device
 must use PCIe DMA-BUF mapping and Data Direct MRs; unsupported mappings fail instead of silently falling back.
 One semaphore binding is allowed per connection lifetime, and one GPU owner exclusively posts/progresses each QP.
@@ -51,23 +66,23 @@ mixed host/atomic peers and invalid protocol records are rejected before kernels
 Each notification validates the receive opcode and the low 30 bits of the next sequence, including wrap.
 The remaining immediate bits distinguish ordinary notifications, general/compact accumulation and acknowledgments.
 Send completion, BlueFlame shared-source lifetime, receive credits and error/timeout checks remain enforced in Release.
-`DeviceNoAtomic` defaults to a one-byte DUMP on a separate self-connected QP before publishing receive completion.
-`DeviceNoAtomicNative` explicitly selects hardware/allocation-qualified native visibility; a receive CQ alone is
+`ReceiveVisibility::Explicit` defaults to a one-byte DUMP on a separate self-connected QP before publishing receive completion.
+`ReceiveVisibility::Implicit` selects hardware/allocation-qualified visibility; a receive CQ alone is
 not a general payload-publication guarantee. Qualify correctness and stress on the actual allocation and hardware
-before using native mode. There is no guarantee that standalone prototype latency survives integration.
+before using Implicit visibility. There is no guarantee that standalone prototype latency survives integration.
 
 `accumulate(offset, delta)` and `putWithAccumulate(dstOffset, srcOffset, bytes, accOffset, delta)` support
 aligned 64-bit destination words with signed modulo-2^64 addition. General updates send a full-width command to a
 single-slot registered mailbox; the receiving GPU validates its sequence, address, key and logical registration
 bounds, then applies a local system-scope GPU atomic addition. No NIC atomics are used. Command metadata always
-uses the conservative DUMP visibility path, including in Native mode. Payload writes preceding the command on
+uses the conservative DUMP visibility path, including with Implicit visibility. Payload writes preceding the command on
 the same QP become visible before its release addition. A zero delta remains a command, not a semaphore signal.
 
 After a validated `+1` command binds a target, repeated `+1` updates to that address/key use a compact immediate
 without command metadata. Other deltas retain the general path without clearing the cached binding; changing
 the `+1` target rebinds through a general command. Up to 64 updates may await application acknowledgments.
 Compact `putWithAccumulate` carries the notification on its payload WRITE rather than posting a separate command.
-Compact receives retain the DUMP in default mode; Native mode uses its explicit native visibility contract.
+Compact receives retain the DUMP with Explicit visibility; Implicit visibility relies on the qualified platform.
 The first binding and every general command still DUMP metadata in either mode.
 Compact application acknowledgments are cumulative and deferred until receive-idle or an explicit
 `flush()`/`flushAccumulates()`, allowing a reply to be posted first. Both flush operations publish already-applied
@@ -88,17 +103,17 @@ has consumed payload storage. Use a separate application handshake before overwr
 and arrange a final command/acknowledgment drain before releasing channels. Same-QP concurrent owners and
 unmodified fan-in tests with an idle receiver remain unsupported.
 
-`AccumulatePingPongPerfIbDeviceNoAtomicNativeMode` measures request/reply RTT using an `accumulate(+1)` in
-each direction. `AccumulateThroughputPerfIbDeviceNoAtomicNativeMode` measures one-way remotely applied
+`AccumulatePingPongPerfIbDeviceNoAtomicImplicitVisibility` measures request/reply RTT using an `accumulate(+1)` in
+each direction. `AccumulateThroughputPerfIbDeviceNoAtomicImplicitVisibility` measures one-way remotely applied
 additions from rank 0 to rank 1, not just command-posting rate. Both use one thread per rank, 100 warmup
 iterations and 2,000 measured iterations, include a final `flushAccumulates()`, and validate counters and
 application acknowledgments outside the timed interval. The rank-0 host timer includes kernel launch and
 GPU synchronization, but excludes the closing bootstrap barrier. Reported additions/s are logical 64-bit
 updates, not payload or wire bandwidth. The default tests use the compact cached-target path; corresponding
-`AccumulateGeneralPingPongPerfIbDeviceNoAtomicNativeMode` and
-`AccumulateGeneralThroughputPerfIbDeviceNoAtomicNativeMode` tests disable compact sending for same-build
-comparisons using the identical kernels. `AccumulateImmediateAckPingPongPerfIbDeviceNoAtomicNativeMode` and
-`AccumulateImmediateAckThroughputPerfIbDeviceNoAtomicNativeMode` retain compact commands but ACK each update
+`AccumulateGeneralPingPongPerfIbDeviceNoAtomicImplicitVisibility` and
+`AccumulateGeneralThroughputPerfIbDeviceNoAtomicImplicitVisibility` tests disable compact sending for same-build
+comparisons using the identical kernels. `AccumulateImmediateAckPingPongPerfIbDeviceNoAtomicImplicitVisibility` and
+`AccumulateImmediateAckThroughputPerfIbDeviceNoAtomicImplicitVisibility` retain compact commands but ACK each update
 immediately, isolating acknowledgment scheduling. General updates use a 64-byte command plus acknowledgment and
 metadata DUMP; compact updates use an immediate plus acknowledgment. These benchmarks do not characterize fan-in.
 
@@ -106,11 +121,12 @@ The `PingPongIbDeviceNoAtomic*` and `PingPongPerfIbDeviceNoAtomic*` tests run th
 the real library. Additional tests cover byte transfers, signal-only operations, sequence wrap, duplicate bindings
 and protocol rejection. Experimental standalone targets below remain distinct controls, not production channels.
 
-The SDK build also registers `PacketPingPong[Perf]IbDeviceNoAtomic{Mode,NativeMode}`,
-`BandwidthIbDeviceNoAtomic{Mode,NativeMode}`, `{Single,Two,Three,Multi}QpBandwidthIbDeviceNoAtomic{Mode,NativeMode}`
-and `{Single,Two,Multi}QpFlushStressIbDeviceNoAtomic{Mode,NativeMode}` tests. `Multi` uses four QPs.
+The SDK build also registers `PacketPingPong[Perf]IbDeviceNoAtomic{ExplicitVisibility,ImplicitVisibility}`,
+`BandwidthIbDeviceNoAtomic{ExplicitVisibility,ImplicitVisibility}`,
+`{Single,Two,Three,Multi}QpBandwidthIbDeviceNoAtomic{ExplicitVisibility,ImplicitVisibility}`
+and `{Single,Two,Multi}QpFlushStressIbDeviceNoAtomic{ExplicitVisibility,ImplicitVisibility}` tests. `Multi` uses four QPs.
 Each QP has one GPU owner and its own connection/semaphore; multiple threads on the same QP remain unsupported.
-Packet ping-pong uses LL16 in-band flags and plain writes, not receive notifications, so its DUMP/native endpoint
+Packet ping-pong uses LL16 in-band flags and plain writes, not receive notifications, so its Explicit/Implicit endpoint
 choice does not add a receive DUMP. Bandwidth tests report application payload GB/s per direction; multi-QP labels
 show total payload across QPs, not payload per QP. Flush-stress `per-iter/QP` divides wall time by QP count and is
 not an independently measured QP latency. Performance bandwidth loops do not validate payload contents; use
