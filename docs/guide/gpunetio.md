@@ -45,11 +45,11 @@ One semaphore binding is allowed per connection lifetime, and one GPU owner excl
 Channel copies share that owner and its persistent 64-bit counters; they are not independent QP owners.
 `put`, `signal`, `putWithSignal`, `putWithSignalAndFlush`, `poll`, `wait` and `flush` are supported,
 including signal-only and unaligned byte transfers up to one 32-bit-length work request.
-Concurrent posting is not supported. Both peers must negotiate immediate protocol version 2;
+Concurrent posting is not supported. Both peers must negotiate immediate protocol version 3;
 mixed host/atomic peers and invalid protocol records are rejected before kernels run.
 
 Each notification validates the receive opcode and the low 30 bits of the next sequence, including wrap.
-The remaining immediate bits distinguish ordinary notifications, accumulation commands and acknowledgments.
+The remaining immediate bits distinguish ordinary notifications, general/compact accumulation and acknowledgments.
 Send completion, BlueFlame shared-source lifetime, receive credits and error/timeout checks remain enforced in Release.
 `DeviceNoAtomic` defaults to a one-byte DUMP on a separate self-connected QP before publishing receive completion.
 `DeviceNoAtomicNative` explicitly selects hardware/allocation-qualified native visibility; a receive CQ alone is
@@ -57,11 +57,21 @@ not a general payload-publication guarantee. Qualify correctness and stress on t
 before using native mode. There is no guarantee that standalone prototype latency survives integration.
 
 `accumulate(offset, delta)` and `putWithAccumulate(dstOffset, srcOffset, bytes, accOffset, delta)` support
-aligned 64-bit destination words with signed modulo-2^64 addition. They send a full-width command to a
+aligned 64-bit destination words with signed modulo-2^64 addition. General updates send a full-width command to a
 single-slot registered mailbox; the receiving GPU validates its sequence, address, key and logical registration
 bounds, then applies a local system-scope GPU atomic addition. No NIC atomics are used. Command metadata always
 uses the conservative DUMP visibility path, including in Native mode. Payload writes preceding the command on
 the same QP become visible before its release addition. A zero delta remains a command, not a semaphore signal.
+
+After a validated `+1` command binds a target, repeated `+1` updates to that address/key use a compact immediate
+without command metadata. Other deltas retain the general path without clearing the cached binding; changing
+the `+1` target rebinds through a general command. Up to 64 updates may await application acknowledgments.
+Compact `putWithAccumulate` carries the notification on its payload WRITE rather than posting a separate command.
+Compact receives retain the DUMP in default mode; Native mode uses its explicit native visibility contract.
+The first binding and every general command still DUMP metadata in either mode.
+Compact application acknowledgments are cumulative and deferred until receive-idle or an explicit
+`flush()`/`flushAccumulates()`, allowing a reply to be posted first. Both flush operations publish already-applied
+incoming updates' ACKs; only `flushAccumulates()` waits for peer application of outgoing updates.
 
 The receiving exclusive QP owner must call `progress()`, `poll()` or `wait()`; merely polling the destination
 counter does not execute commands. `progress()` services one CQE without consuming a semaphore notification.
@@ -70,7 +80,7 @@ remain pending for those calls. Register all target memory before extracting GPU
 alive during use, and extract new handles after adding registrations. Handles retain immutable registration
 snapshots; old handles do not gain access to newly registered targets.
 
-The first accumulation may return before peer application. Reusing the single command slot waits for both peer
+An accumulation may return before peer application. Reusing the single general-command slot waits for both peer
 application acknowledgment and local send completion; both peers must remain able to progress. `flush()` and
 `putWithSignalAndFlush()` retain local-only completion semantics. Explicit `flushAccumulates()` waits for peer
 application of this owner's posted commands and drains local sends, but does not mean the peer application
@@ -84,8 +94,13 @@ additions from rank 0 to rank 1, not just command-posting rate. Both use one thr
 iterations and 2,000 measured iterations, include a final `flushAccumulates()`, and validate counters and
 application acknowledgments outside the timed interval. The rank-0 host timer includes kernel launch and
 GPU synchronization, but excludes the closing bootstrap barrier. Reported additions/s are logical 64-bit
-updates, not payload or wire bandwidth; each uses a 64-byte command plus acknowledgment and metadata DUMP.
-These single-slot benchmarks do not characterize pipelined accumulation or fan-in.
+updates, not payload or wire bandwidth. The default tests use the compact cached-target path; corresponding
+`AccumulateGeneralPingPongPerfIbDeviceNoAtomicNativeMode` and
+`AccumulateGeneralThroughputPerfIbDeviceNoAtomicNativeMode` tests disable compact sending for same-build
+comparisons using the identical kernels. `AccumulateImmediateAckPingPongPerfIbDeviceNoAtomicNativeMode` and
+`AccumulateImmediateAckThroughputPerfIbDeviceNoAtomicNativeMode` retain compact commands but ACK each update
+immediately, isolating acknowledgment scheduling. General updates use a 64-byte command plus acknowledgment and
+metadata DUMP; compact updates use an immediate plus acknowledgment. These benchmarks do not characterize fan-in.
 
 The `PingPongIbDeviceNoAtomic*` and `PingPongPerfIbDeviceNoAtomic*` tests run the unchanged stock GPU loop through
 the real library. Additional tests cover byte transfers, signal-only operations, sequence wrap, duplicate bindings

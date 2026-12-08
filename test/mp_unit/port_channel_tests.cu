@@ -659,6 +659,40 @@ __global__ void kernelImmediateAccumulate(uint8_t* source, uint8_t* destination,
   channel.accumulate<exclusive>(0, 0);
   channel.wait();
   channel.flushAccumulates<exclusive>();
+  const int words[]{0, 1, 0};
+  for (int sender = 0; sender < 2; ++sender) {
+    if (rank == sender) {
+      uint64_t peak = 0;
+      auto* state = reinterpret_cast<mscclpp::detail::ImmediateMailbox*>(channel.immediate_.localControl.addr);
+      for (int phase = 0; phase < 3; ++phase) {
+        for (int index = 0; index < 4096; ++index) {
+          channel.accumulate<exclusive>(words[phase] * 8, 1);
+          const uint64_t outstanding = state->transmitted - state->acknowledged;
+          if (outstanding > peak) peak = outstanding;
+          if (outstanding > mscclpp::detail::GpuNetIoImmediateDeviceHandle::compactWindow) *ret = 4;
+        }
+      }
+      if (peak != mscclpp::detail::GpuNetIoImmediateDeviceHandle::compactWindow) *ret = 5;
+      channel.signal<exclusive>();
+      channel.wait();
+      channel.flushAccumulates<exclusive>();
+    } else {
+      auto* consistency = static_cast<doca_gpu_dev_verbs_qp*>(channel.immediate_.consistencyQp);
+      const auto dumps = consistency->sq_rsvd_index;
+      channel.wait();
+      if (channel.immediate_.nativeVisibility && consistency->sq_rsvd_index - dumps > 3) *ret = 6;
+      expected[0] += 8192;
+      expected[1] += 4096;
+      for (int word = 0; word < 2; ++word) {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> value(
+            *reinterpret_cast<uint64_t*>(destination + word * 8));
+        if (value.load(cuda::memory_order_acquire) != expected[word]) *ret = 7;
+      }
+      channel.signal<exclusive>();
+      channel.flush<exclusive>();
+    }
+  }
+  channel.flushAccumulates<exclusive>();
 }
 
 void PortChannelOneToOneTest::testImmediateAccumulate(IbMode mode) {
@@ -685,9 +719,9 @@ void PortChannelOneToOneTest::testImmediateAccumulate(IbMode mode) {
   MSCCLPP_CUDATHROW(cudaGetLastError());
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
   communicator->bootstrap()->barrier();
-  const uint64_t seed = mscclpp::detail::GpuNetIoImmediateDeviceHandle::sequenceMask - 2ULL;
+  const uint64_t seed = mscclpp::detail::GpuNetIoImmediateDeviceHandle::sequenceMask - 7ULL;
   auto* state = reinterpret_cast<mscclpp::detail::ImmediateMailbox*>(handle.immediate_.localControl.addr);
-  for (auto* counter : {&state->transmitted, &state->received, &state->acknowledged}) {
+  for (auto* counter : {&state->transmitted, &state->received, &state->acknowledged, &state->acknowledgmentSent}) {
     MSCCLPP_CUDATHROW(cudaMemcpy(counter, &seed, sizeof(seed), cudaMemcpyHostToDevice));
   }
   auto ret = mscclpp::detail::gpuCallocHostShared<int>();
@@ -698,9 +732,10 @@ void PortChannelOneToOneTest::testImmediateAccumulate(IbMode mode) {
   EXPECT_EQ(*ret, 0);
   mscclpp::detail::ImmediateMailbox final{};
   MSCCLPP_CUDATHROW(cudaMemcpy(&final, state, sizeof(final), cudaMemcpyDeviceToHost));
-  EXPECT_EQ(final.transmitted, seed + 146);
-  EXPECT_EQ(final.received, seed + 146);
+  EXPECT_EQ(final.transmitted, seed + 146 + 12288);
+  EXPECT_EQ(final.received, seed + 146 + 12288);
   EXPECT_EQ(final.acknowledged, final.transmitted);
+  EXPECT_EQ(final.acknowledgmentSent, final.received);
   EXPECT_EQ(final.pendingSignals, 0);
   communicator->bootstrap()->barrier();
 }
@@ -741,7 +776,7 @@ __global__ void kernelImmediateAccumulatePerf(uint64_t* counter, int rank, int i
   channel.flushAccumulates<Concurrency::Exclusive>();
 }
 
-void PortChannelOneToOneTest::testImmediateAccumulatePerf(bool pingPong) {
+void PortChannelOneToOneTest::testImmediateAccumulatePerf(bool pingPong, bool compact, bool deferAcknowledgments) {
   REQUIRE_IBVERBS;
   if (gEnv->rank >= numRanksToUse) return;
   constexpr auto mode = IbMode::DeviceNoAtomicNative;
@@ -753,8 +788,10 @@ void PortChannelOneToOneTest::testImmediateAccumulatePerf(bool pingPong) {
   std::vector<TestPortChannel> channels;
   setupMeshConnections(channels, false, true, false, counter.get(), sizeof(uint64_t), nullptr, 0, mode);
   ASSERT_EQ(channels.size(), 1);
-  copyChannelToSymbol(channels[0], mode);
-  const auto handle = channels[0].deviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>();
+  auto handle = channels[0].deviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>();
+  handle.immediate_.compactAccumulate = compact;
+  handle.immediate_.deferCompactAcknowledgments = deferAcknowledgments;
+  MSCCLPP_CUDATHROW(cudaMemcpyToSymbol(gChannelOneToOneTestConstPortChans, &handle, sizeof(handle)));
   const auto rank = communicator->bootstrap()->getRank();
   auto kernel = pingPong ? kernelImmediateAccumulatePerf<true> : kernelImmediateAccumulatePerf<false>;
   auto validate = [&](uint64_t total) {
@@ -768,6 +805,7 @@ void PortChannelOneToOneTest::testImmediateAccumulatePerf(bool pingPong) {
     EXPECT_EQ(state.received, expected);
     EXPECT_EQ(state.transmitted, (pingPong || rank == 0) ? total : 0);
     EXPECT_EQ(state.acknowledged, state.transmitted);
+    EXPECT_EQ(state.acknowledgmentSent, state.received);
     EXPECT_EQ(state.pendingSignals, 0);
   };
   communicator->bootstrap()->barrier();
@@ -796,6 +834,22 @@ PERF_TEST(PortChannelOneToOneTest, AccumulatePingPongPerfIbDeviceNoAtomicNativeM
 
 PERF_TEST(PortChannelOneToOneTest, AccumulateThroughputPerfIbDeviceNoAtomicNativeMode) {
   testImmediateAccumulatePerf(false);
+}
+
+PERF_TEST(PortChannelOneToOneTest, AccumulateGeneralPingPongPerfIbDeviceNoAtomicNativeMode) {
+  testImmediateAccumulatePerf(true, false);
+}
+
+PERF_TEST(PortChannelOneToOneTest, AccumulateGeneralThroughputPerfIbDeviceNoAtomicNativeMode) {
+  testImmediateAccumulatePerf(false, false);
+}
+
+PERF_TEST(PortChannelOneToOneTest, AccumulateImmediateAckPingPongPerfIbDeviceNoAtomicNativeMode) {
+  testImmediateAccumulatePerf(true, true, false);
+}
+
+PERF_TEST(PortChannelOneToOneTest, AccumulateImmediateAckThroughputPerfIbDeviceNoAtomicNativeMode) {
+  testImmediateAccumulatePerf(false, true, false);
 }
 
 TEST(PortChannelOneToOneTest, DeviceNoAtomicRejectsDuplicateBindingAndInvalidProtocol) {

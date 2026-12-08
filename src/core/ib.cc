@@ -951,7 +951,7 @@ IbEndpoint::IbEndpoint(const IbQpInfo& info, bool noAtomic, bool immediate)
 void IbEndpoint::serialize(std::vector<char>& data) const {
   detail::serialize(data, info_);
   detail::serialize(data, noAtomic_);
-  if (immediate_) detail::serialize(data, uint32_t{0x494d0002});
+  if (immediate_) detail::serialize(data, uint32_t{0x494d0003});
 }
 
 std::shared_ptr<BaseConnection> IbEndpoint::createConnection(std::shared_ptr<Context> context, const Endpoint& local,
@@ -1027,7 +1027,7 @@ std::vector<char>::const_iterator deserializeIbEndpoint(const std::vector<char>:
   if (immediate) {
     uint32_t protocol;
     it = detail::deserialize(it, protocol);
-    if (protocol != 0x494d0002 || !noAtomic) {
+    if (protocol != 0x494d0003 || !noAtomic) {
       THROW(CONN, Error, ErrorCode::InvalidUsage, "Unsupported DeviceNoAtomic protocol version/capabilities");
     }
   }

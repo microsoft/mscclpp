@@ -707,12 +707,12 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
     putWithSignalAndFlush<Mode>(offset, offset, size);
   }
   /// Add a signed delta modulo 2^64 to an aligned remote word using receiver-local GPU atomics.
-  /// One command may be outstanding; slot reuse waits for peer application and local source completion.
+  /// General commands use one acknowledged slot; repeated +1 updates to its cached target use bounded credits.
   /// Local flush() alone does not establish peer application. Keep both QP owners progressing.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void accumulate(uint64_t dstOffset, int64_t value) {
     validateAccumulate(dstOffset);
-    immediate_.reserveCommand();
+    immediate_.reserveAccumulate(dstMemory_, dstOffset, value);
     immediate_.submitCommand<Mode>(dstMemory_, dstOffset, value);
   }
   /// Put bytes followed by a receiver-applied addition to the bound destination region.
@@ -722,9 +722,13 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
                                                uint64_t accOffset, int64_t value) {
     validate(dstOffset, srcOffset, size);
     validateAccumulate(accOffset);
-    immediate_.reserveCommand();
-    put<Mode>(dstOffset, srcOffset, size);
-    immediate_.submitCommand<Mode>(dstMemory_, accOffset, value);
+    immediate_.reserveAccumulate(dstMemory_, accOffset, value);
+    if (immediate_.useCompact(dstMemory_, accOffset, value)) {
+      immediate_.submitCompact<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size);
+    } else {
+      put<Mode>(dstOffset, srcOffset, size);
+      immediate_.submitCommand<Mode>(dstMemory_, accOffset, value);
+    }
   }
 
  private:

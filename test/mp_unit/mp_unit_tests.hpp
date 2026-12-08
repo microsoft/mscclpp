@@ -187,7 +187,7 @@ class PortChannelOneToOneTest : public CommunicatorTestBase {
   void testAccumulate(bool useIPC, bool useIb, bool useEthernet, IbMode ibMode = IbMode::Default,
                       Concurrency concurrency = Concurrency::Exclusive);
   void testImmediateAccumulate(IbMode ibMode);
-  void testImmediateAccumulatePerf(bool pingPong);
+  void testImmediateAccumulatePerf(bool pingPong, bool compact = true, bool deferAcknowledgments = true);
   void testAccumulateRejected(mscclpp::Transport transport, IbMode ibMode, int tag, const char* backendMessage,
                               bool checkHugeOffset);
   void testBandwidth(PingPongTestParams params);
