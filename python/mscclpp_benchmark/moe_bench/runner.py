@@ -490,7 +490,8 @@ def main(argv: list[str] | None = None) -> None:
 
     if not torch.cuda.is_available():
         raise SystemExit("CUDA GPU required for benchmark execution")
-    torch.cuda.set_device(local_rank)
+    cuda_ordinal = 0 if torch.cuda.device_count() == 1 else local_rank
+    torch.cuda.set_device(cuda_ordinal)
     torch.cuda.set_stream(torch.cuda.Stream())
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     master_addr, master_port = resolve_rendezvous(world, local_world)
@@ -498,7 +499,7 @@ def main(argv: list[str] | None = None) -> None:
     os.environ["MASTER_PORT"] = master_port
     if not dist.is_initialized():
         dist.init_process_group("gloo", rank=rank, world_size=world, timeout=timedelta(minutes=5))
-    device = torch.device("cuda", local_rank)
+    device = torch.device("cuda", cuda_ordinal)
     props = torch.cuda.get_device_properties(device)
     hw = {
         "gpu_name": props.name,
