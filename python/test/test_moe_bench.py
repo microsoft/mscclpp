@@ -679,7 +679,7 @@ def test_timed_loop_runner_stability_and_cuda_inputs(tmp_path, monkeypatch):
         backend="mock-layer",
         tokens_per_rank=8,
         graph="layer",
-        graph_batch=10,
+        graph_batch=1,
         graph_timing="steady-state",
         warmup=2,
         iterations=6,
@@ -687,7 +687,7 @@ def test_timed_loop_runner_stability_and_cuda_inputs(tmp_path, monkeypatch):
     )
     bg = _MockLayer(cfg_g, 0, "cpu", clock=clk_g)
     bg.setup(x, ids, w)
-    assert bg.capture_graph("layer", 10) is True
+    assert bg.capture_graph("layer", 1) is True
     ev_g, dist_g = _SpyEventFactory(clk_g), _SpyDistOps(1)
     flush_calls = [0]
     totals_g, phases_g, _ = execute_timed_loop(
@@ -1011,6 +1011,10 @@ def test_balanced_expert_placement_behavior_and_noise():
 
     assert ld_bal_15["rank_max_over_mean"] < ld_default["rank_max_over_mean"]
     assert ld_bal_0["rank_max_over_mean"] <= ld_bal_50["rank_max_over_mean"]
+    # Orthogonal placement: sorted per-expert token count multiset is identical across all placements!
+    assert sorted(ld_default["assignments_per_expert"]) == sorted(ld_bal_0["assignments_per_expert"])
+    assert sorted(ld_default["assignments_per_expert"]) == sorted(ld_bal_15["assignments_per_expert"])
+    assert sorted(ld_default["assignments_per_expert"]) == sorted(ld_bal_50["assignments_per_expert"])
     mean_exp = sum(ld_bal_15["assignments_per_expert"]) / (16 * 8)
     assert ld_bal_15["max_expert_routes"] / mean_exp > 2.5
 
@@ -1091,6 +1095,10 @@ def test_ep_wire_and_grid_cli_parsing():
             "prequantized",
             "--comm-blocks",
             "64,62",
+            "--graph",
+            "layer",
+            "--graph-batch",
+            "1",
             "--profile-kernels",
             "--flush-l2",
         ]
@@ -1113,6 +1121,19 @@ def test_ep_wire_and_grid_cli_parsing():
     ("kwargs", "match"),
     [
         ({"compute": "none", "autotune": True}, "--compute none"),
+        ({"graph": "layer", "graph_batch": 2, "flush_l2": True}, "--graph-batch 1"),
+        ({"comm": "deepep", "compute": "identity", "graph": "mlp"}, "--graph mlp"),
+        (
+            {
+                "comm": "mscclpp-ep",
+                "comm_mode": "latency",
+                "layout": "expert_major",
+                "compute": "identity",
+                "dispatch_dtype": "fp8_e4m3",
+                "graph": "mlp",
+            },
+            "--graph mlp",
+        ),
         ({"dispatch_dtype": "bad"}, "dispatch_dtype"),
         ({"combine_dtype": "bad"}, "combine_dtype"),
         ({"fp8_scale": 0.0}, "fp8_scale"),
@@ -1406,7 +1427,7 @@ def test_profile_kernels_and_flush_l2(tmp_path, monkeypatch):
             world_size=2,
             gpus_per_node=2,
             graph=graph_mode,
-            graph_batch=2,
+            graph_batch=1 if graph_mode == "layer" else 2,
             warmup=1,
             iterations=4,
             profile_kernels=True,
@@ -1802,6 +1823,10 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
         def dispatch(self, **kw):
             disp_calls.append(kw)
             x_in = kw["x"]
+            if kw.get("do_expand"):
+                handle = SimpleNamespace(psum_num_recv_tokens_per_expert=np.array([2, 4], dtype=np.int32))
+                w_1d = _MockTensor(np.full((4,), 0.5, dtype=np.float32), dtype="float32")
+                return x_in, None, w_1d, handle, None
             handle = SimpleNamespace(
                 psum_num_recv_tokens_per_scaleup_rank=[_MockTensor(np.array([3], dtype=np.int32), dtype="int32")]
             )
@@ -1840,6 +1865,8 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
     ft.empty = lambda shape, dtype=None, device=None: _MockTensor(
         np.zeros(shape, dtype=np.float32), dtype=dtype, device=device
     )
+    ft.full = lambda shape, val, dtype=None, device=None: np.full(shape, val, dtype=np.int64)
+    ft.zeros = lambda shape, dtype=None, device=None: np.zeros(shape, dtype=np.int64)
     ft.arange = lambda n, device=None: np.arange(n)
     ft.ceil = lambda t: _MockTensor(np.ceil(t.arr), dtype=t.dtype, device=t.device)
     ft.log2 = lambda t: _MockTensor(np.log2(t.arr), dtype=t.dtype, device=t.device)
@@ -1867,7 +1894,7 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
     cfg_lat = _cfg(comm="deepep", compute="none", comm_blocks=24, graph="layer")
     dc = DeepEPComm()
     dc.setup(cfg_lat, 0, x_t, ids_t, w_t, None, None, x_t)
-    assert dc.combine_applies_weights is True
+    assert dc.combine_applies_weights is False
     assert buf_inits[-1]["group"] == "nccl-group"
     assert buf_inits[-1]["use_fp8_dispatch"] is False
     assert buf_inits[-1]["allow_multiple_reduction"] == 1
@@ -1913,9 +1940,22 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
     dc_em.refresh_input(_MockTensor(np.full((4, 128), 3.0, dtype=np.float32)))
     assert dc_em.dispatch_x[0] is orig_em_tok and dc_em.dispatch_x[1] is orig_em_sc
     dc_em.dispatch()
+    # Expert-major builds 2D route_ids from psum_num_recv_tokens_per_expert and normalizes 1D weights to [rows, 1]
+    assert dc_em.route_ids.shape == (4, 1) and dc_em.route_ids[:, 0].tolist() == [0, 0, 1, 1]
+    assert dc_em.route_weights.shape == (4, 1)
     dc_em.combine()
     assert comb_calls[-1]["topk_weights"] is None
     dc_em.close()
+
+    # 3b. Expert-major rank_local_reduce passes raw 1D weights to combine while exposing [rows, 1] route_weights
+    cfg_em_rlr = _cfg(comm="deepep", layout="expert_major", compute="none", combine_mode="rank_local_reduce")
+    dc_em_rlr = DeepEPComm()
+    dc_em_rlr.setup(cfg_em_rlr, 0, x_t, ids_t, w_t, None, None, x_t)
+    dc_em_rlr.dispatch()
+    assert dc_em_rlr.route_ids.shape == (4, 1) and dc_em_rlr.route_weights.shape == (4, 1)
+    dc_em_rlr.combine()
+    assert comb_calls[-1]["topk_weights"].shape == (4,)
+    dc_em_rlr.close()
 
     # 4. MXFP8 rank_major (hidden % 128 check + refresh_input in-place)
     cfg_mx = _cfg(comm="deepep", compute="none", dispatch_dtype="mxfp8_e4m3")
@@ -1950,57 +1990,124 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
     assert np.allclose(rt.arr, 224.0)
 
 
-def test_deepep_unfused_no_double_weighting_and_none_route_ids():
-    # Comm adapter where combine() applies topk_weights (DeepEP rank_major / rank_local_reduce)
-    # must NOT be pre-weighted by UnfusedMoELayer (prevents w^2 double-weighting), and route_ids=None must not crash.
-    class _WeightedCombineComm:
+def test_unfused_adapted_identity_fp8_scaling_and_atomic_slot_reorder_check():
+    # 1. Adapted --compute identity with non-BF16 dispatch_dtype allocates self.recv cleanly (passes None to comm.setup)
+    #    AND scales combine_buffer by fp8_scale when combine_dtype == "fp8_e4m3_static".
+    class _Fp8AdaptedComm:
         adapt_layout = True
-        combine_applies_weights = True
+        combine_applies_weights = False
+        route_id_base = 0
+
+        def __init__(self, fp8_scale: float) -> None:
+            self.fp8_scale = fp8_scale
+            self.received_recv = "unset"
+            self.last_quant = None
+
+        def uses_adapted_layout(self, config) -> bool:
+            return True
+
+        def setup(self, config, rank, inputs, topk_ids, topk_weights, recv, expert_output, output) -> None:
+            self.received_recv = recv
+            self.inputs = inputs
+            self.route_ids = topk_ids
+            self.route_weights = topk_weights
+            self.route_valid_rows = np.ones(inputs.shape[0], dtype=bool)
+            self.combine_buffer = np.zeros_like(inputs, dtype=np.float32)
+            self.output = output
+
+        def dispatch(self):
+            self.last_quant = SimpleNamespace(scale=self.fp8_scale, block_scales=None)
+            return self.inputs * self.fp8_scale, None
+
+        def combine(self):
+            np.copyto(self.output, self.combine_buffer / self.fp8_scale)
+            return self.output
+
+        def metadata(self):
+            return {"communication_backend": "fp8-adapted"}
+
+        def close(self) -> None:
+            pass
+
+    cfg_id = _cfg(
+        compute="identity",
+        layout="rank_major",
+        dispatch_dtype="fp8_e4m3_static",
+        combine_dtype="fp8_e4m3_static",
+        fp8_scale=2.5,
+    )
+    comm_id = _Fp8AdaptedComm(fp8_scale=2.5)
+    layer_id = UnfusedMoELayer(cfg_id, 0, "cpu", comm=comm_id)
+    x = np.full((4, 128), 2.0, dtype=np.float32)
+    ids = np.array([[0, 1], [1, 0], [0, 1], [1, 0]], dtype=np.int64)
+    w = np.full((4, 2), 0.5, dtype=np.float32)
+    layer_id.setup(x, ids, w, local_counts=[4, 4])
+    assert layer_id.recv is not None and comm_id.received_recv is None
+    # combine_buffer must be scaled by fp8_scale=2.5 (weighted sum=2.0 -> stored=5.0), combine divides by 2.5 -> 2.0
+    assert np.allclose(comm_id.combine_buffer, 5.0)
+    out_id = layer_id.run_layer(x, ids, w)
+    assert np.allclose(out_id, 2.0)
+
+    # 2. --compute none with non-deterministic atomic receive-slot order across dispatches:
+    #    --check (initial, changed_input, after_timing) passes via run_verify(), while timed run_layer() stays pure.
+    class _AtomicReorderComm:
+        adapt_layout = True
+        combine_applies_weights = False
         route_id_base = 0
         last_quant = None
 
-        def __init__(self, *, omit_route_ids: bool = False) -> None:
-            self.omit_route_ids = omit_route_ids
-            self.route_ids = None
-            self.route_weights = None
-            self.route_valid_rows = None
-            self.combine_buffer = None
+        def __init__(self, clock: list[float]) -> None:
+            self.clock = clock
+            self.perm_idx = 0
 
         def uses_adapted_layout(self, config) -> bool:
             return True
 
         def setup(self, config, rank, inputs, topk_ids, topk_weights, recv, expert_output, output) -> None:
             self.inputs = inputs
-            self.route_ids = None if self.omit_route_ids else topk_ids
-            self.route_weights = topk_weights
-            self.route_valid_rows = np.array([True, True, True, False])
+            self.orig_ids = topk_ids
+            self.orig_weights = topk_weights
+            self.route_valid_rows = np.ones(inputs.shape[0], dtype=bool)
             self.combine_buffer = np.zeros_like(inputs, dtype=np.float32)
             self.output = output
 
+        def refresh_input(self, inputs) -> None:
+            self.inputs = inputs
+
         def dispatch(self):
-            return self.inputs, None
+            self.clock[0] += 0.010
+            # Rotate receive rows on every dispatch (simulating atomic slot assignment)
+            shift = self.perm_idx % self.inputs.shape[0]
+            self.perm_idx += 1
+            self._last_shift = shift
+            self.route_ids = np.roll(self.orig_ids, shift, axis=0)
+            self.route_weights = np.roll(self.orig_weights, shift, axis=0)
+            return np.roll(self.inputs, shift, axis=0), None
 
         def combine(self):
-            np.copyto(self.output, self.combine_buffer * self.route_weights.sum(axis=-1, keepdims=True))
+            self.clock[0] += 0.010
+            # Un-roll using the most recent dispatch's atomic slot mapping
+            np.copyto(self.output, np.roll(self.combine_buffer, -self._last_shift, axis=0))
             return self.output
 
         def metadata(self):
-            return {"communication_backend": "deepep-mock"}
+            return {"communication_backend": "atomic-reorder"}
 
         def close(self) -> None:
             pass
 
-    x = np.full((4, 128), 2.0, dtype=np.float32)
-    ids = np.zeros((4, 2), dtype=np.int64)
-    w = np.full((4, 2), 0.25, dtype=np.float32)  # sum = 0.5; double-weighting would give 0.25*x instead of 0.5*x
-
-    for omit_ids in (False, True):
-        comm = _WeightedCombineComm(omit_route_ids=omit_ids)
-        layer = UnfusedMoELayer(_cfg(comm="deepep", compute="none"), 0, "cpu", comm=comm)
-        layer.setup(x, ids, w, local_counts=[4, 4])
-        assert layer.compute is None
-        # Valid rows hold unweighted x (=2.0), invalid row 3 is zeroed
-        assert np.allclose(comm.combine_buffer[:3], 2.0) and np.allclose(comm.combine_buffer[3], 0.0)
-        out = layer.run_layer(x, ids, w)
-        # combine() applied w (=0.5) exactly once -> 1.0 (not 0.5!)
-        assert np.allclose(out[:3], 1.0) and np.allclose(out[3], 0.0)
+    clk = [0.0]
+    cfg_none = _cfg(compute="none", layout="rank_major", warmup=1, iterations=4, graph="none", check=True)
+    x_distinct = np.arange(4 * 128, dtype=np.float32).reshape(4, 128) * 0.01
+    layer_none = UnfusedMoELayer(cfg_none, 0, "cpu", comm=_AtomicReorderComm(clk))
+    summary = run_benchmark(
+        cfg_none,
+        rank=0,
+        device="cpu",
+        backend=layer_none,
+        inputs=x_distinct,
+        event_factory=_SpyEventFactory(clk),
+        dist_ops=_SpyDistOps(1),
+    )
+    assert summary["correctness"]["status"] == "passed"
+    assert set(summary["correctness"]["checks"]) == {"initial", "changed_input", "after_timing"}

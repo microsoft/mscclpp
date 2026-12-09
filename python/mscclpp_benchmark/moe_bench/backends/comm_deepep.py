@@ -33,21 +33,20 @@ class DeepEPComm:
     last_quant: Any = None
     last_output: Any = None
 
+    combine_applies_weights: bool = False
+
     def __init__(self) -> None:
         self.buffer = self.handle = self._deep_ep = self._nccl_group = None
         self._owned_nccl_group: bool = False
         self._config: MoEBenchConfig | None = None
         self._device = None
         self.x = self.ids = self.weights = self.output = self.dispatch_x = None
+        self._raw_route_weights: Any = None
         self.do_expand: bool = False
         self.allow_multiple_reduction: int = 1
         self.num_sms: int = 0
         self._use_cached_dispatch: bool = False
         self._meta: dict[str, Any] = {}
-
-    @property
-    def combine_applies_weights(self) -> bool:
-        return not (self.do_expand and not self.allow_multiple_reduction)
 
     def uses_adapted_layout(self, config: MoEBenchConfig) -> bool:
         return True
@@ -197,8 +196,14 @@ class DeepEPComm:
 
         if recv_topk_idx is not None:
             self.route_ids = recv_topk_idx
+        elif self.do_expand:
+            self.route_ids = self._build_expanded_route_ids(tokens.shape[0])
         if recv_topk_weights is not None:
-            self.route_weights = recv_topk_weights
+            self._raw_route_weights = recv_topk_weights
+            if len(recv_topk_weights.shape) == 1:
+                self.route_weights = recv_topk_weights.reshape(-1, 1)
+            else:
+                self.route_weights = recv_topk_weights
         if self.combine_buffer is None:
             self.combine_buffer = torch.empty(tokens.shape, dtype=torch.bfloat16, device=self.x.device)
         if (
@@ -210,10 +215,31 @@ class DeepEPComm:
             self.route_valid_rows = torch.arange(tokens.shape[0], device=self.x.device) < num_recv
         return tokens, None
 
+    def _build_expanded_route_ids(self, rows: int) -> Any:
+        import torch
+
+        if hasattr(self.handle, "psum_num_recv_tokens_per_expert"):
+            ids = torch.full((rows, 1), -1, dtype=torch.int64, device=self.x.device)
+            prev = 0
+            for e, end in enumerate(int(v) for v in self.handle.psum_num_recv_tokens_per_expert.tolist()):
+                if end > prev:
+                    ids[prev:end, 0] = e
+                prev = end
+            return ids
+        if hasattr(self.handle, "num_recv_tokens_per_expert"):
+            ids = torch.full((rows, 1), -1, dtype=torch.int64, device=self.x.device)
+            offset = 0
+            for e, cnt in enumerate(int(v) for v in self.handle.num_recv_tokens_per_expert.tolist()):
+                if cnt > 0:
+                    ids[offset : offset + cnt, 0] = e
+                offset += cnt
+            return ids
+        return torch.zeros((rows, 1), dtype=torch.int64, device=self.x.device)
+
     def combine(self) -> Any:
         res = self.buffer.combine(
             x=self.combine_buffer,
-            topk_weights=None if (self.do_expand and not self.allow_multiple_reduction) else self.route_weights,
+            topk_weights=None if (self.do_expand and not self.allow_multiple_reduction) else self._raw_route_weights,
             handle=self.handle,
             num_sms=self.num_sms,
         )
@@ -242,7 +268,9 @@ class DeepEPComm:
                 if dist.is_initialized():
                     dist.destroy_process_group(self._nccl_group)
         finally:
-            self.buffer = self.handle = self.route_ids = self.route_weights = self.route_valid_rows = None
+            self.buffer = self.handle = self.route_ids = self.route_weights = self._raw_route_weights = (
+                self.route_valid_rows
+            ) = None
             self.combine_buffer = self.last_quant = self.last_output = self.x = self.dispatch_x = None
             self._deep_ep = self._nccl_group = self._config = self._device = None
             self._owned_nccl_group = False

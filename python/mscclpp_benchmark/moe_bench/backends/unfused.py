@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 
 from ..config import MoEBenchConfig
-from ..reference import unfused_reference_output
+from ..reference import quantize_fp8_static, unfused_reference_output
 from .base import MoELayerBackend
 
 
@@ -151,7 +151,7 @@ class UnfusedMoELayer(MoELayerBackend):
         has_routed = hasattr(self.compute, "compute_routed")
         if not (will_adapt and (has_routed or self.comm_only)):
             shape = (self.config.experts_per_rank, self.config.world_size * inputs.shape[0], self.config.hidden)
-            alloc_recv = self.config.dispatch_dtype == "bf16"
+            alloc_recv = will_adapt or self.config.dispatch_dtype == "bf16"
             if _is_torch(inputs):
                 import torch
 
@@ -171,8 +171,9 @@ class UnfusedMoELayer(MoELayerBackend):
 
         if self.compute is not None:
             self.compute.setup(self.config, self.rank, self.counts, self.device)
+        comm_recv = None if will_adapt else self.recv
         self.comm.setup(
-            self.config, self.rank, inputs, topk_ids, topk_weights, self.recv, self.expert_output, self.output
+            self.config, self.rank, inputs, topk_ids, topk_weights, comm_recv, self.expert_output, self.output
         )
         self.uses_routed = bool(not self.comm_only and self.comm.adapt_layout and has_routed)
 
@@ -217,6 +218,21 @@ class UnfusedMoELayer(MoELayerBackend):
             if torch.cuda.is_available():
                 torch.cuda.synchronize(self.device)
 
+    def _write_combine_buffer(self, staged: Any, buf: Any) -> Any:
+        """Write staged expert outputs into combine_buffer, quantizing to static FP8 if configured."""
+        if _is_torch(buf):
+            target = buf.reshape_as(staged) if hasattr(buf, "reshape_as") else buf
+            if self.config.combine_dtype == "fp8_e4m3_static":
+                target.copy_(quantize_fp8_static(staged, self.config.fp8_scale))
+            else:
+                target.copy_(staged.to(buf.dtype))
+            return buf
+        arr = np.asarray(staged, dtype=np.float32)
+        if self.config.combine_dtype == "fp8_e4m3_static":
+            arr = np.clip(arr * float(self.config.fp8_scale), -448.0, 448.0).astype(np.float32)
+        np.copyto(buf.reshape(arr.shape), arr)
+        return buf
+
     def _stage_comm_only_output(self, tokens: Any) -> Any:
         """Populate combine input buffer outside the timed loop for --compute none."""
         buf = self.comm.combine_buffer
@@ -237,20 +253,11 @@ class UnfusedMoELayer(MoELayerBackend):
                 staged = dequant.float() if valid_rows is not None else dequant
                 if valid_rows is not None:
                     staged = torch.where(valid_rows.reshape(*staged.shape[:-1], 1), staged, 0.0)
-                if self.config.combine_dtype == "fp8_e4m3_static":
-                    buf.copy_(
-                        (staged.float() * float(self.config.fp8_scale)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-                    )
-                else:
-                    buf.copy_(staged.to(buf.dtype))
-            else:
-                staged = np.asarray(dequant, dtype=np.float32)
-                if valid_rows is not None:
-                    staged = np.where(np.asarray(valid_rows).reshape(*staged.shape[:-1], 1), staged, 0.0)
-                if self.config.combine_dtype == "fp8_e4m3_static":
-                    staged = np.clip(staged * float(self.config.fp8_scale), -448.0, 448.0).astype(np.float32)
-                np.copyto(buf.reshape(staged.shape), staged)
-            return buf
+                return self._write_combine_buffer(staged, buf)
+            staged = np.asarray(dequant, dtype=np.float32)
+            if valid_rows is not None:
+                staged = np.where(np.asarray(valid_rows).reshape(*staged.shape[:-1], 1), staged, 0.0)
+            return self._write_combine_buffer(staged, buf)
         if self.total_routes == 0:
             return buf
 
@@ -268,12 +275,7 @@ class UnfusedMoELayer(MoELayerBackend):
             for lane in range(topk):
                 w = self.comm.route_weights[..., lane].masked_fill(~valid[..., lane], 0.0)
                 staged.addcmul_(tok_f, w.unsqueeze(-1))
-            if self.config.combine_dtype == "fp8_e4m3_static":
-                q = (staged * float(self.config.fp8_scale)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-                buf.copy_(q)
-            else:
-                buf.copy_(staged.to(buf.dtype))
-            return buf
+            return self._write_combine_buffer(staged, buf)
 
         valid = (ids >= 0) & (ids < experts)
         if valid_rows is not None:
@@ -283,10 +285,7 @@ class UnfusedMoELayer(MoELayerBackend):
         for lane in range(topk):
             w = np.where(valid[..., lane], self.comm.route_weights[..., lane], 0.0)
             staged += tok_f * w[..., None]
-        if self.config.combine_dtype == "fp8_e4m3_static":
-            staged = np.clip(staged * float(self.config.fp8_scale), -448.0, 448.0).astype(np.float32)
-        np.copyto(buf.reshape(staged.shape), staged)
-        return buf
+        return self._write_combine_buffer(staged, buf)
 
     def refresh_input(self, inputs: Any) -> None:
         self.inputs = inputs
@@ -342,8 +341,7 @@ class UnfusedMoELayer(MoELayerBackend):
             vals.mul_(self.comm.route_weights.reshape(-1).index_select(0, routes).unsqueeze(1))
             self._accumulator.zero_()
             self._accumulator.scatter_add_(0, rows.unsqueeze(1).expand(-1, hidden), vals)
-            self.comm.combine_buffer.reshape_as(self._accumulator).copy_(self._accumulator)
-            return self.comm.combine_buffer
+            return self._write_combine_buffer(self._accumulator, self.comm.combine_buffer)
 
         # NumPy fallback kept for Torch-free CPU unit tests.
         if valid is not None:
@@ -363,8 +361,7 @@ class UnfusedMoELayer(MoELayerBackend):
         )
         self._accumulator.fill(0.0)
         np.add.at(self._accumulator, rows, vals)
-        np.copyto(self.comm.combine_buffer.reshape(self._accumulator.shape), self._accumulator)
-        return self.comm.combine_buffer
+        return self._write_combine_buffer(self._accumulator, self.comm.combine_buffer)
 
     def _step(self, events: list[Any] | None = None, stream: Any = None) -> Any:
         if events is not None:
@@ -389,12 +386,33 @@ class UnfusedMoELayer(MoELayerBackend):
             stream = torch.cuda.current_stream() if torch.cuda.is_available() else None
         return self._step(events=events, stream=stream)
 
+    def run_verify(self, inputs, topk_ids, topk_weights) -> Any:
+        """Run one verification roundtrip; stages from the same dispatch for --compute none."""
+        if not self.comm_only:
+            return (
+                self.replay_graph() if self.layer_graph is not None else self.run_layer(inputs, topk_ids, topk_weights)
+            )
+        tokens, _ = self.comm.dispatch()
+        self._stage_comm_only_output(tokens)
+        res = self.comm.combine()
+        return res if res is not None else self.output
+
     def capture_graph(self, mode: str, batch_size: int) -> bool:
         if mode == "none" or (mode == "mlp" and self.comm_only):
             return False
         import torch
 
         if mode == "mlp":
+            if self.config.comm == "deepep" or (
+                self.config.comm == "mscclpp-ep"
+                and self.config.comm_mode == "latency"
+                and self.config.effective_layout == "expert_major"
+                and self.config.dispatch_dtype != "bf16"
+            ):
+                raise ValueError(
+                    "--graph mlp is not supported when dispatch allocates fresh receive/scale buffers per call; "
+                    "use --graph layer or --graph none"
+                )
             s = torch.cuda.Stream()
             s.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(s):

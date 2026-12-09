@@ -33,7 +33,7 @@ torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
 torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
   --backend unfused --comm mscclpp-ep --comm-mode latency --layout rank_major \
   --compute none --dispatch-dtype fp8_e4m3_static --combine-dtype fp8_e4m3_static \
-  --fp8-scale 1.0 --comm-blocks 64,62 --graph layer --graph-batch 10 \
+  --fp8-scale 1.0 --comm-blocks 64,62 --graph layer --graph-batch 1 \
   --profile-kernels --flush-l2 --check --json-output out/ep_comm_only.json
 
 # Skewed lognormal expert popularity with load-balanced rank placement
@@ -82,10 +82,10 @@ Same-GPU: 26.0% | Same-node: 100.0% | Idle receivers: 0 | Busiest: rank 1 (1.07x
 | `--dispatch-dtype`, `--combine-dtype`, `--fp8-scale`, `--fp8-input-mode`, `--comm-blocks` | `bf16`, `bf16`, `1.0`, `quantize`, `None` | EP wire-format and grid knobs (non-`bf16` requires `--compute none\|identity`). `fp8_e4m3_static`/`mxfp8_e4m3` require `mscclpp-ep` latency `rank_major` or `deepep` `rank_major`; `--combine-dtype fp8_e4m3_static` requires `mscclpp-ep` latency `rank_major` with static FP8 dispatch; `--fp8-input-mode prequantized` requires `mscclpp-ep` latency `rank_major` static FP8 or `deepep` non-`bf16`; `nccl-ep` `fp8_e4m3` requires latency `expert_major`; `--comm-blocks` accepts `N` or `D,C` for `mscclpp-ep` and scalar `N` (`num_sms`) for `deepep` |
 | `--compute` | `flashinfer` | `flashinfer` (MXFP8/MXFP4 SwiGLU grouped GEMM), `identity`, or `none` (pure dispatch+combine with pre-staged combine inputs) |
 | `--autotune` / `--no-autotune` | `false` | Enables FlashInfer warmup autotuning during setup (rejected for `--compute identity` and `--compute none`) |
-| `--graph`, `--graph-batch`, `--graph-timing` | `layer`, `10`, `isolated` | `graph` in `{none, mlp, layer}`; `steady-state` requires `--graph layer` |
+| `--graph`, `--graph-batch`, `--graph-timing` | `layer`, `10`, `isolated` | `graph` in `{none, mlp, layer}` (`mlp` is rejected for `deepep` and `mscclpp-ep` latency `expert_major` FP8); `steady-state` requires `--graph layer` |
 | `--warmup`, `--iterations`, `--seed` | `10`, `50`, `42` | `warmup >= 0`, `iterations >= 1` |
 | `--profile-kernels` / `--no-profile-kernels` | `false` | Runs a separate bounded post-timing Kineto CUDA kernel pass (`min(iterations, 20)` iterations), printing dispatch/combine aggregates and top-10 kernels and writing `kernel_profile` to JSON |
-| `--flush-l2` / `--no-flush-l2` | `false` | Flushes 256 MB L2 buffer before each timed iteration (outside the CUDA event bracket) and before each profiled iteration (with cross-rank barrier under `--profile-kernels`). With `--graph layer`, one timed iteration replays `--graph-batch` calls; pass `--graph-batch 1` for per-call cold L2 |
+| `--flush-l2` / `--no-flush-l2` | `false` | Flushes 256 MB L2 buffer before each timed iteration (outside the CUDA event bracket) and before each profiled iteration (with cross-rank barrier under `--profile-kernels`). With `--graph layer`, requires `--graph-batch 1` |
 | `--check` / `--no-check`, `--rtol`, `--atol` | `false`, `0.05`, `0.01` | Verifies initial input, mutated input, and post-timing replay with BF16 partial rounding slack (`2^-6`) |
 | `--json-output` | `None` | Writes the structured JSON summary from rank 0 |
 

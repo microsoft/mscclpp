@@ -189,6 +189,8 @@ class MoEBenchConfig:
             raise ValueError("Invalid graph, graph_batch, or graph_timing setting")
         if self.graph != "layer" and self.graph_timing != "isolated":
             raise ValueError("--graph-timing steady-state requires --graph layer")
+        if self.flush_l2 and self.graph == "layer" and self.graph_batch != 1:
+            raise ValueError("--flush-l2 with --graph layer requires --graph-batch 1")
         if self.warmup < 0 or self.iterations < 1 or self.frame < 0 or not 0 <= self.seed < 2**63:
             raise ValueError("Invalid warmup, iterations, frame, or seed")
         if self.dispatch_dtype not in DISPATCH_DTYPES:
@@ -297,6 +299,19 @@ class MoEBenchConfig:
                         "--fp8-input-mode prequantized requires mscclpp-ep latency rank_major with static FP8 dispatch "
                         "or deepep with non-bf16 dispatch"
                     )
+            if self.graph == "mlp" and (
+                self.comm == "deepep"
+                or (
+                    self.comm == "mscclpp-ep"
+                    and self.comm_mode == "latency"
+                    and layout == "expert_major"
+                    and self.dispatch_dtype != "bf16"
+                )
+            ):
+                raise ValueError(
+                    "--graph mlp is not supported when dispatch allocates fresh receive/scale buffers per call "
+                    "(deepep or mscclpp-ep latency expert_major FP8); use --graph layer or --graph none"
+                )
             if self.compute == "flashinfer" and (self.hidden % 128 or self.intermediate % 128):
                 raise ValueError("flashinfer compute requires hidden and intermediate divisible by 128")
 

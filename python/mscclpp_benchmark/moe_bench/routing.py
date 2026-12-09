@@ -149,17 +149,17 @@ def _locality_ids(
     return out
 
 
-def _balanced_rank_placement(
-    weights: list[float],
+def _balanced_expert_permutation(
+    loads_per_expert: list[int] | list[float],
     world_size: int,
     experts_per_rank: int,
     seed: int,
     frame: int,
     placement_noise: float,
 ) -> np.ndarray:
-    """Assign skewed expert weights across ranks via noisy greedy LPT bin-packing."""
+    """Return a bijection mapping logical expert IDs to LPT-balanced physical expert IDs."""
     rng = np.random.default_rng(np.random.SeedSequence([seed, 4, frame]))
-    w = np.asarray(weights, dtype=np.float64)
+    w = np.asarray(loads_per_expert, dtype=np.float64)
     est = w * np.exp(rng.normal(0.0, placement_noise, size=w.size)) if placement_noise > 0.0 else w
     buckets: list[list[int]] = [[] for _ in range(world_size)]
     loads = [0.0] * world_size
@@ -167,12 +167,13 @@ def _balanced_rank_placement(
         dst = min((r for r in range(world_size) if len(buckets[r]) < experts_per_rank), key=loads.__getitem__)
         buckets[dst].append(idx)
         loads[dst] += float(est[idx])
-    placed = np.empty(w.size, dtype=np.float64)
+    expert_map = np.empty(w.size, dtype=np.int64)
     for out_rank, src_bucket in enumerate(rng.permutation(world_size).tolist()):
         slots = buckets[src_bucket]
         rng.shuffle(slots)
-        placed[out_rank * experts_per_rank : (out_rank + 1) * experts_per_rank] = w[slots]
-    return placed
+        for local_slot, logical_id in enumerate(slots):
+            expert_map[logical_id] = out_rank * experts_per_rank + local_slot
+    return expert_map
 
 
 def generate_routing(config: MoEBenchConfig, rank: int) -> RoutingPlan:
@@ -186,26 +187,21 @@ def generate_routing(config: MoEBenchConfig, rank: int) -> RoutingPlan:
     kind, n = config.routing, counts_by_rank[rank]
 
     if kind in ("zipf", "zipf_skewed", "hot_experts", "lognormal"):
+        total = sum(counts_by_rank)
+        exp_counts = _scale_counts(_profile_weights(config), total * top_k, total)
+        all_ids = (
+            np.repeat(np.arange(experts, dtype=np.int64), np.asarray(exp_counts, dtype=np.int64))
+            .reshape(top_k, total)
+            .T
+        )
+        perm = np.random.default_rng(np.random.SeedSequence([config.seed, 2, config.frame])).permutation(total)
+        start = sum(counts_by_rank[:rank])
+        rank_ids = all_ids[perm][start : start + n].copy()
         if config.expert_placement == "balanced":
-            placed = _balanced_rank_placement(
-                _profile_weights(config), world, le, config.seed, config.frame, config.placement_noise
+            expert_map = _balanced_expert_permutation(
+                exp_counts, world, le, config.seed, config.frame, config.placement_noise
             )
-            if int((placed > 0).sum()) < top_k:
-                pos_min = float(placed[placed > 0].min()) if (placed > 0).any() else 1.0
-                placed = np.where(placed > 0, placed, pos_min * 1e-6)
-            rng = np.random.default_rng(np.random.SeedSequence([config.seed, 2, config.frame, rank]))
-            rank_ids = _gumbel_topk(rng, placed / placed.sum(), n, top_k)
-        else:
-            total = sum(counts_by_rank)
-            exp_counts = _scale_counts(_profile_weights(config), total * top_k, total)
-            all_ids = (
-                np.repeat(np.arange(experts, dtype=np.int64), np.asarray(exp_counts, dtype=np.int64))
-                .reshape(top_k, total)
-                .T
-            )
-            perm = np.random.default_rng(np.random.SeedSequence([config.seed, 2, config.frame])).permutation(total)
-            start = sum(counts_by_rank[:rank])
-            rank_ids = all_ids[perm][start : start + n].copy()
+            rank_ids = expert_map[rank_ids]
     else:
         rng = np.random.default_rng(np.random.SeedSequence([config.seed, 2, config.frame, rank]))
         owner = np.arange(experts) // le
