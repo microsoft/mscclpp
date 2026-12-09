@@ -33,7 +33,7 @@ The following commands are commonly used for building and testing the project. S
 For building libraries and tests:
 ```bash
 mkdir -p build && cd build
-cmake -DCMAKE_BUILD_TYPE=Release ..
+cmake -DCMAKE_BUILD_TYPE=Release -DMSCCLPP_BUILD_TESTS=ON ..
 make -j$(nproc)
 cd ..
 ```
@@ -43,12 +43,12 @@ For testing after successful build:
 # To run tests with two GPUs - two is enough for most tests
 mpirun -np 2 ./build/bin/mp_unit_tests
 # To run tests excluding IB-related ones (when IB is not available)
-mpirun -np 2 ./build/bin/mp_unit_tests --filter=-*Ib*
+mpirun -np 2 ./build/bin/mp_unit_tests --filter=-Ib
 ```
 
-For building a Python package:
+For building a Python package (select the matching platform extra: `cuda12`, `cuda13`, `rocm6`, or `rocm7`):
 ```bash
-python3 -m pip install -e .
+python3 -m pip install -e ".[cuda12]"
 ```
 
 For Python tests after building the package:

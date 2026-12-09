@@ -1,6 +1,6 @@
 # Working with Python API
 
-We provide Python API which help to initialze and setup the channel easily.
+We provide Python API which helps to initialize and set up the channel easily.
 In this tutorial, you will write a simple program to initialize communication between eight GPUs using MSCCL++ Python API.
 
 Internal backend checks use `mscclpp._mscclpp.is_hip`, a boolean set when the native
@@ -62,7 +62,7 @@ if __name__ == "__main__":
 ```
 
 ### Launch Kernel with Python API
-We provide some Python utils to help you launch kernel via python. Here is a exampl.
+We provide some Python utils to help you launch a kernel via Python. Here is an example.
 ```python
 from mscclpp.utils import KernelBuilder, pack
 from mscclpp import GpuBuffer, PortChannel
@@ -115,7 +115,7 @@ The test kernel is defined in `test.cu` as follows:
 #include <mscclpp/packet_device.hpp>
 #include <mscclpp/port_channel_device.hpp>
 
-// be careful about using channels[my_rank] as it is inavlie and it is there just for simplicity of indexing
+// be careful about using channels[my_rank] as it is invalid and is there just for simplicity of indexing
 extern "C" __global__ void __launch_bounds__(1024, 1)
     port_channel(mscclpp::PortChannelDeviceHandle<>* channels, int my_rank, int nranks,
                          int num_elements) {

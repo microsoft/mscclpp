@@ -107,7 +107,7 @@ mscclpp::Communicator comm(bootstrap);
 // Setup connections here using `comm`
 ...
 // Construct the default proxy
-mscclpp::ProxyService proxyService();
+mscclpp::ProxyService proxyService;
 // Start the proxy
 proxyService.startProxy();
 // Run the user application, i.e., launch GPU kernels here
@@ -151,6 +151,7 @@ public:
                                   } else if (trigger.fst == 0xdeadbeef) {
                                     // Handle request "0xdeadbeef"
                                   }
+                                  return mscclpp::ProxyHandlerResult::Continue;
                                 },
                                 [&]() { /* Empty proxy initializer */ }) {}
   void startProxy() { proxy_.start(); }
@@ -172,7 +173,7 @@ MSCCL++ is being used in many amazing projects to power their communication need
 - ForestColl: Throughput-Optimal Collective Communications on Heterogeneous Network Fabrics [[Paper link](https://arxiv.org/abs/2402.06787)]
 - LMDeploy: A toolkit for compressing, deploying, and serving LLMs [![GitHub stars](https://img.shields.io/github/stars/InternLM/lmdeploy?style=social)](https://github.com/InternLM/lmdeploy)
 - Nanoflow: A throughput-oriented high-performance serving framework for LLMs [[Paper link](https://arxiv.org/abs/2408.12757)] [![GitHub stars](https://img.shields.io/github/stars/efeslab/Nanoflow?style=social)](https://github.com/efeslab/Nanoflow)
-- ROCm Communication Collectives Library (RCCL) [![GitHub stars](https://img.shields.io/github/stars/ROCm/rccl?style=social)]( https://github.com/ROCm/rccl)
+- ROCm Communication Collectives Library (RCCL) [![GitHub stars](https://img.shields.io/github/stars/ROCm/rccl?style=social)](https://github.com/ROCm/rccl)
 - Splitwise: Efficient generative LLM inference using phase splitting [[Paper link](https://arxiv.org/abs/2311.18677)], Accepted at ISCA 2024, Best Paper Nominee
 - TVM: Open deep learning compiler stack for cpu, gpu and specialized accelerators [![GitHub stars](https://img.shields.io/github/stars/apache/tvm?style=social)](https://github.com/apache/tvm)
 - SGLang: A fast serving framework for large language models and vision language models. [![GitHub stars](https://img.shields.io/github/stars/sgl-project/sglang?style=social)](https://github.com/sgl-project/sglang)

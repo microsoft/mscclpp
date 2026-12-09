@@ -98,7 +98,7 @@ There are a few optional CMake options you can set:
 - `-DMSCCLPP_BYPASS_GPU_CHECK=ON -DMSCCLPP_USE_ROCM=ON`: If the build environment doesn't have GPUs and only has ROCm installed, you can set these options to bypass GPU checks and use ROCm APIs.
 - `-DMSCCLPP_USE_IB=OFF`: Don't build InfiniBand support.
 - `-DMSCCLPP_BUILD_PYTHON_BINDINGS=OFF`: Don't build the Python module.
-- `-DMSCCLPP_BUILD_TESTS=OFF`: Don't build the tests.
+- `-DMSCCLPP_BUILD_TESTS=ON`: Build C++ unit tests and examples (default: `OFF`).
 - `-DMSCCLPP_BUILD_EXT_NCCL=OFF`: Don't build the NCCL API.
 ```
 
@@ -121,6 +121,7 @@ $ CXX=/opt/rocm/bin/hipcc python -m pip install ".[rocm7]"
 Optional extras can be installed by specifying them in brackets. Available extras:
 - **`cuda12`**, **`cuda13`**: Install CUDA Python bindings for your CUDA version.
 - **`rocm6`**, **`rocm7`**: Install HIP Python for the matching AMD ROCm major version.
+- **`ep`**: Install PyTorch (`torch>=2.1`) for the Expert-Parallel (`mscclpp.ep`) interface.
 - **`benchmark`**: Install benchmark dependencies (mpi4py, prettytable, netifaces, matplotlib).
 - **`test`**: Install test dependencies (pytest, mpi4py, netifaces).
 - **`test-cuda12`**, **`test-cuda13`**: Include the shared `test` dependencies and CuPy for CUDA testing. Use alongside the matching platform extra and select only one CUDA version.
@@ -183,12 +184,12 @@ This configures MSCCL++ to use the MRC-enabled verbs layer at runtime.
 
 ### 3. Configure Runtime Environment
 
-At runtime, you must configure environment variables to override the default RDMA libraries and link against the MRC-enabled stack:
+At runtime, set `MRC_SHIM_HOME` to your MRC verbs shim install directory and pass these environment variables to override the default RDMA libraries:
 
 ```bash
--x MSCCLPP_IBV_SO=:$MRC-SHIM-HOME/libibverbs.so
--x LD_LIBRARY_PATH=$MRC-SHIM-HOME/mrc-header-lib:$LD_LIBRARY_PATH
--x VMRC_LIBMRC_SO=/opt/mellanox/doca/lib/aarch64-linux-gnu/libnv_mrc.so"
+-x MSCCLPP_IBV_SO=${MRC_SHIM_HOME}/libibverbs.so
+-x LD_LIBRARY_PATH=${MRC_SHIM_HOME}/mrc-header-lib:$LD_LIBRARY_PATH
+-x VMRC_LIBMRC_SO=/opt/mellanox/doca/lib/aarch64-linux-gnu/libnv_mrc.so
 -x VMRC_LIBIBVERBS_SO=/lib/aarch64-linux-gnu/libibverbs.so.1
 ```
 
@@ -213,6 +214,8 @@ If you are using VSCode, you can use our VSCode Dev Container that automatically
 For more details on how to use the Dev Container, see the [Dev Containers tutorial](https://code.visualstudio.com/docs/devcontainers/tutorial).
 
 ## Unit Tests
+
+Configure the build with `-DMSCCLPP_BUILD_TESTS=ON` first (`MSCCLPP_BUILD_TESTS` defaults to `OFF`).
 
 `unit_tests` require one GPU on the system. It only tests operation of basic components.
 
@@ -285,24 +288,22 @@ mpirun -np 8 --bind-to numa --allow-run-as-root -x LD_PRELOAD=$MSCCLPP_BUILD/lib
 
 If MSCCL++ is built on AMD platforms, `libmscclpp_nccl.so` would replace the [RCCL](https://github.com/ROCm/rccl) library (i.e., `librccl.so`).
 
-MSCCL++ also supports fallback to NCCL/RCCL collectives by adding following environment variables.
+MSCCL++ also supports fallback to NCCL/RCCL collectives by setting the following environment variables.
 ```bash
--x MSCCLPP_ENABLE_NCCL_FALLBACK=TRUE
 -x MSCCLPP_NCCL_LIB_PATH=/path_to_nccl_lib/libnccl.so (or /path_to_rccl_lib/librccl.so for AMD platforms)
 -x MSCCLPP_FORCE_NCCL_FALLBACK_OPERATION="list of collective name[s]"
 ```
 
-The value `"list of collective name[s]"` can be a combination of collectives, such as `"allgather"`, `"allreduce"`, `"broadcast"`, and `"reducescatter"`. Alternatively, it can simply be set to `"all"` to enable fallback for all these collectives.
-By default, if the parameter `MSCCLPP_FORCE_NCCL_FALLBACK_OPERATION` is not specified, `"all"` will be applied.
+When `MSCCLPP_NCCL_LIB_PATH` is set, MSCCL++ falls back automatically to NCCL/RCCL only when no native MSCCL++ algorithm handles a call. `MSCCLPP_FORCE_NCCL_FALLBACK_OPERATION` defaults to `""` (empty); set it to a comma-separated list of collectives (`"allgather"`, `"allreduce"`, `"broadcast"`, `"reducescatter"`) or `"all"` to force fallback for those collectives.
 
 Example 1, Allreduce will fallback to NCCL ncclAllReduce since allreduce is in the fallback list.
 ```bash
-mpirun -np 8 --bind-to numa --allow-run-as-root -x LD_PRELOAD=$MSCCLPP_BUILD/lib/libmscclpp_nccl.so -x MSCCLPP_ENABLE_NCCL_FALLBACK=TRUE -x MSCCLPP_NCCL_LIB_PATH=$NCCL_BUILD/lib/libnccl.so -x MSCCLPP_FORCE_NCCL_FALLBACK_OPERATION="allreduce,allgather" ./build/all_reduce_perf -b 1K -e 256M -f 2 -d half -G 20 -w 10 -n 50
+mpirun -np 8 --bind-to numa --allow-run-as-root -x LD_PRELOAD=$MSCCLPP_BUILD/lib/libmscclpp_nccl.so -x MSCCLPP_NCCL_LIB_PATH=$NCCL_BUILD/lib/libnccl.so -x MSCCLPP_FORCE_NCCL_FALLBACK_OPERATION="allreduce,allgather" ./build/all_reduce_perf -b 1K -e 256M -f 2 -d half -G 20 -w 10 -n 50
 ```
 
-Example 2, ReduceScatter will still use msccl++ implementation since reducescatter is not in the fallbacklist.
+Example 2, ReduceScatter will still use msccl++ implementation since reducescatter is not in the fallback list.
 ```bash
-mpirun -np 8 --bind-to numa --allow-run-as-root -x LD_PRELOAD=$MSCCLPP_BUILD/lib/libmscclpp_nccl.so -x MSCCLPP_ENABLE_NCCL_FALLBACK=TRUE -x MSCCLPP_NCCL_LIB_PATH=$NCCL_BUILD/lib/libnccl.so -x MSCCLPP_FORCE_NCCL_FALLBACK_OPERATION="broadcast" ./build/reduce_scatter_perf -b 1K -e 256M -f 2 -d half -G 20 -w 10 -n 50
+mpirun -np 8 --bind-to numa --allow-run-as-root -x LD_PRELOAD=$MSCCLPP_BUILD/lib/libmscclpp_nccl.so -x MSCCLPP_NCCL_LIB_PATH=$NCCL_BUILD/lib/libnccl.so -x MSCCLPP_FORCE_NCCL_FALLBACK_OPERATION="broadcast" ./build/reduce_scatter_perf -b 1K -e 256M -f 2 -d half -G 20 -w 10 -n 50
 ```
 
 On AMD platforms, you need to add `RCCL_MSCCL_ENABLE=0` to avoid conflicts with the fallback features.

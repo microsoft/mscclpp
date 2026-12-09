@@ -331,11 +331,19 @@ FIFO Device Interfaces
 
 .. doxygentypedef:: mscclpp::TriggerType
 
-.. doxygenvariable:: mscclpp::TriggerData
+.. doxygenvariable:: mscclpp::TriggerNone
 
-.. doxygenvariable:: mscclpp::TriggerFlag
+.. doxygenvariable:: mscclpp::TriggerPut
 
-.. doxygenvariable:: mscclpp::TriggerSync
+.. doxygenvariable:: mscclpp::TriggerSignal
+
+.. doxygenvariable:: mscclpp::TriggerPutWithSignal
+
+.. doxygenvariable:: mscclpp::TriggerFlush
+
+.. doxygenvariable:: mscclpp::TriggerAccumulate
+
+.. doxygenvariable:: mscclpp::TriggerPutWithSignalAndFlush
 
 Device Utilities
 ~~~~~~~~~~~~~~~~

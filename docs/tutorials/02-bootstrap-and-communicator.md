@@ -35,7 +35,7 @@ Elapsed 4.78082 ms per iteration (100)
 Succeed!
 ```
 
-The example code uses localhost port `50505` by default. If the port is already in use, you can change it by modifying the `PORT_NUMER` macro in the code.
+The example code uses localhost port `50505` by default. If the port is already in use, you can change it by modifying the `PORT_NUMBER` macro in the code.
 
 If you see error messages like "At least two GPUs are required" or "GPU 0 cannot access GPU 1", it means that your system does not meet the requirements for running the example. Make sure you have at least two GPUs installed and that they are connected peer-to-peer (through NVLink or under the same PCIe switch). See the {ref}`prerequisites` for more details.
 
@@ -51,12 +51,12 @@ In the example code, two processes create and initialize a `TcpBootstrap` instan
 
 ```cpp
 auto bootstrap = std::make_shared<mscclpp::TcpBootstrap>(myRank, nRanks);
-bootstrap->initialize("lo:127.0.0.1:" PORT_NUMER);
+bootstrap->initialize("lo:127.0.0.1:" PORT_NUMBER);
 ```
 
 `myRank` is the rank of the current process, and `nRanks` is the total number of processes. The `initialize()` method sets up the bootstrap connection between all processes. In this example, we pass an `ifIpPortTrio` string, which has the format `if:ip:port`, where `if` is the network interface (e.g., `lo` for localhost), `ip` is the IP address, and `port` is the port number. The `TcpBootstrap` will listen on the specified port and accept connections from other processes.
 
-```{note}
+````{note}
 Alternatively, `TcpBootstrap` can be initialized with a **UniqueId**, which is a unique identifier for the bootstrap connection. This is similar to what NCCL does with its [`ncclGetUniqueId()`](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/api/comms.html#ncclgetuniqueid) and [`ncclCommInitRank()`](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/api/comms.html#ncclcomminitrank) functions. The UniqueId should be shared between processes using an external mechanism, such as using MPI like the following:
 
 ```cpp
@@ -66,6 +66,7 @@ if (bootstrap->getRank() == 0) id = bootstrap->createUniqueId();
 MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD);
 bootstrap->initialize(id);
 ```
+````
 
 ## Communicator
 
