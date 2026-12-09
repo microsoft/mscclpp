@@ -294,6 +294,7 @@ class UnfusedMoELayer(MoELayerBackend):
         if self.comm_only:
             tokens, _ = self.comm.dispatch()
             self._stage_comm_only_output(tokens)
+            self.comm.combine()
 
     def _run_compute(self, tokens: Any) -> Any:
         if self.config.dispatch_dtype != "bf16":

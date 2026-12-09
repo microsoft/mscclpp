@@ -42,6 +42,7 @@ class DeepEPComm:
         self._device = None
         self.x = self.ids = self.weights = self.output = self.dispatch_x = None
         self._raw_route_weights: Any = None
+        self._cached_expanded_route_ids: Any = None
         self.do_expand: bool = False
         self.allow_multiple_reduction: int = 1
         self.num_sms: int = 0
@@ -134,7 +135,7 @@ class DeepEPComm:
         )
         self.dispatch_x = self._prepare_dispatch_input(inputs)
         self.handle = None
-        self.route_valid_rows = self.last_quant = self.last_output = None
+        self.route_valid_rows = self.last_quant = self.last_output = self._cached_expanded_route_ids = None
         self._use_cached_dispatch = config.graph == "layer" or config.compute == "none"
 
         self._meta = {
@@ -153,7 +154,8 @@ class DeepEPComm:
         import torch
 
         assert self._config is not None
-        if self._use_cached_dispatch and self.handle is not None:
+        cached_call = self._use_cached_dispatch and self.handle is not None
+        if cached_call:
             recv_x, recv_topk_idx, recv_topk_weights, self.handle, _ = self.buffer.dispatch(
                 x=self.dispatch_x,
                 topk_weights=self.weights,
@@ -197,7 +199,12 @@ class DeepEPComm:
         if recv_topk_idx is not None:
             self.route_ids = recv_topk_idx
         elif self.do_expand:
-            self.route_ids = self._build_expanded_route_ids(tokens.shape[0])
+            if cached_call and self._cached_expanded_route_ids is not None:
+                self.route_ids = self._cached_expanded_route_ids
+            else:
+                self.route_ids = self._build_expanded_route_ids(tokens.shape[0])
+                if self._use_cached_dispatch:
+                    self._cached_expanded_route_ids = self.route_ids
         if recv_topk_weights is not None:
             self._raw_route_weights = recv_topk_weights
             if len(recv_topk_weights.shape) == 1:
@@ -268,9 +275,8 @@ class DeepEPComm:
                 if dist.is_initialized():
                     dist.destroy_process_group(self._nccl_group)
         finally:
-            self.buffer = self.handle = self.route_ids = self.route_weights = self._raw_route_weights = (
-                self.route_valid_rows
-            ) = None
+            self.buffer = self.handle = self.route_ids = self.route_weights = self._raw_route_weights = None
+            self._cached_expanded_route_ids = self.route_valid_rows = None
             self.combine_buffer = self.last_quant = self.last_output = self.x = self.dispatch_x = None
             self._deep_ep = self._nccl_group = self._config = self._device = None
             self._owned_nccl_group = False
