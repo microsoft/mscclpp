@@ -98,6 +98,7 @@ class Socket {
   int getSalen() const { return salen_; }
 
  private:
+  int createFd() const;
   void tryAccept();
   void finalizeAccept();
   void startConnect();

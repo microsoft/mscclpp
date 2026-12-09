@@ -282,6 +282,7 @@ static inline cudaError_t cudaIpcOpenMemHandleWrapper(std::shared_ptr<void>& bas
   void* rawBasePtr = nullptr;
   cudaError_t err = cudaIpcOpenMemHandle(&rawBasePtr, ipcHandle, cudaIpcMemLazyEnablePeerAccess);
   if (err != cudaSuccess) {
+    (void)cudaGetLastError();
     return err;
   }
 
@@ -301,6 +302,7 @@ static inline cudaError_t cudaIpcOpenMemHandleWrapper(std::shared_ptr<void>& bas
   void* rawBasePtr = nullptr;
   cudaError_t err = cudaIpcOpenMemHandle(&rawBasePtr, ipcHandle, cudaIpcMemLazyEnablePeerAccess);
   if (err != cudaSuccess) {
+    (void)cudaGetLastError();
     return err;
   }
 
