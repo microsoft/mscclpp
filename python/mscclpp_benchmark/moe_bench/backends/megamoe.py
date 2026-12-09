@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import importlib.util
 import os
 import time
@@ -14,10 +15,23 @@ from ..config import MoEBenchConfig
 from .base import MoELayerBackend
 
 
+@dataclass(frozen=True)
+class _MegaMoEAPI:
+    Communicator: Any
+    TcpBootstrap: Any
+    MegaMoE: Any
+    MegaMoEConfig: Any
+    quantize_mxfp4: Any
+    quantize_mxfp8: Any
+    compile_kernel: Any
+    resolve_w4a8_kernel_config: Any
+    W4A8KernelProfileMismatchError: type[Exception]
+
+
 def is_megamoe_available() -> bool:
-    if importlib.util.find_spec("mscclpp.megamoe") is None:
-        return False
     try:
+        if importlib.util.find_spec("mscclpp.megamoe") is None:
+            return False
         from mscclpp.megamoe import is_available
 
         return bool(is_available())
@@ -35,35 +49,65 @@ class MegaMoELayer(MoELayerBackend):
         self._active_tokens = config.tokens_per_rank
         self._meta: dict[str, Any] = {}
 
-    def _import_megamoe(self):
+    def _import_megamoe(self) -> _MegaMoEAPI:
         try:
             from mscclpp import Communicator, TcpBootstrap
             from mscclpp.megamoe import MegaMoE, MegaMoEConfig, is_available
             from mscclpp.megamoe._quantization import quantize_mxfp4, quantize_mxfp8
             from mscclpp.megamoe.jit import compile_kernel
-            from mscclpp.megamoe.w4a8 import resolve_w4a8_kernel_config
+            from mscclpp.megamoe.w4a8 import W4A8KernelProfileMismatchError, resolve_w4a8_kernel_config
         except ImportError as exc:
             raise RuntimeError("Backend 'megamoe' requires mscclpp built with MSCCLPP_BUILD_EXT_MEGAMOE=ON.") from exc
         if not is_available():
             raise RuntimeError("mscclpp.megamoe is installed but native MegaMoE support is unavailable")
-        return (
-            Communicator,
-            TcpBootstrap,
-            MegaMoE,
-            MegaMoEConfig,
-            quantize_mxfp4,
-            quantize_mxfp8,
-            compile_kernel,
-            resolve_w4a8_kernel_config,
+        return _MegaMoEAPI(
+            Communicator=Communicator,
+            TcpBootstrap=TcpBootstrap,
+            MegaMoE=MegaMoE,
+            MegaMoEConfig=MegaMoEConfig,
+            quantize_mxfp4=quantize_mxfp4,
+            quantize_mxfp8=quantize_mxfp8,
+            compile_kernel=compile_kernel,
+            resolve_w4a8_kernel_config=resolve_w4a8_kernel_config,
+            W4A8KernelProfileMismatchError=W4A8KernelProfileMismatchError,
         )
 
+    def _resolve_w4a8_kernel(self, mm: _MegaMoEAPI, torch_mod: Any) -> tuple[Any, str]:
+        cfg = self.config
+        if self.mm_config.is_w8a16 or (cfg.w4_profile is None and not cfg.autotune):
+            return None, "builtin_aot"
+        explicit_path = bool(cfg.w4_profile)
+        device_name = (
+            torch_mod.cuda.get_device_name(self.device)
+            if hasattr(torch_mod, "cuda") and torch_mod.cuda.is_available()
+            else None
+        )
+        try:
+            kcfg = mm.resolve_w4a8_kernel_config(
+                self.mm_config,
+                profile_path=cfg.w4_profile or None,
+                device_name=device_name,
+            )
+            kernel = mm.compile_kernel(kcfg, cache_dir=cfg.cache_dir)
+            return kernel, ("w4_profile" if explicit_path else "packaged_profile")
+        except mm.W4A8KernelProfileMismatchError as exc:
+            if explicit_path:
+                raise RuntimeError(
+                    f"Explicit --w4-profile {cfg.w4_profile!r} does not match this GPU/workload: {exc}"
+                ) from exc
+            if not cfg.autotune:
+                raise RuntimeError(
+                    f"{exc}. Re-run with --autotune to fall back to builtin AOT kernels, or omit --w4-profile."
+                ) from exc
+            return None, "builtin_aot_fallback"
+
     def setup(self, inputs, topk_ids, topk_weights, *, active_tokens=None, local_counts=None) -> None:
-        Communicator, TcpBootstrap, MegaMoE, MegaMoEConfig, q_fp4, q_fp8, compile_k, resolve_k = self._import_megamoe()
+        mm = self._import_megamoe()
         import torch
 
         cfg = self.config
         self._active_tokens = active_tokens if active_tokens is not None else inputs.shape[0]
-        self.mm_config = MegaMoEConfig(
+        self.mm_config = mm.MegaMoEConfig(
             rank=self.rank,
             world_size=cfg.world_size,
             max_tokens=inputs.shape[0],
@@ -78,12 +122,7 @@ class MegaMoELayer(MoELayerBackend):
             activation_scale=cfg.activation_scale,
             combine_route_weights=cfg.combine_route_weights,
         )
-        # Only JIT-compile a W4A8 kernel when --w4-profile is explicitly requested;
-        # otherwise pass kernel=None so MegaMoE uses its builtin AOT kernels without requiring nvcc.
-        kernel = None
-        if not self.mm_config.is_w8a16 and cfg.w4_profile is not None:
-            kcfg = resolve_k(self.mm_config, profile_path=cfg.w4_profile or None)
-            kernel = compile_k(kcfg, cache_dir=cfg.cache_dir)
+        kernel, kernel_selection = self._resolve_w4a8_kernel(mm, torch)
 
         addr, port = os.environ.get("MASTER_ADDR", "127.0.0.1"), cfg.bootstrap_port or (
             int(os.environ.get("MASTER_PORT", "29500")) + 1
@@ -91,7 +130,7 @@ class MegaMoELayer(MoELayerBackend):
         last_exc: Exception | None = None
         for attempt in range(cfg.bootstrap_retries):
             try:
-                self.bootstrap = TcpBootstrap.create(self.rank, cfg.world_size)
+                self.bootstrap = mm.TcpBootstrap.create(self.rank, cfg.world_size)
                 self.bootstrap.initialize(f"{addr}:{port}")
                 last_exc = None
                 break
@@ -102,7 +141,7 @@ class MegaMoELayer(MoELayerBackend):
                     time.sleep(0.5 * (attempt + 1))
         if last_exc is not None:
             raise last_exc
-        self.communicator = Communicator(self.bootstrap)
+        self.communicator = mm.Communicator(self.bootstrap)
 
         gen = torch.Generator(device=self.device).manual_seed(cfg.seed + 100_000 + self.rank)
         weights = []
@@ -118,12 +157,12 @@ class MegaMoELayer(MoELayerBackend):
             sfs = torch.empty((self.mm_config.local_experts, m, k // 32), dtype=torch.uint8, device=self.device)
             for e in range(self.mm_config.local_experts):
                 src = torch.randn((m, k), dtype=torch.float32, device=self.device, generator=gen) / (k**0.5)
-                q, sf = q_fp8(src) if self.mm_config.is_w8a16 else q_fp4(src)
+                q, sf = mm.quantize_mxfp8(src) if self.mm_config.is_w8a16 else mm.quantize_mxfp4(src)
                 vals[e].copy_(q)
                 sfs[e].copy_(sf)
             weights.extend((vals, sfs))
 
-        self.context = MegaMoE(self.mm_config, self.communicator, *weights, kernel=kernel)
+        self.context = mm.MegaMoE(self.mm_config, self.communicator, *weights, kernel=kernel)
         self._weights = weights if cfg.check else None
         self.inputs = inputs[: self._active_tokens]
         if cfg.input_mode == "direct":
@@ -139,6 +178,8 @@ class MegaMoELayer(MoELayerBackend):
             "weight_dtype": cfg.weight_dtype,
             "activation_dtype": cfg.activation_dtype,
             "input_mode": cfg.input_mode,
+            "autotune": bool(cfg.autotune),
+            "kernel_selection": kernel_selection,
             "cta_count": getattr(self.context, "cta_count", None),
             "workspace_bytes": getattr(self.context, "workspace_bytes", None),
             "kernel_id": getattr(self.context, "kernel_id", None),

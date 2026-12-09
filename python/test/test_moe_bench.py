@@ -26,7 +26,7 @@ from mscclpp_benchmark.moe_bench.backends.base import _REGISTRY
 from mscclpp_benchmark.moe_bench.backends.comm_mscclpp import MscclppEPComm
 from mscclpp_benchmark.moe_bench.backends.comm_nccl import NcclEPComm
 from mscclpp_benchmark.moe_bench.backends.compute_flashinfer import FlashInferCompute, _parse_version
-from mscclpp_benchmark.moe_bench.backends.megamoe import MegaMoELayer, is_megamoe_available
+from mscclpp_benchmark.moe_bench.backends.megamoe import MegaMoELayer, _MegaMoEAPI, is_megamoe_available
 from mscclpp_benchmark.moe_bench.backends.unfused import UnfusedMoELayer
 from mscclpp_benchmark.moe_bench.config import ROUTING_PRESETS
 from mscclpp_benchmark.moe_bench.reference import CHECK_ATOL, CHECK_RTOL, ROUNDING_SLACK, compare_outputs
@@ -121,6 +121,20 @@ class _FakeTensor:
 
 
 def _make_fake_torch() -> SimpleNamespace:
+    import contextlib
+
+    def _device(arg, idx=None):
+        if idx is not None:
+            return SimpleNamespace(type=arg, index=idx)
+        if isinstance(arg, str) and ":" in arg:
+            t, i = arg.split(":", 1)
+            return SimpleNamespace(type=t, index=int(i))
+        return SimpleNamespace(type=str(arg), index=0)
+
+    @contextlib.contextmanager
+    def _noop_dev(dev):
+        yield
+
     return SimpleNamespace(
         __version__="2.9.0",
         version=SimpleNamespace(cuda="13.0"),
@@ -129,6 +143,12 @@ def _make_fake_torch() -> SimpleNamespace:
         uint8="torch.uint8",
         float8_e4m3fn="torch.float8_e4m3fn",
         float32="torch.float32",
+        device=_device,
+        cuda=SimpleNamespace(
+            is_available=lambda: False,
+            device=_noop_dev,
+            get_device_name=lambda dev=None: "NVIDIA GB300",
+        ),
         Generator=lambda device=None: SimpleNamespace(manual_seed=lambda s: None),
         from_numpy=lambda arr: _FakeTensor(arr.shape, dtype=str(arr.dtype), device="cpu", arr=arr),
         empty=lambda shape, dtype=None, device=None: _FakeTensor(shape, dtype=str(dtype), device=str(device)),
@@ -315,6 +335,8 @@ def test_registry_and_cli_defaults(monkeypatch):
             "finite positive",
         ),
         ({"backend": "megamoe", "bootstrap_retries": 0}, "bootstrap_retries"),
+        ({"compute": "identity", "autotune": True}, "--compute identity"),
+        ({"backend": "megamoe", "weight_dtype": "mxfp8", "activation_dtype": "bf16", "autotune": True}, "W8A16"),
         ({"rtol": float("nan")}, "rtol"),
         ({"rtol": -1e-4}, "rtol"),
         ({"atol": float("-inf")}, "atol"),
@@ -582,25 +604,35 @@ def test_megamoe_direct_aot_and_bootstrap_retries(monkeypatch):
     layer.close()
     assert len(barriers) == 1 and layer.context is None
 
-    monkeypatch.setitem(sys.modules, "torch", _make_fake_torch())
+    ft = _make_fake_torch()
+    ft.cuda.is_available = lambda: True
+    monkeypatch.setitem(sys.modules, "torch", ft)
     monkeypatch.setattr("mscclpp_benchmark.moe_bench.backends.megamoe.time.sleep", lambda _: None)
-    compile_calls, passed_kernels, attempts = [], [], [0]
+    compile_calls, passed_kernels, resolve_calls, attempts = [], [], [], [0]
 
-    def _mm(init_fn):
-        return (
-            lambda boot: SimpleNamespace(),
-            SimpleNamespace(create=lambda r, w: SimpleNamespace(initialize=init_fn, barrier=lambda: None)),
-            lambda mm_cfg, comm, *w, kernel=None: (passed_kernels.append(kernel), SimpleNamespace())[1],
-            lambda **kw: SimpleNamespace(
+    class _W4Mismatch(ValueError):
+        pass
+
+    def _mm(init_fn, *, resolve_w4=None):
+        def _default_resolve(mm_cfg, profile_path=None, device_name=None):
+            resolve_calls.append((profile_path, device_name))
+            return {"profile": profile_path, "gpu": device_name}
+
+        return _MegaMoEAPI(
+            Communicator=lambda boot: SimpleNamespace(),
+            TcpBootstrap=SimpleNamespace(create=lambda r, w: SimpleNamespace(initialize=init_fn, barrier=lambda: None)),
+            MegaMoE=lambda mm_cfg, comm, *w, kernel=None: (passed_kernels.append(kernel), SimpleNamespace())[1],
+            MegaMoEConfig=lambda **kw: SimpleNamespace(
                 is_w8a16=(kw["weight_dtype"] == "mxfp8"),
                 local_experts=1,
                 hidden=kw["hidden"],
                 intermediate=kw["intermediate"],
             ),
-            lambda src: (src, src),
-            lambda src: (src, src),
-            lambda kcfg, cache_dir=None: (compile_calls.append(kcfg), "jit-kernel")[1],
-            lambda mm_cfg, profile_path=None: {"profile": profile_path},
+            quantize_mxfp4=lambda src: (src, src),
+            quantize_mxfp8=lambda src: (src, src),
+            compile_kernel=lambda kcfg, cache_dir=None: (compile_calls.append(kcfg), "jit-kernel")[1],
+            resolve_w4a8_kernel_config=resolve_w4 or _default_resolve,
+            W4A8KernelProfileMismatchError=_W4Mismatch,
         )
 
     def _flaky(addr):
@@ -613,13 +645,62 @@ def test_megamoe_direct_aot_and_bootstrap_retries(monkeypatch):
     with mock.patch.object(l_aot, "_import_megamoe", return_value=_mm(_flaky)):
         l_aot.setup(_FakeTensor((4, 128)), _FakeTensor((4, 1)), _FakeTensor((4, 1)))
     assert attempts[0] == 3 and compile_calls == [] and passed_kernels == [None]
+    assert l_aot.metadata()["kernel_selection"] == "builtin_aot" and l_aot.metadata()["autotune"] is False
     l_aot.refresh_input(_FakeTensor((4, 128)))
     assert l_aot.inputs.copy_calls == 0
 
-    l_jit = MegaMoELayer(_cfg(backend="megamoe", experts_per_rank=1, top_k=1, w4_profile=""), 0, "cpu")
-    with mock.patch.object(l_jit, "_import_megamoe", return_value=_mm(lambda a: None)):
-        l_jit.setup(_FakeTensor((4, 128)), _FakeTensor((4, 1)), _FakeTensor((4, 1)))
+    # Packaged --w4-profile (empty string) -> packaged_profile; explicit path -> w4_profile.
+    l_pkg = MegaMoELayer(_cfg(backend="megamoe", experts_per_rank=1, top_k=1, w4_profile=""), 0, "cpu")
+    with mock.patch.object(l_pkg, "_import_megamoe", return_value=_mm(lambda a: None)):
+        l_pkg.setup(_FakeTensor((4, 128)), _FakeTensor((4, 1)), _FakeTensor((4, 1)))
     assert len(compile_calls) == 1 and passed_kernels[-1] == "jit-kernel"
+    assert l_pkg.metadata()["kernel_selection"] == "packaged_profile" and resolve_calls[-1] == (None, "NVIDIA GB300")
+
+    l_exp = MegaMoELayer(_cfg(backend="megamoe", experts_per_rank=1, top_k=1, w4_profile="/tmp/p.json"), 0, "cpu")
+    with mock.patch.object(l_exp, "_import_megamoe", return_value=_mm(lambda a: None)):
+        l_exp.setup(_FakeTensor((4, 128)), _FakeTensor((4, 1)), _FakeTensor((4, 1)))
+    assert l_exp.metadata()["kernel_selection"] == "w4_profile" and resolve_calls[-1] == ("/tmp/p.json", "NVIDIA GB300")
+
+    # Broken parent import in find_spec must return False cleanly instead of raising.
+    with mock.patch("importlib.util.find_spec", side_effect=ModuleNotFoundError("No module named 'mscclpp'")):
+        assert is_megamoe_available() is False
+
+    def _raise_w4(mm_cfg, profile_path=None, device_name=None):
+        raise _W4Mismatch("no exact entry")
+
+    # Packaged --w4-profile mismatch without --autotune fails fast mentioning --autotune.
+    l_miss = MegaMoELayer(_cfg(backend="megamoe", experts_per_rank=1, top_k=1, w4_profile=""), 0, "cpu")
+    with mock.patch.object(l_miss, "_import_megamoe", return_value=_mm(lambda a: None, resolve_w4=_raise_w4)):
+        with pytest.raises(RuntimeError, match="--autotune"):
+            l_miss.setup(_FakeTensor((4, 128)), _FakeTensor((4, 1)), _FakeTensor((4, 1)))
+
+    # Explicit --w4-profile <path> mismatch MUST fail closed even when --autotune is set.
+    l_exp_miss = MegaMoELayer(
+        _cfg(backend="megamoe", experts_per_rank=1, top_k=1, w4_profile="custom.json", autotune=True), 0, "cpu"
+    )
+    with mock.patch.object(l_exp_miss, "_import_megamoe", return_value=_mm(lambda a: None, resolve_w4=_raise_w4)):
+        with pytest.raises(RuntimeError, match="Explicit --w4-profile"):
+            l_exp_miss.setup(_FakeTensor((4, 128)), _FakeTensor((4, 1)), _FakeTensor((4, 1)))
+
+    # --autotune with --volume ragged: high-volume and low-volume ranks resolve identically (no CTA divergence!).
+    cfg_rag = _cfg(
+        backend="megamoe",
+        world_size=4,
+        gpus_per_node=4,
+        tokens_per_rank=4,
+        volume="ragged",
+        experts_per_rank=1,
+        top_k=1,
+        autotune=True,
+    )
+    l_rag_hi, l_rag_lo = MegaMoELayer(cfg_rag, 0, "cpu"), MegaMoELayer(cfg_rag, 1, "cpu")
+    with mock.patch.object(l_rag_hi, "_import_megamoe", return_value=_mm(lambda a: None, resolve_w4=_raise_w4)):
+        l_rag_hi.setup(_FakeTensor((5, 128)), _FakeTensor((5, 1)), _FakeTensor((5, 1)), active_tokens=5)
+    with mock.patch.object(l_rag_lo, "_import_megamoe", return_value=_mm(lambda a: None, resolve_w4=_raise_w4)):
+        l_rag_lo.setup(_FakeTensor((5, 128)), _FakeTensor((5, 1)), _FakeTensor((5, 1)), active_tokens=3)
+    assert l_rag_hi.metadata()["kernel_selection"] == "builtin_aot_fallback"
+    assert l_rag_lo.metadata()["kernel_selection"] == "builtin_aot_fallback"
+    assert l_rag_hi.metadata()["autotune"] is True and passed_kernels[-2:] == [None, None]
 
 
 def test_timed_loop_runner_stability_and_cuda_inputs(tmp_path, monkeypatch):
@@ -717,8 +798,9 @@ def test_timed_loop_runner_stability_and_cuda_inputs(tmp_path, monkeypatch):
         event_factory=_SpyEventFactory(clk_cu),
         dist_ops=_SpyDistOps(1),
     )
-    assert seen["device"] == "cuda:2" and seen["ids"].device == "cuda:2" and seen["ids"].dtype == "torch.int64"
-    assert seen["weights"].device == "cuda:2" and seen["weights"].dtype == "torch.float32"
+    assert seen["device"].type == "cuda" and seen["device"].index == 2
+    assert seen["ids"].device == seen["device"] and seen["ids"].dtype == "torch.int64"
+    assert seen["weights"].device == seen["device"] and seen["weights"].dtype == "torch.float32"
 
 
 @pytest.mark.parametrize(
@@ -929,3 +1011,172 @@ def test_flush_l2_runs_strictly_before_start_event(graph_mode):
     )
     assert summary["metadata"]["timing_methodology"]["flush_l2"] is True
     assert summary["config"]["flush_l2"] is True
+
+
+def test_pr994_followup_flashinfer_autotune_write_json_sync_and_cuda_device_ctx(tmp_path, monkeypatch):
+    # 1. FlashInfer autotune context enters flashinfer.autotuner.autotune(tune_mode=True) and records metadata.
+    import contextlib
+
+    tune_calls: list[bool] = []
+
+    @contextlib.contextmanager
+    def _fake_autotune(*, tune_mode: bool = False):
+        tune_calls.append(tune_mode)
+        yield
+
+    monkeypatch.setitem(sys.modules, "flashinfer.autotuner", SimpleNamespace(autotune=_fake_autotune))
+    fi = FlashInferCompute()
+    fi._autotune = True
+    with fi.autotune_context():
+        pass
+    assert tune_calls == [True] and fi.metadata()["autotune"] is True
+
+    # Missing flashinfer.autotuner fails with clear RuntimeError when autotune=True.
+    monkeypatch.setitem(sys.modules, "flashinfer.autotuner", None)
+    with pytest.raises(RuntimeError, match="flashinfer.autotuner"):
+        with fi.autotune_context():
+            pass
+
+    # 2. Rank-0 write_json error propagates via all_gather_object to ALL ranks before finally: close() (no hang).
+    events_log: list[str] = []
+
+    class _CloseTrackLayer(_MockLayer):
+        def close(self) -> None:
+            events_log.append("close")
+
+    class _SyncCheckDist(_SpyDistOps):
+        def all_gather_object(self, obj):
+            if obj is None or isinstance(obj, str):
+                events_log.append(f"gather_err:{obj}")
+                return [obj] if self.world_size == 1 else [obj, None]
+            return super().all_gather_object(obj)
+
+        def barrier(self) -> None:
+            events_log.append("barrier")
+            super().barrier()
+
+    clk_w = [0.0]
+    cfg_w = _cfg(
+        backend="test-write-err",
+        world_size=2,
+        gpus_per_node=2,
+        tokens_per_rank=4,
+        warmup=1,
+        iterations=2,
+        json_output=str(tmp_path / "x.json"),
+    )
+    monkeypatch.setitem(_REGISTRY, "test-write-err", lambda c, r, d: _CloseTrackLayer(c, r, d, clock=clk_w))
+    with mock.patch("mscclpp_benchmark.moe_bench.runner.write_json", side_effect=OSError("disk full")):
+        with pytest.raises(RuntimeError, match="OSError: disk full"):
+            run_benchmark(
+                cfg_w,
+                rank=0,
+                device="cpu",
+                inputs=np.ones((4, 128), dtype=np.float32),
+                event_factory=_SpyEventFactory(clk_w),
+                dist_ops=_SyncCheckDist(world_size=2),
+            )
+    # Gather of write error happened BEFORE close(), and no post-write barrier hung!
+    assert any(e.startswith("gather_err:OSError") for e in events_log)
+    assert events_log[-1] == "close"
+    assert events_log.count("barrier") == 1  # only post-warmup barrier
+
+    # Verify rank 1 also raises when rank 0 reports a write_json error.
+    r1_log: list[str] = []
+
+    class _Rank1Dist(_SpyDistOps):
+        def all_gather_object(self, obj):
+            if obj is None or isinstance(obj, str):
+                r1_log.append(f"gather_err:{obj}")
+                return ["OSError: disk full", obj]
+            return super().all_gather_object(obj)
+
+    clk_r1 = [0.0]
+    monkeypatch.setitem(_REGISTRY, "test-write-err", lambda c, r, d: _CloseTrackLayer(c, r, d, clock=clk_r1))
+    with pytest.raises(RuntimeError, match="OSError: disk full"):
+        run_benchmark(
+            cfg_w,
+            rank=1,
+            device="cpu",
+            inputs=np.ones((4, 128), dtype=np.float32),
+            event_factory=_SpyEventFactory(clk_r1),
+            dist_ops=_Rank1Dist(world_size=2),
+        )
+    assert r1_log == ["gather_err:None"]
+
+    # Verify rank-0 print() failure (e.g. BrokenPipeError) also propagates before close() with no extra barrier.
+    print_log: list[str] = []
+
+    class _PrintDist(_SpyDistOps):
+        def all_gather_object(self, obj):
+            if obj is None or isinstance(obj, str):
+                print_log.append(f"gather_err:{obj}")
+                return [obj, None]
+            return super().all_gather_object(obj)
+
+        def barrier(self) -> None:
+            print_log.append("barrier")
+            super().barrier()
+
+    clk_p = [0.0]
+    monkeypatch.setitem(_REGISTRY, "test-write-err", lambda c, r, d: _CloseTrackLayer(c, r, d, clock=clk_p))
+    with mock.patch("builtins.print", side_effect=BrokenPipeError("pipe closed")):
+        with pytest.raises(RuntimeError, match="BrokenPipeError: pipe closed"):
+            run_benchmark(
+                cfg_w,
+                rank=0,
+                device="cpu",
+                inputs=np.ones((4, 128), dtype=np.float32),
+                event_factory=_SpyEventFactory(clk_p),
+                dist_ops=_PrintDist(world_size=2),
+            )
+    assert any(e.startswith("gather_err:BrokenPipeError") for e in print_log) and print_log.count("barrier") == 1
+
+    # 3. String ("cuda:1"), int (2), and torch.device CUDA targets enter torch.cuda.device and use current_stream(dev).
+    dev_ctx_log: list[str] = []
+    stream_devs: list[Any] = []
+
+    @contextlib.contextmanager
+    def _fake_cuda_device(dev):
+        dev_ctx_log.append(f"enter:{dev.type}:{dev.index}")
+        try:
+            yield
+        finally:
+            dev_ctx_log.append(f"exit:{dev.type}:{dev.index}")
+
+    ft = _make_fake_torch()
+    clk_d = [0.0]
+    fake_stream = SimpleNamespace(synchronize=lambda: None)
+    ft.cuda = SimpleNamespace(
+        device=_fake_cuda_device,
+        current_stream=lambda dev=None: (stream_devs.append(dev), fake_stream)[1],
+        Event=lambda enable_timing=True: _FakeEvent(clk_d),
+    )
+    monkeypatch.setitem(sys.modules, "torch", ft)
+
+    class _DevInspect(_MockLayer):
+        def setup(self, inputs, topk_ids, topk_weights, *, active_tokens=None, local_counts=None) -> None:
+            dev_ctx_log.append("setup")
+            self.inputs = self.output = inputs
+
+        def run_layer(self, inputs, topk_ids, topk_weights, *, events=None):
+            self.clock[0] += 0.020
+            return self.output
+
+        def supports_phases(self) -> bool:
+            return False
+
+    cfg_d = _cfg(backend="test-dev-ctx", tokens_per_rank=4, warmup=1, iterations=2)
+    monkeypatch.setitem(_REGISTRY, "test-dev-ctx", lambda c, r, d: _DevInspect(c, r, d, clock=clk_d))
+    for target, expected_idx in (("cuda:1", 1), (2, 2), (SimpleNamespace(type="cuda", index=3), 3)):
+        dev_ctx_log.clear()
+        stream_devs.clear()
+        run_benchmark(
+            cfg_d,
+            rank=0,
+            device=target,
+            inputs=_FakeTensor((4, 128), dtype="bfloat16", device=target, arr=np.ones((4, 128), dtype=np.float32)),
+            dist_ops=_SpyDistOps(1),
+        )
+        assert dev_ctx_log == [f"enter:cuda:{expected_idx}", "setup", f"exit:cuda:{expected_idx}"]
+        assert len(stream_devs) == 1 and stream_devs[0].type == "cuda" and stream_devs[0].index == expected_idx

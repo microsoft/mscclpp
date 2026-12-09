@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import numpy as np
@@ -139,7 +140,11 @@ class UnfusedMoELayer(MoELayerBackend):
                 if hasattr(self.comm.combine_buffer, "zero_")
                 else self.comm.combine_buffer.fill(0)
             )
-        self._run_compute(tokens)
+        tune_ctx = (
+            self.compute.autotune_context() if hasattr(self.compute, "autotune_context") else contextlib.nullcontext()
+        )
+        with tune_ctx:
+            self._run_compute(tokens)
         self.comm.combine()
         if _is_torch(inputs):
             import torch

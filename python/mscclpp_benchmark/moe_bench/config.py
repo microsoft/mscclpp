@@ -64,6 +64,7 @@ class MoEBenchConfig:
     activation_scale: float | None = None
     cache_dir: str | None = None
     w4_profile: str | None = None
+    autotune: bool = False
     bootstrap_port: int | None = None
     bootstrap_retries: int = 3
     graph: str = "layer"
@@ -208,6 +209,8 @@ class MoEBenchConfig:
                     )
             if self.compute not in ("flashinfer", "identity"):
                 raise ValueError(f"Unsupported compute={self.compute!r}")
+            if self.compute == "identity" and self.autotune:
+                raise ValueError("--autotune is not supported with --compute identity")
             if self.compute == "flashinfer":
                 if (self.activation_dtype, self.weight_dtype) != ("mxfp8", "mxfp4"):
                     raise ValueError("flashinfer compute requires mxfp8 activations and mxfp4 weights")
@@ -226,6 +229,8 @@ class MoEBenchConfig:
                     f"Unsupported megamoe dtype pair ({self.weight_dtype!r}, {self.activation_dtype!r}); "
                     f"supported: {valid_pairs}"
                 )
+            if self.weight_dtype == "mxfp8" and self.autotune:
+                raise ValueError("--autotune is not supported for MegaMoE W8A16 (weight_dtype='mxfp8')")
             if self.activation_scale is not None:
                 if self.activation_dtype != "fp8_static":
                     raise ValueError("activation_scale is valid only when activation_dtype='fp8_static'")
@@ -284,6 +289,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--activation-scale", type=float, default=None)
     p.add_argument("--cache-dir", default=None)
     p.add_argument("--w4-profile", nargs="?", const="", default=None)
+    p.add_argument(
+        "--autotune",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable backend tuning during setup (FlashInfer warmup autotuning, or MegaMoE packaged W4A8 profile lookup with builtin AOT fallback)",
+    )
     p.add_argument("--bootstrap-port", type=int, default=None)
     p.add_argument("--bootstrap-retries", type=int, default=3)
     p.add_argument("--graph", choices=("none", "mlp", "layer"), default="layer")

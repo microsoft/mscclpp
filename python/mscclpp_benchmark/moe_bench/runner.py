@@ -178,6 +178,19 @@ def execute_timed_loop(
     return totals_us, phases_us, last_out
 
 
+def _resolve_cuda_device(device: Any) -> Any:
+    """Normalize string/int/torch.device CUDA targets without importing torch on CPU mocks."""
+    if device is None:
+        return None
+    if getattr(device, "type", None) == "cuda":
+        return device
+    if (isinstance(device, str) and device.startswith("cuda")) or type(device) is int:
+        import torch
+
+        return torch.device("cuda", device) if type(device) is int else torch.device(device)
+    return None
+
+
 def run_benchmark(
     config: MoEBenchConfig,
     *,
@@ -201,10 +214,15 @@ def run_benchmark(
     traffic = traffic_summary([r for r, _ in sends], [t for _, t in sends], config.gpus_per_node)
     expert_load = load_summary(global_exp, config.world_size)
 
+    cuda_device = _resolve_cuda_device(device)
+    if cuda_device is not None:
+        device = cuda_device
+
     if inputs is None:
         import torch
 
         device = device or torch.device("cuda", rank % config.gpus_per_node)
+        cuda_device = _resolve_cuda_device(device)
         inputs = make_input(plan.capacity_tokens, config.hidden, config.seed, rank, device)
         topk_ids = torch.from_numpy(plan.padded_ids()).to(device=device, dtype=torch.int64)
         topk_weights = torch.from_numpy(plan.padded_weights()).to(device=device, dtype=torch.float32)
@@ -213,19 +231,31 @@ def run_benchmark(
 
         if device is None:
             device = inputs.device
+            cuda_device = _resolve_cuda_device(device)
+            if cuda_device is not None:
+                device = cuda_device
         topk_ids = torch.from_numpy(plan.padded_ids()).to(device=device, dtype=torch.int64)
         topk_weights = torch.from_numpy(plan.padded_weights()).to(device=device, dtype=torch.float32)
     else:
         topk_ids, topk_weights = plan.padded_ids(), plan.padded_weights()
 
-    if event_factory is None:
+    dev_ctx = None
+    if cuda_device is not None:
         import torch
 
-        event_factory = _TorchEventFactory(torch.cuda.current_stream(), device=device, flush_l2=config.flush_l2)
+        dev_ctx = torch.cuda.device(cuda_device)
+        dev_ctx.__enter__()
 
     owned = backend is None
-    backend = create_layer_backend(config.backend, config, rank, device) if owned else backend
     try:
+        if event_factory is None:
+            import torch
+
+            stream = torch.cuda.current_stream(cuda_device) if cuda_device is not None else torch.cuda.current_stream()
+            event_factory = _TorchEventFactory(stream, device=device, flush_l2=config.flush_l2)
+
+        if owned:
+            backend = create_layer_backend(config.backend, config, rank, device)
         backend.setup(inputs, topk_ids, topk_weights, active_tokens=plan.active_tokens, local_counts=local_counts)
         has_layer_graph = backend.capture_graph(config.graph, config.effective_graph_batch)
 
@@ -302,15 +332,27 @@ def run_benchmark(
             metadata=meta,
             correctness=correctness,
         )
+        report_err: str | None = None
         if rank == 0:
-            print(format_summary(summary), flush=True)
-            if config.json_output:
-                write_json(config.json_output, summary)
-        dist_ops.barrier()
+            try:
+                print(format_summary(summary), flush=True)
+                if config.json_output:
+                    write_json(config.json_output, summary)
+            except Exception as exc:
+                report_err = f"{type(exc).__name__}: {exc}"
+        # Synchronize rank-0 reporting outcome across all ranks before teardown so
+        # collective close() paths (e.g. TcpBootstrap.barrier) cannot deadlock.
+        report_errors = [err for err in dist_ops.all_gather_object(report_err) if err is not None]
+        if report_errors:
+            raise RuntimeError(f"Rank 0 reporting failed: {report_errors[0]}")
         return summary
     finally:
-        if owned:
-            backend.close()
+        try:
+            if owned and backend is not None:
+                backend.close()
+        finally:
+            if dev_ctx is not None:
+                dev_ctx.__exit__(None, None, None)
 
 
 def resolve_rendezvous(world: int, local_world: int, env: dict[str, str] | None = None) -> tuple[str, str]:

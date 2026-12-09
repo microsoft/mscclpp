@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from importlib.metadata import PackageNotFoundError, version
 import re
 from typing import Any
@@ -77,6 +78,22 @@ class FlashInferCompute:
         self.counts: list[int] = []
         self.rows = 0
         self._expert_stride: int = 0
+        self._autotune: bool = False
+
+    @contextlib.contextmanager
+    def autotune_context(self):
+        """Enable FlashInfer's autotuner during warmup when ``--autotune`` is set."""
+        if not self._autotune:
+            yield
+            return
+        try:
+            from flashinfer.autotuner import autotune
+        except ImportError as exc:
+            raise RuntimeError(
+                "FlashInfer --autotune requires flashinfer.autotuner; upgrade flashinfer-python or disable --autotune"
+            ) from exc
+        with autotune(tune_mode=True):
+            yield
 
     def setup(self, config: MoEBenchConfig, rank: int, counts: list[int], device: Any) -> None:
         import torch
@@ -89,6 +106,7 @@ class FlashInferCompute:
         )
 
         self._versions = preflight_flashinfer(config, device)
+        self._autotune = bool(config.autotune)
         self.counts, self.hidden, self.inter = list(counts), config.hidden, config.intermediate
         self.rows = sum(self.counts)
         self._expert_stride = config.world_size * config.capacity_tokens
@@ -211,6 +229,7 @@ class FlashInferCompute:
             "compute_backend": "flashinfer",
             "compute_implementation": "cute_native_mxfp8_mxfp4",
             "compute_dependency_versions": dict(self._versions),
+            "autotune": self._autotune,
             "compute_output_layout": "bf16_native_routed_weighted" if routed else "bf16_expert_major_unweighted",
             "compute_routing": (
                 "fc2_fused_finalize_bf16_atomic" if routed else "topk1_unit_weights_per_compact_expert_slot"
