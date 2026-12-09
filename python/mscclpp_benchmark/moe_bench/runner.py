@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import timedelta
 import os
 import platform
+import re
 from typing import Any
 
 import numpy as np
@@ -26,12 +27,40 @@ _ENV_SCHEMES = (
 )
 
 
+def _parse_slurm_tasks_per_node(spec: str) -> int:
+    """Parse homogeneous ``SLURM_TASKS_PER_NODE`` (e.g. ``'8(x2)'`` or ``'4,4'``)."""
+    counts = set()
+    for part in spec.split(","):
+        m = re.fullmatch(r"\s*(\d+)(?:\(x\d+\))?\s*", part)
+        if not m:
+            raise RuntimeError(f"Cannot parse SLURM_TASKS_PER_NODE={spec!r}")
+        counts.add(int(m.group(1)))
+    if len(counts) != 1:
+        raise RuntimeError(f"Heterogeneous SLURM_TASKS_PER_NODE={spec!r} is not supported")
+    return next(iter(counts))
+
+
 def detect_distributed_env() -> tuple[int, int, int, int]:
     """Detect ``(rank, world_size, local_rank, local_world_size)`` across standard launchers."""
     for rk, wk, lrk, lwk in _ENV_SCHEMES:
         if rk in os.environ and wk in os.environ:
             r, w = int(os.environ[rk]), int(os.environ[wk])
-            return r, w, int(os.environ.get(lrk, r)), int(os.environ.get(lwk, w))
+            lr = int(os.environ.get(lrk, r))
+            if lwk in os.environ:
+                lw = int(os.environ[lwk])
+            elif rk == "SLURM_PROCID":
+                if "SLURM_TASKS_PER_NODE" in os.environ:
+                    lw = _parse_slurm_tasks_per_node(os.environ["SLURM_TASKS_PER_NODE"])
+                elif int(os.environ.get("SLURM_NNODES", "1")) > 1:
+                    raise RuntimeError(
+                        "SLURM_NTASKS_PER_NODE and SLURM_TASKS_PER_NODE are unset on a multi-node Slurm job; "
+                        "pass --ntasks-per-node to srun"
+                    )
+                else:
+                    lw = w
+            else:
+                lw = w
+            return r, w, lr, lw
     return 0, 1, 0, 1
 
 
@@ -312,25 +341,23 @@ def run_benchmark(
         checks, expected, magnitude = {}, None, None
         use_verify_hook = bool(getattr(backend, "comm_only", False) and hasattr(backend, "run_verify"))
         if config.check:
-            out = (
-                backend.run_verify(inputs, topk_ids, topk_weights)
-                if use_verify_hook
-                else (backend.replay_graph() if has_layer_graph else backend.run_layer(inputs, topk_ids, topk_weights))
-            )
+            out = backend.replay_graph() if has_layer_graph else backend.run_layer(inputs, topk_ids, topk_weights)
             event_factory.synchronize()
             expected, magnitude = backend.reference_output(inputs, topk_ids, topk_weights)
             checks["initial"] = _verify_output(out, expected, magnitude, rtol, atol, "initial", rank, dist_ops)
+            if use_verify_hook:
+                restaged_out = backend.run_verify(inputs, topk_ids, topk_weights)
+                event_factory.synchronize()
+                checks["eager_restaged"] = _verify_output(
+                    restaged_out, expected, magnitude, rtol, atol, "eager_restaged", rank, dist_ops
+                )
             orig = inputs.clone() if hasattr(inputs, "clone") else inputs.copy()
             if hasattr(inputs, "mul_"):
                 inputs.mul_(0.61).add_(0.17)
             else:
                 inputs[:] = inputs * 0.61 + 0.17
             backend.refresh_input(inputs)
-            out_c = (
-                backend.run_verify(inputs, topk_ids, topk_weights)
-                if use_verify_hook
-                else (backend.replay_graph() if has_layer_graph else backend.run_layer(inputs, topk_ids, topk_weights))
-            )
+            out_c = backend.replay_graph() if has_layer_graph else backend.run_layer(inputs, topk_ids, topk_weights)
             event_factory.synchronize()
             exp_c, mag_c = backend.reference_output(inputs, topk_ids, topk_weights)
             checks["changed_input"] = _verify_output(out_c, exp_c, mag_c, rtol, atol, "changed_input", rank, dist_ops)
@@ -350,11 +377,8 @@ def run_benchmark(
         )
         correctness = None
         if config.check:
-            after_out = backend.run_verify(inputs, topk_ids, topk_weights) if use_verify_hook else last_out
-            if use_verify_hook:
-                event_factory.synchronize()
             checks["after_timing"] = _verify_output(
-                after_out, expected, magnitude, rtol, atol, "after_timing", rank, dist_ops
+                last_out, expected, magnitude, rtol, atol, "after_timing", rank, dist_ops
             )
             fracs = [c["max_tolerance_fraction"] for c in checks.values()]
             correctness = {
