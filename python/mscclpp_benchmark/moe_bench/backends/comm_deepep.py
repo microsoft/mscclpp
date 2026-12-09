@@ -122,7 +122,7 @@ class DeepEPComm:
             group = dist.new_group(backend="nccl")
             self._owned_nccl_group = True
         self._nccl_group = group
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        dev_idx = self._device.index if self._device.index is not None else torch.cuda.current_device()
         dist.barrier(group=group, device_ids=[dev_idx])
 
         self.buffer = deep_ep.EPBuffer(

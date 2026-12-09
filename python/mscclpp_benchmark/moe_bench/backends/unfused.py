@@ -428,17 +428,18 @@ class UnfusedMoELayer(MoELayerBackend):
         if mode == "layer":
             s = torch.cuda.current_stream()
             self.layer_graph = torch.cuda.CUDAGraph()
+            captured_out = None
             with torch.cuda.graph(self.layer_graph, stream=s):
                 for _ in range(batch_size):
-                    self._step(stream=s)
+                    captured_out = self._step(stream=s)
+            self._layer_graph_output = captured_out
             torch.cuda.synchronize(self.device)
             return True
         raise ValueError(f"Unsupported graph mode: {mode!r}")
 
     def replay_graph(self) -> Any:
         self.layer_graph.replay()
-        last_out = getattr(self.comm, "last_output", None)
-        return last_out if last_out is not None else self.output
+        return self._layer_graph_output if self._layer_graph_output is not None else self.output
 
     def supports_phases(self) -> bool:
         return self.layer_graph is None
@@ -462,7 +463,7 @@ class UnfusedMoELayer(MoELayerBackend):
         }
 
     def close(self) -> None:
-        self.mlp_graph = self.layer_graph = self.native_recv = None
+        self.mlp_graph = self.layer_graph = self._layer_graph_output = self.native_recv = None
         if hasattr(self.compute, "close"):
             self.compute.close()
         self.comm.close()
