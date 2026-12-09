@@ -89,23 +89,6 @@ class IdentityCompute:
         pass
 
 
-class NoneCompute:
-    """No-op compute adapter for comm-only benchmarking (--compute none)."""
-
-    def setup(self, config: MoEBenchConfig, rank: int, counts: list[int], device: Any) -> None:
-        pass
-
-    def metadata(self, *, routed: bool = False) -> dict[str, Any]:
-        return {
-            "compute_backend": "none",
-            "compute_output_layout": "comm_only",
-            "compute_routing": "none",
-        }
-
-    def close(self) -> None:
-        pass
-
-
 def _create_comm(name: str) -> Any:
     if name == "mscclpp-ep":
         from .comm_mscclpp import MscclppEPComm
@@ -130,7 +113,7 @@ def _create_compute(name: str) -> Any:
     if name == "identity":
         return IdentityCompute()
     if name == "none":
-        return NoneCompute()
+        return None
     raise ValueError(f"Unsupported compute backend: {name!r}")
 
 
@@ -149,7 +132,7 @@ class UnfusedMoELayer(MoELayerBackend):
         super().__init__(config, rank, device)
         self.comm_only = config.compute == "none"
         self.comm = comm or _create_comm(config.comm)
-        self.compute = compute or _create_compute(config.compute)
+        self.compute = None if self.comm_only else (compute or _create_compute(config.compute))
         self.recv = self.expert_output = self.output = self.native_recv = None
         self.mlp_graph = self.layer_graph = self._accumulator = self._slots = None
         self.counts: list[int] = []
@@ -186,7 +169,8 @@ class UnfusedMoELayer(MoELayerBackend):
         else:
             self.output = np.empty_like(inputs)
 
-        self.compute.setup(self.config, self.rank, self.counts, self.device)
+        if self.compute is not None:
+            self.compute.setup(self.config, self.rank, self.counts, self.device)
         self.comm.setup(
             self.config, self.rank, inputs, topk_ids, topk_weights, self.recv, self.expert_output, self.output
         )
@@ -244,17 +228,33 @@ class UnfusedMoELayer(MoELayerBackend):
             fp8_scale=self.config.fp8_scale,
             quant=getattr(self.comm, "last_quant", None),
         )
-        if not self.comm.adapt_layout:
+        valid_rows = getattr(self.comm, "route_valid_rows", None)
+        comm_weights_in_combine = bool(getattr(self.comm, "combine_applies_weights", False))
+        if not self.comm.adapt_layout or comm_weights_in_combine or self.comm.route_ids is None:
             if _is_torch(buf):
-                buf.copy_(dequant.to(buf.dtype))
+                import torch
+
+                staged = dequant.float() if valid_rows is not None else dequant
+                if valid_rows is not None:
+                    staged = torch.where(valid_rows.reshape(*staged.shape[:-1], 1), staged, 0.0)
+                if self.config.combine_dtype == "fp8_e4m3_static":
+                    buf.copy_(
+                        (staged.float() * float(self.config.fp8_scale)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                    )
+                else:
+                    buf.copy_(staged.to(buf.dtype))
             else:
-                np.copyto(buf.reshape(dequant.shape), np.asarray(dequant))
+                staged = np.asarray(dequant, dtype=np.float32)
+                if valid_rows is not None:
+                    staged = np.where(np.asarray(valid_rows).reshape(*staged.shape[:-1], 1), staged, 0.0)
+                if self.config.combine_dtype == "fp8_e4m3_static":
+                    staged = np.clip(staged * float(self.config.fp8_scale), -448.0, 448.0).astype(np.float32)
+                np.copyto(buf.reshape(staged.shape), staged)
             return buf
         if self.total_routes == 0:
             return buf
 
         ids = self.comm.route_ids - self.comm.route_id_base
-        valid_rows = getattr(self.comm, "route_valid_rows", None)
         topk = ids.shape[-1]
         experts = len(self.counts)
         if _is_torch(dequant):
@@ -308,6 +308,13 @@ class UnfusedMoELayer(MoELayerBackend):
             return self.compute.compute(tokens, self.expert_output)
         if self.total_routes == 0:
             return self.comm.combine_buffer
+        if getattr(self.comm, "combine_applies_weights", False) or self.comm.route_ids is None:
+            if self.config.compute == "identity":
+                return self.compute.compute(tokens, self.comm.combine_buffer)
+            raise ValueError(
+                f"--compute {self.config.compute} is not supported when the communication adapter "
+                "applies combine weights or omits recv topk_ids; use --compute none or --compute identity"
+            )
 
         ids = self.comm.route_ids - self.comm.route_id_base
         valid = getattr(self.comm, "route_valid_rows", None)
@@ -421,13 +428,18 @@ class UnfusedMoELayer(MoELayerBackend):
         return unfused_reference_output(self.config, inputs, topk_ids, topk_weights)
 
     def metadata(self) -> dict[str, Any]:
+        compute_meta = (
+            {"compute_backend": "none", "compute_output_layout": "comm_only", "compute_routing": "none"}
+            if self.compute is None
+            else self.compute.metadata(routed=self.uses_routed)
+        )
         return {
             "layer_backend": "unfused",
             "expert_major_buffers_allocated": self.recv is not None,
             "adapted_layout": bool(self.comm.adapt_layout),
             "routed_compute_path": self.uses_routed,
             **self.comm.metadata(),
-            **self.compute.metadata(routed=self.uses_routed),
+            **compute_meta,
         }
 
     def close(self) -> None:

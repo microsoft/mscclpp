@@ -232,12 +232,15 @@ Runtime views are reused by later operations, not independent results.
 
 ## Streams, handles, and limitations
 
-* The first successful preparation or dispatch binds the runtime to the supplied
-  stream (`None` means the device's current PyTorch stream). Dispatch, expert
-  computation, and combine must then use that same stream. The wrapper creates
-  no internal CUDA stream or event, inserts no cross-stream dependencies, and
-  performs no host count readback. Host calls sharing a communicator must be
-  serialized.
+* Each operation runs on the supplied stream (`None` means the device's current
+  PyTorch stream). Expert computation and combine must use the stream of their
+  dispatch; combine raises `ValueError` on a different stream. A dispatch that
+  reuses a `PrepareHandle` must use the preparation stream. Later operations may
+  use another stream only if the caller orders them after all earlier work on
+  the communicator, including CUDA graph replays, which the wrapper cannot see.
+  The wrapper creates no internal CUDA stream or event, inserts no cross-stream
+  dependencies, and performs no host count readback. Host calls sharing a
+  communicator must be serialized.
 * `prepare` is throughput-only. Pass an `output_count` CUDA int32 tensor only
   when per-expert or per-rank counts are needed. Omit `prepare_handle` for
   count-free automatic GPU preparation, or reuse a `PrepareHandle` for unchanged
@@ -334,7 +337,7 @@ The MSCCL++ backend still requires SM90+ and one IPC domain; the benchmark does
 not add inter-domain transport support.
 
 Key EP knobs in `moe_bench`:
-- `--comm-mode`: `latency` or `throughput`.
+- `--comm-mode`: `latency` or `throughput` (ignored by `deepep`, which always uses `EPBuffer`).
 - `--layout`: `expert_major` or `rank_major` for latency; `token_major` or
   `rank_major` for MSCCL++ throughput; `token_major` (`Layout.FLAT`) or
   `expert_major` for NCCL-EP throughput; `rank_major` (default) or `expert_major`
@@ -348,7 +351,8 @@ Key EP knobs in `moe_bench`:
   (`quantize`/`prequantized`), and `--combine-dtype` (`bf16`/`fp8_e4m3_static`).
 - `--graph layer --graph-batch N`: captures `N` dispatch+combine pairs in one
   CUDA graph (MSCCL++ latency/throughput, NCCL-EP latency, and DeepEP with
-  `EP_DISABLE_GIN=1`). `--check` validates combine output before and after timing.
+  `EP_DISABLE_GIN=1`; `deepep` rejects `--graph layer` when `EP_DISABLE_GIN=0`).
+  `--check` validates combine output before and after timing.
 
 See `python/mscclpp_benchmark/moe_bench/README.md` for full CLI options,
 routing presets, end-to-end MoE layer benchmarking (FlashInfer MXFP8/MXFP4

@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..config import MoEBenchConfig
+from ..reference import quantize_fp8_block128, quantize_fp8_static
 
 
 def _received_tokens(ids, rank: int, world: int, experts_per_rank: int) -> int:
@@ -71,35 +72,46 @@ class MscclppEPComm:
     def uses_adapted_layout(self, config: MoEBenchConfig) -> bool:
         return config.effective_layout != "expert_major"
 
-    def _prepare_dispatch_input(self, inputs: Any) -> None:
-        import torch
+    @staticmethod
+    def _update_inplace(existing: Any, new_val: Any) -> Any:
+        if (
+            existing is not None
+            and hasattr(existing, "copy_")
+            and getattr(existing, "shape", None) == getattr(new_val, "shape", None)
+            and getattr(existing, "dtype", None) == getattr(new_val, "dtype", None)
+        ):
+            existing.copy_(new_val)
+            return existing
+        return new_val
 
-        self.dispatch_input = inputs
-        self.dispatch_quant = None
+    def _prepare_dispatch_input(self, inputs: Any) -> None:
         if self.quant is None or self._ep is None or self._config is None:
+            self.dispatch_input = inputs
+            self.dispatch_quant = None
             return
         ep = self._ep
         if self.mode == "throughput" and self.quant.format == ep.DispatchDataType.FP8_E4M3:
             if self._config.hidden % 128 != 0:
                 raise ValueError("MSCCL++ throughput FP8 dispatch requires hidden to be a multiple of 128")
-            tokens = inputs.shape[0]
-            x_blocks = inputs.float().view(tokens, self._config.hidden // 128, 128)
-            amax = x_blocks.abs().amax(dim=-1).clamp(min=1e-4)
-            self.dispatch_input = (
-                (x_blocks * (448.0 / amax.unsqueeze(-1)))
-                .to(torch.float8_e4m3fn)
-                .view(tokens, self._config.hidden)
-                .contiguous()
-            )
-            self.dispatch_quant = ep.QuantConfig(
-                format=ep.DispatchDataType.FP8_E4M3,
-                block_scales=(amax / 448.0).contiguous(),
-            )
+            q_fp8, scales = quantize_fp8_block128(inputs)
+            self.dispatch_input = self._update_inplace(self.dispatch_input, q_fp8)
+            prev_scales = getattr(self.dispatch_quant, "block_scales", None)
+            updated_scales = self._update_inplace(prev_scales, scales)
+            if self.dispatch_quant is None or updated_scales is not prev_scales:
+                self.dispatch_quant = ep.QuantConfig(
+                    format=ep.DispatchDataType.FP8_E4M3,
+                    block_scales=updated_scales,
+                )
         elif (
             self.quant.format == ep.DispatchDataType.FP8_E4M3_STATIC
             and self.quant.input_mode == ep.QuantConfig.InputMode.PREQUANTIZED
         ):
-            self.dispatch_input = (inputs.float() * self.quant.scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            q_fp8 = quantize_fp8_static(inputs, self.quant.scale)
+            self.dispatch_input = self._update_inplace(self.dispatch_input, q_fp8)
+            self.dispatch_quant = None
+        else:
+            self.dispatch_input = inputs
+            self.dispatch_quant = None
 
     def refresh_input(self, inputs: Any) -> None:
         self.x = inputs

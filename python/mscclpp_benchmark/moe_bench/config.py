@@ -71,7 +71,6 @@ class MoEBenchConfig:
     intermediate: int = 4608
     experts_per_rank: int = 16
     top_k: int = 8
-    activation: str = "swiglu"
     routing: str = "balanced"
     volume: str = "uniform"
     expert_placement: str = "default"
@@ -91,8 +90,6 @@ class MoEBenchConfig:
     fp8_input_mode: str = "quantize"
     comm_blocks: int | tuple[int, int] | None = None
     compute: str = "flashinfer"
-    activation_dtype: str = "mxfp8"
-    weight_dtype: str = "mxfp4"
     autotune: bool = False
     graph: str = "layer"
     graph_batch: int = 10
@@ -149,12 +146,8 @@ class MoEBenchConfig:
             raise ValueError(f"gpus_per_node ({self.gpus_per_node}) must divide world_size ({self.world_size})")
         if type(self.top_k) is not int or not 1 <= self.top_k <= self.num_experts:
             raise ValueError(f"top_k ({self.top_k}) must be in [1, {self.num_experts}]")
-        if (
-            self.activation != "swiglu"
-            or self.routing not in ROUTING_PRESETS
-            or self.volume not in ("uniform", "ragged")
-        ):
-            raise ValueError("Invalid activation, routing preset, or volume mode")
+        if self.routing not in ROUTING_PRESETS or self.volume not in ("uniform", "ragged"):
+            raise ValueError("Invalid routing preset or volume mode")
         if self.expert_placement not in ("default", "balanced"):
             raise ValueError(f"expert_placement must be 'default' or 'balanced'; got {self.expert_placement!r}")
         if (
@@ -304,11 +297,8 @@ class MoEBenchConfig:
                         "--fp8-input-mode prequantized requires mscclpp-ep latency rank_major with static FP8 dispatch "
                         "or deepep with non-bf16 dispatch"
                     )
-            if self.compute == "flashinfer":
-                if (self.activation_dtype, self.weight_dtype) != ("mxfp8", "mxfp4"):
-                    raise ValueError("flashinfer compute requires mxfp8 activations and mxfp4 weights")
-                if self.hidden % 128 or self.intermediate % 128:
-                    raise ValueError("flashinfer compute requires hidden and intermediate divisible by 128")
+            if self.compute == "flashinfer" and (self.hidden % 128 or self.intermediate % 128):
+                raise ValueError("flashinfer compute requires hidden and intermediate divisible by 128")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -357,8 +347,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional EP block/SM budget: 'N' or 'D,C' for mscclpp-ep, scalar 'N' (num_sms) for deepep",
     )
     p.add_argument("--compute", choices=("flashinfer", "identity", "none"), default="flashinfer")
-    p.add_argument("--activation-dtype", choices=("mxfp8", "bf16"), default="mxfp8")
-    p.add_argument("--weight-dtype", choices=("mxfp4", "mxfp8"), default="mxfp4")
     p.add_argument(
         "--autotune",
         action=argparse.BooleanOptionalAction,

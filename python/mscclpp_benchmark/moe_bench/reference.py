@@ -121,13 +121,49 @@ def decode_mx(payload, sf, bits: int, *, swizzled: bool = False):
     return (vals.reshape(rows, k // 32, 32) * scales[:, :, None]).reshape(rows, k)
 
 
+def quantize_fp8_static(x, scale: float):
+    import torch
+
+    return (x.float() * float(scale)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+
+
+def quantize_fp8_block128(x):
+    """Quantize 2D tensor into 128-element E4M3 blocks and FP32 block scales."""
+    import torch
+
+    tokens, hidden = x.shape[0], x.shape[1]
+    blocks = x.float().view(tokens, hidden // 128, 128)
+    amax = blocks.abs().amax(dim=-1).clamp(min=1e-4)
+    q = (blocks * (448.0 / amax.unsqueeze(-1))).to(torch.float8_e4m3fn).view(tokens, hidden).contiguous()
+    return q, (amax / 448.0).contiguous()
+
+
+def quantize_mxfp8_e8m0(x):
+    """Quantize 2D tensor into 32-element E4M3 blocks and uint8 UE8M0 scales."""
+    import torch
+
+    tokens, hidden = x.shape[0], x.shape[1]
+    blocks = x.float().view(tokens, hidden // 32, 32)
+    amax = blocks.abs().amax(dim=-1).clamp(min=1e-4)
+    exp = torch.ceil(torch.log2(amax / 448.0)).to(torch.int32)
+    e8m0 = (exp + 127).clamp(1, 254).to(torch.uint8)
+    inv_scale = torch.ldexp(torch.ones_like(amax), -(e8m0.to(torch.int32) - 127))
+    q = (
+        (blocks * inv_scale.unsqueeze(-1))
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .view(tokens, hidden)
+        .contiguous()
+    )
+    return q, e8m0.contiguous()
+
+
 def quantize_mxfp8_ref(x):
     import torch
 
-    blocks = x.float().reshape(x.shape[0], -1, 32)
-    scale = torch.exp2(torch.ceil(torch.log2((blocks.abs().amax(-1) / 448.0).clamp_min(2.0**-126))))
-    vals = (blocks / scale[:, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
-    return (vals * scale[:, :, None]).reshape_as(x)
+    q, e8m0 = quantize_mxfp8_e8m0(x)
+    deq = torch.ldexp(torch.ones_like(e8m0, dtype=torch.float32), e8m0.to(torch.int32) - 127)
+    return (q.float().view(x.shape[0], -1, 32) * deq.unsqueeze(-1)).reshape_as(x)
 
 
 def _wire_roundtrip_torch(x, config: MoEBenchConfig):
@@ -136,31 +172,18 @@ def _wire_roundtrip_torch(x, config: MoEBenchConfig):
     dtype = config.dispatch_dtype
     if dtype == "bf16":
         return x
-    xf = x.float()
     is_static = dtype == "fp8_e4m3_static" or (
         dtype == "fp8_e4m3"
-        and config.comm == "mscclpp-ep"
-        and config.comm_mode == "latency"
         and config.effective_layout == "rank_major"
+        and ((config.comm == "mscclpp-ep" and config.comm_mode == "latency") or config.comm == "deepep")
     )
     if is_static:
         s = float(config.fp8_scale)
-        return ((xf * s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() / s).to(torch.bfloat16)
+        return (quantize_fp8_static(x, s).float() / s).to(torch.bfloat16)
     if dtype == "mxfp8_e4m3":
-        blocks = xf.reshape(x.size(0), x.size(1) // 32, 32)
-        amax = blocks.abs().amax(dim=-1)
-        bits = amax.view(torch.int32)
-        exponent = (bits >> 23) & 0xFF
-        scale = (exponent - 8 + ((bits & 0x7FFFFF) > 0x600000).to(torch.int32)).clamp(1, 254)
-        scale = torch.where(amax == 0, torch.full_like(scale, 127), scale)
-        inv_bits = torch.where(scale == 254, torch.full_like(scale, 0x00400000), (254 - scale) << 23)
-        q = (blocks * inv_bits.view(torch.float32).unsqueeze(-1)).to(torch.float8_e4m3fn).float()
-        deq = torch.ldexp(torch.ones_like(amax), scale - 127)
-        return (q * deq.unsqueeze(-1)).reshape_as(x).to(torch.bfloat16)
-    blocks = xf.reshape(x.size(0), x.size(1) // 128, 128)
-    amax = blocks.abs().amax(dim=-1).clamp(min=1e-4)
-    q = (blocks * (448.0 / amax.unsqueeze(-1))).to(torch.float8_e4m3fn).float()
-    return (q * (amax / 448.0).unsqueeze(-1)).reshape_as(x).to(torch.bfloat16)
+        return quantize_mxfp8_ref(x).to(torch.bfloat16)
+    q, scales = quantize_fp8_block128(x)
+    return (q.float().view(x.shape[0], -1, 128) * scales.unsqueeze(-1)).reshape_as(x).to(torch.bfloat16)
 
 
 def unfused_reference_output(config: MoEBenchConfig, x, ids, weights):

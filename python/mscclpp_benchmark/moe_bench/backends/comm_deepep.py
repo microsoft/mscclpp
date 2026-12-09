@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from ..config import MoEBenchConfig
+from ..reference import quantize_fp8_static, quantize_mxfp8_e8m0
 
 
 def _import_deepep():
@@ -44,8 +45,28 @@ class DeepEPComm:
         self._use_cached_dispatch: bool = False
         self._meta: dict[str, Any] = {}
 
+    @property
+    def combine_applies_weights(self) -> bool:
+        return not (self.do_expand and not self.allow_multiple_reduction)
+
     def uses_adapted_layout(self, config: MoEBenchConfig) -> bool:
         return True
+
+    @staticmethod
+    def _update_inplace(existing: Any, new_val: Any) -> Any:
+        if isinstance(new_val, tuple):
+            if isinstance(existing, tuple) and len(existing) == len(new_val):
+                return tuple(DeepEPComm._update_inplace(e, n) for e, n in zip(existing, new_val))
+            return new_val
+        if (
+            existing is not None
+            and hasattr(existing, "copy_")
+            and getattr(existing, "shape", None) == getattr(new_val, "shape", None)
+            and getattr(existing, "dtype", None) == getattr(new_val, "dtype", None)
+        ):
+            existing.copy_(new_val)
+            return existing
+        return new_val
 
     def _prepare_dispatch_input(self, inputs: Any) -> Any:
         import torch
@@ -55,28 +76,17 @@ class DeepEPComm:
         if dtype == "bf16":
             return inputs
         if dtype in ("fp8_e4m3_static", "fp8_e4m3") and not self.do_expand:
-            return (inputs.float() * float(self._config.fp8_scale)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            return self._update_inplace(self.dispatch_x, quantize_fp8_static(inputs, self._config.fp8_scale))
         if dtype == "fp8_e4m3":
             from deep_ep.utils.math import per_token_cast_to_fp8
 
-            return per_token_cast_to_fp8(inputs)
+            return self._update_inplace(self.dispatch_x, per_token_cast_to_fp8(inputs))
         if dtype == "mxfp8_e4m3":
             if self._config.hidden % 128 != 0:
                 raise ValueError("DeepEP packed MXFP8 scale factors require hidden to be a multiple of 128")
-            tokens = inputs.shape[0]
-            x_blocks = inputs.float().view(tokens, self._config.hidden // 32, 32)
-            amax = x_blocks.abs().amax(dim=-1).clamp(min=1e-4)
-            exp = torch.ceil(torch.log2(amax / 448.0)).to(torch.int32)
-            e8m0 = (exp + 127).clamp(1, 254).to(torch.uint8)
-            inv_scale = torch.ldexp(torch.ones_like(amax), -exp)
-            x_fp8 = (
-                (x_blocks * inv_scale.unsqueeze(-1))
-                .to(torch.float8_e4m3fn)
-                .view(tokens, self._config.hidden)
-                .contiguous()
-            )
+            x_fp8, e8m0 = quantize_mxfp8_e8m0(inputs)
             sf_packed = e8m0.contiguous().view(torch.int32)
-            return (x_fp8, sf_packed)
+            return self._update_inplace(self.dispatch_x, (x_fp8, sf_packed))
         raise ValueError(f"Unsupported DeepEP dispatch_dtype={dtype!r}")
 
     def refresh_input(self, inputs: Any) -> None:
@@ -99,6 +109,11 @@ class DeepEPComm:
         self.num_sms = int(config.comm_blocks) if config.comm_blocks is not None else 0
         use_fp8_dispatch = config.dispatch_dtype != "bf16"
 
+        if config.graph == "layer" and os.environ.get("EP_DISABLE_GIN", "1") != "1":
+            raise ValueError(
+                "deepep --graph layer requires EP_DISABLE_GIN=1 (NVLink/MNNVL path; "
+                "GIN/RDMA is not CUDA-graph capturable)"
+            )
         os.environ.setdefault("EP_DISABLE_GIN", "1")
         if dist.is_initialized() and str(dist.get_backend(dist.group.WORLD)).lower() == "nccl":
             group = dist.group.WORLD
@@ -121,7 +136,7 @@ class DeepEPComm:
         self.dispatch_x = self._prepare_dispatch_input(inputs)
         self.handle = None
         self.route_valid_rows = self.last_quant = self.last_output = None
-        self._use_cached_dispatch = config.graph == "layer" and os.environ.get("EP_DISABLE_GIN", "0") == "1"
+        self._use_cached_dispatch = config.graph == "layer"
 
         self._meta = {
             "communication_backend": "deepep",

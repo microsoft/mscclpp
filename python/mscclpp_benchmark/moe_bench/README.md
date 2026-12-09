@@ -13,9 +13,9 @@ pip install -e ".[moe-flashinfer]"   # adds FlashInfer + CUTLASS DSL MXFP8/MXFP4
 
 Runtime requirements by adapter:
 - **MSCCL++ EP (`--comm mscclpp-ep`)**: build MSCCL++ with `-DMSCCLPP_BUILD_EXT_EP=ON`; requires SM90+ GPUs in one CUDA IPC / MNNVL domain.
-- **FlashInfer compute (`--compute flashinfer`)**: Blackwell SM100+ GPUs, CUDA >= 13.0, `hidden` and `intermediate` divisible by 128, and `--activation-dtype mxfp8 --weight-dtype mxfp4`.
-- **NCCL-EP (`--comm nccl-ep`)**: install `nccl-extensions` separately; throughput mode requires even `capacity_tokens` and `--graph mlp` or `--graph none`.
-- **DeepEP (`--comm deepep`)**: install `deep_ep` (DeepEP V2.5 `EPBuffer`) separately; defaults to `rank_major` layout (supports `rank_major` and `expert_major`), uses `EP_DISABLE_GIN=1` by default for NVLink/MNNVL runs, and maps scalar `--comm-blocks N` to `num_sms`.
+- **FlashInfer compute (`--compute flashinfer`)**: Blackwell SM100+ GPUs, CUDA >= 13.0, and `hidden` / `intermediate` divisible by 128 (MXFP8 activations, MXFP4 weights).
+- **NCCL-EP (`--comm nccl-ep`)**: install `nccl4py` (`nccl.core` / `nccl.ep`) separately; throughput mode requires even `capacity_tokens` and `--graph mlp` or `--graph none`.
+- **DeepEP (`--comm deepep`)**: install `deep_ep` (DeepEP V2.5 `EPBuffer`) separately; ignores `--comm-mode`, defaults to `rank_major` layout (supports `rank_major` and `expert_major`), maps scalar `--comm-blocks N` to `num_sms`, and requires `EP_DISABLE_GIN=1` (default) for `--graph layer`.
 
 ## Quickstart & Launching
 
@@ -80,12 +80,12 @@ Same-GPU: 26.0% | Same-node: 100.0% | Idle receivers: 0 | Busiest: rank 1 (1.07x
 | `--expert-placement`, `--placement-noise` | `default`, `0.15` | `balanced` assigns skewed popularity-profile experts (`zipf`, `zipf_skewed`, `hot_experts`, `lognormal`) across ranks to reduce per-rank load imbalance while preserving per-expert skew; `--placement-noise` (`>= 0`) controls estimation noise (`0` = exact load packing) |
 | `--comm`, `--comm-mode`, `--layout`, `--combine-mode` | `mscclpp-ep`, `latency`, auto, `rank_local_reduce` | `--comm` in `{mscclpp-ep, nccl-ep, deepep}`; `direct_send` requires `mscclpp-ep` + `latency` + `expert_major` or `deepep`; `nccl-ep` throughput requires even `capacity_tokens` and `--graph mlp\|none`; `deepep` supports `rank_major` (default) and `expert_major` |
 | `--dispatch-dtype`, `--combine-dtype`, `--fp8-scale`, `--fp8-input-mode`, `--comm-blocks` | `bf16`, `bf16`, `1.0`, `quantize`, `None` | EP wire-format and grid knobs (non-`bf16` requires `--compute none\|identity`). `fp8_e4m3_static`/`mxfp8_e4m3` require `mscclpp-ep` latency `rank_major` or `deepep` `rank_major`; `--combine-dtype fp8_e4m3_static` requires `mscclpp-ep` latency `rank_major` with static FP8 dispatch; `--fp8-input-mode prequantized` requires `mscclpp-ep` latency `rank_major` static FP8 or `deepep` non-`bf16`; `nccl-ep` `fp8_e4m3` requires latency `expert_major`; `--comm-blocks` accepts `N` or `D,C` for `mscclpp-ep` and scalar `N` (`num_sms`) for `deepep` |
-| `--compute`, `--weight-dtype`, `--activation-dtype` | `flashinfer`, `mxfp4`, `mxfp8` | `--compute` in `{flashinfer, identity, none}` (`none` runs pure dispatch+combine with pre-staged combine inputs); `flashinfer` requires `(mxfp4, mxfp8)` |
+| `--compute` | `flashinfer` | `flashinfer` (MXFP8/MXFP4 SwiGLU grouped GEMM), `identity`, or `none` (pure dispatch+combine with pre-staged combine inputs) |
 | `--autotune` / `--no-autotune` | `false` | Enables FlashInfer warmup autotuning during setup (rejected for `--compute identity` and `--compute none`) |
 | `--graph`, `--graph-batch`, `--graph-timing` | `layer`, `10`, `isolated` | `graph` in `{none, mlp, layer}`; `steady-state` requires `--graph layer` |
 | `--warmup`, `--iterations`, `--seed` | `10`, `50`, `42` | `warmup >= 0`, `iterations >= 1` |
-| `--profile-kernels` / `--no-profile-kernels` | `false` | Runs a separate bounded post-timing Kineto CUDA kernel profiling pass |
-| `--flush-l2` / `--no-flush-l2` | `false` | Flushes L2 cache before each timed iteration (outside the CUDA event bracket) and before each profiled iteration (with cross-rank barrier when `--profile-kernels` is enabled) |
+| `--profile-kernels` / `--no-profile-kernels` | `false` | Runs a separate bounded post-timing Kineto CUDA kernel pass (`min(iterations, 20)` iterations), printing dispatch/combine aggregates and top-10 kernels and writing `kernel_profile` to JSON |
+| `--flush-l2` / `--no-flush-l2` | `false` | Flushes 256 MB L2 buffer before each timed iteration (outside the CUDA event bracket) and before each profiled iteration (with cross-rank barrier under `--profile-kernels`). With `--graph layer`, one timed iteration replays `--graph-batch` calls; pass `--graph-batch 1` for per-call cold L2 |
 | `--check` / `--no-check`, `--rtol`, `--atol` | `false`, `0.05`, `0.01` | Verifies initial input, mutated input, and post-timing replay with BF16 partial rounding slack (`2^-6`) |
 | `--json-output` | `None` | Writes the structured JSON summary from rank 0 |
 
@@ -106,7 +106,7 @@ Same-GPU: 26.0% | Same-node: 100.0% | Idle receivers: 0 | Busiest: rank 1 (1.07x
 
 - Iterations are pipelined back-to-back on one non-default CUDA stream with pre-materialized CUDA events and no per-iteration barriers or stream synchronizations.
 - `--graph none` and `--graph mlp` report per-phase (`dispatch`, `compute`, `combine`) timings for unfused backends (`dispatch` and `combine` for `--compute none`); `--graph layer` captures `--graph-batch` calls per replay and reports normalized per-call total latency.
-- `--json-output` writes `schema_version: 1` with top-level keys `config`, `metadata`, `latency` (`slowest_rank` median/p95/mean/min/max, `throughput_tokens_per_s`, `slowest_rank_samples_us`, `phases`), `stability`, `traffic` (`route_matrix`, `token_matrix`, `per_rank`), `expert_load`, `correctness`, `kernel_profile` (when `--profile-kernels` is enabled), and `ranks`. `metadata.autotune` records whether `--autotune` was enabled. All numeric fields are finite JSON numbers (non-finite metrics serialize as `null`).
+- `--json-output` writes `schema_version: 1` with top-level keys `config`, `metadata`, `latency` (`slowest_rank` median/p95/mean/min/max, `throughput_tokens_per_s`, `slowest_rank_samples_us`, `phases`), `stability`, `traffic` (`route_matrix`, `token_matrix`, `per_rank`), `expert_load`, `correctness`, `kernel_profile` (`null` unless `--profile-kernels` is enabled, in which case it contains `profile_iterations`, `flush_l2`, `dispatch`, `combine`, and `kernels`), and `ranks`. `metadata.autotune` records whether `--autotune` was enabled. All numeric fields are finite JSON numbers (non-finite metrics serialize as `null`).
 - Stability checks (`stability.split_prefix_pass`, evaluated when `iterations >= 4`) pass when split-half median drift `<= 5%`, 75%-prefix median drift `<= 5%`, and split-half p95 drift `<= 10%`.
 
 ## Adding a Custom Backend

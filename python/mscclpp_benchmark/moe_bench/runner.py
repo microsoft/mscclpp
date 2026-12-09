@@ -190,12 +190,23 @@ def execute_timed_loop(
     return totals_us, phases_us, last_out
 
 
-def _torch_kernel_profiler(step_fn: Any, num_iters: int, *, flush_l2: bool, dist_ops: Any, device: Any) -> list[Any]:
+def _torch_kernel_profiler(
+    step_fn: Any,
+    num_iters: int,
+    *,
+    flush_l2: bool,
+    dist_ops: Any,
+    device: Any,
+    flush_l2_fn: Any = None,
+) -> list[Any]:
     """Run a separate bounded Kineto CUDA profiling pass after the timed loop."""
     import torch
     import torch.profiler as tp
 
-    l2_buf = torch.empty(int(256e6 // 4), dtype=torch.int32, device=device or "cuda") if flush_l2 else None
+    do_flush = flush_l2_fn
+    if flush_l2 and do_flush is None:
+        l2_buf = torch.empty(_L2_FLUSH_BYTES, dtype=torch.uint8, device=device or "cuda")
+        do_flush = l2_buf.zero_
     step_fn()
     torch.cuda.synchronize(device)
     dist_ops.barrier()
@@ -203,8 +214,8 @@ def _torch_kernel_profiler(step_fn: Any, num_iters: int, *, flush_l2: bool, dist
     with tp.profile(activities=[tp.ProfilerActivity.CUDA], schedule=schedule, acc_events=True) as prof:
         for _ in range(2):
             for _ in range(num_iters):
-                if l2_buf is not None:
-                    l2_buf.zero_()
+                if flush_l2 and do_flush is not None:
+                    do_flush()
                     torch.cuda.synchronize(device)
                 if flush_l2 and dist_ops.world_size > 1:
                     dist_ops.barrier()
@@ -350,14 +361,16 @@ def run_benchmark(
             step_fn = (
                 backend.replay_graph if has_layer_graph else lambda: backend.run_layer(inputs, topk_ids, topk_weights)
             )
-            prof_fn = kernel_profiler or _torch_kernel_profiler
-            key_averages = prof_fn(
-                step_fn,
-                profile_iters,
+            prof_kwargs: dict[str, Any] = dict(
                 flush_l2=config.flush_l2,
                 dist_ops=dist_ops,
                 device=cuda_device or device,
             )
+            if kernel_profiler is None:
+                prof_kwargs["flush_l2_fn"] = getattr(event_factory, "flush_l2", None)
+                key_averages = _torch_kernel_profiler(step_fn, profile_iters, **prof_kwargs)
+            else:
+                key_averages = kernel_profiler(step_fn, profile_iters, **prof_kwargs)
             local_kp = extract_kernel_profile(key_averages)
             all_kp = dist_ops.all_gather_object(local_kp)
             kernel_profile = summarize_kernel_profile(

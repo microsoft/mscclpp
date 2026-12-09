@@ -29,7 +29,13 @@ from mscclpp_benchmark.moe_bench.backends.comm_nccl import NcclEPComm
 from mscclpp_benchmark.moe_bench.backends.compute_flashinfer import FlashInferCompute, _parse_version
 from mscclpp_benchmark.moe_bench.backends.unfused import UnfusedMoELayer, _create_comm, simulated_gemm_output
 from mscclpp_benchmark.moe_bench.config import ROUTING_PRESETS, parse_comm_blocks
-from mscclpp_benchmark.moe_bench.reference import CHECK_ATOL, CHECK_RTOL, ROUNDING_SLACK, compare_outputs
+from mscclpp_benchmark.moe_bench.reference import (
+    CHECK_ATOL,
+    CHECK_RTOL,
+    ROUNDING_SLACK,
+    _wire_roundtrip_torch,
+    compare_outputs,
+)
 from mscclpp_benchmark.moe_bench.results import (
     extract_kernel_profile,
     format_summary,
@@ -100,6 +106,92 @@ class _SpyArray:
 
     def reshape(self, *shape):
         return self.data.reshape(*shape)
+
+
+class _MockTensor:
+    """Shared lightweight NumPy-backed tensor mock for CPU tests of Torch quantization/comm adapters."""
+
+    def __init__(self, arr: np.ndarray, *, dtype: str = "bfloat16", device: str = "cuda:0") -> None:
+        self.arr = (
+            np.asarray(arr, dtype=np.float32) if np.issubdtype(np.asarray(arr).dtype, np.floating) else np.asarray(arr)
+        )
+        self.shape = self.arr.shape
+        self.dtype = dtype
+        self.device = device
+        self.copy_calls = 0
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def float(self):
+        return _MockTensor(self.arr.astype(np.float32), dtype="float32", device=self.device)
+
+    def view(self, *s):
+        if len(s) == 1 and isinstance(s[0], str):
+            return _MockTensor(self.arr, dtype=s[0], device=self.device)
+        return _MockTensor(self.arr.reshape(*s), dtype=self.dtype, device=self.device)
+
+    def reshape(self, *s):
+        return self.view(*s)
+
+    def reshape_as(self, other):
+        return _MockTensor(self.arr.reshape(other.shape), dtype=self.dtype, device=self.device)
+
+    def abs(self):
+        return _MockTensor(np.abs(self.arr), dtype=self.dtype, device=self.device)
+
+    def amax(self, dim=-1):
+        return _MockTensor(np.max(self.arr, axis=dim), dtype=self.dtype, device=self.device)
+
+    def clamp(self, min=None, max=None):
+        return _MockTensor(np.clip(self.arr, min, max), dtype=self.dtype, device=self.device)
+
+    def unsqueeze(self, dim):
+        return _MockTensor(np.expand_dims(self.arr, axis=dim), dtype=self.dtype, device=self.device)
+
+    def copy_(self, other):
+        self.copy_calls += 1
+        src = other.arr if isinstance(other, _MockTensor) else np.asarray(other)
+        self.arr = src.copy()
+        return self
+
+    def __mul__(self, other):
+        rhs = other.arr if isinstance(other, _MockTensor) else other
+        return _MockTensor(self.arr * rhs, dtype=self.dtype, device=self.device)
+
+    def __rmul__(self, other):
+        return self.__mul__(other)
+
+    def __truediv__(self, other):
+        rhs = other.arr if isinstance(other, _MockTensor) else other
+        return _MockTensor(self.arr / rhs, dtype=self.dtype, device=self.device)
+
+    def __rtruediv__(self, other):
+        lhs = other.arr if isinstance(other, _MockTensor) else other
+        return _MockTensor(lhs / self.arr, dtype=self.dtype, device=self.device)
+
+    def __add__(self, other):
+        rhs = other.arr if isinstance(other, _MockTensor) else other
+        return _MockTensor(self.arr + rhs, dtype=self.dtype, device=self.device)
+
+    def __sub__(self, other):
+        rhs = other.arr if isinstance(other, _MockTensor) else other
+        return _MockTensor(self.arr - rhs, dtype=self.dtype, device=self.device)
+
+    def __neg__(self):
+        return _MockTensor(-self.arr, dtype=self.dtype, device=self.device)
+
+    def to(self, dtype):
+        return _MockTensor(self.arr, dtype=dtype, device=self.device)
+
+    def contiguous(self):
+        return self
+
+    def item(self):
+        return int(self.arr.ravel()[0])
 
 
 class _FakeTensor:
@@ -680,7 +772,7 @@ def test_timed_loop_runner_stability_and_cuda_inputs(tmp_path, monkeypatch):
     assert seen["weights"].device == seen["device"] and seen["weights"].dtype == "torch.float32"
 
 
-def test_pr994_followup_flashinfer_autotune_write_json_sync_and_cuda_device_ctx(tmp_path, monkeypatch):
+def test_flashinfer_autotune_reporting_teardown_and_cuda_device_ctx(tmp_path, monkeypatch):
     # 1. FlashInfer autotune context enters flashinfer.autotuner.autotune(tune_mode=True) and records metadata.
     import contextlib
 
@@ -968,7 +1060,7 @@ def test_balanced_expert_placement_behavior_and_noise():
     assert cfg_cli.expert_placement == "balanced" and cfg_cli.placement_noise == pytest.approx(0.2)
 
 
-def test_ep_consolidation_cli_parsing_and_comm_blocks():
+def test_ep_wire_and_grid_cli_parsing():
     assert parse_comm_blocks(None) is None
     assert parse_comm_blocks("32") == 32
     assert parse_comm_blocks("64, 62") == (64, 62)
@@ -1115,7 +1207,7 @@ def test_ep_consolidation_cli_parsing_and_comm_blocks():
         ),
     ],
 )
-def test_ep_consolidation_validation_errors(kwargs, match):
+def test_ep_wire_and_grid_validation_errors(kwargs, match):
     with pytest.raises(ValueError, match=match):
         MoEBenchConfig(**kwargs).validate()
 
@@ -1389,6 +1481,13 @@ def test_profile_kernels_and_flush_l2(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "torch.profiler", fake_tp)
 
     dist2 = _SpyDistOps(world_size=2)
+    empty_calls = [0]
+
+    def _counting_empty(n, dtype=None, device=None):
+        empty_calls[0] += 1
+        return _FakeL2Buf()
+
+    ft.empty = _counting_empty
     ka = _torch_kernel_profiler(
         lambda: step_calls.__setitem__(0, step_calls[0] + 1),
         3,
@@ -1396,73 +1495,29 @@ def test_profile_kernels_and_flush_l2(tmp_path, monkeypatch):
         dist_ops=dist2,
         device="cuda:0",
     )
-    assert len(ka) == 3
+    assert len(ka) == 3 and empty_calls[0] == 1
     assert prof_steps[0] == 2
     assert step_calls[0] == 1 + 2 * 3  # 1 warmup + 2 phases * 3 iters
     assert zero_calls[0] == 2 * 3
     assert dist2.barrier_calls == 1 + 2 * 3  # 1 pre-profile barrier + 2*3 per-iter barriers
+
+    # Passing flush_l2_fn reuses event_factory's buffer without allocating a second 256 MB tensor.
+    reused_flushes = [0]
+    _torch_kernel_profiler(
+        lambda: None,
+        2,
+        flush_l2=True,
+        dist_ops=_SpyDistOps(world_size=1),
+        device="cuda:0",
+        flush_l2_fn=lambda: reused_flushes.__setitem__(0, reused_flushes[0] + 1),
+    )
+    assert empty_calls[0] == 1 and reused_flushes[0] == 4
 
 
 def test_comm_mscclpp_and_nccl_wire_format_and_grid_wiring(monkeypatch):
     # 1. MscclppEPComm QuantConfig + num_blocks + prequantized / throughput FP8 wiring
     created_cfgs: list[Any] = []
     dispatch_calls: list[dict] = []
-
-    class _QuantTensor:
-        def __init__(self, arr: np.ndarray, device="cuda:0") -> None:
-            self.arr = np.asarray(arr, dtype=np.float32)
-            self.shape = self.arr.shape
-            self.device = device
-            self.dtype = "bfloat16"
-
-        def detach(self):
-            return self
-
-        def cpu(self):
-            return self
-
-        def float(self):
-            return self
-
-        def view(self, *s):
-            out = _QuantTensor(self.arr.reshape(*s), self.device)
-            out.dtype = self.dtype
-            return out
-
-        def abs(self):
-            return _QuantTensor(np.abs(self.arr), self.device)
-
-        def amax(self, dim=-1):
-            return _QuantTensor(np.max(self.arr, axis=dim), self.device)
-
-        def clamp(self, min=None, max=None):
-            return _QuantTensor(np.clip(self.arr, min, max), self.device)
-
-        def unsqueeze(self, dim):
-            return _QuantTensor(np.expand_dims(self.arr, axis=dim), self.device)
-
-        def __mul__(self, other):
-            rhs = other.arr if isinstance(other, _QuantTensor) else other
-            return _QuantTensor(self.arr * rhs, self.device)
-
-        def __rmul__(self, other):
-            return self.__mul__(other)
-
-        def __truediv__(self, other):
-            rhs = other.arr if isinstance(other, _QuantTensor) else other
-            return _QuantTensor(self.arr / rhs, self.device)
-
-        def __rtruediv__(self, other):
-            lhs = other.arr if isinstance(other, _QuantTensor) else other
-            return _QuantTensor(lhs / self.arr, self.device)
-
-        def to(self, dtype):
-            out = _QuantTensor(self.arr, self.device)
-            out.dtype = dtype
-            return out
-
-        def contiguous(self):
-            return self
 
     class _FakeComm:
         num_blocks = (64, 62)
@@ -1528,7 +1583,7 @@ def test_comm_mscclpp_and_nccl_wire_format_and_grid_wiring(monkeypatch):
     ft.float8_e4m3fn = "float8_e4m3fn"
     ft.int32 = "int32"
     ft.float32 = "float32"
-    ft.empty = lambda *a, **kw: _QuantTensor(np.zeros((1,), dtype=np.float32))
+    ft.empty = lambda *a, **kw: _MockTensor(np.zeros((1,), dtype=np.float32))
     ft.cuda = SimpleNamespace(is_available=lambda: False)
     ft.distributed = fake_dist
     monkeypatch.setitem(sys.modules, "torch", ft)
@@ -1536,9 +1591,9 @@ def test_comm_mscclpp_and_nccl_wire_format_and_grid_wiring(monkeypatch):
     monkeypatch.setitem(sys.modules, "mscclpp", fake_mscclpp)
     monkeypatch.setitem(sys.modules, "mscclpp.ep", fake_ep)
 
-    x_t = _QuantTensor(np.ones((4, 128), dtype=np.float32))
-    ids_t = _QuantTensor(np.zeros((4, 2), dtype=np.int64))
-    w_t = _QuantTensor(np.ones((4, 2), dtype=np.float32))
+    x_t = _MockTensor(np.ones((4, 128), dtype=np.float32))
+    ids_t = _MockTensor(np.zeros((4, 2), dtype=np.int64), dtype="int64")
+    w_t = _MockTensor(np.ones((4, 2), dtype=np.float32), dtype="float32")
 
     # Latency rank_major static FP8 + prequantized + combine FP8 + comm_blocks=(64, 62)
     cfg_s = _cfg(
@@ -1558,12 +1613,17 @@ def test_comm_mscclpp_and_nccl_wire_format_and_grid_wiring(monkeypatch):
     assert created_cfgs[-1].quant.input_mode == "PREQUANTIZED"
     assert created_cfgs[-1].quant.combine_format == "FP8_E4M3_STATIC"
     assert mc.dispatch_input.dtype == "float8_e4m3fn"
+    # refresh_input() must update dispatch_input in-place (CUDA Graph pointer stability)
+    orig_disp_buf = mc.dispatch_input
+    mc.refresh_input(_MockTensor(np.full((4, 128), 3.0, dtype=np.float32)))
+    assert mc.dispatch_input is orig_disp_buf and orig_disp_buf.copy_calls == 1
+    assert np.allclose(orig_disp_buf.arr, 6.0)
     assert mc.metadata()["dispatch_dtype"] == "fp8_e4m3_static"
     assert mc.metadata()["combine_dtype"] == "fp8_e4m3_static"
     assert mc.metadata()["comm_blocks"] == (64, 62)
     mc.close()
 
-    # Throughput fp8_e4m3 prepares block_scales in dispatch_quant
+    # Throughput fp8_e4m3 prepares block_scales in dispatch_quant and updates in-place on refresh_input
     cfg_tp = _cfg(
         compute="none",
         comm_mode="throughput",
@@ -1577,6 +1637,10 @@ def test_comm_mscclpp_and_nccl_wire_format_and_grid_wiring(monkeypatch):
     assert created_cfgs[-1].quant.format == "FP8_E4M3"
     assert mc_tp.dispatch_input.dtype == "float8_e4m3fn"
     assert mc_tp.dispatch_quant is not None and mc_tp.dispatch_quant.format == "FP8_E4M3"
+    orig_tp_buf, orig_tp_scales = mc_tp.dispatch_input, mc_tp.dispatch_quant.block_scales
+    mc_tp.refresh_input(_MockTensor(np.full((4, 128), 2.0, dtype=np.float32)))
+    assert mc_tp.dispatch_input is orig_tp_buf and mc_tp.dispatch_quant.block_scales is orig_tp_scales
+    assert orig_tp_buf.copy_calls == 1 and orig_tp_scales.copy_calls == 1
     mc_tp.close()
 
     # 2. NcclEPComm latency fp8_e4m3 wiring
@@ -1639,7 +1703,7 @@ def test_comm_mscclpp_and_nccl_wire_format_and_grid_wiring(monkeypatch):
         )
 
     cfg_nc = _cfg(comm="nccl-ep", compute="none", dispatch_dtype="fp8_e4m3", hidden=512)
-    nc.setup(cfg_nc, 0, _QuantTensor(np.ones((4, 512), dtype=np.float32)), ids_t, w_t, None, x_t, x_t)
+    nc.setup(cfg_nc, 0, _MockTensor(np.ones((4, 512), dtype=np.float32)), ids_t, w_t, None, x_t, x_t)
     assert nc.recv.dtype == "float8_e4m3fn" and nc.recv.shape == (2, 4, 512)
     assert nc.recv_scales.dtype == "float32" and nc.recv_scales.shape == (2, 4, 4)
     assert nc.last_quant is not None and nc.last_quant.block_scales is nc.recv_scales
@@ -1726,57 +1790,6 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
     with pytest.raises(RuntimeError, match="optional 'deep_ep'"):
         DeepEPComm().setup(_cfg(comm="deepep", compute="none"), 0, None, None, None, None, None, None)
 
-    class _DArray:
-        def __init__(self, arr: np.ndarray, *, dtype: str = "bfloat16", device: str = "cuda:0") -> None:
-            self.arr = np.asarray(arr)
-            self.shape = self.arr.shape
-            self.dtype = dtype
-            self.device = device
-
-        def float(self):
-            return _DArray(self.arr.astype(np.float32), dtype="float32", device=self.device)
-
-        def view(self, *s):
-            if len(s) == 1 and isinstance(s[0], str):
-                return _DArray(self.arr, dtype=s[0], device=self.device)
-            return _DArray(self.arr.reshape(*s), dtype=self.dtype, device=self.device)
-
-        def abs(self):
-            return _DArray(np.abs(self.arr), dtype=self.dtype, device=self.device)
-
-        def amax(self, dim=-1):
-            return _DArray(np.max(self.arr, axis=dim), dtype=self.dtype, device=self.device)
-
-        def clamp(self, min=None, max=None):
-            return _DArray(np.clip(self.arr, min, max), dtype=self.dtype, device=self.device)
-
-        def unsqueeze(self, dim):
-            return _DArray(np.expand_dims(self.arr, axis=dim), dtype=self.dtype, device=self.device)
-
-        def __mul__(self, other):
-            rhs = other.arr if isinstance(other, _DArray) else other
-            return _DArray(self.arr * rhs, dtype=self.dtype, device=self.device)
-
-        def __truediv__(self, other):
-            rhs = other.arr if isinstance(other, _DArray) else other
-            return _DArray(self.arr / rhs, dtype=self.dtype, device=self.device)
-
-        def __add__(self, other):
-            rhs = other.arr if isinstance(other, _DArray) else other
-            return _DArray(self.arr + rhs, dtype=self.dtype, device=self.device)
-
-        def __neg__(self):
-            return _DArray(-self.arr, dtype=self.dtype, device=self.device)
-
-        def to(self, dtype):
-            return _DArray(self.arr, dtype=dtype, device=self.device)
-
-        def contiguous(self):
-            return self
-
-        def item(self):
-            return int(self.arr.ravel()[0])
-
     buf_inits: list[dict] = []
     disp_calls: list[dict] = []
     comb_calls: list[dict] = []
@@ -1789,15 +1802,14 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
         def dispatch(self, **kw):
             disp_calls.append(kw)
             x_in = kw["x"]
-            toks = x_in[0] if isinstance(x_in, tuple) else x_in
             handle = SimpleNamespace(
-                psum_num_recv_tokens_per_scaleup_rank=[_DArray(np.array([3], dtype=np.int32), dtype="int32")]
+                psum_num_recv_tokens_per_scaleup_rank=[_MockTensor(np.array([3], dtype=np.int32), dtype="int32")]
             )
             return x_in, kw.get("topk_idx"), kw.get("topk_weights"), handle, None
 
         def combine(self, **kw):
             comb_calls.append(kw)
-            return (_DArray(np.ones((4, 128), dtype=np.float32)), None)
+            return (_MockTensor(np.ones((4, 128), dtype=np.float32)), None)
 
         def destroy(self):
             lifecycle.append("buffer_destroy")
@@ -1808,8 +1820,8 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
     )
     fake_math = SimpleNamespace(
         per_token_cast_to_fp8=lambda x: (
-            _DArray(x.arr, dtype="float8_e4m3fn"),
-            _DArray(np.ones((4, 1), dtype=np.float32)),
+            _MockTensor(x.arr, dtype="float8_e4m3fn"),
+            _MockTensor(np.ones((4, 1), dtype=np.float32)),
         )
     )
     fake_dist = SimpleNamespace(
@@ -1822,16 +1834,17 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
     ft = _make_fake_torch()
     ft.float8_e4m3fn = "float8_e4m3fn"
     ft.bfloat16 = "bfloat16"
+    ft.float32 = "float32"
     ft.int32 = "int32"
     ft.uint8 = "uint8"
-    ft.empty = lambda shape, dtype=None, device=None: _DArray(
+    ft.empty = lambda shape, dtype=None, device=None: _MockTensor(
         np.zeros(shape, dtype=np.float32), dtype=dtype, device=device
     )
     ft.arange = lambda n, device=None: np.arange(n)
-    ft.ceil = lambda t: _DArray(np.ceil(t.arr), dtype=t.dtype, device=t.device)
-    ft.log2 = lambda t: _DArray(np.log2(t.arr), dtype=t.dtype, device=t.device)
-    ft.ones_like = lambda t: _DArray(np.ones_like(t.arr), dtype=t.dtype, device=t.device)
-    ft.ldexp = lambda a, b: _DArray(np.ldexp(a.arr, b.arr.astype(np.int32)), dtype="float32", device=a.device)
+    ft.ceil = lambda t: _MockTensor(np.ceil(t.arr), dtype=t.dtype, device=t.device)
+    ft.log2 = lambda t: _MockTensor(np.log2(t.arr), dtype=t.dtype, device=t.device)
+    ft.ones_like = lambda t, dtype=None: _MockTensor(np.ones_like(t.arr), dtype=dtype or t.dtype, device=t.device)
+    ft.ldexp = lambda a, b: _MockTensor(np.ldexp(a.arr, b.arr.astype(np.int32)), dtype="float32", device=a.device)
     ft.cuda = SimpleNamespace(is_available=lambda: False)
     ft.distributed = fake_dist
     monkeypatch.setitem(sys.modules, "torch", ft)
@@ -1840,14 +1853,21 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
     monkeypatch.setitem(sys.modules, "deep_ep.utils", SimpleNamespace(math=fake_math))
     monkeypatch.setitem(sys.modules, "deep_ep.utils.math", fake_math)
 
-    x_t = _DArray(np.ones((4, 128), dtype=np.float32))
-    ids_t = _DArray(np.zeros((4, 2), dtype=np.int64), dtype="int64")
-    w_t = _DArray(np.ones((4, 2), dtype=np.float32), dtype="float32")
+    x_t = _MockTensor(np.ones((4, 128), dtype=np.float32))
+    ids_t = _MockTensor(np.zeros((4, 2), dtype=np.int64), dtype="int64")
+    w_t = _MockTensor(np.ones((4, 2), dtype=np.float32), dtype="float32")
+
+    # 0. EP_DISABLE_GIN=0 with --graph layer fails fast with ValueError
+    monkeypatch.setenv("EP_DISABLE_GIN", "0")
+    with pytest.raises(ValueError, match="EP_DISABLE_GIN=1"):
+        DeepEPComm().setup(_cfg(comm="deepep", compute="none", graph="layer"), 0, x_t, ids_t, w_t, None, None, x_t)
+    monkeypatch.delenv("EP_DISABLE_GIN", raising=False)
 
     # 1. Latency rank_major BF16 + graph=layer (cached dispatch on 2nd call) + comm_blocks=24
     cfg_lat = _cfg(comm="deepep", compute="none", comm_blocks=24, graph="layer")
     dc = DeepEPComm()
     dc.setup(cfg_lat, 0, x_t, ids_t, w_t, None, None, x_t)
+    assert dc.combine_applies_weights is True
     assert buf_inits[-1]["group"] == "nccl-group"
     assert buf_inits[-1]["use_fp8_dispatch"] is False
     assert buf_inits[-1]["allow_multiple_reduction"] == 1
@@ -1865,7 +1885,7 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
     dc.close()
     assert lifecycle == ["new_group:nccl", "buffer_destroy", "destroy_nccl_comm", "destroy_pg:nccl-group"]
 
-    # 2. Throughput rank_major fp8_e4m3_static
+    # 2. Throughput rank_major fp8_e4m3_static + refresh_input in-place update
     cfg_st = _cfg(
         comm="deepep", comm_mode="throughput", compute="none", dispatch_dtype="fp8_e4m3_static", fp8_scale=2.0
     )
@@ -1873,29 +1893,39 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
     dc_st.setup(cfg_st, 0, x_t, ids_t, w_t, None, None, x_t)
     assert buf_inits[-1]["use_fp8_dispatch"] is True
     assert dc_st.dispatch_x.dtype == "float8_e4m3fn"
+    orig_st = dc_st.dispatch_x
+    dc_st.refresh_input(_MockTensor(np.full((4, 128), 5.0, dtype=np.float32)))
+    assert dc_st.dispatch_x is orig_st and orig_st.copy_calls == 1 and np.allclose(orig_st.arr, 10.0)
     dc_st.dispatch()
     assert dc_st.last_quant is not None and dc_st.last_quant.scale == pytest.approx(2.0)
     dc_st.close()
 
-    # 3. Expert-major fp8_e4m3 + combine_mode=direct_send
+    # 3. Expert-major fp8_e4m3 + combine_mode=direct_send (combine_applies_weights=False) + refresh_input in-place
     cfg_em = _cfg(
         comm="deepep", layout="expert_major", compute="none", dispatch_dtype="fp8_e4m3", combine_mode="direct_send"
     )
     dc_em = DeepEPComm()
     dc_em.setup(cfg_em, 0, x_t, ids_t, w_t, None, None, x_t)
+    assert dc_em.combine_applies_weights is False
     assert buf_inits[-1]["allow_multiple_reduction"] == 0
     assert isinstance(dc_em.dispatch_x, tuple) and dc_em.dispatch_x[0].dtype == "float8_e4m3fn"
+    orig_em_tok, orig_em_sc = dc_em.dispatch_x
+    dc_em.refresh_input(_MockTensor(np.full((4, 128), 3.0, dtype=np.float32)))
+    assert dc_em.dispatch_x[0] is orig_em_tok and dc_em.dispatch_x[1] is orig_em_sc
     dc_em.dispatch()
     dc_em.combine()
     assert comb_calls[-1]["topk_weights"] is None
     dc_em.close()
 
-    # 4. MXFP8 rank_major (and hidden % 128 check)
+    # 4. MXFP8 rank_major (hidden % 128 check + refresh_input in-place)
     cfg_mx = _cfg(comm="deepep", compute="none", dispatch_dtype="mxfp8_e4m3")
     dc_mx = DeepEPComm()
     dc_mx.setup(cfg_mx, 0, x_t, ids_t, w_t, None, None, x_t)
     assert isinstance(dc_mx.dispatch_x, tuple) and dc_mx.dispatch_x[0].dtype == "float8_e4m3fn"
     assert dc_mx.dispatch_x[1].dtype == "int32"
+    orig_mx_tok, orig_mx_sf = dc_mx.dispatch_x
+    dc_mx.refresh_input(_MockTensor(np.full((4, 128), 2.0, dtype=np.float32)))
+    assert dc_mx.dispatch_x[0] is orig_mx_tok and dc_mx.dispatch_x[1] is orig_mx_sf
     dc_mx.dispatch()
     assert dc_mx.last_quant is not None and dc_mx.last_quant.block_scales.dtype == "uint8"
     dc_mx.close()
@@ -1904,10 +1934,73 @@ def test_deepep_comm_mocked_lifecycle_latency_throughput_and_dtypes(monkeypatch)
         DeepEPComm().setup(
             _cfg(comm="deepep", compute="none", dispatch_dtype="mxfp8_e4m3", hidden=64),
             0,
-            _DArray(np.ones((4, 64), dtype=np.float32)),
+            _MockTensor(np.ones((4, 64), dtype=np.float32)),
             ids_t,
             w_t,
             None,
             None,
             x_t,
         )
+
+    # 5. DeepEP rank_major fp8_e4m3 reference uses static fp8_scale (not dynamic 128-element block scales)
+    cfg_ref = _cfg(comm="deepep", layout="rank_major", compute="none", dispatch_dtype="fp8_e4m3", fp8_scale=2.0)
+    x_big = _MockTensor(np.full((4, 128), 300.0, dtype=np.float32))
+    rt = _wire_roundtrip_torch(x_big, cfg_ref)
+    # Static scale=2.0 clamps 300*2=600 to 448 -> 448/2 = 224 (dynamic block128 would preserve ~300)
+    assert np.allclose(rt.arr, 224.0)
+
+
+def test_deepep_unfused_no_double_weighting_and_none_route_ids():
+    # Comm adapter where combine() applies topk_weights (DeepEP rank_major / rank_local_reduce)
+    # must NOT be pre-weighted by UnfusedMoELayer (prevents w^2 double-weighting), and route_ids=None must not crash.
+    class _WeightedCombineComm:
+        adapt_layout = True
+        combine_applies_weights = True
+        route_id_base = 0
+        last_quant = None
+
+        def __init__(self, *, omit_route_ids: bool = False) -> None:
+            self.omit_route_ids = omit_route_ids
+            self.route_ids = None
+            self.route_weights = None
+            self.route_valid_rows = None
+            self.combine_buffer = None
+
+        def uses_adapted_layout(self, config) -> bool:
+            return True
+
+        def setup(self, config, rank, inputs, topk_ids, topk_weights, recv, expert_output, output) -> None:
+            self.inputs = inputs
+            self.route_ids = None if self.omit_route_ids else topk_ids
+            self.route_weights = topk_weights
+            self.route_valid_rows = np.array([True, True, True, False])
+            self.combine_buffer = np.zeros_like(inputs, dtype=np.float32)
+            self.output = output
+
+        def dispatch(self):
+            return self.inputs, None
+
+        def combine(self):
+            np.copyto(self.output, self.combine_buffer * self.route_weights.sum(axis=-1, keepdims=True))
+            return self.output
+
+        def metadata(self):
+            return {"communication_backend": "deepep-mock"}
+
+        def close(self) -> None:
+            pass
+
+    x = np.full((4, 128), 2.0, dtype=np.float32)
+    ids = np.zeros((4, 2), dtype=np.int64)
+    w = np.full((4, 2), 0.25, dtype=np.float32)  # sum = 0.5; double-weighting would give 0.25*x instead of 0.5*x
+
+    for omit_ids in (False, True):
+        comm = _WeightedCombineComm(omit_route_ids=omit_ids)
+        layer = UnfusedMoELayer(_cfg(comm="deepep", compute="none"), 0, "cpu", comm=comm)
+        layer.setup(x, ids, w, local_counts=[4, 4])
+        assert layer.compute is None
+        # Valid rows hold unweighted x (=2.0), invalid row 3 is zeroed
+        assert np.allclose(comm.combine_buffer[:3], 2.0) and np.allclose(comm.combine_buffer[3], 0.0)
+        out = layer.run_layer(x, ids, w)
+        # combine() applied w (=0.5) exactly once -> 1.0 (not 0.5!)
+        assert np.allclose(out[:3], 1.0) and np.allclose(out[3], 0.0)
