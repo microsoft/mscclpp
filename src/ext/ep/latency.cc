@@ -210,37 +210,37 @@ void LatencyRuntimeContext::initialize() {
     const ChannelCtx portChannelCtx{portChannelHandles_.get(), numRanks_, qpsPerPeer_};
     portChannelCtx_ = mscclpp::GpuBuffer<ChannelCtx>(1).memory();
     mscclpp::gpuMemcpy<ChannelCtx>(portChannelCtx_.get(), &portChannelCtx, 1, cudaMemcpyHostToDevice);
-    const int numDomains = numRanks_ / numRanksPerIpcDomain_;
-    const int numConnections = numDomains - 1;
+    const int nDomains = numRanks_ / numRanksPerIpcDomain_;
+    const int nConnections = nDomains - 1;
     hierarchicalDispatchScratch_ = mscclpp::detail::gpuCallocShared<int>(
-        HierarchicalDispatchScratch::numInts(maxTokensPerRank_, nTokensPerChunk_, numConnections));
+        HierarchicalDispatchScratch::numInts(maxTokensPerRank_, nTokensPerChunk_, nConnections));
     const auto storage = storageLayout();
     const int maxCombineChunks = configCellDiv(maxTokensPerRank_, nTokensPerChunk_);
-    const size_t numConnectionTokens = static_cast<size_t>(numConnections) * maxTokensPerRank_;
-    const size_t numConnectionChunks = static_cast<size_t>(numConnections) * maxCombineChunks;
-    // [nIncomingTokens: int[numConnections]][combineRemoteTokenIndices: int[maxTokensPerRank][numConnections]]
-    hierarchicalCombineMetadata_ = mscclpp::detail::gpuCallocShared<int>(numConnections + numConnectionTokens);
+    const size_t nConnectionTokens = static_cast<size_t>(nConnections) * maxTokensPerRank_;
+    const size_t nConnectionChunks = static_cast<size_t>(nConnections) * maxCombineChunks;
+    // [nIncomingTokens: int[nConnections]][combineRemoteTokenIndices: int[maxTokensPerRank][nConnections]]
+    hierarchicalCombineMetadata_ = mscclpp::detail::gpuCallocShared<int>(nConnections + nConnectionTokens);
     hierarchicalCombineRoutes_ =
-        mscclpp::detail::gpuCallocShared<HierarchicalCombineRoute>(numConnectionTokens * numTopk_);
+        mscclpp::detail::gpuCallocShared<HierarchicalCombineRoute>(nConnectionTokens * numTopk_);
     hierarchicalCombineLocal_ =
         mscclpp::detail::gpuCallocShared<float>(static_cast<size_t>(maxTokensPerRank_) * hidden_);
-    hierarchicalCombineChunkReady_ = mscclpp::detail::gpuCallocShared<int>(2 * numConnectionChunks);
+    hierarchicalCombineChunkReady_ = mscclpp::detail::gpuCallocShared<int>(2 * nConnectionChunks);
     deviceContext_.hierarchicalCtx_ = {
         .portChannelCtx_ = portChannelCtx_.get(),
         .nTokensPerChunk_ = nTokensPerChunk_,
-        .numDomains_ = numDomains,
-        .numRanksPerDomain_ = numRanksPerIpcDomain_,
+        .nDomains_ = nDomains,
+        .nRanksPerDomain_ = numRanksPerIpcDomain_,
         .domainIdx_ = rank_ / numRanksPerIpcDomain_,
         .localIdx_ = rank_ % numRanksPerIpcDomain_,
         .maxTokensPerRank_ = maxTokensPerRank_,
-        .dispatchSlabBytes_ = storage.hierarchicalDispatchSlabBytes_,
-        .combineSlabBytes_ = storage.hierarchicalCombineSlabBytes_,
+        .dispatchBufferBytes_ = storage.hierarchicalDispatchBufferBytes_,
+        .combineBufferBytes_ = storage.hierarchicalCombineBufferBytes_,
         .dispatchSendBuffer_ = storage.hierarchicalDispatchSendBuffer_,
         .dispatchRecvBuffer_ = storage.hierarchicalDispatchRecvBuffer_,
         .dispatchControl_ = storage.hierarchicalDispatchControl_,
         .dispatchPayloadReady_ = storage.hierarchicalDispatchPayloadReady_,
         .dispatchScratch_ = reinterpret_cast<HierarchicalDispatchScratch*>(hierarchicalDispatchScratch_.get()),
-        .combineRemoteTokenIndices_ = hierarchicalCombineMetadata_.get() + numConnections,
+        .combineRemoteTokenIndices_ = hierarchicalCombineMetadata_.get() + nConnections,
         .nIncomingTokens_ = hierarchicalCombineMetadata_.get(),
         .combineRoutes_ = hierarchicalCombineRoutes_.get(),
         .combineLocalBuffer_ = hierarchicalCombineLocal_.get(),
@@ -248,7 +248,7 @@ void LatencyRuntimeContext::initialize() {
         .combineRecvBuffer_ = storage.hierarchicalCombineRecvBuffer_,
         .combineControl_ = storage.hierarchicalCombineControl_,
         .combineChunkReady_ = hierarchicalCombineChunkReady_.get(),
-        .combineChunkLoadReady_ = hierarchicalCombineChunkReady_.get() + numConnectionChunks,
+        .combineChunkLoadReady_ = hierarchicalCombineChunkReady_.get() + nConnectionChunks,
         .combineInterDomainDtype_ = combineInterDomainDtype_};
   }
   deviceContext_.devicePtr_ = static_cast<DeviceContext*>(mscclpp::detail::gpuCalloc(sizeof(DeviceContext)));

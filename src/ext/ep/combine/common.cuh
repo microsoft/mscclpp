@@ -73,7 +73,9 @@ MSCCLPP_HOST_DEVICE_INLINE constexpr size_t hierarchicalCombineGroupSharedBytesF
 template <int Hidden, DispatchDataType DispatchType, int MaxNTopk>
 MSCCLPP_HOST_DEVICE_INLINE constexpr int hierarchicalCombineGroupStageSlots() {
   static_assert(MaxNTopk == 8 || MaxNTopk == MaxNumTopk);
-  constexpr size_t MaxGroupBytes = OptimizedDynamicSharedMemoryBytes / HierarchicalCombineNWarpGroups;
+  // Leave room for the static BlueFlame WQE slots of the combine gateways.
+  constexpr size_t MaxGroupBytes =
+      (OptimizedDynamicSharedMemoryBytes - HierarchicalWqeSlotSharedBytes) / HierarchicalCombineNWarpGroups;
   int nSlots = MaxNTopk;
   while (nSlots > 1 &&
          configAlign<size_t>(static_cast<size_t>(nSlots) * Hidden * sizeof(DispatchElementType<DispatchType>) +

@@ -34,6 +34,11 @@ constexpr int DispatchSchedulerReadyBarrier = DispatchSchedulerPrefixBarrier + 1
 // Fixed logical-block flag slots shared by latency dispatch and rank-major combine.
 constexpr int DispatchFlagSlots = 256;
 constexpr size_t OptimizedDynamicSharedMemoryBytes = 226 * 1024;
+// Static shared memory of the BlueFlame WQE slots in every kernel that posts through a Gateway. Hierarchical kernels
+// carve it out of their dynamic shared-memory budget.
+constexpr size_t HierarchicalWqeSlotSharedBytes =
+    static_cast<size_t>(HierarchicalMaxWqeSlots) * sizeof(mscclpp::detail::GpuNetIoWqeSlot) +
+    mscclpp::detail::GpuNetIoWqeSlotSkewBytes;
 constexpr size_t TmaWorkerControlBytes = DispatchMaxNWarpGroups * WARP_SIZE * sizeof(int);
 static_assert(DispatchNWarps % DispatchMinNWarpsPerGroup == 0);
 static_assert(DispatchFlagSlots >= MaxDispatchBlocks);
@@ -219,7 +224,8 @@ MSCCLPP_HOST_DEVICE_INLINE constexpr int hierarchicalForwardWarps() {
   static_assert(Hidden % 128 == 0);
   constexpr size_t HiddenBytes = static_cast<size_t>(Hidden) * sizeof(DispatchElementType<DataType>);
   constexpr size_t ScaleBytes = DataType == DispatchDataType::MXFP8_E4M3 ? Hidden / 32 : 0;
-  constexpr size_t StaticSharedHeadroomBytes = 1024;
+  // The BlueFlame WQE slots plus 1 KiB for the kernel's other static shared arrays.
+  constexpr size_t StaticSharedHeadroomBytes = HierarchicalWqeSlotSharedBytes + 1024;
   constexpr size_t AvailableBytes = OptimizedDynamicSharedMemoryBytes - StaticSharedHeadroomBytes -
                                     dispatchSharedControlBytes(MaxNumRanks, /*hierarchical=*/true);
   constexpr int MaxSlots = static_cast<int>(AvailableBytes / sizeof(WarpForwardWorkspace<HiddenBytes, ScaleBytes>));

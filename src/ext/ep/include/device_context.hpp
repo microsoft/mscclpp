@@ -36,16 +36,16 @@ struct HierarchicalDeviceContext {
   ChannelCtx* portChannelCtx_ = nullptr;
   /// Tokens per hierarchical dispatch/combine RDMA chunk.
   int nTokensPerChunk_ = 0;
-  int numDomains_ = 0;
-  int numRanksPerDomain_ = 0;
+  int nDomains_ = 0;
+  int nRanksPerDomain_ = 0;
   /// This rank's domain and its index within the domain.
   int domainIdx_ = 0;
   int localIdx_ = 0;
   int maxTokensPerRank_ = 0;
   /// Bytes per connection in the dispatch and combine RDMA send/landing buffers.
-  size_t dispatchSlabBytes_ = 0;
-  size_t combineSlabBytes_ = 0;
-  /// Registered RDMA send/landing slabs, indexed by [connection][compact remote token].
+  size_t dispatchBufferBytes_ = 0;
+  size_t combineBufferBytes_ = 0;
+  /// Registered RDMA send/landing buffers, indexed by [connection][compact remote token].
   void* dispatchSendBuffer_ = nullptr;
   void* dispatchRecvBuffer_ = nullptr;
   /// Symmetric per-connection control blocks.
@@ -53,7 +53,7 @@ struct HierarchicalDeviceContext {
   /// Symmetric intra-domain payload-ready flags, indexed by source rank.
   uint32_t* dispatchPayloadReady_ = nullptr;
   HierarchicalDispatchScratch* dispatchScratch_ = nullptr;
-  /// Private [local token][connection] compact index in each connection's send slab, or -1 when the token skips the
+  /// Private [local token][connection] compact index in each connection's send buffer, or -1 when the token skips the
   /// connection's domain.
   int* combineRemoteTokenIndices_ = nullptr;
   /// Private per-connection count of tokens received from the rail peer.
@@ -61,7 +61,7 @@ struct HierarchicalDeviceContext {
   /// Private [connection][compact token][topk] routing cache, never exposed to remote writes.
   HierarchicalCombineRoute* combineRoutes_ = nullptr;
   float* combineLocalBuffer_ = nullptr;
-  /// Independent registered RDMA send/landing slabs (FP32 or BF16), indexed by [connection][compact remote token].
+  /// Independent registered RDMA send/landing buffers (FP32 or BF16), indexed by [connection][compact remote token].
   void* combineSendBuffer_ = nullptr;
   void* combineRecvBuffer_ = nullptr;
   /// Symmetric per-connection control blocks.
@@ -71,54 +71,52 @@ struct HierarchicalDeviceContext {
   int* combineChunkLoadReady_ = nullptr;
   mscclpp::DataType combineInterDomainDtype_ = mscclpp::DataType::FLOAT32;
 
-  MSCCLPP_HOST_DEVICE_INLINE int numConnections() const { return numDomains_ - 1; }
+  MSCCLPP_HOST_DEVICE_INLINE int nConnections() const { return nDomains_ - 1; }
 
-  MSCCLPP_HOST_DEVICE_INLINE int numChunks() const { return configCellDiv(maxTokensPerRank_, nTokensPerChunk_); }
+  MSCCLPP_HOST_DEVICE_INLINE int nChunks() const { return configCellDiv(maxTokensPerRank_, nTokensPerChunk_); }
 
-  /// Remote domain served by @p connection.
-  MSCCLPP_HOST_DEVICE_INLINE int connectionDomain(int connection) const {
-    return connection < domainIdx_ ? connection : connection + 1;
+  /// Remote domain served by connection @p connIdx.
+  MSCCLPP_HOST_DEVICE_INLINE int connectionDomain(int connIdx) const {
+    return connIdx < domainIdx_ ? connIdx : connIdx + 1;
   }
 
-  /// Connection serving remote domain @p domain.
-  MSCCLPP_HOST_DEVICE_INLINE int domainConnection(int domain) const {
-    return domain < domainIdx_ ? domain : domain - 1;
+  /// Index of the connection serving remote domain @p domain.
+  MSCCLPP_HOST_DEVICE_INLINE int domainConnIdx(int domain) const { return domain < domainIdx_ ? domain : domain - 1; }
+
+  /// Rail peer that serves connection @p connIdx.
+  MSCCLPP_HOST_DEVICE_INLINE int connectionPeerRank(int connIdx) const {
+    return connectionDomain(connIdx) * nRanksPerDomain_ + localIdx_;
   }
 
-  /// Rail peer that serves @p connection.
-  MSCCLPP_HOST_DEVICE_INLINE int connectionPeerRank(int connection) const {
-    return connectionDomain(connection) * numRanksPerDomain_ + localIdx_;
+  /// Connection index that the rail peer of connection @p connIdx uses for this rank. RDMA writes over @p connIdx
+  /// target this rank's own per-connection buffers at that index, which the symmetric offset maps to the peer's buffers
+  /// for this rank.
+  MSCCLPP_HOST_DEVICE_INLINE int reverseConnIdx(int connIdx) const {
+    return domainIdx_ < connectionDomain(connIdx) ? domainIdx_ : domainIdx_ - 1;
   }
 
-  /// Connection index that the rail peer of @p connection uses for this rank. RDMA writes over @p connection target
-  /// this rank's own per-connection buffers at that index, which the symmetric offset maps to the peer's buffers for
-  /// this rank.
-  MSCCLPP_HOST_DEVICE_INLINE int reverseConnection(int connection) const {
-    return domainIdx_ < connectionDomain(connection) ? domainIdx_ : domainIdx_ - 1;
+  MSCCLPP_HOST_DEVICE_INLINE uint8_t* dispatchSendBuffer(int connIdx) const {
+    return static_cast<uint8_t*>(dispatchSendBuffer_) + static_cast<size_t>(connIdx) * dispatchBufferBytes_;
   }
 
-  MSCCLPP_HOST_DEVICE_INLINE uint8_t* dispatchSendSlab(int connection) const {
-    return static_cast<uint8_t*>(dispatchSendBuffer_) + static_cast<size_t>(connection) * dispatchSlabBytes_;
+  MSCCLPP_HOST_DEVICE_INLINE uint8_t* dispatchRecvBuffer(int connIdx) const {
+    return static_cast<uint8_t*>(dispatchRecvBuffer_) + static_cast<size_t>(connIdx) * dispatchBufferBytes_;
   }
 
-  MSCCLPP_HOST_DEVICE_INLINE uint8_t* dispatchRecvSlab(int connection) const {
-    return static_cast<uint8_t*>(dispatchRecvBuffer_) + static_cast<size_t>(connection) * dispatchSlabBytes_;
+  MSCCLPP_HOST_DEVICE_INLINE uint8_t* combineSendBuffer(int connIdx) const {
+    return static_cast<uint8_t*>(combineSendBuffer_) + static_cast<size_t>(connIdx) * combineBufferBytes_;
   }
 
-  MSCCLPP_HOST_DEVICE_INLINE uint8_t* combineSendSlab(int connection) const {
-    return static_cast<uint8_t*>(combineSendBuffer_) + static_cast<size_t>(connection) * combineSlabBytes_;
-  }
-
-  MSCCLPP_HOST_DEVICE_INLINE uint8_t* combineRecvSlab(int connection) const {
-    return static_cast<uint8_t*>(combineRecvBuffer_) + static_cast<size_t>(connection) * combineSlabBytes_;
+  MSCCLPP_HOST_DEVICE_INLINE uint8_t* combineRecvBuffer(int connIdx) const {
+    return static_cast<uint8_t*>(combineRecvBuffer_) + static_cast<size_t>(connIdx) * combineBufferBytes_;
   }
 
   MSCCLPP_HOST_DEVICE_INLINE int* combineRemoteTokenIndices(int tokenIdx) const {
-    return combineRemoteTokenIndices_ + static_cast<size_t>(tokenIdx) * numConnections();
+    return combineRemoteTokenIndices_ + static_cast<size_t>(tokenIdx) * nConnections();
   }
 
-  MSCCLPP_HOST_DEVICE_INLINE HierarchicalCombineRoute* combineRoutes(int connection, int tokenIdx, int numTopk) const {
-    return combineRoutes_ + (static_cast<size_t>(connection) * maxTokensPerRank_ + tokenIdx) * numTopk;
+  MSCCLPP_HOST_DEVICE_INLINE HierarchicalCombineRoute* combineRoutes(int connIdx, int tokenIdx, int nTopk) const {
+    return combineRoutes_ + (static_cast<size_t>(connIdx) * maxTokensPerRank_ + tokenIdx) * nTopk;
   }
 };
 
