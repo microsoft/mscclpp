@@ -135,7 +135,7 @@ class DeepEPComm:
         self.dispatch_x = self._prepare_dispatch_input(inputs)
         self.handle = None
         self.route_valid_rows = self.last_quant = self.last_output = None
-        self._use_cached_dispatch = config.graph == "layer"
+        self._use_cached_dispatch = config.graph == "layer" or config.compute == "none"
 
         self._meta = {
             "communication_backend": "deepep",
