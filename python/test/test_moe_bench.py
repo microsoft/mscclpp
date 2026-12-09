@@ -48,7 +48,7 @@ def _cfg(**kw) -> MoEBenchConfig:
 
 
 def test_registry_cli_defaults_and_comm_blocks():
-    assert "unfused" in list_backends()
+    assert {"unfused", "megamoe"} <= set(list_backends())
     with pytest.raises(ValueError, match="Unknown MoE backend"):
         create_layer_backend("missing", _cfg(), 0, None)
 
@@ -82,6 +82,24 @@ def test_registry_cli_defaults_and_comm_blocks():
         p.parse_args("--comm deepep --compute none --comm-blocks 24".split()), world_size=8, gpus_per_node=8
     )
     assert dp.effective_layout == "rank_major" and dp.comm_blocks == 24
+
+    mm = config_from_args(
+        p.parse_args(
+            "--backend megamoe --weight-dtype mxfp4 --activation-dtype mxfp8 --input-mode direct "
+            "--sm-margin 0 --w4-profile --autotune --bootstrap-retries 2".split()
+        ),
+        world_size=8,
+        gpus_per_node=8,
+    )
+    assert (mm.backend, mm.weight_dtype, mm.activation_dtype, mm.input_mode, mm.sm_margin, mm.w4_profile) == (
+        "megamoe",
+        "mxfp4",
+        "mxfp8",
+        "direct",
+        0,
+        "",
+    )
+    assert mm.autotune is True and mm.bootstrap_retries == 2
 
 
 def test_config_validation_errors():
@@ -146,6 +164,20 @@ def test_config_validation_errors():
         ({"routing": "lognormal", "expert_placement": "invalid"}, "expert_placement"),
         ({"routing": "lognormal", "placement_noise": -0.1}, "placement_noise"),
         ({"routing": "balanced", "expert_placement": "balanced"}, "expert_placement='balanced'"),
+        ({"backend": "megamoe", "graph": "mlp"}, "megamoe"),
+        ({"backend": "megamoe", "combine_mode": "direct_send"}, "direct_send"),
+        ({"backend": "megamoe", "input_mode": "invalid"}, "input_mode"),
+        ({"backend": "megamoe", "weight_dtype": "mxfp8", "activation_dtype": "mxfp8"}, "dtype pair"),
+        ({"backend": "megamoe", "weight_dtype": "mxfp8", "activation_dtype": "bf16", "autotune": True}, "W8A16"),
+        (
+            {"backend": "megamoe", "weight_dtype": "mxfp4", "activation_dtype": "mxfp8", "activation_scale": 1.0},
+            "activation_scale",
+        ),
+        (
+            {"backend": "megamoe", "weight_dtype": "mxfp4", "activation_dtype": "fp8_static", "activation_scale": 0.0},
+            "finite positive",
+        ),
+        ({"backend": "megamoe", "bootstrap_retries": 0}, "bootstrap_retries"),
         ({"rtol": -1e-4}, "rtol"),
         ({"atol": float("-inf")}, "atol"),
     ]
@@ -153,6 +185,9 @@ def test_config_validation_errors():
         with pytest.raises(ValueError, match=match):
             MoEBenchConfig(**kwargs).validate()
     MoEBenchConfig(rtol=0.0, atol=0.0).validate()
+    MoEBenchConfig(
+        backend="megamoe", weight_dtype="mxfp4", activation_dtype="fp8_static", activation_scale=0.5
+    ).validate()
 
 
 @pytest.mark.parametrize("preset", ROUTING_PRESETS)

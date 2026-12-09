@@ -2,6 +2,7 @@
 
 End-to-end distributed Mixture-of-Experts (MoE) layer and expert-parallel (EP) communication benchmark supporting:
 - **Unfused MoE layers** (`--backend unfused`): combines a communication adapter (`mscclpp-ep` latency/throughput with configurable `--combine-mode`, wire dtypes, and block grid; `nccl-ep`; or `deepep` EPBuffer) with a local expert MLP adapter (`flashinfer` MXFP8/MXFP4 SwiGLU grouped GEMM, `identity` for exact verification, or `none` for comm-only dispatch+combine benchmarking).
+- **Fused single-kernel MoE layers** (`--backend megamoe`): runs `mscclpp.megamoe` directly when MSCCL++ is built with `MSCCLPP_BUILD_EXT_MEGAMOE=ON`.
 - **Custom backends**: register additional MoE implementations by subclassing `MoELayerBackend` and calling `register_backend(name, factory)`.
 
 ## Installation & Prerequisites
@@ -13,6 +14,7 @@ pip install -e ".[moe-flashinfer]"   # adds FlashInfer + CUTLASS DSL MXFP8/MXFP4
 
 Runtime requirements by adapter:
 - **MSCCL++ EP (`--comm mscclpp-ep`)**: build MSCCL++ with `-DMSCCLPP_BUILD_EXT_EP=ON`; requires SM90+ GPUs in one CUDA IPC / MNNVL domain.
+- **MSCCL++ MegaMoE (`--backend megamoe`)**: build MSCCL++ with `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON` (SM100+ GPUs). Uses builtin AOT kernels by default; pass `--w4-profile` or `--autotune` to select a W4A8 JIT profile.
 - **FlashInfer compute (`--compute flashinfer`)**: Blackwell SM100+ GPUs, CUDA >= 13.0, and `hidden` / `intermediate` divisible by 128 (MXFP8 activations, MXFP4 weights).
 - **NCCL-EP (`--comm nccl-ep`)**: install `nccl4py` (`nccl.core` / `nccl.ep`) separately; throughput mode requires even `capacity_tokens` and `--graph mlp` or `--graph none`.
 - **DeepEP (`--comm deepep`)**: install `deep_ep` (DeepEP V2.5 `EPBuffer`) separately; ignores `--comm-mode`, defaults to `rank_major` layout (supports `rank_major` and `expert_major`), maps scalar `--comm-blocks N` to `num_sms`, and requires `EP_DISABLE_GIN=1` (default) for `--graph layer`.
@@ -28,6 +30,13 @@ torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
   --combine-mode rank_local_reduce --compute flashinfer \
   --tokens 128 --hidden 4096 --intermediate 4608 --experts-per-rank 16 --top-k 8 \
   --routing zipf_skewed --graph layer --graph-batch 10 --check --json-output out/unfused.json
+
+# Fused MegaMoE (W4A8 MXFP4/MXFP8, ragged per-rank token volume)
+torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
+  --backend megamoe --weight-dtype mxfp4 --activation-dtype mxfp8 \
+  --tokens 32 --hidden 4096 --intermediate 6656 --experts-per-rank 4 --top-k 8 \
+  --routing zipf_skewed --volume ragged --graph layer --graph-batch 4 --check \
+  --json-output out/megamoe.json
 
 # Comm-only EP microbenchmark (static FP8 dispatch+combine, custom grid, post-timing Kineto profile)
 torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
@@ -73,16 +82,17 @@ Same-GPU: 26.0% | Same-node: 100.0% | Idle receivers: 0 | Busiest: rank 1 (1.07x
 
 | Option | Default | Notes / Constraints |
 | --- | --- | --- |
-| `--backend` | `unfused` | `unfused` or any registered `MoELayerBackend` name |
+| `--backend` | `unfused` | `unfused`, `megamoe`, or any registered `MoELayerBackend` name |
 | `--tokens`, `--hidden`, `--intermediate` | `128`, `4096`, `4608` | `flashinfer` requires `hidden` and `intermediate` divisible by 128 |
 | `--experts-per-rank`, `--num-experts`, `--top-k` | `16`, `None`, `8` | `num_experts = experts_per_rank * world_size`; `--num-experts` must divide evenly by `world_size` |
 | `--routing`, `--volume`, `--frame` | `balanced`, `uniform`, `0` | `--volume ragged` shifts top/bottom quarters by `±max(1, tokens // 4)` while conserving total tokens |
 | `--expert-placement`, `--placement-noise` | `default`, `0.15` | `balanced` assigns skewed popularity-profile experts (`zipf`, `zipf_skewed`, `hot_experts`, `lognormal`) across ranks to reduce per-rank load imbalance while preserving per-expert skew; `--placement-noise` (`>= 0`) controls estimation noise (`0` = exact load packing) |
 | `--comm`, `--comm-mode`, `--layout`, `--combine-mode` | `mscclpp-ep`, `latency`, auto, `rank_local_reduce` | `--comm` in `{mscclpp-ep, nccl-ep, deepep}`; `direct_send` requires `mscclpp-ep` + `latency` + `expert_major` or `deepep`; `nccl-ep` throughput requires even `capacity_tokens` and `--graph mlp\|none`; `deepep` supports `rank_major` (default) and `expert_major` |
 | `--dispatch-dtype`, `--combine-dtype`, `--fp8-scale`, `--fp8-input-mode`, `--comm-blocks` | `bf16`, `bf16`, `1.0`, `quantize`, `None` | EP wire-format and grid knobs (non-`bf16` requires `--compute none\|identity`). `fp8_e4m3_static`/`mxfp8_e4m3` require `mscclpp-ep` latency `rank_major` or `deepep` `rank_major`; `--combine-dtype fp8_e4m3_static` requires `mscclpp-ep` latency `rank_major` with static FP8 dispatch; `--fp8-input-mode prequantized` requires `mscclpp-ep` latency `rank_major` static FP8 or `deepep` non-`bf16`; `nccl-ep` `fp8_e4m3` requires latency `expert_major`; `--comm-blocks` accepts `N` or `D,C` for `mscclpp-ep` and scalar `N` (`num_sms`) for `deepep` |
-| `--compute` | `flashinfer` | `flashinfer` (MXFP8/MXFP4 SwiGLU grouped GEMM), `identity`, or `none` (pure dispatch+combine with pre-staged combine inputs) |
-| `--autotune` / `--no-autotune` | `false` | Enables FlashInfer warmup autotuning during setup (rejected for `--compute identity` and `--compute none`) |
-| `--graph`, `--graph-batch`, `--graph-timing` | `layer`, `10`, `isolated` | `graph` in `{none, mlp, layer}` (`mlp` is rejected for `deepep` and `mscclpp-ep` latency `expert_major` FP8); `steady-state` requires `--graph layer` |
+| `--compute`, `--weight-dtype`, `--activation-dtype` | `flashinfer`, `mxfp4`, `mxfp8` | `--compute` in `{flashinfer, identity, none}`; `megamoe` supports `(mxfp4, mxfp8\|fp8_static)` and `(mxfp8, bf16)` (`--activation-scale` finite `> 0`, `fp8_static` only) |
+| `--input-mode`, `--combine-route-weights` / `--no-combine-route-weights`, `--sm-margin`, `--gate-up-clamp`, `--w4-profile`, `--cache-dir`, `--bootstrap-port`, `--bootstrap-retries` | `staged`, `false`, `32`, `-1.0`, `None`, `None`, `None`, `3` | MegaMoE options; omit `--w4-profile` for builtin AOT kernels; `--bootstrap-retries` sets bounded `TcpBootstrap.initialize` attempts (`>= 1`) |
+| `--autotune` / `--no-autotune` | `false` | Runs FlashInfer warmup autotuning for `--compute flashinfer`, or selects a packaged W4A8 profile for `--backend megamoe` with builtin AOT fallback (rejected for `--compute identity`, `--compute none`, and MegaMoE W8A16) |
+| `--graph`, `--graph-batch`, `--graph-timing` | `layer`, `10`, `isolated` | `graph` in `{none, mlp, layer}` (`mlp` is rejected for `megamoe`, `deepep`, and `mscclpp-ep` latency `expert_major` FP8); `steady-state` requires `--graph layer` |
 | `--warmup`, `--iterations`, `--seed` | `10`, `50`, `42` | `warmup >= 0`, `iterations >= 1` |
 | `--profile-kernels` / `--no-profile-kernels` | `false` | Runs a separate bounded post-timing Kineto CUDA kernel pass (`min(iterations, 20)` iterations), printing dispatch/combine aggregates and top-10 kernels and writing `kernel_profile` to JSON |
 | `--flush-l2` / `--no-flush-l2` | `false` | Flushes 256 MB L2 buffer before each timed iteration (outside the CUDA event bracket) and before each profiled iteration (with cross-rank barrier under `--profile-kernels`). With `--graph layer`, requires `--graph-batch 1` |
