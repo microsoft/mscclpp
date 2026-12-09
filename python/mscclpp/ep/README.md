@@ -315,7 +315,7 @@ Launch with `torchrun`, `mpirun`, or `srun` (one process per GPU):
 torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
     --backend unfused --comm mscclpp-ep --comm-mode latency --layout rank_major \
     --compute none --tokens 128 --hidden 7168 --num-experts 256 --top-k 8 \
-    --profile-kernels --flush-l2
+    --graph-batch 1 --profile-kernels --flush-l2
 
 # Latency expert_major FP8 dispatch (also supported with --comm nccl-ep or --comm deepep)
 torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
