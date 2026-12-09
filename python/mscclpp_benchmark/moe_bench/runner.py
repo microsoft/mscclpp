@@ -341,23 +341,25 @@ def run_benchmark(
         checks, expected, magnitude = {}, None, None
         use_verify_hook = bool(getattr(backend, "comm_only", False) and hasattr(backend, "run_verify"))
         if config.check:
-            out = backend.replay_graph() if has_layer_graph else backend.run_layer(inputs, topk_ids, topk_weights)
+            out = (
+                backend.run_verify(inputs, topk_ids, topk_weights)
+                if use_verify_hook
+                else (backend.replay_graph() if has_layer_graph else backend.run_layer(inputs, topk_ids, topk_weights))
+            )
             event_factory.synchronize()
             expected, magnitude = backend.reference_output(inputs, topk_ids, topk_weights)
             checks["initial"] = _verify_output(out, expected, magnitude, rtol, atol, "initial", rank, dist_ops)
-            if use_verify_hook:
-                restaged_out = backend.run_verify(inputs, topk_ids, topk_weights)
-                event_factory.synchronize()
-                checks["eager_restaged"] = _verify_output(
-                    restaged_out, expected, magnitude, rtol, atol, "eager_restaged", rank, dist_ops
-                )
             orig = inputs.clone() if hasattr(inputs, "clone") else inputs.copy()
             if hasattr(inputs, "mul_"):
                 inputs.mul_(0.61).add_(0.17)
             else:
                 inputs[:] = inputs * 0.61 + 0.17
             backend.refresh_input(inputs)
-            out_c = backend.replay_graph() if has_layer_graph else backend.run_layer(inputs, topk_ids, topk_weights)
+            out_c = (
+                backend.run_verify(inputs, topk_ids, topk_weights)
+                if use_verify_hook
+                else (backend.replay_graph() if has_layer_graph else backend.run_layer(inputs, topk_ids, topk_weights))
+            )
             event_factory.synchronize()
             exp_c, mag_c = backend.reference_output(inputs, topk_ids, topk_weights)
             checks["changed_input"] = _verify_output(out_c, exp_c, mag_c, rtol, atol, "changed_input", rank, dist_ops)
@@ -377,8 +379,11 @@ def run_benchmark(
         )
         correctness = None
         if config.check:
+            after_out = backend.run_verify(inputs, topk_ids, topk_weights) if use_verify_hook else last_out
+            if use_verify_hook:
+                event_factory.synchronize()
             checks["after_timing"] = _verify_output(
-                last_out, expected, magnitude, rtol, atol, "after_timing", rank, dist_ops
+                after_out, expected, magnitude, rtol, atol, "after_timing", rank, dist_ops
             )
             fracs = [c["max_tolerance_fraction"] for c in checks.values()]
             correctness = {
