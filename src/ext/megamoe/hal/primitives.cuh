@@ -6,8 +6,8 @@
 
 #include <cassert>
 #include <cstdint>
-#include <korpa/sm100/sched.hpp>
-#include <korpa/sm100/sync.hpp>
+#include <scal/cuda/sm100/sched.hpp>
+#include <scal/cuda/sm100/sync.hpp>
 #include <mscclpp/bulk_device.hpp>
 #include <mscclpp/gpu_utils.hpp>
 #include <mscclpp/memory_channel_device.hpp>
@@ -117,7 +117,7 @@ MSCCLPP_DEVICE_INLINE uint32_t loadVolatileU32(const void* address) {
   return bits;
 }
 
-MSCCLPP_DEVICE_INLINE void fenceAsyncProxyGlobal() { korpa::sm100::fence_async_global(); }
+MSCCLPP_DEVICE_INLINE void fenceAsyncProxyGlobal() { scal::cuda::sm100::fence_async_global(); }
 
 MSCCLPP_DEVICE_INLINE uint64_t readGlobalTimerNs() {
   uint64_t timestamp;
@@ -125,9 +125,9 @@ MSCCLPP_DEVICE_INLINE uint64_t readGlobalTimerNs() {
   return timestamp;
 }
 
-MSCCLPP_DEVICE_INLINE void triggerProgrammaticLaunchCompletion() { korpa::sm100::pdl_launch(); }
+MSCCLPP_DEVICE_INLINE void triggerProgrammaticLaunchCompletion() { scal::cuda::sm100::pdl_launch(); }
 
-MSCCLPP_DEVICE_INLINE void waitProgrammaticLaunchDependency() { korpa::sm100::pdl_wait(); }
+MSCCLPP_DEVICE_INLINE void waitProgrammaticLaunchDependency() { scal::cuda::sm100::pdl_wait(); }
 
 }  // namespace mscclpp::megamoe::hal
 

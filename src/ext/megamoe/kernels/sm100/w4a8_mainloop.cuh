@@ -40,12 +40,12 @@ struct W4ScaleLayout {
 };
 static_assert(sizeof(W4ScaleLayout) == 20 && alignof(W4ScaleLayout) == 4);
 
-// SM100f Major-K SMEM descriptor formed in 16-byte units via Korpa's 32-bit low-word helpers.
+// SM100f Major-K SMEM descriptor formed in 16-byte units via SCAL's 32-bit low-word helpers.
 // Offsets are non-negative, 16-byte aligned, and within 256 KB SMEM, so they cannot carry out of the low 32 bits.
 __host__ __device__ constexpr uint64_t w4SmemDescriptor16(uint32_t base, uint32_t offset16, bool scale) {
-  const uint32_t baseLo = korpa::sm100::desc_base_lo_smem(base);
-  return scale ? korpa::sm100::desc_smem_scale_u16(baseLo, offset16)
-               : korpa::sm100::desc_smem_sw128_u16(baseLo, offset16);
+  const uint32_t baseLo = scal::cuda::sm100::desc_base_lo_smem(base);
+  return scale ? scal::cuda::sm100::desc_smem_scale_u16(baseLo, offset16)
+               : scal::cuda::sm100::desc_smem_sw128_u16(baseLo, offset16);
 }
 
 template <int TileK, int CtaRows>
@@ -67,7 +67,7 @@ __host__ __device__ constexpr uint32_t w4MmaScale(uint32_t base, int k32) {
 
 template <int ClusterSize>
 __host__ __device__ constexpr uint32_t w4Instruction(int rows, uint32_t scaleA, uint32_t scaleB) {
-  return korpa::sm100::desc_idesc_mxfp4_mxfp8(uint32_t(ClusterSize), uint32_t(rows), scaleA, scaleB);
+  return scal::cuda::sm100::desc_idesc_mxfp4_mxfp8(uint32_t(ClusterSize), uint32_t(rows), scaleA, scaleB);
 }
 
 template <int TileN, int TileK, int LoadStages, int ClusterSize, bool BalancedTokenTiles = false>

@@ -9,8 +9,8 @@
 
 #include <cassert>
 #include <cstdint>
-#include <korpa/sm100/host.hpp>
-#include <korpa/sm100/tma.hpp>
+#include <scal/cuda/sm100/host.hpp>
+#include <scal/cuda/sm100/tma.hpp>
 #include <mscclpp/device.hpp>
 #include <stdexcept>
 #include <string>
@@ -21,9 +21,9 @@
 namespace mscclpp::megamoe::hal {
 
 enum class TmaCacheHint : uint64_t {
-  EvictNormal = korpa::sm100::kTmaL2EvictNormal,
-  EvictFirst = korpa::sm100::kTmaL2EvictFirst,
-  EvictLast = korpa::sm100::kTmaL2EvictLast,
+  EvictNormal = scal::cuda::sm100::kTmaL2EvictNormal,
+  EvictFirst = scal::cuda::sm100::kTmaL2EvictFirst,
+  EvictLast = scal::cuda::sm100::kTmaL2EvictLast,
 };
 
 struct TmaTile3 {
@@ -46,7 +46,7 @@ CUtensorMap encodeTensorMap(const void* input, CUtensorMapDataType format, const
   for (auto d : extent) assert(d > 0 && d <= (1ull << 32));
   for (auto d : strideBytes) assert(d % 16 == 0 && d < (1ull << 40));
   CUtensorMap map{};
-  const cudaError_t err = korpa::sm100::tmap_encode_host<static_cast<int>(Rank)>(
+  const cudaError_t err = scal::cuda::sm100::tmap_encode_host<static_cast<int>(Rank)>(
       &map, const_cast<void*>(input), format, extent, strideBytes, box, swizzle, l2Promotion);
   if (err != cudaSuccess) {
     throw std::runtime_error("MegaMoE TMA descriptor initialization failed (rank=" + std::to_string(Rank) +
@@ -167,7 +167,7 @@ __host__ __device__ constexpr TmaTile3 w8ScaleTmaTile(int stage, int row, int kT
 
 #if defined(__CUDACC__)
 
-MSCCLPP_DEVICE_INLINE void prefetchTmaDescriptor(const CUtensorMap* desc) { korpa::sm100::tma_prefetch(desc); }
+MSCCLPP_DEVICE_INLINE void prefetchTmaDescriptor(const CUtensorMap* desc) { scal::cuda::sm100::tma_prefetch(desc); }
 
 template <int Group, bool Multicast = false, class Tile>
 MSCCLPP_DEVICE_INLINE void issueTma(const CUtensorMap* desc, const uint64_t* barrier, void* smem, Tile tile,
@@ -178,13 +178,13 @@ MSCCLPP_DEVICE_INLINE void issueTma(const CUtensorMap* desc, const uint64_t* bar
   const uint64_t cache = static_cast<uint64_t>(hint);
   if constexpr (std::is_same_v<Tile, TmaTile3>) {
     static_assert(!Multicast);
-    korpa::sm100::tma_load_3d<Group>(dst, desc, mbar, tile.c0, tile.c1, tile.c2, cache);
+    scal::cuda::sm100::tma_load_3d<Group>(dst, desc, mbar, tile.c0, tile.c1, tile.c2, cache);
   } else {
     static_assert(std::is_same_v<Tile, TmaTile4> && (!Multicast || Group == 2));
     if constexpr (Multicast) {
-      korpa::sm100::tma_load_4d<Group, true>(dst, desc, mbar, tile.c0, tile.c1, tile.c2, tile.c3, cache, mask);
+      scal::cuda::sm100::tma_load_4d<Group, true>(dst, desc, mbar, tile.c0, tile.c1, tile.c2, tile.c3, cache, mask);
     } else {
-      korpa::sm100::tma_load_4d<Group, false>(dst, desc, mbar, tile.c0, tile.c1, tile.c2, tile.c3, cache);
+      scal::cuda::sm100::tma_load_4d<Group, false>(dst, desc, mbar, tile.c0, tile.c1, tile.c2, tile.c3, cache);
     }
   }
 }

@@ -7,7 +7,7 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
-#include <korpa/sm100/alu.hpp>
+#include <scal/cuda/sm100/alu.hpp>
 #include <mscclpp/gpu_data_types.hpp>
 #include <mscclpp/gpu_utils.hpp>
 #include <type_traits>
@@ -39,10 +39,10 @@ MSCCLPP_DEVICE_INLINE auto quantizeE4M3(const Values& values, float inverse) {
 #pragma unroll
   for (int i = 0; i < N; i += 4) {
     // Assemble whole words; byte-wise vector assembly costs extra permutes per pair.
-    mscclpp::f32x2 low = __fmul2_rn(make_float2(values[i], values[i + 1]), make_float2(inverse, inverse));
-    mscclpp::f32x2 high = __fmul2_rn(make_float2(values[i + 2], values[i + 3]), make_float2(inverse, inverse));
-    quantized.words[i / 4] = uint32_t(mscclpp::bit_cast<uint16_t>(mscclpp::to<mscclpp::f8_e4m3x2>(low))) |
-                             uint32_t(mscclpp::bit_cast<uint16_t>(mscclpp::to<mscclpp::f8_e4m3x2>(high))) << 16;
+    float2 low = __fmul2_rn(make_float2(values[i], values[i + 1]), make_float2(inverse, inverse));
+    float2 high = __fmul2_rn(make_float2(values[i + 2], values[i + 3]), make_float2(inverse, inverse));
+    quantized.words[i / 4] = uint32_t(scal::cuda::sm100::cvt_f32x2_to_e4m3x2(low.x, low.y)) |
+                             (uint32_t(scal::cuda::sm100::cvt_f32x2_to_e4m3x2(high.x, high.y)) << 16);
   }
   return quantized;
 }
@@ -63,12 +63,12 @@ MSCCLPP_DEVICE_INLINE mscclpp::f32x8 dequantizeE4M3x8(uint2 raw) {
 template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE uint32_t expandE8M0ScalePair(uint8_t scale) {
   const uint16_t packedScale = uint16_t(scale) | (uint16_t(scale) << 8);
-  return korpa::sm100::cvt_ue8m0x2_to_bf16x2(packedScale);
+  return scal::cuda::sm100::cvt_ue8m0x2_to_bf16x2(packedScale);
 }
 
 template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE uint32_t decodeScaledPairWithExpandedScale(uint16_t weights, uint32_t expandedScale) {
-  return korpa::sm100::math_mul_bf16x2(korpa::sm100::cvt_e4m3x2_to_bf16x2(weights), expandedScale);
+  return scal::cuda::sm100::math_mul_bf16x2(scal::cuda::sm100::cvt_e4m3x2_to_bf16x2(weights), expandedScale);
 }
 
 }  // namespace mscclpp::megamoe::hal

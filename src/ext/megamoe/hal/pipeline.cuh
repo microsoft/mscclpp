@@ -67,7 +67,7 @@ MSCCLPP_DEVICE_INLINE void stageCheckRole(StageRole actual, StageRole expected) 
 
 MSCCLPP_DEVICE_INLINE void stageInit(uint64_t* bar, uint32_t arrivals) {
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-  korpa::sm100::mbar_init_cta(addr, arrivals);
+  scal::cuda::sm100::mbar_init_cta(addr, arrivals);
 }
 
 template <int Slots>
@@ -83,22 +83,22 @@ MSCCLPP_DEVICE_INLINE void stageInitPair(StageStorage<Slots>& storage, uint32_t 
 
 MSCCLPP_DEVICE_INLINE void stageWait(const uint64_t* bar, uint32_t phase) {
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-  korpa::sm100::mbar_wait_parity_cta(addr, phase);
+  scal::cuda::sm100::mbar_wait_parity_cta(addr, phase);
 }
 
 MSCCLPP_DEVICE_INLINE bool stageTryWait(const uint64_t* bar, uint32_t phase) {
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-  return korpa::sm100::mbar_try_wait_parity_cta(addr, phase);
+  return scal::cuda::sm100::mbar_try_wait_parity_cta(addr, phase);
 }
 
 MSCCLPP_DEVICE_INLINE void stageArriveCluster(const uint64_t* bar, uint32_t target, uint32_t pred) {
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-  if (pred) korpa::sm100::mbar_arrive_peer(addr, target);
+  if (pred) scal::cuda::sm100::mbar_arrive_peer(addr, target);
 }
 
 MSCCLPP_DEVICE_INLINE void stageArriveLeader(const uint64_t* bar) {
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-  korpa::sm100::mbar_arrive_leader_cta2(addr);
+  scal::cuda::sm100::mbar_arrive_leader_cta2(addr);
 }
 
 template <int ClusterSize>
@@ -106,10 +106,10 @@ MSCCLPP_DEVICE_INLINE void stageCommit(const uint64_t* bar, uint16_t mask) {
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
   if (electOneSync()) {
     if constexpr (ClusterSize == 2) {
-      korpa::sm100::umma_commit<2, true>(addr, mask);
+      scal::cuda::sm100::umma_commit<2, true>(addr, mask);
     } else {
       static_assert(ClusterSize == 1);
-      korpa::sm100::umma_commit<1>(addr);
+      scal::cuda::sm100::umma_commit<1>(addr);
     }
   }
 }
@@ -128,7 +128,7 @@ struct AccumulatorPipeline {
     ThreadCategory role = ThreadCategory::NonParticipant;
     uint32_t producerArvCount = 1;
     uint32_t consumerArvCount = 1;
-    uint32_t dstBlockId = korpa::sm100::cluster_rank();
+    uint32_t dstBlockId = scal::cuda::sm100::cluster_rank();
     int initializingWarp = 0;
   };
 

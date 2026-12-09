@@ -285,9 +285,8 @@ MSCCLPP_DEVICE_INLINE void packFc2ChunkFp8Static(const KernelParams& params, con
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const uint32_t* pair = accumulator[i / 2] + group * 4 + i % 2 * 2;
-      mscclpp::f32x2 scaled =
-          __fmul2_rn(make_float2(__uint_as_float(pair[0]), __uint_as_float(pair[1])), weights[group]);
-      uint16_t fp8Pair = mscclpp::bit_cast<uint16_t>(mscclpp::to<mscclpp::f8_e4m3x2>(scaled));
+      float2 scaled = __fmul2_rn(make_float2(__uint_as_float(pair[0]), __uint_as_float(pair[1])), weights[group]);
+      uint16_t fp8Pair = scal::cuda::sm100::cvt_f32x2_to_e4m3x2(scaled.x, scaled.y);
       hal::storeTransposedFp8Quad(tokenRows, PackedFp8RowStride, warpFeatureBase + i * 8, laneIdx, fp8Pair);
     }
   }
@@ -310,9 +309,8 @@ MSCCLPP_DEVICE_INLINE void packFc2ChunkBf16(const KernelParams& params, const Ta
     for (int i = 0; i < 4; ++i) {
       // Matrices 0..3 are lanes t/4 and t/4 + 8 of the first, then the second 16-lane half.
       const uint32_t* pair = accumulator[i / 2] + group * 4 + i % 2 * 2;
-      mscclpp::f32x2 scaled =
-          __fmul2_rn(make_float2(__uint_as_float(pair[0]), __uint_as_float(pair[1])), weights[group]);
-      words[i] = mscclpp::bit_cast<uint32_t>(mscclpp::to<mscclpp::bf16x2>(scaled));
+      float2 scaled = __fmul2_rn(make_float2(__uint_as_float(pair[0]), __uint_as_float(pair[1])), weights[group]);
+      words[i] = scal::cuda::sm100::cvt_f32x2_to_bf16x2(scaled.x, scaled.y);
     }
     hal::storeMatrixTileTranspose(words[0], words[1], words[2], words[3], rows + group * 8 * PackedRowStride);
   }

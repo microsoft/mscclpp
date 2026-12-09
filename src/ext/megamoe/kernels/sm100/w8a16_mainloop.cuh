@@ -32,7 +32,7 @@ __host__ __device__ constexpr uint64_t w8ActivationDescriptor(uint32_t base, int
 }
 
 __host__ __device__ constexpr uint32_t w8Instruction(int rows) {
-  return korpa::sm100::desc_idesc_bf16(2u, uint32_t(rows));
+  return scal::cuda::sm100::desc_idesc_bf16(2u, uint32_t(rows));
 }
 
 struct W8A16Mainloop {
