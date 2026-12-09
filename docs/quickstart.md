@@ -99,7 +99,7 @@ There are a few optional CMake options you can set:
 - `-DMSCCLPP_USE_IB=OFF`: Don't build InfiniBand support.
 - `-DMSCCLPP_BUILD_PYTHON_BINDINGS=OFF`: Don't build the Python module.
 - `-DMSCCLPP_BUILD_TESTS=OFF`: Don't build the tests.
-- `-DMSCCLPP_BUILD_APPS_NCCL=OFF`: Don't build the NCCL API.
+- `-DMSCCLPP_BUILD_EXT_NCCL=OFF`: Don't build the NCCL API.
 ```
 
 (install-from-source-python-module)=

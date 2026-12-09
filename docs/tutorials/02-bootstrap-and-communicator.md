@@ -8,12 +8,12 @@ In this tutorial, we introduce `Bootstrap` and `Communicator` interfaces, which 
 
 ## Build and Run the Example
 
-The code of this tutorial is under [examples/tutorials/02-bootstrap-and-communicator](https://github.com/microsoft/mscclpp/blob/main/examples/tutorials/02-bootstrap-and-communicator).
+The code of this tutorial is under [examples/tutorials/02-bootstrap](https://github.com/microsoft/mscclpp/blob/main/examples/tutorials/02-bootstrap).
 
 Build the example with `make`:
 
 ```bash
-$ cd examples/tutorials/02-bootstrap-and-communicator
+$ cd examples/tutorials/02-bootstrap
 $ make
 ```
 
