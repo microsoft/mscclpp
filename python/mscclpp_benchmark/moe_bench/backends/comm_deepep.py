@@ -1,0 +1,233 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+"""Optional DeepEP V2.5 (deepseek-ai/DeepEP EPBuffer) communication adapter."""
+
+from __future__ import annotations
+
+import os
+from types import SimpleNamespace
+from typing import Any
+
+from ..config import MoEBenchConfig
+
+
+def _import_deepep():
+    try:
+        import deep_ep
+    except ImportError as exc:
+        raise RuntimeError("deepep requires optional 'deep_ep' (deepseek-ai/DeepEP); not needed for MSCCL++.") from exc
+    return deep_ep
+
+
+class DeepEPComm:
+    """DeepEP V2.5 ``deep_ep.EPBuffer`` adapter (rank_major / expert_major, BF16 / FP8 / MXFP8)."""
+
+    adapt_layout: bool = True
+    route_id_base: int = 0
+    route_ids: Any = None
+    route_weights: Any = None
+    route_valid_rows: Any = None
+    combine_buffer: Any = None
+    last_quant: Any = None
+    last_output: Any = None
+
+    def __init__(self) -> None:
+        self.buffer = self.handle = self._deep_ep = self._nccl_group = None
+        self._owned_nccl_group: bool = False
+        self._config: MoEBenchConfig | None = None
+        self._device = None
+        self.x = self.ids = self.weights = self.output = self.dispatch_x = None
+        self.do_expand: bool = False
+        self.allow_multiple_reduction: int = 1
+        self.num_sms: int = 0
+        self._use_cached_dispatch: bool = False
+        self._meta: dict[str, Any] = {}
+
+    def uses_adapted_layout(self, config: MoEBenchConfig) -> bool:
+        return True
+
+    def _prepare_dispatch_input(self, inputs: Any) -> Any:
+        import torch
+
+        assert self._config is not None
+        dtype = self._config.dispatch_dtype
+        if dtype == "bf16":
+            return inputs
+        if dtype in ("fp8_e4m3_static", "fp8_e4m3") and not self.do_expand:
+            return (inputs.float() * float(self._config.fp8_scale)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        if dtype == "fp8_e4m3":
+            from deep_ep.utils.math import per_token_cast_to_fp8
+
+            return per_token_cast_to_fp8(inputs)
+        if dtype == "mxfp8_e4m3":
+            if self._config.hidden % 128 != 0:
+                raise ValueError("DeepEP packed MXFP8 scale factors require hidden to be a multiple of 128")
+            tokens = inputs.shape[0]
+            x_blocks = inputs.float().view(tokens, self._config.hidden // 32, 32)
+            amax = x_blocks.abs().amax(dim=-1).clamp(min=1e-4)
+            exp = torch.ceil(torch.log2(amax / 448.0)).to(torch.int32)
+            e8m0 = (exp + 127).clamp(1, 254).to(torch.uint8)
+            inv_scale = torch.ldexp(torch.ones_like(amax), -exp)
+            x_fp8 = (
+                (x_blocks * inv_scale.unsqueeze(-1))
+                .to(torch.float8_e4m3fn)
+                .view(tokens, self._config.hidden)
+                .contiguous()
+            )
+            sf_packed = e8m0.contiguous().view(torch.int32)
+            return (x_fp8, sf_packed)
+        raise ValueError(f"Unsupported DeepEP dispatch_dtype={dtype!r}")
+
+    def refresh_input(self, inputs: Any) -> None:
+        self.x = inputs
+        self.dispatch_x = self._prepare_dispatch_input(inputs)
+
+    def setup(self, config, rank, inputs, topk_ids, topk_weights, recv, expert_output, output) -> None:
+        deep_ep = _import_deepep()
+        import torch
+        import torch.distributed as dist
+
+        self._deep_ep = deep_ep
+        self._config = config
+        self._device = getattr(inputs, "device", None)
+        self.x, self.ids, self.weights, self.output = inputs, topk_ids, topk_weights, output
+        self.adapt_layout = True
+        self.route_id_base = 0
+        self.do_expand = config.effective_layout == "expert_major"
+        self.allow_multiple_reduction = int(config.combine_mode != "direct_send")
+        self.num_sms = int(config.comm_blocks) if config.comm_blocks is not None else 0
+        use_fp8_dispatch = config.dispatch_dtype != "bf16"
+
+        os.environ.setdefault("EP_DISABLE_GIN", "1")
+        if dist.is_initialized() and str(dist.get_backend(dist.group.WORLD)).lower() == "nccl":
+            group = dist.group.WORLD
+            self._owned_nccl_group = False
+        else:
+            group = dist.new_group(backend="nccl")
+            self._owned_nccl_group = True
+        self._nccl_group = group
+
+        self.buffer = deep_ep.EPBuffer(
+            group,
+            num_max_tokens_per_rank=inputs.shape[0],
+            hidden=config.hidden,
+            num_topk=config.top_k,
+            use_fp8_dispatch=use_fp8_dispatch,
+            allow_hybrid_mode=0,
+            allow_multiple_reduction=self.allow_multiple_reduction,
+            explicitly_destroy=True,
+        )
+        self.dispatch_x = self._prepare_dispatch_input(inputs)
+        self.handle = None
+        self.route_valid_rows = self.last_quant = self.last_output = None
+        self._use_cached_dispatch = config.graph == "layer" and os.environ.get("EP_DISABLE_GIN", "0") == "1"
+
+        self._meta = {
+            "communication_backend": "deepep",
+            "algorithm": "EPBuffer",
+            "communication_mode": config.comm_mode,
+            "dispatch_layout": config.effective_layout,
+            "combine_mode": config.combine_mode,
+            "dispatch_dtype": config.dispatch_dtype,
+            "combine_dtype": config.combine_dtype,
+            "comm_blocks": config.comm_blocks,
+            "num_sms": self.num_sms,
+        }
+
+    def dispatch(self) -> tuple[Any, Any]:
+        import torch
+
+        assert self._config is not None
+        if self._use_cached_dispatch and self.handle is not None:
+            recv_x, recv_topk_idx, recv_topk_weights, self.handle, _ = self.buffer.dispatch(
+                x=self.dispatch_x,
+                topk_weights=self.weights,
+                handle=self.handle,
+                num_experts=self._config.num_experts,
+                num_max_tokens_per_rank=self.x.shape[0],
+                do_expand=self.do_expand,
+                do_zero_padding=self.do_expand,
+                num_sms=self.num_sms,
+            )
+        else:
+            recv_x, recv_topk_idx, recv_topk_weights, self.handle, _ = self.buffer.dispatch(
+                x=self.dispatch_x,
+                topk_idx=self.ids,
+                topk_weights=self.weights,
+                num_experts=self._config.num_experts,
+                num_max_tokens_per_rank=self.x.shape[0],
+                do_cpu_sync=True,
+                do_expand=self.do_expand,
+                do_zero_padding=self.do_expand,
+                num_sms=self.num_sms,
+            )
+
+        if isinstance(recv_x, (tuple, list)):
+            tokens, scales = recv_x[0], recv_x[1]
+        else:
+            tokens, scales = recv_x, None
+
+        dtype = self._config.dispatch_dtype
+        if dtype == "bf16":
+            self.last_quant = None
+        elif dtype in ("fp8_e4m3_static", "fp8_e4m3") and not self.do_expand:
+            self.last_quant = SimpleNamespace(
+                scale=float(self._config.fp8_scale), block_scales=None, combine_format=None
+            )
+        elif dtype == "mxfp8_e4m3" and scales is not None:
+            self.last_quant = SimpleNamespace(scale=None, block_scales=scales.view(torch.uint8), combine_format=None)
+        else:
+            self.last_quant = SimpleNamespace(scale=None, block_scales=scales, combine_format=None)
+
+        if recv_topk_idx is not None:
+            self.route_ids = recv_topk_idx
+        if recv_topk_weights is not None:
+            self.route_weights = recv_topk_weights
+        if self.combine_buffer is None:
+            self.combine_buffer = torch.empty(tokens.shape, dtype=torch.bfloat16, device=self.x.device)
+        if (
+            not self.do_expand
+            and self.route_valid_rows is None
+            and hasattr(self.handle, "psum_num_recv_tokens_per_scaleup_rank")
+        ):
+            num_recv = int(self.handle.psum_num_recv_tokens_per_scaleup_rank[-1].item())
+            self.route_valid_rows = torch.arange(tokens.shape[0], device=self.x.device) < num_recv
+        return tokens, None
+
+    def combine(self) -> Any:
+        res = self.buffer.combine(
+            x=self.combine_buffer,
+            topk_weights=None if (self.do_expand and not self.allow_multiple_reduction) else self.route_weights,
+            handle=self.handle,
+            num_sms=self.num_sms,
+        )
+        out = res[0] if isinstance(res, (tuple, list)) else res
+        if out is not None:
+            self.last_output = out
+        return self.last_output
+
+    def metadata(self) -> dict[str, Any]:
+        return dict(self._meta)
+
+    def close(self) -> None:
+        try:
+            if self.buffer is not None:
+                if self._device is not None:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize(self._device)
+                self.buffer.destroy()
+            if self._deep_ep is not None and hasattr(self._deep_ep, "destroy_all_managed_nccl_comm"):
+                self._deep_ep.destroy_all_managed_nccl_comm()
+            if self._owned_nccl_group and self._nccl_group is not None:
+                import torch.distributed as dist
+
+                if dist.is_initialized():
+                    dist.destroy_process_group(self._nccl_group)
+        finally:
+            self.buffer = self.handle = self.route_ids = self.route_weights = self.route_valid_rows = None
+            self.combine_buffer = self.last_quant = self.last_output = self.x = self.dispatch_x = None
+            self._deep_ep = self._nccl_group = self._config = self._device = None
+            self._owned_nccl_group = False
