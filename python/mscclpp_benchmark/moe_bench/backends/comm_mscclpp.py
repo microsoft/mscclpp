@@ -139,7 +139,7 @@ class MscclppEPComm:
                 raise RuntimeError(f"Installed MSCCL++ EP does not expose {name}={val}")
 
         self.quant = _build_quant_config(config, ep)
-        self.group = mscclpp.CommGroup(torch_group=dist.distributed_c10d._get_default_group())
+        self.group = mscclpp.CommGroup(torch_group=dist.group.WORLD)
         if self.group.nranks_per_ipc_domain != world:
             raise RuntimeError(
                 f"MSCCL++ EP requires one IPC/MNNVL domain ({self.group.nranks_per_ipc_domain}/{world} ranks)"
