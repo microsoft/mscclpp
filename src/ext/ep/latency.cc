@@ -67,6 +67,9 @@ LatencyRuntimeContext::~LatencyRuntimeContext() noexcept(false) {
   portChannelCtx_.reset();
   portChannelHandles_.reset();
   portChannels_.clear();
+  baseMemoryChannels_.clear();
+  rdmaLocalMemory_ = {};
+  peerBufferMemories_.clear();
   if (deviceContext_.devicePtr_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(deviceContext_.devicePtr_));
   if (peerMappedBufferBasesGpu_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(peerMappedBufferBasesGpu_));
   if (workspace_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(workspace_));
