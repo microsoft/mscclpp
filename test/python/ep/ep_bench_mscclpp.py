@@ -55,20 +55,20 @@ def _setup_mscclpp_latency(args, comm, rank, num_ranks, inputs):
         )
 
     ep_group = _make_comm_group(comm)
+    cross_domain = ep_group.nranks_per_ipc_domain < num_ranks
     combine_mode = {
         "rank_local_reduce": ep.CombineMode.RANK_LOCAL_REDUCE,
         "direct_send": ep.CombineMode.DIRECT_SEND,
     }[args.combine_mode]
     if args.ep_layout == "token_major":
         raise ValueError("MSCCL++ latency mode supports expert_major or rank_major layout")
-    rank_major = args.ep_layout == "rank_major"
-    if rank_major and combine_mode != ep.CombineMode.RANK_LOCAL_REDUCE:
-        raise ValueError("rank-major output requires rank_local_reduce combine")
+    rank_major = args.ep_layout == "rank_major" or (args.ep_layout is None and cross_domain)
     output_layout = ep.DispatchLayout.RANK_MAJOR if rank_major else ep.DispatchLayout.EXPERT_MAJOR
     dispatch_quant = ep.QuantConfig(format=ep.DispatchDataType.FP8_E4M3) if args.dispatch_dtype == "fp8_e4m3" else None
     if rank_major and dispatch_quant is not None:
         raise ValueError("rank-major output supports BF16 dispatch only")
     dispatch_dtype = torch.float8_e4m3fn if dispatch_quant is not None else torch.bfloat16
+    combine_inter_domain_dtype = torch.bfloat16 if args.combine_inter_domain_dtype == "bf16" else torch.float32
     moe_comm = ep.MoECommunicator(
         comm=ep_group,
         num_experts=num_experts,
@@ -82,15 +82,21 @@ def _setup_mscclpp_latency(args, comm, rank, num_ranks, inputs):
         output_layout=output_layout,
         invalid_token_expert_id=num_experts,
         quant=dispatch_quant,
+        qps_per_peer=args.qps_per_peer,
+        n_tokens_per_chunk=args.n_tokens_per_chunk,
+        combine_inter_domain_dtype=combine_inter_domain_dtype,
     )
     assert moe_comm.is_available()
     if rank == 0:
         print(
             f"[cfg] mscclpp MoECommunicator is_internode={moe_comm.is_internode()} "
-            f"dispatch_dtype={args.dispatch_dtype} combine_mode={args.combine_mode} cuda_graph={args.cuda_graph}",
+            f"ipc_domain={ep_group.nranks_per_ipc_domain} dispatch_dtype={args.dispatch_dtype} "
+            f"combine_mode={args.combine_mode} combine_inter_domain_dtype={args.combine_inter_domain_dtype} "
+            f"qps_per_peer={args.qps_per_peer} n_tokens_per_chunk={args.n_tokens_per_chunk} "
+            f"cuda_graph={args.cuda_graph}",
             flush=True,
         )
-        print(f"[cfg] mscclpp output_layout={args.ep_layout or 'expert_major'}", flush=True)
+        print(f"[cfg] mscclpp output_layout={'rank_major' if rank_major else 'expert_major'}", flush=True)
 
     # Hoist output tensors out of the timed loop (the communicator owns its
     # src_info/layout_range/count buffers internally).
@@ -118,37 +124,83 @@ def _setup_mscclpp_latency(args, comm, rank, num_ranks, inputs):
             expert_output_initialized = True
         moe_comm.combine(combine_input, handle, out=out)
 
-    # Optional one-time correctness check (mirrors test_latency_multirank).
+    # Optional one-time correctness check (mirrors test_latency_multirank / test_ep_hierarchical).
     if args.validate:
         v_dispatch_out, v_handle = _dispatch()
         v_out = torch.empty_like(out)
         validation_input = simulated_gemm_output(v_dispatch_out)
         if v_dispatch_out.combine_input_buffer is not None:
             # Rank-major combine reads the runtime-owned registered buffer, so the
-            # simulated expert output has to be staged into it first.
-            v_dispatch_out.combine_input_buffer.copy_(validation_input)
+            # simulated expert output has to be staged into it first (pre-weighted
+            # for rank_local_reduce; per-slot unweighted for direct_send).
+            valid_rows = (
+                torch.arange(num_tokens, device="cuda")[None, :] < v_dispatch_out.layout.num_tokens_per_rank[:, None]
+            ).reshape(-1)
+            tokens_f = validation_input.float()
+            if combine_mode == ep.CombineMode.DIRECT_SEND:
+                valid_slots = valid_rows[:, None] & (v_dispatch_out.weights != 0)
+                staged = torch.where(valid_slots[..., None], tokens_f[:, None, :], 0.0)
+            else:
+                local_weights = torch.where(valid_rows[:, None], v_dispatch_out.weights, 0.0).sum(dim=-1, keepdim=True)
+                staged = torch.where(valid_rows[:, None], tokens_f * local_weights, 0.0)
+            v_dispatch_out.combine_input_buffer.copy_(staged.to(torch.bfloat16))
             validation_input = v_dispatch_out.combine_input_buffer
         moe_comm.combine(validation_input, v_handle, out=v_out)
         torch.cuda.synchronize()
         if dispatch_quant is None:
-            expected_f = torch.zeros_like(x, dtype=torch.float32)
             x_f = x.float()
+            domain = ep_group.nranks_per_ipc_domain if cross_domain else num_ranks
+            num_domains = num_ranks // domain
+            my_domain = rank // domain
+            domain_sums = [torch.zeros_like(x_f) for _ in range(num_domains)]
             if combine_mode == ep.CombineMode.RANK_LOCAL_REDUCE:
                 # Rank-local reduce rounds each destination rank's partial sum to
-                # BF16 before the cross-rank accumulation.
+                # BF16 before intra-domain FP32 accumulation and cross-domain transfer.
+                peers = torch.div(topk_idx, num_local_experts, rounding_mode="floor")
+                valid = topk_idx >= 0
                 for destination_rank in range(num_ranks):
-                    rank_partial = torch.zeros_like(x, dtype=torch.float32)
-                    for j in range(num_topk):
-                        selected = (topk_idx[:, j] >= 0) & (topk_idx[:, j] // num_local_experts == destination_rank)
-                        weight_j = topk_weights[:, j].masked_fill(~selected, 0.0).view(-1, 1)
-                        rank_partial = torch.addcmul(rank_partial, x_f, weight_j)
-                    expected_f += rank_partial.to(torch.bfloat16).float()
+                    if rank_major:
+                        selected = valid & (peers == destination_rank)
+                        if not selected.any():
+                            continue
+                        rank_weight = torch.where(selected, topk_weights, 0.0).sum(dim=-1, keepdim=True)
+                        rank_partial = torch.where(
+                            selected.any(dim=-1, keepdim=True),
+                            (x_f * rank_weight).to(torch.bfloat16).float(),
+                            0.0,
+                        )
+                    else:
+                        rank_partial = torch.zeros_like(x_f)
+                        for j in range(num_topk):
+                            selected = (topk_idx[:, j] >= 0) & (topk_idx[:, j] // num_local_experts == destination_rank)
+                            weight_j = topk_weights[:, j].masked_fill(~selected, 0.0).view(-1, 1)
+                            rank_partial = torch.addcmul(rank_partial, x_f, weight_j)
+                        rank_partial = rank_partial.to(torch.bfloat16).float()
+                    domain_sums[destination_rank // domain] += rank_partial
             else:
                 for j in range(num_topk):
-                    weight_j = topk_weights[:, j].masked_fill(topk_idx[:, j] < 0, 0.0).view(-1, 1)
-                    expected_f = torch.addcmul(expected_f, x_f, weight_j)
+                    valid_j = topk_idx[:, j] >= 0
+                    weight_j = topk_weights[:, j].masked_fill(~valid_j, 0.0).view(-1, 1)
+                    contrib = x_f * weight_j
+                    if cross_domain:
+                        peer_dom = torch.div(topk_idx[:, j], num_local_experts, rounding_mode="floor") // domain
+                        for d in range(num_domains):
+                            domain_sums[d] += torch.where((valid_j & (peer_dom == d))[:, None], contrib, 0.0)
+                    else:
+                        domain_sums[0] = torch.addcmul(domain_sums[0], x_f, weight_j)
+            expected_f = domain_sums[my_domain]
+            for d in range(num_domains):
+                if d == my_domain:
+                    continue
+                remote = domain_sums[d]
+                if combine_inter_domain_dtype == torch.bfloat16:
+                    remote = remote.to(torch.bfloat16).float()
+                expected_f = expected_f + remote
             gdiff = validate_combine_output_mpi(
-                v_out, expected_f.to(torch.bfloat16), comm, exact=args.combine_mode == "direct_send"
+                v_out,
+                expected_f.to(torch.bfloat16),
+                comm,
+                exact=args.combine_mode == "direct_send" and not cross_domain,
             )
             if rank == 0:
                 print(f"[validate] mscclpp combine OK max|got-expected|={gdiff:.4e}", flush=True)
@@ -185,19 +237,32 @@ def _setup_mscclpp_latency(args, comm, rank, num_ranks, inputs):
     if args.cuda_graph:
         _cap = {}
 
+        def _graph_pre_capture():
+            nonlocal expert_output_initialized
+            dout = _cap.get("out")
+            if dout is not None and dout.combine_input_buffer is not None and not expert_output_initialized:
+                dout.combine_input_buffer.normal_()
+                expert_output_initialized = True
+
         def _graph_dispatch():
             _cap["out"], _cap["handle"] = moe_comm.dispatch(x, topk_idx, topk_weights, output_buffer=output_buffer)
 
         def _graph_combine():
-            moe_comm.combine(simulated_gemm_output(_cap["out"]), _cap["handle"], out=out)
+            combine_input = _cap["out"].combine_input_buffer
+            if combine_input is None:
+                combine_input = simulated_gemm_output(_cap["out"])
+            moe_comm.combine(combine_input, _cap["handle"], out=out)
 
         graph_spec = {
+            "pre_capture": _graph_pre_capture,
             "dispatch": _graph_dispatch,
             "combine": _graph_combine,
             "on_fail": None,
         }
 
     def teardown():
+        if graph_spec is not None:
+            _cap.clear()
         state.clear()
         gc.collect()
         torch.cuda.synchronize()
