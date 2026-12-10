@@ -1,309 +1,183 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//
-// Portions adapted from DeepEP (https://github.com/deepseek-ai/DeepEP),
-// branch `chhwang/dev-atomic-add-cleanup`. Licensed under the MIT License.
-
-#include <cooperative_groups.h>
 
 #include "common/device_helpers.cuh"
-#include "common/overlap_barrier.cuh"
 #include "exception.hpp"
 #include "kernels.hpp"
-#include "launch.hpp"
 
 namespace mscclpp {
 namespace ep {
+namespace {
 
-template <int NumRanks>
-__global__ void exchangeThroughputCountsKernel(const int* numTokensPerRank, const int* numTokensPerExpert,
-                                               int numExperts, int numTokens, int numChannels,
-                                               const bool* isTokenInRank, int* channelPrefixMatrix,
-                                               int* rankPrefixMatrix, int expertAlignment,
-                                               const DeviceContext* context) {
-  const int blockId = static_cast<int>(blockIdx.x);
-  const int threadId = static_cast<int>(threadIdx.x);
-  const int numThreads = static_cast<int>(blockDim.x);
-  const int laneId = threadId % WARP_SIZE;
-  const int warpId = threadId / WARP_SIZE;
-  const int numWarps = numThreads / WARP_SIZE;
+constexpr int ThroughputDispatchWarps = 16;
+constexpr int ThroughputDispatchThreads = ThroughputDispatchWarps * WARP_SIZE;
 
-  if (blockId == 0) {
-    if (threadId < WARP_SIZE) overlapBarrier<NumRanks>(context->channels_, context->rank_);
-    __syncthreads();
+}  // namespace
 
-    const int numExpertsPerRank = numExperts / NumRanks;
-    if (threadId < NumRanks) {
-      auto* peerRankCounts = reinterpret_cast<int*>(context->peerBufferBases_[threadId]);
-      auto* peerExpertCounts = peerRankCounts + NumRanks * NumRanks;
-#pragma unroll
-      for (int dstRank = 0; dstRank < NumRanks; ++dstRank) {
-        peerRankCounts[context->rank_ * NumRanks + dstRank] = numTokensPerRank[dstRank];
-      }
-#pragma unroll
-      for (int localExpert = 0; localExpert < numExpertsPerRank; ++localExpert) {
-        peerExpertCounts[context->rank_ * numExpertsPerRank + localExpert] =
-            numTokensPerExpert[threadId * numExpertsPerRank + localExpert];
-      }
-    }
-    __syncthreads();
-
-    if (threadId < WARP_SIZE) overlapBarrier<NumRanks>(context->channels_, context->rank_);
-    __syncthreads();
-
-    auto* localRankCounts = reinterpret_cast<int*>(context->peerBufferBases_[context->rank_]);
-    if (threadId < NumRanks) {
-#pragma unroll
-      for (int srcRank = 1; srcRank < NumRanks; ++srcRank) {
-        localRankCounts[srcRank * NumRanks + threadId] += localRankCounts[(srcRank - 1) * NumRanks + threadId];
-      }
-      if (threadId == context->rank_)
-        *context->mappedRecvCounter_ = localRankCounts[(NumRanks - 1) * NumRanks + context->rank_];
-    }
-
-    auto* localExpertCounts = localRankCounts + NumRanks * NumRanks;
-    if (threadId < numExpertsPerRank) {
-      int count = 0;
-#pragma unroll
-      for (int srcRank = 0; srcRank < NumRanks; ++srcRank) {
-        count += localExpertCounts[srcRank * numExpertsPerRank + threadId];
-      }
-      context->mappedRecvExpertCounters_[threadId] = (count + expertAlignment - 1) / expertAlignment * expertAlignment;
-    }
-    __syncthreads();
-
-#pragma unroll
-    for (int index = threadId; index < NumRanks * NumRanks; index += numThreads) {
-      rankPrefixMatrix[index] = localRankCounts[index];
-    }
-    memory_fence();
-    if (threadId < WARP_SIZE) overlapBarrier<NumRanks>(context->channels_, context->rank_);
-    __syncthreads();
-    return;
-  }
-
-  const int dstRank = blockId - 1;
-  for (int channel = warpId; channel < numChannels; channel += numWarps) {
-    int tokenBegin;
-    int tokenEnd;
-    get_channel_task_range(numTokens, numChannels, channel, tokenBegin, tokenEnd);
-
-    int count = 0;
-    for (int token = tokenBegin + laneId; token < tokenEnd; token += WARP_SIZE) {
-      count += isTokenInRank[token * NumRanks + dstRank];
-    }
-    count = warp_reduce_sum(count);
-    if (laneId == 0) channelPrefixMatrix[dstRank * numChannels + channel] = count;
-  }
-  __syncthreads();
-
-  if (threadId == 0) {
-#pragma unroll
-    for (int channel = 1; channel < numChannels; ++channel) {
-      channelPrefixMatrix[dstRank * numChannels + channel] += channelPrefixMatrix[dstRank * numChannels + channel - 1];
-    }
-  }
+MSCCLPP_HOST_DEVICE_INLINE constexpr int throughputWarpsPerGroup(int numTokens, int numBlocks, int hiddenInt4) {
+  constexpr int MaxVectorsPerThread = 16;
+  int groups = 1;
+  while (groups < ThroughputDispatchWarps && numTokens > numBlocks * groups) groups *= 2;
+  // Balance independent tokens without making wide rows a long per-lane copy loop.
+  int rowWarps = 1;
+  while (rowWarps < ThroughputDispatchWarps && hiddenInt4 > rowWarps * WARP_SIZE * MaxVectorsPerThread) rowWarps *= 2;
+  const int tokenWarps = ThroughputDispatchWarps / groups;
+  return tokenWarps > rowWarps ? tokenWarps : rowWarps;
 }
 
-void throughputExchangeCounts(const int* numTokensPerRank, const int* numTokensPerExpert, int numExperts, int numTokens,
-                              const bool* isTokenInRank, int* channelPrefixMatrix, int* rankPrefixMatrix,
-                              int expertAlignment, const DeviceContext& context, cudaStream_t stream, int numChannels) {
-#define NOTIFY_DISPATCH_LAUNCH_CASE(ranks)                                                                             \
-  LAUNCH_KERNEL(config.get(), exchangeThroughputCountsKernel<ranks>, numTokensPerRank, numTokensPerExpert, numExperts, \
-                numTokens, numChannels, isTokenInRank, channelPrefixMatrix, rankPrefixMatrix, expertAlignment,         \
-                context.devicePtr_);                                                                                   \
-  break
-
-  constexpr int NumThreads = 128;
-  EP_HOST_ASSERT(numExperts % context.numRanks_ == 0);
-  EP_HOST_ASSERT(numExperts / context.numRanks_ <= NumThreads && context.numRanks_ <= NumThreads);
-  EP_HOST_ASSERT(numChannels > 0);
-
-  LaunchConfig config(1 + context.numRanks_, NumThreads, 0, stream);
-  SWITCH_RANKS(context.numRanks_, NOTIFY_DISPATCH_LAUNCH_CASE);
-#undef NOTIFY_DISPATCH_LAUNCH_CASE
+__global__ void synchronizeThroughputPeersKernel(const DeviceContext* context) {
+  blockPeerBarrier(context->channels_, context->rank_, context->numRanks_);
 }
 
-template <int NumRanks>
-__global__ void publishCachedThroughputPrefixKernel(const int* rankPrefixMatrix, const DeviceContext* context) {
-  if (threadIdx.x < WARP_SIZE) overlapBarrier<NumRanks>(context->channels_, context->rank_);
-  __syncthreads();
-
-  const int threadId = static_cast<int>(threadIdx.x);
-  const int numThreads = static_cast<int>(blockDim.x);
-  auto* localRankCounts = reinterpret_cast<int*>(context->peerBufferBases_[context->rank_]);
-#pragma unroll
-  for (int index = threadId; index < NumRanks * NumRanks; index += numThreads) {
-    localRankCounts[index] = rankPrefixMatrix[index];
-  }
-  memory_fence();
-  __syncthreads();
-  if (threadIdx.x < WARP_SIZE) overlapBarrier<NumRanks>(context->channels_, context->rank_);
+void throughputSynchronizePeers(const DeviceContext& context, cudaStream_t stream) {
+  const int numThreads = std::max(context.numRanks_, WARP_SIZE);
+  synchronizeThroughputPeersKernel<<<1, numThreads, 0, stream>>>(context.devicePtr_);
+  MSCCLPP_CUDATHROW(cudaGetLastError());
 }
 
-void throughputPublishCachedPrefix(const int* rankPrefixMatrix, const DeviceContext& context, cudaStream_t stream) {
-#define CACHED_NOTIFY_DISPATCH_LAUNCH_CASE(ranks)                                                                \
-  LAUNCH_KERNEL(config.get(), publishCachedThroughputPrefixKernel<ranks>, rankPrefixMatrix, context.devicePtr_); \
-  break
-
-  LaunchConfig config(1, 128, 0, stream);
-  SWITCH_RANKS(context.numRanks_, CACHED_NOTIFY_DISPATCH_LAUNCH_CASE);
-#undef CACHED_NOTIFY_DISPATCH_LAUNCH_CASE
-}
-
-template <int NumRanks, int NumThreads, DispatchLayout Layout>
+template <int NumThreads, DispatchLayout Layout, DispatchDataType DataType>
 __global__ void __launch_bounds__(NumThreads, 1)
-    throughputDispatchKernel(int* sendHead, const int4* input, const int64_t* topkIdx, const float* topkWeights,
-                             const float* inputScales, const bool* isTokenInRank, const int* channelPrefixMatrix,
-                             int numTokens, int numRecvTokens, int hiddenInt4, int numTopk, int numExperts,
-                             int numScales, int64_t* recvTopkIdx, float* recvTopkWeights, float* recvXScales,
-                             int64_t recvPoolHeaderBytes, int64_t recvPoolMetadataOffset, int64_t metadataSlotBytes,
-                             int maxTokensPerRank, const DeviceContext* context) {
-  const int numChannels = static_cast<int>(gridDim.x);
-  const int channel = static_cast<int>(blockIdx.x);
+    throughputDispatchKernel(const int4* input, const int64_t* topkIdx, const float* topkWeights,
+                             const float* inputScales, Workload workload, ThroughputWorkspaceLayout workspace,
+                             ThroughputPayloadView payload, void* recvBuffer, const DeviceContext* context) {
+  static_assert(NumThreads == ThroughputDispatchThreads);
+  const int numTopk = workload.numTopk_;
+  const int hiddenInt4 = workload.hidden_ * dispatchElementBytes(DataType) / sizeof(int4);
+  const int numScales = dispatchNumScales(DataType, workload.hidden_);
+  const TransportView transport(context);
+  const int numRanks = context->numRanks_;
+  const int numBlocks = static_cast<int>(gridDim.x);
   const int threadId = static_cast<int>(threadIdx.x);
-  const int threadsPerRank = NumThreads / NumRanks;
-  const int dstRank = threadId / threadsPerRank;
-  const int rankThreadId = threadId % threadsPerRank;
-  const int laneId = threadId % WARP_SIZE;
-  const int expertsPerRank = numExperts / NumRanks;
-  EP_DEVICE_ASSERT(NumRanks <= WARP_SIZE);
-  EP_DEVICE_ASSERT(NumThreads % NumRanks == 0);
+  const int laneId = getLaneId();
+  const int warpsPerGroup = throughputWarpsPerGroup(workload.numTokens_, numBlocks, hiddenInt4);
+  const int threadsPerGroup = warpsPerGroup * WARP_SIZE;
+  const int groupsPerBlock = NumThreads / threadsPerGroup;
+  const int groupId = threadId / threadsPerGroup;
+  const int groupThreadId = threadId % threadsPerGroup;
+  const int tokenStride = numBlocks * groupsPerBlock;
+  const int firstToken = static_cast<int>(blockIdx.x) * groupsPerBlock + groupId;
+  const int expertsPerRank = workload.numExperts_ / numRanks;
+  EP_DEVICE_ASSERT(numTopk > 0 && numTopk <= WARP_SIZE);
 
-  const int* dstRankPrefix = reinterpret_cast<const int*>(context->peerBufferBases_[dstRank]);
-  const int rankOffset = context->rank_ > 0 ? dstRankPrefix[(context->rank_ - 1) * NumRanks + dstRank] : 0;
-  const int channelOffset = channel > 0 ? channelPrefixMatrix[dstRank * numChannels + channel - 1] : 0;
-  const int64_t rankBase =
-      Layout == DispatchLayout::RANK_MAJOR ? static_cast<int64_t>(context->rank_) * maxTokensPerRank : rankOffset;
-  const int64_t outputBase = rankBase + channelOffset;
-  auto* dstPool = reinterpret_cast<uint8_t*>(context->peerPayloadBases_[dstRank]);
-  auto* dstTokens = reinterpret_cast<int4*>(dstPool + recvPoolHeaderBytes);
-  auto* dstMetadata = dstPool + recvPoolMetadataOffset;
+  for (int token = firstToken; token < workload.numTokens_; token += tokenStride) {
+    const ThroughputTokenRoute route = laneId < numTopk
+                                           ? workspace.tokenRoutes_[static_cast<size_t>(token) * numTopk + laneId]
+                                           : ThroughputTokenRoute{-1, -1};
+    const int laneRank = route.rank_;
+    const int laneSlot = workspace.recvTokenIndex(route);
+    void* laneBuffer = laneSlot >= 0 ? transport.mappedBuffer(recvBuffer, laneRank) : nullptr;
+    // Valid routes form a contiguous prefix, independent of global rank IDs.
+    const int numDestinations = __popc(warpLaneMask(laneSlot >= 0));
+    if (numDestinations == 0) continue;
+    int4* laneRow =
+        laneSlot >= 0 ? payload.data<int4>(laneBuffer) + static_cast<int64_t>(laneSlot) * hiddenInt4 : nullptr;
 
-  int tokenBegin;
-  int tokenEnd;
-  get_channel_task_range(numTokens, numChannels, channel, tokenBegin, tokenEnd);
-
-  int outputOffset = 0;
-  for (int token = tokenBegin; token < tokenEnd; ++token) {
-    const bool selected = isTokenInRank[token * NumRanks + dstRank];
-    const int64_t outputIndex = outputBase + outputOffset;
-    if (rankThreadId == 0) sendHead[token * NumRanks + dstRank] = selected ? static_cast<int>(outputIndex) : -1;
-    if (!selected) continue;
-
+    // Load each input vector once, then fan it out to the token's distinct destinations.
     const int4* srcRow = input + static_cast<int64_t>(token) * hiddenInt4;
-    int4* dstRow = dstTokens + outputIndex * hiddenInt4;
-    for (int hiddenIndex = rankThreadId; hiddenIndex < hiddenInt4; hiddenIndex += threadsPerRank) {
-      st_na_global(dstRow + hiddenIndex, __ldg(srcRow + hiddenIndex));
-    }
-
-    auto* metadata = dstMetadata + outputIndex * metadataSlotBytes;
-    if (rankThreadId == 0 && context->combineRecvIdx_ != nullptr) {
-      context->combineRecvIdx_[token * NumRanks + dstRank] = static_cast<int>(outputIndex);
-    }
-    if (topkIdx != nullptr && laneId < numTopk && rankThreadId < WARP_SIZE) {
-      auto* metadataTopkIdx = reinterpret_cast<int*>(metadata);
-      auto* metadataTopkWeights = reinterpret_cast<float*>(metadata + static_cast<size_t>(numTopk) * sizeof(int));
-      const int expertBegin = dstRank * expertsPerRank;
-      const int expertEnd = expertBegin + expertsPerRank;
-      const int64_t expert = __ldg(topkIdx + static_cast<int64_t>(token) * numTopk + laneId);
-      const int localExpert = expert >= expertBegin && expert < expertEnd ? static_cast<int>(expert) - expertBegin : -1;
-      metadataTopkIdx[laneId] = localExpert;
-      metadataTopkWeights[laneId] =
-          localExpert >= 0 ? __ldg(topkWeights + static_cast<int64_t>(token) * numTopk + laneId) : 0.0f;
-    }
-    if (inputScales != nullptr && rankThreadId < WARP_SIZE) {
-      auto* metadataScales =
-          reinterpret_cast<float*>(metadata + static_cast<size_t>(numTopk) * (sizeof(int) + sizeof(float)));
-      for (int scale = laneId; scale < numScales; scale += WARP_SIZE) {
-        metadataScales[scale] = __ldg(inputScales + static_cast<int64_t>(token) * numScales + scale);
+    // Keep tail iterations warp-uniform because destination pointers use shuffles.
+    for (int hiddenBase = groupThreadId / WARP_SIZE * WARP_SIZE; hiddenBase < hiddenInt4;
+         hiddenBase += threadsPerGroup) {
+      const int hiddenIndex = hiddenBase + laneId;
+      const bool valid = hiddenIndex < hiddenInt4;
+      int4 value{};
+      if (valid) value = __ldg(srcRow + hiddenIndex);
+      for (int destinationLane = 0; destinationLane < numDestinations; ++destinationLane) {
+        auto* dstRow = warpBroadcast(laneRow, destinationLane);
+        if (valid) dstRow[hiddenIndex] = value;
       }
     }
-    ++outputOffset;
-  }
 
-  memory_fence();
-  cooperative_groups::this_grid().sync();
-  if (blockIdx.x == 0 && threadIdx.x < WARP_SIZE) overlapBarrier<NumRanks>(context->channels_, context->rank_);
-  cooperative_groups::this_grid().sync();
-
-  const auto* localPool = reinterpret_cast<const uint8_t*>(context->peerPayloadBases_[context->rank_]);
-  const int globalThreadId = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  const int gridThreads = static_cast<int>(gridDim.x * blockDim.x);
-  for (int token = globalThreadId; token < numRecvTokens; token += gridThreads) {
-    const auto* metadata = localPool + recvPoolMetadataOffset + static_cast<int64_t>(token) * metadataSlotBytes;
-    if (recvTopkIdx != nullptr) {
-      const auto* metadataTopkIdx = reinterpret_cast<const int*>(metadata);
-      const auto* metadataTopkWeights =
-          reinterpret_cast<const float*>(metadata + static_cast<size_t>(numTopk) * sizeof(int));
-      for (int topk = 0; topk < numTopk; ++topk) {
-        recvTopkIdx[static_cast<int64_t>(token) * numTopk + topk] = metadataTopkIdx[topk];
-        recvTopkWeights[static_cast<int64_t>(token) * numTopk + topk] = metadataTopkWeights[topk];
+    // A complete warp owns metadata, regardless of the rank count.
+    if (groupThreadId < WARP_SIZE) {
+      const int64_t expert = laneId < numTopk ? __ldg(topkIdx + static_cast<int64_t>(token) * numTopk + laneId) : -1;
+      const float weight = laneId < numTopk && topkWeights != nullptr
+                               ? __ldg(topkWeights + static_cast<int64_t>(token) * numTopk + laneId)
+                               : 1.0f;
+      const bool cacheScales = DataType == DispatchDataType::FP8_E4M3 && numScales <= 2 * WARP_SIZE;
+      float firstScale = 0.0f;
+      float secondScale = 0.0f;
+      if (cacheScales) {
+        if (laneId < numScales) firstScale = inputScales[static_cast<int64_t>(token) * numScales + laneId];
+        if (laneId + WARP_SIZE < numScales)
+          secondScale = inputScales[static_cast<int64_t>(token) * numScales + laneId + WARP_SIZE];
       }
-    }
-    if (recvXScales != nullptr) {
-      const auto* metadataScales =
-          reinterpret_cast<const float*>(metadata + static_cast<size_t>(numTopk) * (sizeof(int) + sizeof(float)));
-      for (int scale = 0; scale < numScales; ++scale) {
-        recvXScales[static_cast<int64_t>(token) * numScales + scale] = metadataScales[scale];
+      for (int destinationLane = 0; destinationLane < numDestinations; ++destinationLane) {
+        const int dstRank = warpBroadcast(laneRank, destinationLane);
+        const int outputIndex = warpBroadcast(laneSlot, destinationLane);
+        void* dstBuffer = warpBroadcast(laneBuffer, destinationLane);
+        if (laneId < numTopk) {
+          const int expertBegin = dstRank * expertsPerRank;
+          const int expertEnd = expertBegin + expertsPerRank;
+          const int localExpert =
+              expert >= expertBegin && expert < expertEnd ? static_cast<int>(expert) - expertBegin : -1;
+          payload.topKIndices(dstBuffer, outputIndex)[laneId] = localExpert;
+          payload.topKValues(dstBuffer, outputIndex)[laneId] = localExpert >= 0 ? weight : 0.0f;
+        }
+        if constexpr (DataType == DispatchDataType::FP8_E4M3) {
+          auto* metadataScales = payload.scaleFactors(dstBuffer, outputIndex);
+          if (cacheScales) {
+            if (laneId < numScales) metadataScales[laneId] = firstScale;
+            if (laneId + WARP_SIZE < numScales) metadataScales[laneId + WARP_SIZE] = secondScale;
+          } else {
+            for (int scale = laneId; scale < numScales; scale += WARP_SIZE) {
+              metadataScales[scale] = inputScales[static_cast<int64_t>(token) * numScales + scale];
+            }
+          }
+        }
       }
     }
   }
+
+  // Join all writers before block 0 publishes their stores with system-release signals.
+  workspace.syncer_->sync(numBlocks);
+  if (blockIdx.x == 0) blockPeerBarrier(context->channels_, context->rank_, numRanks);
 }
 
-template <int NumRanks, int NumThreads, DispatchLayout Layout>
-int maxCooperativeThroughputDispatchBlocks() {
-  static int cachedDevice = -1;
-  static int cachedMaxBlocks = 0;
-
-  int device;
-  CUDA_CHECK(cudaGetDevice(&device));
-  if (device != cachedDevice) {
-    int blocksPerSm;
-    int numSms;
-    auto kernel = throughputDispatchKernel<NumRanks, NumThreads, Layout>;
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSm, kernel, NumThreads, 0));
-    CUDA_CHECK(cudaDeviceGetAttribute(&numSms, cudaDevAttrMultiProcessorCount, device));
-    cachedDevice = device;
-    cachedMaxBlocks = blocksPerSm * numSms;
-  }
-  return cachedMaxBlocks;
+template <int NumThreads, DispatchLayout Layout, DispatchDataType DataType>
+int maxResidentThroughputDispatchBlocks(const DeviceContext& context) {
+  static thread_local KernelConfigCache kernelConfig;
+  auto kernel = throughputDispatchKernel<NumThreads, Layout, DataType>;
+  return configureKernel(kernel, NumThreads, 0, context, kernelConfig);
 }
 
-void throughputDispatch(int* sendHead, const void* input, const int64_t* topkIdx, const float* topkWeights,
-                        const float* inputScales, const bool* isTokenInRank, const int* channelPrefixMatrix,
-                        int numTokens, int numRecvTokens, int hiddenInt4, int numTopk, int numExperts, int numScales,
-                        int64_t* recvTopkIdx, float* recvTopkWeights, float* recvXScales, int numBlocks,
-                        int64_t recvPoolHeaderBytes, int64_t recvPoolMetadataOffset, int64_t metadataSlotBytes,
-                        DispatchLayout layout, int maxTokensPerRank, const DeviceContext& context,
-                        cudaStream_t stream) {
-  constexpr int NumThreads = 512;
-  EP_HOST_ASSERT(context.peerPayloadBases_ != nullptr);
+int maxResidentThroughputDispatchBlocks(DispatchLayout layout, const DeviceContext& context) {
+  if (layout == DispatchLayout::RANK_MAJOR) {
+    return std::min(maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::RANK_MAJOR,
+                                                        DispatchDataType::BF16>(context),
+                    maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::RANK_MAJOR,
+                                                        DispatchDataType::FP8_E4M3>(context));
+  }
+  return std::min(maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::TOKEN_MAJOR,
+                                                      DispatchDataType::BF16>(context),
+                  maxResidentThroughputDispatchBlocks<ThroughputDispatchThreads, DispatchLayout::TOKEN_MAJOR,
+                                                      DispatchDataType::FP8_E4M3>(context));
+}
+
+void throughputDispatch(const void* input, const int64_t* topkIdx, const float* topkWeights, const float* inputScales,
+                        const Workload& workload, const ThroughputWorkspaceLayout& workspace,
+                        const ThroughputPayloadView& payload, void* recvBuffer, const DeviceContext& context,
+                        int numBlocks, cudaStream_t stream) {
+  constexpr int NumThreads = ThroughputDispatchThreads;
+  EP_HOST_ASSERT(recvBuffer != nullptr && context.peerBufferBases_ != nullptr);
+  EP_HOST_ASSERT(workspace.tokenRoutes_ != nullptr && workspace.rankOffsets_ != nullptr);
+  EP_HOST_ASSERT(workspace.numRecvTokens_ != nullptr && workspace.recvCounts_ != nullptr);
+  EP_HOST_ASSERT(workspace.syncer_ != nullptr);
   EP_HOST_ASSERT(numBlocks > 0);
-  EP_HOST_ASSERT(static_cast<int64_t>(numTopk) * static_cast<int64_t>(sizeof(int) + sizeof(float)) +
-                     static_cast<int64_t>(numScales) * static_cast<int64_t>(sizeof(float)) <=
-                 metadataSlotBytes);
+  EP_HOST_ASSERT(workload.dispatchDataType_ == DispatchDataType::BF16 ||
+                 workload.dispatchDataType_ == DispatchDataType::FP8_E4M3);
 
-#define DISPATCH_LAUNCH_CASE_LAYOUT(ranks, Layout)                                                         \
-  EP_HOST_ASSERT((numBlocks <= maxCooperativeThroughputDispatchBlocks<ranks, NumThreads, Layout>()));      \
-  LAUNCH_KERNEL(config.get(), (throughputDispatchKernel<ranks, NumThreads, Layout>), sendHead,             \
-                reinterpret_cast<const int4*>(input), topkIdx, topkWeights, inputScales, isTokenInRank,    \
-                channelPrefixMatrix, numTokens, numRecvTokens, hiddenInt4, numTopk, numExperts, numScales, \
-                recvTopkIdx, recvTopkWeights, recvXScales, recvPoolHeaderBytes, recvPoolMetadataOffset,    \
-                metadataSlotBytes, maxTokensPerRank, context.devicePtr_);                                  \
-  break
-
-#define DISPATCH_LAUNCH_CASE(ranks)                                  \
-  if (layout == DispatchLayout::RANK_MAJOR) {                        \
-    DISPATCH_LAUNCH_CASE_LAYOUT(ranks, DispatchLayout::RANK_MAJOR);  \
-  } else {                                                           \
-    DISPATCH_LAUNCH_CASE_LAYOUT(ranks, DispatchLayout::TOKEN_MAJOR); \
-  }
-
-  LaunchConfig config(numBlocks, NumThreads, 0, stream, true);
-  SWITCH_RANKS(context.numRanks_, DISPATCH_LAUNCH_CASE);
-#undef DISPATCH_LAUNCH_CASE
-#undef DISPATCH_LAUNCH_CASE_LAYOUT
+  const bool rankMajor = workload.outputLayout_ == DispatchLayout::RANK_MAJOR;
+  const bool fp8 = workload.dispatchDataType_ == DispatchDataType::FP8_E4M3;
+  EP_HOST_ASSERT(numBlocks <= maxResidentThroughputDispatchBlocks(workload.outputLayout_, context));
+  auto kernel =
+      rankMajor ? (fp8 ? throughputDispatchKernel<NumThreads, DispatchLayout::RANK_MAJOR, DispatchDataType::FP8_E4M3>
+                       : throughputDispatchKernel<NumThreads, DispatchLayout::RANK_MAJOR, DispatchDataType::BF16>)
+                : (fp8 ? throughputDispatchKernel<NumThreads, DispatchLayout::TOKEN_MAJOR, DispatchDataType::FP8_E4M3>
+                       : throughputDispatchKernel<NumThreads, DispatchLayout::TOKEN_MAJOR, DispatchDataType::BF16>);
+  kernel<<<dim3(numBlocks), dim3(NumThreads), 0, stream>>>(reinterpret_cast<const int4*>(input), topkIdx, topkWeights,
+                                                           inputScales, workload, workspace, payload, recvBuffer,
+                                                           context.devicePtr_);
+  MSCCLPP_CUDATHROW(cudaGetLastError());
 }
 
 }  // namespace ep

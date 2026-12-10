@@ -12,34 +12,51 @@
 
 namespace mscclpp {
 namespace ep {
-struct LatencyContext;
-struct ThroughputContext;
+struct LatencyRuntimeContext;
+struct ThroughputRuntimeContext;
+
 /// Unified host runtime for expert-parallel dispatch and combine.
 ///
-/// One runtime owns the communication buffers and synchronization state for the
-/// selected mode. LATENCY uses fixed-capacity expert-major or rank-major
-/// layouts. THROUGHPUT uses a receive pool exposed as compact token-major or
-/// fixed-stride rank-major rows.
-/// Operations are asynchronous with respect to the host and execute on the
-/// CUDA stream supplied by each request.
+/// Both modes own fixed-capacity peer-mapped symmetric communication storage
+/// sized from the runtime configuration. LATENCY exposes expert-major or
+/// rank-major rows. THROUGHPUT exposes compact token-major or fixed-stride
+/// rank-major rows within that storage and keeps routing workspace private.
+/// Operations enqueue asynchronously on the supplied CUDA stream. A dispatch,
+/// its expert computation, and its combine must use the same stream. Later
+/// operations may use another stream only if the caller orders them after all
+/// earlier GPU work sharing the runtime, including CUDA graph replays.
+/// Host calls sharing a runtime must be serialized.
 class MoERuntime {
  public:
   /// Construct a runtime for the selected mode and topology.
   ///
   /// Only resources required by @p mode are allocated. Mode-specific
   /// communicator buffers are deferred until initialize().
+  /// The configured capacity, dimensions, and layout must match across ranks.
+  /// Both modes support 1-64 ranks within one CUDA IPC domain, and latency mode supports up to 128 ranks across two
+  /// domains.
   /// @param communicator Initialized MSCCL++ communicator.
   /// @param mode Runtime algorithm family.
   /// @param maxTokensPerRank Fixed per-rank token capacity.
-  /// @param hidden Hidden dimension for latency-mode buffers.
+  /// @param hidden Hidden dimension.
   /// @param numExperts Global expert count.
-  /// @param numTopk Number of routed experts per token.
-  /// @param maxHiddenBytes Maximum throughput-mode bytes per token row.
+  /// @param numTopk Number of routed experts per token, in [1, 8].
   /// @param outputLayout Dispatch output layout.
   /// @param combineMode Latency-mode combine algorithm.
+  /// @param qpsPerPeer Queue pairs per peer for cross-domain hierarchical EP, in [1, 4].
+  /// @param nTokensPerChunk Tokens per RDMA chunk for cross-domain hierarchical EP, in [1, 128].
+  /// @param combineInterDomainDtype Data type (`FLOAT32` or `BFLOAT16`) used to transfer remote-domain partial sums
+  /// over RDMA in cross-domain hierarchical combine.
+  /// @throws EPException For an unsupported mode or invalid configuration.
+  /// @warning @p communicator is retained by reference and must remain alive
+  /// until initialize() returns.
   MoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank, int hidden, int numExperts,
-             int numTopk, int64_t maxHiddenBytes, DispatchLayout outputLayout = DispatchLayout::EXPERT_MAJOR,
-             CombineMode combineMode = CombineMode::RANK_LOCAL_REDUCE);
+             int numTopk, DispatchLayout outputLayout = DispatchLayout::EXPERT_MAJOR,
+             CombineMode combineMode = CombineMode::RANK_LOCAL_REDUCE, int qpsPerPeer = 4, int nTokensPerChunk = 8,
+             mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32);
+  /// Release owned resources without explicitly synchronizing user streams.
+  /// The caller must ensure all local and peer GPU work using these resources,
+  /// including graph replays, has completed before destruction.
   ~MoERuntime() noexcept(false);
 
   MoERuntime(const MoERuntime&) = delete;
@@ -49,8 +66,6 @@ class MoERuntime {
   MoEMode mode() const { return mode_; }
   /// Return whether the selected mode supports the detected topology.
   bool isAvailable() const { return available_; }
-  /// Return whether the runtime is available across more than one node.
-  bool isInternodeAvailable() const { return available_ && numRanks_ > numNvlRanks_; }
   /// Collectively initialize deferred runtime resources.
   ///
   /// All ranks must call this method exactly once and in the same order. The
@@ -61,78 +76,128 @@ class MoERuntime {
   int rank() const { return rank_; }
   /// Return the global rank count.
   int numRanks() const { return numRanks_; }
-  /// Return the NVLink-local rank count.
-  int numNvlRanks() const { return numNvlRanks_; }
   /// Return the rank count in one CUDA IPC domain.
   int numRanksPerIpcDomain() const { return numRanksPerIpcDomain_; }
 
-  /// Return the runtime-owned rank-major top-k ID buffer.
+  /// Return the runtime-owned dispatched top-k ID buffer.
+  /// Latency rank-major IDs are global expert IDs; throughput IDs are local
+  /// expert indices on the receiving rank.
   void* outputTopkIdsBuffer() const;
-  /// Return the runtime-owned rank-major top-k weight buffer.
+  /// Return the runtime-owned dispatched top-k weight buffer.
   void* outputTopkWeightsBuffer() const;
+  /// Return the runtime-owned dispatch scale buffer.
+  ///
+  /// In latency mode this is supported for RANK_MAJOR MXFP8_E4M3 only.
+  /// MXFP8_E4M3 scales are contiguous uint8_t [numRanks, maxTokensPerRank,
+  /// hidden / 32], with E8M0 byte s representing 2^(s - 127).
+  /// Throughput FP8_E4M3 instead uses float [row, hidden / 128] scales.
+  void* outputScalesBuffer() const;
   /// Return the runtime-owned dispatch output buffer.
+  ///
+  /// RANK_MAJOR is contiguous [numRanks, maxTokensPerRank, hidden], using
+  /// BF16 or E4M3 elements according to the dispatch request. The active
+  /// maxTokensPerRank, not the runtime capacity, determines the rank stride.
   void* dispatchOutputBuffer() const;
-  /// Return the runtime-owned rank-major combine input buffer.
+  /// Return the runtime-owned combine input buffer.
+  ///
+  /// Latency RANK_MAJOR uses the combine format from LatencyDispatchRequest::quant,
+  /// which defaults to BF16 and may be FP8_E4M3_STATIC with matching static FP8
+  /// dispatch. Other layouts and throughput use BF16.
   void* combineInputBuffer() const;
+  /// Collectively prepare throughput routing without moving token payloads.
+  ///
+  /// Computes each token's distinct destination ranks and stable local offsets,
+  /// then exchanges peer counts to determine receive ranges entirely on the GPU,
+  /// without a host copy or wait.
+  /// Enqueue dispatch on the same stream to consume the returned handle.
+  /// Preparation is supported only in THROUGHPUT mode and can be captured
+  /// together with dispatch in a CUDA graph.
+  ///
+  /// All ranks must prepare and dispatch in the same order. Starting a valid
+  /// preparation invalidates earlier preparation and dispatch handles on this
+  /// runtime. Host validation failures do not invalidate handles. Previously
+  /// enqueued work must precede preparation on the same stream.
+  /// A captured preparation must execute before consumers outside that graph.
+  ///
+  /// Attach the result to an otherwise unchanged throughput dispatch request:
+  /// @code
+  /// auto routing = runtime.prepare({topkIdx, numTokens, maxTokensPerRank, numBlocks, stream});
+  /// dispatchRequest.prepareHandle = routing;
+  /// auto dispatched = runtime.dispatch(DispatchRequest{dispatchRequest});
+  /// @endcode
+  /// @param request Routing IDs, token counts, optional output counts, dispatch
+  /// grid size, and CUDA stream.
+  /// @return An opaque, reusable handle identifying runtime-owned routing metadata.
+  /// @throws EPException For invalid inputs or an unsupported mode.
+  PrepareHandle prepare(const PrepareRequest& request);
 
   /// Dispatch tokens using the configured runtime mode.
   ///
   /// @p request must contain the request type matching mode(): a
   /// LatencyDispatchRequest for LATENCY or a ThroughputDispatchRequest for
-  /// THROUGHPUT. Output buffers remain owned by the caller unless obtained
-  /// through a runtime buffer accessor.
-  /// @param request Dispatch inputs, outputs, dimensions, and CUDA stream.
-  /// @throws std::invalid_argument If the request type does not match mode().
-  void dispatch(const DispatchRequest& request);
+  /// THROUGHPUT. Throughput payload output is always written to
+  /// dispatchOutputBuffer(); dispatch metadata is written to the corresponding
+  /// runtime-owned metadata buffers.
+  /// Hidden size, expert count, top-k count, and output layout come from the
+  /// runtime. Token count and active capacity may vary between dispatches, with
+  /// 0 <= numTokens <= maxTokensPerRank <= the runtime's capacity.
+  /// Dispatch and combine must alternate in the same order on all ranks. The
+  /// caller must enqueue or capture the matching combine before starting the
+  /// next dispatch; the runtime does not enforce this ordering.
+  /// Throughput requests may reuse routing through prepareHandle. An empty
+  /// handle requests automatic GPU preparation; a non-empty handle skips count
+  /// recomputation. Both paths support CUDA graph capture. Keep routing
+  /// unchanged when replaying a graph that does not recompute preparation.
+  /// @warning Hierarchical aggregate combine requires a fresh dispatch before each
+  /// combine, including graph replays.
+  /// @param request Dispatch inputs, outputs, and CUDA stream.
+  /// @return A non-owning handle identifying this dispatch. The matching
+  /// successful combine consumes the handle. In THROUGHPUT mode, starting a
+  /// valid preparation also invalidates an earlier dispatch handle; a request
+  /// rejected by host validation does not.
+  /// @throws EPException If @p request is invalid or does not match mode().
+  DispatchHandle dispatch(const DispatchRequest& request);
 
   /// Combine expert outputs using the configured runtime mode.
   ///
-  /// A combine request must follow its matching dispatch so the runtime can
-  /// reuse routing metadata and synchronization epochs. @p request must contain
-  /// a LatencyCombineRequest for LATENCY or a ThroughputCombineRequest for
-  /// THROUGHPUT.
-  /// @param request Combine inputs, outputs, dimensions, and CUDA stream.
-  /// @throws std::invalid_argument If the request type does not match mode().
+  /// In throughput mode, local expert output must be written to
+  /// combineInputBuffer() before this call.
+  ///
+  /// The request's handle supplies routing metadata, token count, active
+  /// capacity, and a host epoch used for handle freshness. Fixed dimensions,
+  /// layout, and algorithm come from the runtime. Handle ownership and freshness
+  /// are checked when enqueuing or capturing combine, not when replaying a graph.
+  /// Latency device flags advance on each dispatch execution, including graph
+  /// replay. Device metadata is not validated on the host.
+  /// @param request Expert inputs, outputs, dispatch handle, block count, and CUDA stream.
+  /// @throws EPException If @p request is invalid or its handle is empty,
+  /// expired, stale, or belongs to another runtime.
   void combine(const CombineRequest& request);
-
-  /// Build token routing metadata.
-  ///
-  /// Computes per-rank counts, per-expert counts, and token-to-rank membership
-  /// on @p stream without moving token payloads.
-  void prepare(int* numTokensPerRank, int* numTokensPerExpert, bool* isTokenInRank, const int64_t* topkIdx,
-               int numTokens, int numTopk, int numExperts, cudaStream_t stream);
-  /// Exchange routing counts and return the receive-token count.
-  ///
-  /// This host-synchronizing metadata phase must precede throughput dispatch
-  /// when cached routing metadata is unavailable.
-  int notify(int* rankPrefixMatrix, int* channelPrefixMatrix, int* numRecvTokensPerExpert, const int* numTokensPerRank,
-             const int* numTokensPerExpert, const bool* isTokenInRank, int numTokens, int numExperts,
-             int expertAlignment, int numBlocks, cudaStream_t stream);
 
  private:
   void requireMode(MoEMode expected) const;
-  void launchLatencyDispatch(const LatencyDispatchRequest& request);
-  void launchThroughputDispatch(const ThroughputDispatchRequest& request);
+  DispatchHandle launchLatencyDispatch(const LatencyDispatchRequest& request);
+  DispatchHandle launchThroughputDispatch(const ThroughputDispatchRequest& request);
   void launchLatencyCombine(const LatencyCombineRequest& request);
   void launchThroughputCombine(const ThroughputCombineRequest& request);
 
-  std::shared_ptr<mscclpp::Bootstrap> bootstrap_;
+  mscclpp::Communicator& communicator_;
   MoEMode mode_;
   int rank_;
   int numRanks_;
-  int numNvlRanks_;
   int numRanksPerIpcDomain_;
   bool available_ = false;
-
-  std::unique_ptr<LatencyContext> latencyContext_;
-  std::unique_ptr<ThroughputContext> throughputContext_;
+  std::shared_ptr<LatencyRuntimeContext> latencyContext_;
+  std::shared_ptr<ThroughputRuntimeContext> throughputContext_;
 };
 
 /// Create the unified MoE runtime selected by @p mode.
 std::shared_ptr<MoERuntime> createMoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank,
-                                             int hidden, int numExperts, int numTopk, int64_t maxHiddenBytes,
+                                             int hidden, int numExperts, int numTopk,
                                              DispatchLayout outputLayout = DispatchLayout::EXPERT_MAJOR,
-                                             CombineMode combineMode = CombineMode::RANK_LOCAL_REDUCE);
+                                             CombineMode combineMode = CombineMode::RANK_LOCAL_REDUCE,
+                                             int qpsPerPeer = 4, int nTokensPerChunk = 8,
+                                             mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32);
 
 }  // namespace ep
 }  // namespace mscclpp

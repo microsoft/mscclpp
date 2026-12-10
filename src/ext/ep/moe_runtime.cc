@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <mscclpp/ext/ep/moe_runtime.hpp>
-#include <stdexcept>
 
 #include "exception.hpp"
 #include "moe_runtime_context.hpp"
@@ -12,32 +11,32 @@ namespace mscclpp {
 namespace ep {
 
 MoERuntime::MoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank, int hidden,
-                       int numExperts, int numTopk, int64_t maxHiddenBytes, DispatchLayout outputLayout,
-                       CombineMode combineMode)
-    : bootstrap_(communicator.bootstrap()),
+                       int numExperts, int numTopk, DispatchLayout outputLayout, CombineMode combineMode,
+                       int qpsPerPeer, int nTokensPerChunk, mscclpp::DataType combineInterDomainDtype)
+    : communicator_(communicator),
       mode_(mode),
-      rank_(bootstrap_->getRank()),
-      numRanks_(bootstrap_->getNranks()),
-      numNvlRanks_(std::min(numRanks_, bootstrap_->getNranksPerNode())),
-      numRanksPerIpcDomain_(std::max(numNvlRanks_, std::min(numRanks_, bootstrap_->getNranksPerIpcDomain()))) {
+      rank_(communicator_.bootstrap()->getRank()),
+      numRanks_(communicator_.bootstrap()->getNranks()),
+      numRanksPerIpcDomain_(std::min(numRanks_, communicator_.bootstrap()->getNranksPerIpcDomain())) {
   EP_HOST_ASSERT(rank_ >= 0 && rank_ < numRanks_);
-  EP_HOST_ASSERT(numNvlRanks_ > 0);
+  EP_HOST_ASSERT(numRanksPerIpcDomain_ > 0);
 
   switch (mode_) {
     case MoEMode::LATENCY:
-      latencyContext_ =
-          std::make_unique<LatencyContext>(communicator, rank_, numRanks_, numNvlRanks_, numRanksPerIpcDomain_,
-                                           maxTokensPerRank, hidden, numExperts, numTopk, outputLayout, combineMode);
+      latencyContext_ = std::make_shared<LatencyRuntimeContext>(
+          communicator_, rank_, numRanks_, numRanksPerIpcDomain_, maxTokensPerRank, hidden, numExperts, numTopk,
+          outputLayout, combineMode, qpsPerPeer, nTokensPerChunk, combineInterDomainDtype);
       available_ = latencyContext_->available_;
+      numRanksPerIpcDomain_ = latencyContext_->numRanksPerIpcDomain_;
       break;
     case MoEMode::THROUGHPUT:
       throughputContext_ =
-          std::make_unique<ThroughputContext>(communicator, rank_, numRanks_, numNvlRanks_, numRanksPerIpcDomain_,
-                                              maxTokensPerRank, maxHiddenBytes, outputLayout);
+          std::make_shared<ThroughputRuntimeContext>(communicator_, rank_, numRanks_, numRanksPerIpcDomain_,
+                                                     maxTokensPerRank, hidden, numExperts, numTopk, outputLayout);
       available_ = throughputContext_->available_;
       break;
     default:
-      throw std::invalid_argument("Unsupported MoE runtime mode");
+      EP_THROW("Unsupported MoE runtime mode");
   }
 }
 
@@ -45,8 +44,8 @@ MoERuntime::~MoERuntime() noexcept(false) = default;
 
 void MoERuntime::requireMode(MoEMode expected) const {
   if (mode_ != expected) {
-    throw std::runtime_error(expected == MoEMode::LATENCY ? "MoE runtime was not created with MoEMode::LATENCY"
-                                                          : "MoE runtime was not created with MoEMode::THROUGHPUT");
+    EP_THROW(expected == MoEMode::LATENCY ? "MoE runtime was not created with MoEMode::LATENCY"
+                                          : "MoE runtime was not created with MoEMode::THROUGHPUT");
   }
 }
 
@@ -59,8 +58,47 @@ void MoERuntime::initialize() {
       throughputContext_->initialize();
       return;
     default:
-      throw std::invalid_argument("Unsupported MoE runtime mode");
+      EP_THROW("Unsupported MoE runtime mode");
   }
+}
+
+void* MoERuntime::outputTopkIdsBuffer() const {
+  if (mode_ == MoEMode::THROUGHPUT) {
+    const auto& context = *throughputContext_;
+    EP_HOST_ASSERT(context.deviceContext_.devicePtr_ != nullptr);
+    return context.storageLayout().outputTopkIdsBuffer_;
+  }
+  requireMode(MoEMode::LATENCY);
+  const auto& context = *latencyContext_;
+  EP_HOST_ASSERT(context.outputLayout_ == DispatchLayout::RANK_MAJOR);
+  EP_HOST_ASSERT(context.symmetricBuffer_ != nullptr);
+  return context.storageLayout().rankMajorTopkIdsBuffer_;
+}
+
+void* MoERuntime::outputTopkWeightsBuffer() const {
+  if (mode_ == MoEMode::THROUGHPUT) {
+    const auto& context = *throughputContext_;
+    EP_HOST_ASSERT(context.deviceContext_.devicePtr_ != nullptr);
+    return context.storageLayout().outputTopkWeightsBuffer_;
+  }
+  requireMode(MoEMode::LATENCY);
+  const auto& context = *latencyContext_;
+  EP_HOST_ASSERT(context.outputLayout_ == DispatchLayout::RANK_MAJOR);
+  EP_HOST_ASSERT(context.symmetricBuffer_ != nullptr);
+  return context.storageLayout().rankMajorTopkWeightsBuffer_;
+}
+
+void* MoERuntime::outputScalesBuffer() const {
+  if (mode_ == MoEMode::THROUGHPUT) {
+    const auto& context = *throughputContext_;
+    EP_HOST_ASSERT(context.deviceContext_.devicePtr_ != nullptr);
+    return context.storageLayout().outputScalesBuffer_;
+  }
+  requireMode(MoEMode::LATENCY);
+  const auto& context = *latencyContext_;
+  EP_HOST_ASSERT(context.outputLayout_ == DispatchLayout::RANK_MAJOR);
+  EP_HOST_ASSERT(context.symmetricBuffer_ != nullptr);
+  return context.storageLayout().rankMajorScalesBuffer_;
 }
 
 void* MoERuntime::dispatchOutputBuffer() const {
@@ -68,43 +106,54 @@ void* MoERuntime::dispatchOutputBuffer() const {
     case MoEMode::LATENCY: {
       const auto& context = *latencyContext_;
       EP_HOST_ASSERT(context.symmetricBuffer_ != nullptr);
-      return LatencyStorageLayout(context.symmetricBuffer_, context.maxTokensPerRank_, context.hidden_,
-                                  context.numRanks_, context.numExperts_, context.numTopk_, context.outputLayout_,
-                                  context.combineMode_)
-          .dispatchOutputBuffer_;
+      return context.storageLayout().dispatchOutputBuffer_;
     }
     case MoEMode::THROUGHPUT: {
       const auto& context = *throughputContext_;
       EP_HOST_ASSERT(context.deviceContext_.devicePtr_ != nullptr);
-      if (!context.collectiveDirectReady_) return nullptr;
-      return static_cast<uint8_t*>(context.recvPoolPtrs_[context.rank_]) +
-             RecvPoolConfig::recvPoolHeaderBytes(context.numRanks_);
+      return context.storageLayout().recvBuffer_;
     }
     default:
-      throw std::invalid_argument("Unsupported MoE runtime mode");
+      EP_THROW("Unsupported MoE runtime mode");
   }
 }
 
-void MoERuntime::dispatch(const DispatchRequest& request) {
+void* MoERuntime::combineInputBuffer() const {
+  switch (mode_) {
+    case MoEMode::LATENCY: {
+      const auto& context = *latencyContext_;
+      EP_HOST_ASSERT(context.outputLayout_ == DispatchLayout::RANK_MAJOR);
+      EP_HOST_ASSERT(context.symmetricBuffer_ != nullptr);
+      return context.storageLayout().combineBuffer_;
+    }
+    case MoEMode::THROUGHPUT: {
+      const auto& context = *throughputContext_;
+      EP_HOST_ASSERT(context.deviceContext_.devicePtr_ != nullptr);
+      return context.storageLayout().combineBuffer_;
+    }
+    default:
+      EP_THROW("Unsupported MoE runtime mode");
+  }
+}
+
+DispatchHandle MoERuntime::dispatch(const DispatchRequest& request) {
   switch (mode_) {
     case MoEMode::LATENCY: {
       const auto* latencyRequest = std::get_if<LatencyDispatchRequest>(&request.value_);
       if (latencyRequest == nullptr) {
-        throw std::invalid_argument("Latency runtime requires a latency dispatch request");
+        EP_THROW("Latency runtime requires a latency dispatch request");
       }
-      launchLatencyDispatch(*latencyRequest);
-      return;
+      return launchLatencyDispatch(*latencyRequest);
     }
     case MoEMode::THROUGHPUT: {
       const auto* throughputRequest = std::get_if<ThroughputDispatchRequest>(&request.value_);
       if (throughputRequest == nullptr) {
-        throw std::invalid_argument("Throughput runtime requires a throughput dispatch request");
+        EP_THROW("Throughput runtime requires a throughput dispatch request");
       }
-      launchThroughputDispatch(*throughputRequest);
-      return;
+      return launchThroughputDispatch(*throughputRequest);
     }
     default:
-      throw std::invalid_argument("Unsupported MoE runtime mode");
+      EP_THROW("Unsupported MoE runtime mode");
   }
 }
 
@@ -113,7 +162,7 @@ void MoERuntime::combine(const CombineRequest& request) {
     case MoEMode::LATENCY: {
       const auto* latencyRequest = std::get_if<LatencyCombineRequest>(&request.value_);
       if (latencyRequest == nullptr) {
-        throw std::invalid_argument("Latency runtime requires a latency combine request");
+        EP_THROW("Latency runtime requires a latency combine request");
       }
       launchLatencyCombine(*latencyRequest);
       return;
@@ -121,21 +170,22 @@ void MoERuntime::combine(const CombineRequest& request) {
     case MoEMode::THROUGHPUT: {
       const auto* throughputRequest = std::get_if<ThroughputCombineRequest>(&request.value_);
       if (throughputRequest == nullptr) {
-        throw std::invalid_argument("Throughput runtime requires a throughput combine request");
+        EP_THROW("Throughput runtime requires a throughput combine request");
       }
       launchThroughputCombine(*throughputRequest);
       return;
     }
     default:
-      throw std::invalid_argument("Unsupported MoE runtime mode");
+      EP_THROW("Unsupported MoE runtime mode");
   }
 }
 
 std::shared_ptr<MoERuntime> createMoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank,
-                                             int hidden, int numExperts, int numTopk, int64_t maxHiddenBytes,
-                                             DispatchLayout outputLayout, CombineMode combineMode) {
-  return std::make_shared<MoERuntime>(communicator, mode, maxTokensPerRank, hidden, numExperts, numTopk, maxHiddenBytes,
-                                      outputLayout, combineMode);
+                                             int hidden, int numExperts, int numTopk, DispatchLayout outputLayout,
+                                             CombineMode combineMode, int qpsPerPeer, int nTokensPerChunk,
+                                             mscclpp::DataType combineInterDomainDtype) {
+  return std::make_shared<MoERuntime>(communicator, mode, maxTokensPerRank, hidden, numExperts, numTopk, outputLayout,
+                                      combineMode, qpsPerPeer, nTokensPerChunk, combineInterDomainDtype);
 }
 
 }  // namespace ep

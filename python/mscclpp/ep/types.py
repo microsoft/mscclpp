@@ -10,7 +10,14 @@ from typing import Any, List, Optional, Tuple, Union
 
 import torch
 import mscclpp
-from mscclpp.ep._cpp import CombineMode, DispatchDataType, DispatchLayout, MoEMode
+from mscclpp.ep._cpp import (
+    CombineMode,
+    DispatchDataType,
+    DispatchLayout,
+    MoEMode,
+    NativeDispatchHandle,
+    NativeQuantConfig,
+)
 
 # Quantization metadata.
 
@@ -21,11 +28,18 @@ class QuantConfig:
 
     Latency FP8 dispatch returns ``block_scales`` with the activation's
     leading dimensions and a format-defined final scale dimension. ``FP8_E4M3``
-    uses FP32 scales per 128 elements.
+    uses FP32 scales per 128 elements; ``MXFP8_E4M3`` uses uint8 E8M0 scales
+    per 32 elements; ``FP8_E4M3_STATIC`` uses scalar ``scale`` (or a
+    ``(dispatch_scale, combine_scale)`` pair).
     """
+
+    InputMode = NativeQuantConfig.InputMode
 
     format: Optional[DispatchDataType] = None
     block_scales: Optional[torch.Tensor] = None
+    scale: Optional[Union[float, Tuple[float, Optional[float]]]] = None
+    input_mode: NativeQuantConfig.InputMode = NativeQuantConfig.InputMode.PREQUANTIZED
+    combine_format: DispatchDataType = DispatchDataType.BF16
 
 
 # Communicator construction.
@@ -51,7 +65,7 @@ class MoECommunicatorConfig:
     # Runtime mode and output layout
     mode: MoEMode = MoEMode.LATENCY
     output_layout: Optional[DispatchLayout] = None
-    # Latency rank-major sentinel; None resolves to num_experts.
+    # Latency rank-major sentinel; None resolves to -1 when emit_local_expert_ids=True else num_experts.
     invalid_token_expert_id: Optional[int] = None
 
     # Quantization defaults
@@ -66,6 +80,12 @@ class MoECommunicatorConfig:
 
     # Throughput receive-pool tuning (advanced)
     expert_alignment: int = 1
+
+    # Optional rank-major / hierarchical inter-domain tuning (all defaulted)
+    emit_local_expert_ids: bool = False
+    qps_per_peer: int = 4
+    n_tokens_per_chunk: int = 8
+    combine_inter_domain_dtype: torch.dtype = torch.float32
 
 
 # MLP-facing dispatch output.
@@ -119,6 +139,7 @@ class _ExpertMajorCombineContext:
     hidden_size: int
     src_info: torch.Tensor
     layout_range: torch.Tensor
+    native_handle: Optional[NativeDispatchHandle] = None
 
 
 @dataclass
@@ -131,6 +152,7 @@ class _RankMajorCombineContext:
     num_tokens: int
     hidden_size: int
     max_tokens_per_rank: int
+    native_handle: Optional[NativeDispatchHandle] = None
 
 
 @dataclass
@@ -138,7 +160,9 @@ class _ThroughputCombineContext:
     """Combine context for throughput output."""
 
     recv_topk_weights: Optional[torch.Tensor]
-    send_head: torch.Tensor
+    send_head: Optional[torch.Tensor] = None
+    num_tokens: int = 0
+    native_handle: Optional[NativeDispatchHandle] = None
 
 
 _CombineContext = Union[

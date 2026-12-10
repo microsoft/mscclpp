@@ -4,13 +4,15 @@
 
 from __future__ import annotations
 
+import math
 import pickle
 from typing import Any, List, Optional, Tuple, Union
 
+import mscclpp
 import numpy as np
 import torch
 
-from mscclpp.ep._cpp import DispatchDataType
+from mscclpp.ep._cpp import DispatchDataType, NativeQuantConfig
 from mscclpp.ep.types import QuantConfig
 
 
@@ -36,6 +38,36 @@ def resolve_num_blocks(
     return dispatch_blocks, combine_blocks
 
 
+def _validate_positive_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a real number")
+    result = float(value)
+    if not math.isfinite(result) or result <= 0.0:
+        raise ValueError(f"{name} must be finite and positive")
+    return result
+
+
+def unpack_scale(scale: Any) -> Tuple[Optional[float], Optional[float]]:
+    """Unpack ``scale`` into ``(dispatch_scale, combine_scale)``."""
+    if scale is None:
+        return None, None
+    if isinstance(scale, tuple):
+        if len(scale) != 2:
+            raise ValueError("quant.scale tuple must be (dispatch_scale, combine_scale)")
+        dispatch_scale = _validate_positive_float(scale[0], "quant.scale")
+        combine_scale = None if scale[1] is None else _validate_positive_float(scale[1], "quant.scale")
+        return dispatch_scale, combine_scale
+    return _validate_positive_float(scale, "quant.scale"), None
+
+
+def torch_dtype_to_mscclpp(dtype: torch.dtype) -> mscclpp.DataType:
+    if dtype == torch.float32:
+        return mscclpp.DataType.float32
+    if dtype == torch.bfloat16:
+        return mscclpp.DataType.bfloat16
+    raise ValueError("combine_inter_domain_dtype must be torch.float32 or torch.bfloat16")
+
+
 def resolve_dispatch_data_type(quant: Optional[QuantConfig]) -> DispatchDataType:
     """Resolve dispatch storage type from optional quantization metadata."""
     if quant is None:
@@ -46,17 +78,54 @@ def resolve_dispatch_data_type(quant: Optional[QuantConfig]) -> DispatchDataType
         raise TypeError("quant.format must be a DispatchDataType")
     if quant_format is None:
         raise ValueError("quant.format is required")
-    if quant_format != DispatchDataType.FP8_E4M3:
+    if quant_format not in (
+        DispatchDataType.BF16,
+        DispatchDataType.FP8_E4M3,
+        DispatchDataType.MXFP8_E4M3,
+        DispatchDataType.FP8_E4M3_STATIC,
+    ):
         raise ValueError("unsupported dispatch quantization format")
     if quant.block_scales is not None:
         raise ValueError("communicator quant config must not contain precomputed scales")
     return quant_format
 
 
+def build_native_quant_config(quant: Optional[QuantConfig]) -> NativeQuantConfig:
+    """Build C++ NativeQuantConfig from Python QuantConfig."""
+    native = NativeQuantConfig()
+    data_type = resolve_dispatch_data_type(quant)
+    native.dispatch_data_type = data_type
+    if quant is None or data_type == DispatchDataType.BF16:
+        return native
+    if data_type == DispatchDataType.FP8_E4M3_STATIC:
+        dispatch_scale, combine_scale = unpack_scale(quant.scale)
+        if dispatch_scale is None:
+            raise ValueError("FP8_E4M3_STATIC requires quant.scale")
+        if not isinstance(quant.input_mode, NativeQuantConfig.InputMode):
+            raise TypeError("quant.input_mode must be a QuantConfig.InputMode")
+        if not isinstance(quant.combine_format, DispatchDataType):
+            raise TypeError("quant.combine_format must be a DispatchDataType")
+        if quant.combine_format not in (DispatchDataType.BF16, DispatchDataType.FP8_E4M3_STATIC):
+            raise ValueError("quant.combine_format supports only BF16 or FP8_E4M3_STATIC")
+        if combine_scale is not None and quant.combine_format != DispatchDataType.FP8_E4M3_STATIC:
+            raise ValueError("combine scale requires combine_format=FP8_E4M3_STATIC")
+        native.scale = (dispatch_scale, combine_scale)
+        native.input_mode = quant.input_mode
+        native.combine_data_type = quant.combine_format
+    else:
+        if quant.scale is not None:
+            raise ValueError("quant.scale is only supported by FP8_E4M3_STATIC")
+        if quant.combine_format != DispatchDataType.BF16:
+            raise ValueError("quant.combine_format=FP8_E4M3_STATIC requires FP8_E4M3_STATIC dispatch")
+    return native
+
+
 def dispatch_scale_block_size(data_type: DispatchDataType) -> int:
     """Return the hidden-element count represented by one dispatch scale."""
     if data_type == DispatchDataType.FP8_E4M3:
         return 128
+    if data_type == DispatchDataType.MXFP8_E4M3:
+        return 32
     return 0
 
 
@@ -64,7 +133,9 @@ def dispatch_scale_dtype(data_type: DispatchDataType) -> torch.dtype:
     """Return the scale dtype for a quantized dispatch format."""
     if data_type == DispatchDataType.FP8_E4M3:
         return torch.float32
-    raise ValueError("BF16 dispatch does not have block scales")
+    if data_type == DispatchDataType.MXFP8_E4M3:
+        return torch.uint8
+    raise ValueError(f"{data_type} dispatch does not have block scales")
 
 
 def send_bytes(comm: Any, payload: bytes, peer: int, tag: int) -> None:
@@ -174,6 +245,7 @@ def tensor_from_pointer(
     storage_types = {
         torch.bfloat16: "<u2",
         torch.float8_e4m3fn: "|u1",
+        torch.uint8: "|u1",
         torch.int32: "<i4",
         torch.float32: "<f4",
     }

@@ -9,7 +9,9 @@
 #include <mscclpp/gpu_data_types.hpp>
 #include <mscclpp/memory_channel_device.hpp>
 
+#include "common/gateway.cuh"
 #include "config.hpp"
+#include "device_context.hpp"
 #include "device_helpers.cuh"
 #include "kernels.hpp"
 
@@ -18,40 +20,34 @@ namespace ep {
 
 constexpr int DispatchNWarps = 16;
 constexpr int DispatchMinNWarpsPerGroup = 8;
+
+MSCCLPP_HOST_DEVICE_INLINE constexpr int dispatchNWarpsPerGroup(int nTokens, int nBlocks) {
+  return nTokens <= nBlocks ? DispatchNWarps
+                            : (nTokens <= 2 * nBlocks ? DispatchNWarps / 2 : DispatchMinNWarpsPerGroup);
+}
+
 constexpr int DispatchMaxNWarpGroups = DispatchNWarps / DispatchMinNWarpsPerGroup;
 constexpr int DispatchNThreads = DispatchNWarps * WARP_SIZE;
 constexpr int DispatchMaxNRecvTmaWorkers = DispatchNWarps;
 constexpr int DispatchWarpGroupBarrierBase = 1;
 constexpr int DispatchSchedulerPrefixBarrier = DispatchWarpGroupBarrierBase + DispatchMaxNWarpGroups;
 constexpr int DispatchSchedulerReadyBarrier = DispatchSchedulerPrefixBarrier + 1;
+// Fixed logical-block flag slots shared by latency dispatch and rank-major combine.
+constexpr int DispatchFlagSlots = 256;
 constexpr size_t OptimizedDynamicSharedMemoryBytes = 226 * 1024;
+// Static shared memory of the BlueFlame WQE slots in every kernel that posts through a Gateway. Hierarchical kernels
+// carve it out of their dynamic shared-memory budget.
+constexpr size_t HierarchicalWqeSlotSharedBytes =
+    static_cast<size_t>(HierarchicalMaxWqeSlots) * sizeof(mscclpp::detail::GpuNetIoWqeSlot);
 constexpr size_t TmaWorkerControlBytes = DispatchMaxNWarpGroups * WARP_SIZE * sizeof(int);
 static_assert(DispatchNWarps % DispatchMinNWarpsPerGroup == 0);
+static_assert(DispatchFlagSlots >= MaxDispatchBlocks);
+static_assert(DispatchFlagSlots >= MaxWorkerBlocks);
+static_assert(DispatchFlagSlots <= DispatchNThreads);
 static_assert(sizeof(mscclpp::DeviceSemaphore) == sizeof(int));
 static_assert(alignof(mscclpp::DeviceSemaphore) <= alignof(int));
 static_assert(sizeof(mscclpp::DeviceSyncer) % sizeof(int) == 0);
 static_assert(alignof(mscclpp::DeviceSyncer) <= alignof(int));
-
-struct TransportView {
-  void* symmetricBufferBase_;
-  void* const* peerMappedBufferBases_;
-  mscclpp::BaseMemoryChannelDeviceHandle* baseMemoryChannels_;
-  int rank_;
-
-  MSCCLPP_HOST_DEVICE_INLINE explicit TransportView(const DeviceContext* context)
-      : symmetricBufferBase_(context->localBufferBase_),
-        peerMappedBufferBases_(context->peerBufferBases_),
-        baseMemoryChannels_(context->channels_),
-        rank_(context->rank_) {}
-
-  MSCCLPP_HOST_DEVICE_INLINE bool isSelf(int peerRank) const { return peerRank == rank_; }
-
-  MSCCLPP_HOST_DEVICE_INLINE void* mappedBuffer(void* localBuffer, int peerRank) const {
-    if (isSelf(peerRank)) return localBuffer;
-    const auto offset = reinterpret_cast<uint8_t*>(localBuffer) - reinterpret_cast<uint8_t*>(symmetricBufferBase_);
-    return reinterpret_cast<uint8_t*>(peerMappedBufferBases_[peerRank]) + offset;
-  }
-};
 
 MSCCLPP_HOST_DEVICE_INLINE size_t dispatchMetadataBytes(int nRanks, int nExperts) {
   return configAlign<size_t>(static_cast<size_t>(nRanks + nExperts) * sizeof(mscclpp::LL8Packet), BufferAlignmentBytes);
@@ -72,6 +68,18 @@ struct DispatchDataTypeTraits<DispatchDataType::FP8_E4M3> {
   using ScaleType = float;
 };
 
+template <>
+struct DispatchDataTypeTraits<DispatchDataType::MXFP8_E4M3> {
+  using ElementType = Fp8E4M3;
+  using ScaleType = uint8_t;
+};
+
+template <>
+struct DispatchDataTypeTraits<DispatchDataType::FP8_E4M3_STATIC> {
+  using ElementType = Fp8E4M3;
+  using ScaleType = void;
+};
+
 template <DispatchDataType DataType>
 using DispatchElementType = typename DispatchDataTypeTraits<DataType>::ElementType;
 
@@ -79,21 +87,12 @@ template <DispatchDataType DataType>
 using DispatchScaleType = typename DispatchDataTypeTraits<DataType>::ScaleType;
 
 template <DispatchDataType DataType>
-using DispatchPayloadView = PayloadView<DispatchElementType<DataType>, DispatchScaleType<DataType>>;
-
-MSCCLPP_HOST_DEVICE_INLINE constexpr bool isSupportedDispatchDataType(DispatchDataType dataType) {
-  return dataType == DispatchDataType::BF16 || dataType == DispatchDataType::FP8_E4M3;
-}
+using DispatchPayloadView = LatencyPayloadView<DispatchElementType<DataType>, DispatchScaleType<DataType>>;
 
 template <DispatchDataType DataType>
 MSCCLPP_HOST_DEVICE_INLINE size_t dispatchPayloadStride(int hidden, int nTopk, int scaleBlockSize) {
   return configAlign<size_t>(DispatchPayloadView<DataType>(hidden, nTopk, scaleBlockSize).numBytes_,
                              BufferAlignmentBytes);
-}
-
-MSCCLPP_HOST_DEVICE_INLINE constexpr int dispatchNWarpsPerGroup(int nTokens, int nBlocks) {
-  return nTokens <= nBlocks ? DispatchNWarps
-                            : (nTokens <= 2 * nBlocks ? DispatchNWarps / 2 : DispatchMinNWarpsPerGroup);
 }
 
 struct RecvTask {
@@ -105,20 +104,23 @@ static_assert(sizeof(RecvTask) % sizeof(int) == 0);
 static_assert(alignof(RecvTask) <= alignof(int));
 
 struct WorkspaceView {
+  uint32_t* dispatchFlags_;
   int* dispatchRankPayloadSlots_;
   int* dispatchRankPayloadCompletions_;
   mscclpp::DeviceSemaphore* dispatchLocalPayloadReady_;
   int* dispatchExpertCopiedCounts_;
-  uint32_t* dispatchRankReadyEpochs_;
+  uint32_t* dispatchRankReadyFlags_;
   RecvTask* dispatchRecvTasks_;
-  uint32_t* dispatchTasksReadyEpoch_;
+  uint32_t* dispatchTasksReadyFlag_;
   int* dispatchNumRecvTasks_;
-  uint32_t* combineRankReadyEpochs_;
+  uint32_t* combineRankReadyFlags_;
   mscclpp::DeviceSyncer* combineSyncer_;
   int* rankMajorSendIndices_;
 
   MSCCLPP_HOST_DEVICE_INLINE WorkspaceView(void* workspace, int nRanks, int nExperts) {
     auto* cursor = reinterpret_cast<int*>(workspace);
+    dispatchFlags_ = reinterpret_cast<uint32_t*>(cursor);
+    cursor += DispatchFlagSlots;
     dispatchRankPayloadSlots_ = cursor;
     cursor += nRanks;
     dispatchRankPayloadCompletions_ = cursor;
@@ -126,13 +128,13 @@ struct WorkspaceView {
     dispatchLocalPayloadReady_ = reinterpret_cast<mscclpp::DeviceSemaphore*>(cursor++);
     dispatchExpertCopiedCounts_ = cursor;
     cursor += nExperts;
-    dispatchRankReadyEpochs_ = reinterpret_cast<uint32_t*>(cursor);
+    dispatchRankReadyFlags_ = reinterpret_cast<uint32_t*>(cursor);
     cursor += nRanks;
     dispatchRecvTasks_ = reinterpret_cast<RecvTask*>(cursor);
     cursor += static_cast<size_t>(MaxWorkerBlocks) * sizeof(RecvTask) / sizeof(int);
-    dispatchTasksReadyEpoch_ = reinterpret_cast<uint32_t*>(cursor++);
+    dispatchTasksReadyFlag_ = reinterpret_cast<uint32_t*>(cursor++);
     dispatchNumRecvTasks_ = cursor++;
-    combineRankReadyEpochs_ = reinterpret_cast<uint32_t*>(cursor);
+    combineRankReadyFlags_ = reinterpret_cast<uint32_t*>(cursor);
     cursor += nRanks;
     combineSyncer_ = reinterpret_cast<mscclpp::DeviceSyncer*>(cursor);
     cursor += sizeof(mscclpp::DeviceSyncer) / sizeof(int);
@@ -140,51 +142,58 @@ struct WorkspaceView {
   }
 
   MSCCLPP_HOST_DEVICE_INLINE static size_t numBytes(int nRanks, int nExperts, int maxTokensPerRank, int nTopk) {
-    return static_cast<size_t>(nRanks) * sizeof(int) +       // dispatchRankPayloadSlots_
-           static_cast<size_t>(nRanks) * sizeof(int) +       // dispatchRankPayloadCompletions_
-           sizeof(mscclpp::DeviceSemaphore) +                // dispatchLocalPayloadReady_
-           static_cast<size_t>(nExperts) * sizeof(int) +     // dispatchExpertCopiedCounts_
-           static_cast<size_t>(nRanks) * sizeof(uint32_t) +  // dispatchRankReadyEpochs_
-           static_cast<size_t>(MaxWorkerBlocks) * sizeof(RecvTask) + sizeof(uint32_t) +  // dispatchTasksReadyEpoch_
+    return static_cast<size_t>(DispatchFlagSlots) * sizeof(uint32_t) +  // dispatchFlags_
+           static_cast<size_t>(nRanks) * sizeof(int) +                  // dispatchRankPayloadSlots_
+           static_cast<size_t>(nRanks) * sizeof(int) +                  // dispatchRankPayloadCompletions_
+           sizeof(mscclpp::DeviceSemaphore) +                           // dispatchLocalPayloadReady_
+           static_cast<size_t>(nExperts) * sizeof(int) +                // dispatchExpertCopiedCounts_
+           static_cast<size_t>(nRanks) * sizeof(uint32_t) +             // dispatchRankReadyFlags_
+           static_cast<size_t>(MaxWorkerBlocks) * sizeof(RecvTask) + sizeof(uint32_t) +  // dispatchTasksReadyFlag_
            sizeof(int) +                                                                 // dispatchNumRecvTasks_
-           static_cast<size_t>(nRanks) * sizeof(uint32_t) +                              // combineRankReadyEpochs_
+           static_cast<size_t>(nRanks) * sizeof(uint32_t) +                              // combineRankReadyFlags_
            sizeof(mscclpp::DeviceSyncer) +                                               // combineSyncer_
            static_cast<size_t>(maxTokensPerRank) * nTopk * sizeof(int);                  // rankMajorSendIndices_
   }
 };
 
-struct KernelConfigCache {
-  int deviceId_ = -1;
-  size_t dynamicSharedBytes_ = 0;
-  int residentBlocks_ = 0;
-};
-
-template <typename Kernel>
-inline int configureKernel(Kernel kernel, int nThreads, size_t dynamicSharedBytes, const DeviceContext& context,
-                           KernelConfigCache& cache) {
-  if (cache.deviceId_ != context.deviceId_ || cache.dynamicSharedBytes_ < dynamicSharedBytes) {
-    cudaFuncAttributes attributes;
-    CUDA_CHECK(cudaFuncGetAttributes(&attributes, kernel));
-    EP_HOST_ASSERT(dynamicSharedBytes + attributes.sharedSizeBytes <=
-                   static_cast<size_t>(context.maxSharedMemoryPerBlock_));
-    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    static_cast<int>(dynamicSharedBytes)));
-    int blocksPerSm;
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSm, kernel, nThreads, dynamicSharedBytes));
-    cache.deviceId_ = context.deviceId_;
-    cache.dynamicSharedBytes_ = dynamicSharedBytes;
-    cache.residentBlocks_ = blocksPerSm * context.numSms_;
-  }
-  return cache.residentBlocks_;
+#if defined(MSCCLPP_DEVICE_COMPILE)
+MSCCLPP_DEVICE_INLINE uint32_t getDispatchFlag(const WorkspaceView& workspaceView) {
+  return workspaceView.dispatchFlags_[static_cast<int>(blockIdx.x)];
 }
+
+MSCCLPP_DEVICE_INLINE void updateDispatchFlag(WorkspaceView& workspaceView, uint32_t flag) {
+  // Every thread snapshots its block's slot before reaching this barrier, so
+  // thread 0 cannot publish the next value while a late warp is still loading.
+  __syncthreads();
+
+  const int block = static_cast<int>(blockIdx.x);
+  const int thread = static_cast<int>(threadIdx.x);
+  if (thread == 0) {
+    workspaceView.dispatchFlags_[block] = flag;
+  }
+  if (block == 0 && thread >= static_cast<int>(gridDim.x) && thread < DispatchFlagSlots) {
+    workspaceView.dispatchFlags_[thread] = flag;
+  }
+}
+#endif  // defined(MSCCLPP_DEVICE_COMPILE)
 
 MSCCLPP_HOST_DEVICE_INLINE size_t workspaceBytes(int nRanks, int nExperts, int maxTokensPerRank, int nTopk) {
   return WorkspaceView::numBytes(nRanks, nExperts, maxTokensPerRank, nTopk);
 }
 
-MSCCLPP_HOST_DEVICE_INLINE size_t dispatchSharedControlBytes(int nRanks) {
+MSCCLPP_HOST_DEVICE_INLINE int dispatchSharedSendSlots(int nRanks) {
   constexpr int NSendSlots = DispatchMaxNWarpGroups * WARP_SIZE;
-  const int nSlots = nRanks > NSendSlots ? nRanks : NSendSlots;
+  return nRanks > NSendSlots ? nRanks : NSendSlots;
+}
+
+MSCCLPP_HOST_DEVICE_INLINE constexpr size_t dispatchSharedControlBytes(int nRanks, bool hierarchical = false) {
+  constexpr int NSendSlots = DispatchMaxNWarpGroups * WARP_SIZE;
+  // Hierarchical dispatch appends per-connection remote token counts after the per-rank counts. Its producers also
+  // reuse the region before receiving, as per-group scratch for each token's remote indices.
+  constexpr int NProduceScratchSlots = HierarchicalMaxProduceGroups * HierarchicalMaxRemoteDomains;
+  const int counts = nRanks + (hierarchical ? HierarchicalMaxRemoteDomains : 0);
+  int nSlots = counts > NSendSlots ? counts : NSendSlots;
+  if (hierarchical && nSlots < NProduceScratchSlots) nSlots = NProduceScratchSlots;
   return configAlign<size_t>(static_cast<size_t>(nSlots) * sizeof(int), BufferAlignmentBytes);
 }
 
@@ -210,15 +219,95 @@ MSCCLPP_HOST_DEVICE_INLINE size_t dispatchRecvTmaBytes() {
   return static_cast<size_t>(NWorkers) * (tileBytes + sizeof(mscclpp::BulkBarrier));
 }
 
-template <int Hidden, DispatchDataType DataType, int ScaleBlockSize>
+template <int Hidden, DispatchDataType DataType>
+MSCCLPP_HOST_DEVICE_INLINE constexpr int hierarchicalForwardWarps() {
+  static_assert(Hidden % 128 == 0);
+  constexpr size_t HiddenBytes = static_cast<size_t>(Hidden) * sizeof(DispatchElementType<DataType>);
+  constexpr size_t ScaleBytes = DataType == DispatchDataType::MXFP8_E4M3 ? Hidden / 32 : 0;
+  // The BlueFlame WQE slots plus 1 KiB for the kernel's other static shared arrays.
+  constexpr size_t StaticSharedHeadroomBytes = HierarchicalWqeSlotSharedBytes + 1024;
+  constexpr size_t AvailableBytes = OptimizedDynamicSharedMemoryBytes - StaticSharedHeadroomBytes -
+                                    dispatchSharedControlBytes(MaxNumRanks, /*hierarchical=*/true);
+  constexpr int MaxSlots = static_cast<int>(AvailableBytes / sizeof(WarpForwardWorkspace<HiddenBytes, ScaleBytes>));
+  static_assert(MaxSlots >= 1);
+  return MaxSlots < DispatchNWarps ? MaxSlots : DispatchNWarps;
+}
+
+template <int Hidden, DispatchDataType DataType>
+MSCCLPP_HOST_DEVICE_INLINE constexpr int hierarchicalMaxProduceGroups() {
+  constexpr int NSlots = hierarchicalForwardWarps<Hidden, DataType>();
+  int nGroups = HierarchicalMaxProduceGroups;
+  while (nGroups > 1 && (nGroups > NSlots || DispatchNWarps % nGroups != 0)) {
+    nGroups /= 2;
+  }
+  return nGroups;
+}
+
+template <int Hidden, DispatchDataType DataType>
+MSCCLPP_HOST_DEVICE_INLINE constexpr size_t hierarchicalDispatchTmaBytes() {
+  static_assert(Hidden % 128 == 0);
+  constexpr size_t HiddenBytes = static_cast<size_t>(Hidden) * sizeof(DispatchElementType<DataType>);
+  constexpr size_t ScaleBytes = DataType == DispatchDataType::MXFP8_E4M3 ? Hidden / 32 : 0;
+  return static_cast<size_t>(hierarchicalForwardWarps<Hidden, DataType>()) *
+         sizeof(WarpForwardWorkspace<HiddenBytes, ScaleBytes>);
+}
+
+template <int Hidden, DispatchDataType DataType, int ScaleBlockSize, bool Hierarchical = false>
 MSCCLPP_HOST_DEVICE_INLINE size_t dispatchSharedBytes(int nRanks, int nExperts, int nTopk) {
-  const size_t controlBytes = dispatchSharedControlBytes(nRanks);
-  const size_t sendBytes = dispatchSendTmaBytes<Hidden, DataType, ScaleBlockSize>(nTopk);
-  const size_t recvBytes = dispatchRecvTmaBytes<Hidden, DataType>();
+  const size_t controlBytes = dispatchSharedControlBytes(nRanks, Hierarchical);
+  const size_t sendBytes = Hierarchical ? hierarchicalDispatchTmaBytes<Hidden, DataType>()
+                                        : dispatchSendTmaBytes<Hidden, DataType, ScaleBlockSize>(nTopk);
+  const size_t recvBytes = Hierarchical ? 0 : dispatchRecvTmaBytes<Hidden, DataType>();
   const size_t tmaBytes = controlBytes + (sendBytes > recvBytes ? sendBytes : recvBytes);
   const size_t metadataBytes = static_cast<size_t>(nRanks + nExperts) * sizeof(int);
   return tmaBytes > metadataBytes ? tmaBytes : metadataBytes;
 }
+
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && MSCCLPP_BULK_AVAILABLE
+
+// Dispatch gateway of connection @p connIdx: sends compact tokens from this rank's send buffer to the connection's rail
+// peer and forwards the tokens that the rail peer sends to this rank within this domain.
+MSCCLPP_DEVICE_INLINE Gateway makeDispatchGateway(const TransportView& transport, const HierarchicalDeviceContext& ctx,
+                                                  int connIdx, size_t tokenBytes) {
+  EP_DEVICE_ASSERT(connIdx >= 0 && connIdx < ctx.nConnections());
+  const int reverseConnIdx = ctx.reverseConnIdx(connIdx);
+  const Gateway::Connection endpoint{
+      .peerRank = ctx.connectionPeerRank(connIdx),
+      .connIdx = connIdx,
+      .sendBuffer = ctx.dispatchSendBuffer(connIdx),
+      .recvBuffer = ctx.dispatchRecvBuffer(connIdx),
+      .qpSignals = ctx.dispatchControl_[connIdx].qpSignals,
+      .completionSignal = &ctx.dispatchControl_[connIdx].completionSignal,
+      .remoteRecvBuffer = ctx.dispatchRecvBuffer(reverseConnIdx),
+      .remoteQpSignals = ctx.dispatchControl_[reverseConnIdx].qpSignals,
+      .remoteCompletionSignal = &ctx.dispatchControl_[reverseConnIdx].completionSignal,
+  };
+  return Gateway(transport, endpoint, ctx.nTokensPerChunk_, tokenBytes,
+                 ctx.dispatchScratch_->chunkReadySignals + static_cast<size_t>(connIdx) * ctx.nChunks(), nullptr,
+                 &ctx.dispatchScratch_->forwardComplete[connIdx]);
+}
+
+// Combine gateway of connection @p connIdx: sends this domain's partial sums for tokens received from the connection's
+// rail peer back to it and polls the partial sums that the rail peer returns for this rank's tokens.
+MSCCLPP_DEVICE_INLINE Gateway makeCombineGateway(const TransportView& transport, const HierarchicalDeviceContext& ctx,
+                                                 int connIdx, size_t tokenBytes) {
+  EP_DEVICE_ASSERT(connIdx >= 0 && connIdx < ctx.nConnections());
+  const int reverseConnIdx = ctx.reverseConnIdx(connIdx);
+  const size_t chunkOffset = static_cast<size_t>(connIdx) * ctx.nChunks();
+  const Gateway::Connection endpoint{
+      .peerRank = ctx.connectionPeerRank(connIdx),
+      .connIdx = connIdx,
+      .sendBuffer = ctx.combineSendBuffer(connIdx),
+      .recvBuffer = ctx.combineRecvBuffer(connIdx),
+      .qpSignals = ctx.combineControl_[connIdx].qpSignals,
+      .remoteRecvBuffer = ctx.combineRecvBuffer(reverseConnIdx),
+      .remoteQpSignals = ctx.combineControl_[reverseConnIdx].qpSignals,
+  };
+  return Gateway(transport, endpoint, ctx.nTokensPerChunk_, tokenBytes, ctx.combineChunkReady_ + chunkOffset,
+                 ctx.combineChunkLoadReady_ + chunkOffset);
+}
+
+#endif  // defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && MSCCLPP_BULK_AVAILABLE
 
 }  // namespace ep
 }  // namespace mscclpp

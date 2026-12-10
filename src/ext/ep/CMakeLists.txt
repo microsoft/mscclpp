@@ -1,28 +1,15 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
-
-include(FetchContent)
-if(NOT TARGET nanobind-static AND NOT TARGET nanobind)
-    FetchContent_Declare(
-        nanobind
-        GIT_REPOSITORY https://github.com/wjakob/nanobind.git
-        GIT_TAG v1.9.2
-    )
-    FetchContent_MakeAvailable(nanobind)
-endif()
-
 set(_mscclpp_ep_gpu_archs "")
 get_property(_mscclpp_requested_gpu_archs CACHE MSCCLPP_GPU_ARCHS PROPERTY VALUE)
+# EP kernels require SM90 or newer.
 if(_mscclpp_requested_gpu_archs)
     foreach(_arch IN LISTS MSCCLPP_GPU_ARCHS)
         if(_arch STREQUAL "native")
-            foreach(_native_arch IN LISTS NVIDIA_GPU_ARCHS)
-                if(_native_arch GREATER_EQUAL 90)
-                    list(APPEND _mscclpp_ep_gpu_archs "${_native_arch}")
-                endif()
-            endforeach()
+            if(NVIDIA_GPU_ARCH AND NVIDIA_GPU_ARCH GREATER_EQUAL 90)
+                list(APPEND _mscclpp_ep_gpu_archs native)
+            endif()
         else()
             string(REGEX MATCH "^[0-9]+" _arch_num "${_arch}")
             if(_arch_num AND _arch_num GREATER_EQUAL 90)
@@ -31,6 +18,12 @@ if(_mscclpp_requested_gpu_archs)
         endif()
     endforeach()
 else()
+    if(NVIDIA_FOUND AND NVIDIA_GPU_ARCH LESS 90)
+        message(STATUS
+            "Skipping the EP extension because the detected native CUDA "
+            "architecture is ${NVIDIA_GPU_ARCH}, below the required 90.")
+        return()
+    endif()
     list(APPEND _mscclpp_ep_gpu_archs 90)
     if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.8)
         list(APPEND _mscclpp_ep_gpu_archs 100 100a)
@@ -48,23 +41,42 @@ endif()
 list(REMOVE_DUPLICATES _mscclpp_ep_gpu_archs)
 message(STATUS "EP CUDA architectures: ${_mscclpp_ep_gpu_archs}")
 
-file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS *.cc *.cpp *.cu)
+set(MSCCLPP_EP_SOURCES
+    combine/direct_send_combine.cu
+    combine/rank_local_reduce_combine.cu
+    combine/throughput_reduce_combine.cu
+    dispatch/expert_major_dispatch.cu
+    dispatch/rank_major_dispatch.cu
+    dispatch/throughput_dispatch.cu
+    dispatch/throughput_prepare.cu
+    combine/hierarchical_combine.cu
+    dispatch/hierarchical_dispatch.cu
+    latency.cc
+    moe_runtime.cc
+    throughput.cc
+)
 
-nanobind_add_module(mscclpp_ep_cpp ${SOURCES})
+add_library(mscclpp_ep SHARED ${MSCCLPP_EP_SOURCES})
 
-target_include_directories(mscclpp_ep_cpp PRIVATE
+target_include_directories(mscclpp_ep PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src/core/include
     ${GPU_INCLUDE_DIRS}
 )
-target_link_libraries(mscclpp_ep_cpp PRIVATE mscclpp ${GPU_LIBRARIES} Threads::Threads)
-target_compile_definitions(mscclpp_ep_cpp PRIVATE MSCCLPP_USE_CUDA)
+target_link_libraries(mscclpp_ep PUBLIC mscclpp)
+target_link_libraries(mscclpp_ep PRIVATE ${GPU_LIBRARIES} Threads::Threads)
+target_compile_definitions(mscclpp_ep PRIVATE MSCCLPP_USE_CUDA)
 
-set_target_properties(mscclpp_ep_cpp PROPERTIES
+set_target_properties(mscclpp_ep PROPERTIES
     CUDA_ARCHITECTURES "${_mscclpp_ep_gpu_archs}"
-    INSTALL_RPATH "\$ORIGIN/lib"
+    LINKER_LANGUAGE CXX
+    POSITION_INDEPENDENT_CODE ON
+    INSTALL_RPATH "\$ORIGIN"
+    VERSION ${MSCCLPP_VERSION}
+    SOVERSION ${MSCCLPP_SOVERSION}
 )
 
-install(TARGETS mscclpp_ep_cpp LIBRARY DESTINATION .)
+install(TARGETS mscclpp_ep
+    LIBRARY DESTINATION ${INSTALL_PREFIX}/lib)

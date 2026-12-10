@@ -177,6 +177,24 @@ def parse_args() -> argparse.Namespace:
         help="MSCCL++ latency combine mode (direct_send is bit-exact; rank_local_reduce is faster).",
     )
     p.add_argument(
+        "--qps-per-peer",
+        type=int,
+        default=4,
+        help="MSCCL++ hierarchical inter-domain RDMA QPs per remote peer (1-4).",
+    )
+    p.add_argument(
+        "--n-tokens-per-chunk",
+        type=int,
+        default=8,
+        help="MSCCL++ hierarchical inter-domain tokens per RDMA chunk (1-128).",
+    )
+    p.add_argument(
+        "--combine-inter-domain-dtype",
+        choices=("fp32", "bf16"),
+        default="fp32",
+        help="MSCCL++ hierarchical inter-domain combine partial-sum wire format (fp32 or bf16).",
+    )
+    p.add_argument(
         "--cuda-graph",
         action="store_true",
         help="capture dispatch and combine as one CUDA graph and replay it in the timed loop.",
@@ -221,6 +239,10 @@ def parse_args() -> argparse.Namespace:
         raise SystemExit("--num-sms must be non-negative")
     if args.iters_per_graph <= 0:
         raise SystemExit("--iters-per-graph must be positive")
+    if not 1 <= args.qps_per_peer <= 4:
+        raise SystemExit("--qps-per-peer must be in [1, 4]")
+    if not 1 <= args.n_tokens_per_chunk <= 128:
+        raise SystemExit("--n-tokens-per-chunk must be in [1, 128]")
     if not args.cuda_graph:
         # Grouping only applies to graph capture; treat as 1 for eager runs so the
         # non-1 default does not error a plain (non-graph) benchmark.
@@ -737,16 +759,18 @@ def main() -> None:
             )
         finally:
             torch.cuda.synchronize()
-            # Drop the replay closures and the captured graph BEFORE teardown frees
+            # Drop the replay closures, setup dict, and captured graph BEFORE teardown frees
             # the buffers/handles the graph captured.
             dispatch_fn = combine_fn = None
+            ops = spec = None
             graph = None
             teardown()
             comm.Barrier()
-    if os.environ.get("EP_BOOTSTRAP") == "torch":
+    if nccl_barrier is not None or os.environ.get("EP_BOOTSTRAP") == "torch":
         import torch.distributed as dist
 
-        dist.destroy_process_group()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
