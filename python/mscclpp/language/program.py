@@ -5,7 +5,6 @@ from mscclpp.language.collectives import Collective
 from mscclpp.language.internal.globals import set_program
 from mscclpp.language.internal.types import BufferType, RemoteBuffer, ChannelType
 from mscclpp.language.internal.gpu import Gpu
-from mscclpp.language.internal.operations import BarrierOperation
 from mscclpp.language.channel import *
 from mscclpp.language.rank import Semaphore
 from mscclpp.language.collectives import *
@@ -172,7 +171,6 @@ class CollectiveProgram:
         This method is called when entering the 'with' statement and registers
         this program as the active program in the global context.
         """
-        BarrierOperation.reset()
         set_program(self)
         return self
 
@@ -205,6 +203,9 @@ class CollectiveProgram:
 
     def add_semaphore(self, semaphore):
         self.gpus[semaphore.rank].add_semaphore(semaphore)
+
+    def get_barrier_id(self, rank: int, tb_list: List[int]) -> int:
+        return self.gpus[rank].get_barrier_id(tb_list)
 
     def add_operation(self, rank, tb, operation):
         if self.loop_context != None:

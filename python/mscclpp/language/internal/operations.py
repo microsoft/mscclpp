@@ -359,25 +359,10 @@ class WaitOperation(BaseOperation):
 
 
 class BarrierOperation(BaseOperation):
-    __current_barriers = []
-
-    @classmethod
-    def reset(cls):
-        cls.__current_barriers.clear()
-
-    def __init__(self, rank: int, tb_list: List[int]):
-        for _ in range(len(BarrierOperation.__current_barriers), rank + 1):
-            BarrierOperation.__current_barriers.append({})
-        barrier_info = BarrierOperation.BarrierInfo(tb_list)
-
-        if barrier_info not in BarrierOperation.__current_barriers[rank]:
-            self.barrier_id = len(BarrierOperation.__current_barriers[rank])
-            BarrierOperation.__current_barriers[rank][barrier_info] = self.barrier_id
-        else:
-            self.barrier_id = BarrierOperation.__current_barriers[rank][barrier_info]
-
+    def __init__(self, barrier_id: int, num_threadblocks: int):
         super().__init__(Instruction.barrier)
-        self.barrier_info = barrier_info
+        self.barrier_id = barrier_id
+        self.num_threadblocks = num_threadblocks
 
     def shift_ids(self, instance, num_instances, replication_function):
         self.barrier_id = replication_function(self.barrier_id, instance, num_instances)
@@ -394,19 +379,9 @@ class BarrierOperation(BaseOperation):
     def to_dict(self):
         result = {"name": self.name.value}
         result["barrier_id"] = self.barrier_id
-        result["num_threadblocks"] = len(self.barrier_info.tb_list)
+        result["num_threadblocks"] = self.num_threadblocks
 
         return result
-
-    class BarrierInfo:
-        def __init__(self, tb_list):
-            self.tb_list = tb_list
-
-        def __eq__(self, other):
-            return self.tb_list == other.tb_list
-
-        def __hash__(self):
-            return hash(tuple(self.tb_list))
 
 
 class FlushOperation(BaseOperation):

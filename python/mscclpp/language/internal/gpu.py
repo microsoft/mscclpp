@@ -22,6 +22,10 @@ class Gpu:
 
     _channels: dict = field(default_factory=dict, init=False)
     _nvls_channels: list = field(default_factory=list, init=False)
+    _barriers: dict = field(default_factory=dict, init=False)
+
+    def get_barrier_id(self, tb_list: List[int]) -> int:
+        return self._barriers.setdefault(tuple(tb_list), len(self._barriers))
 
     def add_channel(self, channel):
         if channel.channel_type == ChannelType.switch:
