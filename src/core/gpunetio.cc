@@ -246,17 +246,19 @@ detail::GpuNetIoImmediateDeviceHandle GpuNetIoConnection::getImmediateBackendInf
   if (memories.empty() || memories.size() > 4096) {
     THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires 1..4096 registered GPU regions");
   }
-  std::vector<detail::ImmediateRegion> regions;
-  for (const auto& [memory, bytes] : memories) {
-    regions.push_back({memory->info().addr, bytes, htobe32(memory->info().rkey)});
+  if (immediateRegistries_.empty() || immediateRegistries_.back().memories != memories) {
+    std::vector<detail::ImmediateRegion> regions;
+    for (const auto& [memory, bytes] : memories) {
+      regions.push_back({memory->info().addr, bytes, htobe32(memory->info().rkey)});
+    }
+    auto registry = detail::gpuCallocShared<detail::ImmediateRegion>(regions.size());
+    MSCCLPP_CUDATHROW(
+        cudaMemcpy(registry.get(), regions.data(), regions.size() * sizeof(regions[0]), cudaMemcpyHostToDevice));
+    immediateRegistries_.push_back({std::move(memories), std::move(registry)});
   }
-  auto registry = detail::gpuCallocShared<detail::ImmediateRegion>(regions.size());
-  MSCCLPP_CUDATHROW(
-      cudaMemcpy(registry.get(), regions.data(), regions.size() * sizeof(regions[0]), cudaMemcpyHostToDevice));
-  handle.regions = registry.get();
-  handle.regionCount = static_cast<uint32_t>(regions.size());
-  immediateRegistries_.push_back(std::move(registry));
-  for (const auto& [memory, bytes] : memories) immediateMemories_.push_back(memory);
+  const auto& registry = immediateRegistries_.back();
+  handle.regions = registry.regions.get();
+  handle.regionCount = static_cast<uint32_t>(registry.memories.size());
 #endif
   return handle;
 }

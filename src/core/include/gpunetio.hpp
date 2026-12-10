@@ -113,9 +113,13 @@ class GpuNetIoConnection : public BaseConnection {
   bool implicitVisibility_ = false;
   std::atomic<bool> semaphoreBound_{false};
 #if defined(MSCCLPP_GPUNETIO_SDK)
+  struct ImmediateRegistry {
+    std::vector<std::pair<std::shared_ptr<IbMemory>, size_t>> memories;
+    std::shared_ptr<detail::ImmediateRegion> regions;
+  };
   mutable std::mutex immediateRegistryMutex_;
-  mutable std::vector<std::shared_ptr<detail::ImmediateRegion>> immediateRegistries_;
-  mutable std::vector<std::shared_ptr<IbMemory>> immediateMemories_;
+  // Device handles borrow these immutable generations, including their memory registrations.
+  mutable std::vector<ImmediateRegistry> immediateRegistries_;
 #endif
 };
 

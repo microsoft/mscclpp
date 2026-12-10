@@ -798,6 +798,7 @@ IbMr::~IbMr() {}
 IbMrInfo IbMr::getInfo() const { return IbMrInfo(); }
 const void* IbMr::getBuff() const { return nullptr; }
 uint32_t IbMr::getLkey() const { return 0; }
+ibv_pd* IbMr::getPd() const { return nullptr; }
 
 IbQp::~IbQp() {}
 void IbQp::rtr(const IbQpInfo& /*info*/) {}
