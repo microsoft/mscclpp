@@ -65,8 +65,10 @@ class Gateway {
         tokenBytes_(tokenBytes),
         chunkReadySignals_(chunkReadySignals),
         chunkLoadReadySignals_(chunkLoadReadySignals),
-        forwardComplete_(forwardComplete),
-        wqeSlotBase_(connection.connIdx * transport.portChannelCtx_ -> numQpsPerPeer) {}
+        forwardComplete_(forwardComplete) {
+    // Assigned here rather than in the initializer list, where clang-format 18 misformats '->' as ' -> '.
+    wqeSlotBase_ = connection.connIdx * transport.portChannelCtx_->numQpsPerPeer;
+  }
 
   MSCCLPP_DEVICE_INLINE int peerRank() const { return connection_.peerRank; }
   MSCCLPP_DEVICE_INLINE size_t tokenBytes() const { return tokenBytes_; }
