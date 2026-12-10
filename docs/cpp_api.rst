@@ -253,7 +253,7 @@ Port extraction throws ``Error`` with ``ErrorCode::InvalidUsage`` for unassigned
 binding state, moved semaphores, or invalid Device registrations. Host registry ID0 is valid.
 Copies share semaphore/counter ownership and retain memory bindings. Same-backend base-only replacement
 requires compatible proxy/connection/regions; prefer whole-owner assignment to rebind.
-``channel.deviceHandle<B>()`` and ``mscclpp::deviceHandle<Channel, B>(channel)`` require an explicit
+``channel.deviceHandle<B>()`` and ``mscclpp::deviceHandle<B>(channel)`` require an explicit
 ``PortChannelBackend`` template argument. In device-pointer positions, use ``PortChannelDeviceHandle<>*``
 (or ``BasePortChannelDeviceHandle<>*``). ``SmChannelDeviceHandle`` is a deprecated alias for
 ``MemoryChannelDeviceHandle``.

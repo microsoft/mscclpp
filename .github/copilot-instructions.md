@@ -51,8 +51,9 @@ For building a Python package (select the matching platform extra: `cuda12`, `cu
 python3 -m pip install -e ".[cuda12]"
 ```
 
-For Python tests after building the package:
+For Python tests (build the native test extension with `MSCCLPP_BUILD_TESTS=ON`):
 ```bash
+CMAKE_ARGS="-DMSCCLPP_BUILD_TESTS=ON" python3 -m pip install -e ".[cuda12,test]"
 # Run tests with 8 GPUs - adjust the number as needed
 mpirun -np 8 python3 -m pytest ./python/test/test_mscclpp.py -vx
 ```
