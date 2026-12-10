@@ -148,13 +148,9 @@ struct MemoryDevice2DeviceSemaphoreDeviceHandle {
 /// Used by a PortChannel in device mode, which posts the signals; this handle holds the token state on both sides.
 struct PortDevice2DeviceSemaphoreDeviceHandle {
 #if defined(MSCCLPP_DEVICE_COMPILE)
-  /// Poll if the remote device has signaled.
-  /// @return true if the remote device has signaled.
-  MSCCLPP_DEVICE_INLINE bool poll() {
-    bool signaled = (loadInbound() > loadExpectedInbound());
-    if (signaled) incExpectedInbound();
-    return signaled;
-  }
+  /// Try to consume one signal from the remote device.
+  /// @return true if this caller claimed a signal.
+  MSCCLPP_DEVICE_INLINE bool poll() { return detail::pollSemaphore(*this); }
 
   /// Wait for the remote device to signal.
   /// @param maxSpinCount The maximum number of spin counts before asserting. Never assert if negative.
