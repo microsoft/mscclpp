@@ -3,19 +3,14 @@
 We provide Python API which helps to initialize and set up the channel easily.
 In this tutorial, you will write a simple program to initialize communication between eight GPUs using MSCCL++ Python API.
 
-Internal backend checks use `mscclpp._mscclpp.is_hip`, a boolean set when the native
-extension is built: `True` for HIP/ROCm and `False` for CUDA. Reading this flag does
-not initialize a GPU or require a visible device.
-
-Shared CUDA/HIP runtime helpers are available in `mscclpp.gpu`, including device
-queries, synchronization, streams, events, and graph capture. They use the backend
-selected by the native build and initialize the Python runtime on first use.
+MSCCL++ automatically selects the CUDA or HIP/ROCm backend compiled into the
+native extension. Shared CUDA/HIP runtime helpers are available in `mscclpp.gpu`,
+including device queries, synchronization, streams, events, and graph capture.
+They initialize the Python runtime on first use.
 `gpu.get_device_properties(device_id)` returns `(props,)` on both backends and
-checks runtime errors; the HIP helper allocates the required output structure internally.
-The benchmarks use these helpers directly, as does `mscclpp.utils.get_device_arch()`
-when querying the current device.
-`GpuBuffer` also uses them for device selection, pointer queries, transfers, and
-stream synchronization.
+checks runtime errors. `mscclpp.utils.get_device_arch()` and `GpuBuffer` use
+these helpers for device selection, pointer queries, transfers, and stream
+synchronization.
 
 ## Setup Channel with Python API
 
@@ -96,9 +91,9 @@ The final argument to `Kernel.launch_kernel()` accepts an integer CUDA/HIP strea
 pointer, a PyTorch stream, or `None` for the default stream.
 
 Kernel loading and launching use `cuda-bindings` on CUDA and `hip-python` on ROCm,
-selected by `mscclpp._mscclpp.is_hip`. CUDA initializes the current device's runtime
-context before loading a module. Failed driver calls raise `RuntimeError` with the
-API name and error code.
+matching the backend compiled into MSCCL++. CUDA initializes the current device's
+runtime context before loading a module. Failed driver calls raise `RuntimeError`
+with the API name and error code.
 
 `pack()` extracts pointers from NumPy arrays, PyTorch tensors, and GPU arrays that
 expose an integer `array.data.ptr`, including `GpuBuffer`. The packing implementation
@@ -174,9 +169,6 @@ retain `owner`, which must keep the memory alive; the wrapper does not free the
 pointer itself. Transfers use the device associated with the pointer.
 Null-backed empty storage (`from_ptr(0, 0, owner)`) uses the current device on its
 first device lookup, including `to_torch()`, and retains that device for later use.
-The internal `get_flag_buffer()` uses this path to return a cached `uint32`
-`GpuBuffer` over the same native flag allocation used by C++/NCCL, preserving its
-contents and ownership rather than creating a separate Python allocation.
 
 `buffer.to_torch()` returns a zero-copy PyTorch tensor sharing the same GPU
 memory. It preserves shape, dtype, device, and strides, including slices and

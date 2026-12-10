@@ -1,3 +1,0 @@
-# Advanced Connections
-
-TBU

@@ -6,14 +6,6 @@
 [![Docs Build](https://github.com/microsoft/mscclpp/actions/workflows/doc-build.yml/badge.svg)](https://microsoft.github.io/mscclpp/)
 [![codecov](https://codecov.io/gh/microsoft/mscclpp/graph/badge.svg?token=DAV9DGHAY2)](https://codecov.io/gh/microsoft/mscclpp)
 
-| Testing Pipelines        | Build Status      |
-|--------------------------|-------------------|
-| Unit Tests (CUDA)        | [![Build Status](https://msazure.visualstudio.com/One/_apis/build/status%2FCustom%2FMSCCLPP%2Fmscclpp-ut?branchName=main&jobName=UnitTestH100)](https://msazure.visualstudio.com/One/_build/latest?definitionId=398325&branchName=main) |
-| Unit Tests (ROCm)        | [![Build Status](https://msazure.visualstudio.com/One/_apis/build/status%2FCustom%2FMSCCLPP%2Fmscclpp-ut?branchName=main&jobName=UnitTestMI300X)](https://msazure.visualstudio.com/One/_build/latest?definitionId=398325&branchName=main) |
-| Integration Tests (CUDA) | [![Build Status](https://msazure.visualstudio.com/One/_apis/build/status%2FCustom%2FMSCCLPP%2Fmscclpp-test?branchName=main&jobName=Integration%20test%20H100)](https://msazure.visualstudio.com/One/_build/latest?definitionId=398479&branchName=main) |
-| NCCL Tests               | [![Build Status](https://msazure.visualstudio.com/One/_apis/build/status%2FCustom%2FMSCCLPP%2Fmscclpp-nccl?repoName=microsoft%2Fmscclpp&branchName=main&jobName=Run%20MSCCLPP%20over%20NCCL%20Test%20(H100))](https://msazure.visualstudio.com/One/_build/latest?definitionId=320665&repoName=microsoft%2Fmscclpp&branchName=main) |
-| RCCL Tests               | [![Build Status](https://msazure.visualstudio.com/One/_apis/build/status%2FCustom%2FMSCCLPP%2Fmscclpp-rccl?branchName=main&jobName=Run%20MSCCLPP%20over%20RCCL%20Test%20(MI300X))](https://msazure.visualstudio.com/One/_build/latest?definitionId=448013&branchName=main) |
-
 A GPU-driven communication stack for scalable AI applications.
 
 | [Quick Start](https://microsoft.github.io/mscclpp/quickstart.html)
@@ -37,6 +29,20 @@ The following highlight the key features of MSCCL++.
 * **1-sided 0-copy synchronous and asynchronous abstracts.** MSCCL++ provides fine-grained synchronous and asynchronous 0-copy 1-sided abstracts for communication primitives such as `put()`, `get()`, `signal()`, `flush()`, and `wait()`. The 1-sided abstractions allows a user to asynchronously `put()` their data on the remote GPU as soon as it is ready without requiring the remote side to issue any receive instruction. This enables users to easily implement flexible communication logics, such as overlapping communication with computation, or implementing customized collective communication algorithms without worrying about potential deadlocks. Additionally, the 0-copy capability enables MSCCL++ to directly transfer data between user's buffers without using intermediate internal buffers which saves GPU bandwidth and memory capacity.
 
 * **Unified abstractions for different interconnection hardware.** MSCCL++ provides consistent abstractions regardless of the location of the remote GPU (either on the local node or on a remote node) or the underlying link (either NVLink/xGMI or InfiniBand). This simplifies the code for inter-GPU communication, which is often complex due to memory ordering of GPU/CPU read/writes and therefore, is error-prone.
+
+## Getting Started
+
+Install the Python package with your platform extra (`cuda12`, `cuda13`, `rocm6`, or `rocm7`) or build the C++ libraries from source (see [Quick Start](./docs/quickstart.md)):
+
+```bash
+python3 -m pip install ".[cuda12]"
+```
+
+Main entry points:
+- **Primitives & Tutorials**: [C++ & Python tutorials](./docs/tutorials.rst), [GPUNetIO device-initiated RDMA](./docs/guide/gpunetio.md), and [SwitchChannel NVLS example](./examples/tutorials/05-switch-channel).
+- **MSCCL++ DSL**: [DSL Quick Start](./docs/dsl/quick_start.md) and [PyTorch integration](./docs/guide/mscclpp-torch-integration.md).
+- **NCCL / RCCL Drop-in API**: [NCCL/RCCL benchmark & shim setup](./docs/quickstart.md#ncclrccl-benchmark-over-msccl).
+- **Expert-Parallel (MoE)**: [`mscclpp.ep` Python interface](./python/mscclpp/ep/README.md) and [unified MoE/EP benchmark](./python/mscclpp_benchmark/moe_bench/README.md).
 
 ## Performance
 
@@ -89,11 +95,13 @@ __device__ void barrier() {
 
 MSCCL++ provides consistent interfaces, i.e., the above interfaces are used regardless of the location of the remote GPU (either on the local node or on a remote node) or the underlying link (either NVLink/xGMI or InfiniBand).
 
-### PortChannel and MemoryChannel
+### PortChannel, MemoryChannel, and SwitchChannel
 
-MSCCL++ delivers two types of channels, **PortChannel** and **MemoryChannel**. `PortChannel` provides port-mapping-based data copy and synchronization methods. When called, these methods send/receive a signal to/from a host-side proxy, which will trigger (R)DMA (such as `cudaMemcpy*` or `ibv_post_send`) or issue synchronization methods (such as `cudaStreamSynchronize` or `ibv_poll_cq`). Since the key functionalities are run by the proxy, `PortChannel` requires only a single GPU thread to call its methods. See all `PortChannel` methods from [here](./include/mscclpp/port_channel_device.hpp).
+MSCCL++ provides three channel abstractions:
 
-On the other hand, `MemoryChannel` provides memory-mapping-based copy and synchronization methods. When called, these methods will directly use GPU threads to read/write from/to the remote GPU's memory space. Comparing against `PortChannel`, `MemoryChannel` is especially performant for low-latency scenarios, while it may need many GPU threads to call copying methods at the same time to achieve high copying bandwidth. See all `MemoryChannel` methods from [here](./include/mscclpp/memory_channel_device.hpp).
+- **PortChannel** ([`port_channel_device.hpp`](./include/mscclpp/port_channel_device.hpp)): port-mapping-based data copy and synchronization callable from a single GPU thread. It supports both a host-side proxy backend (`PortChannelBackend::Host`) and a device-initiated GPUNetIO RDMA backend (`PortChannelBackend::Device`, see the [GPUNetIO guide](./docs/guide/gpunetio.md)).
+- **MemoryChannel** ([`memory_channel_device.hpp`](./include/mscclpp/memory_channel_device.hpp)): memory-mapping-based copy and synchronization where GPU threads directly read and write peer GPU memory for low-latency transfers.
+- **SwitchChannel** ([`switch_channel_device.hpp`](./include/mscclpp/switch_channel_device.hpp)): NVLink SHARP (NVLS) multicast and in-network reduction channel (see [`examples/tutorials/05-switch-channel`](./examples/tutorials/05-switch-channel)).
 
 ### Host-Side Communication Proxy
 

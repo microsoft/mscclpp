@@ -253,18 +253,10 @@ Port extraction throws ``Error`` with ``ErrorCode::InvalidUsage`` for unassigned
 binding state, moved semaphores, or invalid Device registrations. Host registry ID0 is valid.
 Copies share semaphore/counter ownership and retain memory bindings. Same-backend base-only replacement
 requires compatible proxy/connection/regions; prefer whole-owner assignment to rebind.
-
-Port source migration:
-
-* Replace ``BasePortChannel<B>`` / ``PortChannel<B>`` with the bare owner names.
-* Replace ``Channel::DeviceHandle`` with ``Channel::DeviceHandle<B>``; generic Port types use
-  ``mscclpp::DeviceHandle<Channel, B>``.
-* Use ``channel.deviceHandle<B>()`` or ``mscclpp::deviceHandle<B>(channel)``; neither has a default backend.
-
-``SmChannelDeviceHandle`` remains a deprecated direct alias to ``MemoryChannelDeviceHandle``.
-In type positions, use ``PortChannelDeviceHandle<>*`` rather than ``PortChannelDeviceHandle*``, and
-likewise for the base GPU handle. This is a limited source-compatibility break, not a binary-compatibility
-guarantee. Rebuild consumers.
+``channel.deviceHandle<B>()`` and ``mscclpp::deviceHandle<Channel, B>(channel)`` require an explicit
+``PortChannelBackend`` template argument. In device-pointer positions, use ``PortChannelDeviceHandle<>*``
+(or ``BasePortChannelDeviceHandle<>*``). ``SmChannelDeviceHandle`` is a deprecated alias for
+``MemoryChannelDeviceHandle``.
 
 .. doxygenstruct:: mscclpp::BaseMemoryChannelDeviceHandle
    :members:
