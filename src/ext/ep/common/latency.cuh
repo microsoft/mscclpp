@@ -11,6 +11,7 @@
 
 #include "common/gateway.cuh"
 #include "config.hpp"
+#include "device_context.hpp"
 #include "device_helpers.cuh"
 #include "kernels.hpp"
 
@@ -262,6 +263,52 @@ MSCCLPP_HOST_DEVICE_INLINE size_t dispatchSharedBytes(int nRanks, int nExperts, 
   const size_t metadataBytes = static_cast<size_t>(nRanks + nExperts) * sizeof(int);
   return tmaBytes > metadataBytes ? tmaBytes : metadataBytes;
 }
+
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && MSCCLPP_BULK_AVAILABLE
+
+// Dispatch gateway of connection @p connIdx: sends compact tokens from this rank's send buffer to the connection's rail
+// peer and forwards the tokens that the rail peer sends to this rank within this domain.
+MSCCLPP_DEVICE_INLINE Gateway makeDispatchGateway(const TransportView& transport, const HierarchicalDeviceContext& ctx,
+                                                  int connIdx, size_t tokenBytes) {
+  EP_DEVICE_ASSERT(connIdx >= 0 && connIdx < ctx.nConnections());
+  const int reverseConnIdx = ctx.reverseConnIdx(connIdx);
+  const Gateway::Connection endpoint{
+      .peerRank = ctx.connectionPeerRank(connIdx),
+      .connIdx = connIdx,
+      .sendBuffer = ctx.dispatchSendBuffer(connIdx),
+      .recvBuffer = ctx.dispatchRecvBuffer(connIdx),
+      .qpSignals = ctx.dispatchControl_[connIdx].qpSignals,
+      .completionSignal = &ctx.dispatchControl_[connIdx].completionSignal,
+      .remoteRecvBuffer = ctx.dispatchRecvBuffer(reverseConnIdx),
+      .remoteQpSignals = ctx.dispatchControl_[reverseConnIdx].qpSignals,
+      .remoteCompletionSignal = &ctx.dispatchControl_[reverseConnIdx].completionSignal,
+  };
+  return Gateway(transport, endpoint, ctx.nTokensPerChunk_, tokenBytes,
+                 ctx.dispatchScratch_->chunkReadySignals + static_cast<size_t>(connIdx) * ctx.nChunks(), nullptr,
+                 &ctx.dispatchScratch_->forwardComplete[connIdx]);
+}
+
+// Combine gateway of connection @p connIdx: sends this domain's partial sums for tokens received from the connection's
+// rail peer back to it and polls the partial sums that the rail peer returns for this rank's tokens.
+MSCCLPP_DEVICE_INLINE Gateway makeCombineGateway(const TransportView& transport, const HierarchicalDeviceContext& ctx,
+                                                 int connIdx, size_t tokenBytes) {
+  EP_DEVICE_ASSERT(connIdx >= 0 && connIdx < ctx.nConnections());
+  const int reverseConnIdx = ctx.reverseConnIdx(connIdx);
+  const size_t chunkOffset = static_cast<size_t>(connIdx) * ctx.nChunks();
+  const Gateway::Connection endpoint{
+      .peerRank = ctx.connectionPeerRank(connIdx),
+      .connIdx = connIdx,
+      .sendBuffer = ctx.combineSendBuffer(connIdx),
+      .recvBuffer = ctx.combineRecvBuffer(connIdx),
+      .qpSignals = ctx.combineControl_[connIdx].qpSignals,
+      .remoteRecvBuffer = ctx.combineRecvBuffer(reverseConnIdx),
+      .remoteQpSignals = ctx.combineControl_[reverseConnIdx].qpSignals,
+  };
+  return Gateway(transport, endpoint, ctx.nTokensPerChunk_, tokenBytes, ctx.combineChunkReady_ + chunkOffset,
+                 ctx.combineChunkLoadReady_ + chunkOffset);
+}
+
+#endif  // defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && MSCCLPP_BULK_AVAILABLE
 
 }  // namespace ep
 }  // namespace mscclpp

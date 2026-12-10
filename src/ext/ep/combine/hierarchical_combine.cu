@@ -474,11 +474,19 @@ __global__ __launch_bounds__(CombineNThreads, 1) void hierarchicalCombineKernel(
 
     if (blockIdx.x == 0) {
       combineControl(context, transport, workspace, flag);
-      // Lane l of the chanId-th warp after the intra-domain barrier warps posts connection l's channel chanId.
-      const int chanId = warpIdx - configCellDiv(context->numRanks_, WARP_SIZE);
-      const int connIdx = getLaneId();
+      // Warps after the intra-domain barrier warps post the connections: lane group g of posting warp w drives
+      // connection w + g * nPostWarps (only group 0 unless connections outnumber the posting warps), and lane q of the
+      // group posts channel q.
+      constexpr int MinPostWarps = CombineNWarps - configCellDiv(MaxNumRanks, WARP_SIZE);
+      static_assert(MinPostWarps > 0 &&
+                    configCellDiv(HierarchicalMaxRemoteDomains, MinPostWarps) * MaxQpsPerPeer <= WARP_SIZE);
+      const int nBarrierWarps = configCellDiv(context->numRanks_, WARP_SIZE);
+      const int nPostWarps = min(nConnections, CombineNWarps - nBarrierWarps);
+      const int postWarpIdx = warpIdx - nBarrierWarps;
       const int nQps = transport.portChannelCtx_->numQpsPerPeer;
-      if (chanId >= 0 && chanId < nQps && connIdx < nConnections) {
+      const int chanId = getLaneId() % nQps;
+      const int connIdx = postWarpIdx + getLaneId() / nQps * nPostWarps;
+      if (postWarpIdx >= 0 && postWarpIdx < nPostWarps && connIdx < nConnections) {
         auto gateway = makeCombineGateway(transport, hierarchicalCtx, connIdx, tokenBytes);
         gateway.postChunks(chanId, hierarchicalCtx.nIncomingTokens_[connIdx], /*flushChannel=*/true);
       }

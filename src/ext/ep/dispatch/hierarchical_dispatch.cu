@@ -245,9 +245,10 @@ MSCCLPP_DEVICE_INLINE void dispatchProduce(void* output, void* outputScales, int
     syncNamedBarrier(groupBarrierId, nGroupThreads);
 
     for (int connIdx = 0; connIdx < nConnections; ++connIdx) {
+      const int remoteTokenIdx = groupRemoteTokenIndices[connIdx];
+      if (remoteTokenIdx < 0) continue;
       makeDispatchGateway(transport, hierarchicalCtx, connIdx, tokenBytes)
-          .enqueue<Gateway::Scope::ThreadGroup, PayloadBytes>(groupRemoteTokenIndices[connIdx], staged, groupThreadIdx,
-                                                              nGroupThreads,
+          .enqueue<Gateway::Scope::ThreadGroup, PayloadBytes>(remoteTokenIdx, staged, groupThreadIdx, nGroupThreads,
                                                               [&] { syncNamedBarrier(groupBarrierId, nGroupThreads); });
     }
 
