@@ -19,7 +19,7 @@ A GPU-driven communication stack for scalable AI inference and distributed GPU a
 | [Quick Start](https://microsoft.github.io/mscclpp/quickstart.html)
 | [Tutorials](https://microsoft.github.io/mscclpp/tutorials.html)
 | [API Reference](https://microsoft.github.io/mscclpp/cpp_api.html)
-| [Paper (ASPLOS '26)](https://doi.org/10.1145/3779212.3790188)
+| [Paper](https://doi.org/10.1145/3779212.3790188)
 |
 
 ## Overview
