@@ -89,17 +89,18 @@ class NcclEPComm:
                 dist.broadcast_object_list(uid, src=0)
             self.comm = core.Communicator.init(nranks=world, rank=rank, unique_id=uid[0])
             stack.callback(self.comm.destroy)
-            group_cfg_kwargs: dict[str, Any] = {
-                "algorithm": algo,
-                "num_experts": config.num_experts,
-                "max_dispatch_tokens_per_rank": tokens,
-                "max_recv_tokens_per_rank": cap,
-                "max_token_bytes": config.hidden * 2,
-                "alloc": ep.AllocConfig(),
-            }
-            if config.qps_per_peer is not None:
-                group_cfg_kwargs["num_qp_per_rank"] = config.qps_per_peer
-            self.group = ep.Group.create(self.comm, ep.GroupConfig(**group_cfg_kwargs))
+            self.group = ep.Group.create(
+                self.comm,
+                ep.GroupConfig(
+                    algorithm=algo,
+                    num_experts=config.num_experts,
+                    max_dispatch_tokens_per_rank=tokens,
+                    max_recv_tokens_per_rank=cap,
+                    max_token_bytes=config.hidden * 2,
+                    num_qp_per_rank=config.qps_per_peer or 0,
+                    alloc=ep.AllocConfig(),
+                ),
+            )
             stack.callback(self.group.destroy)
             self.ids_tensor = ep.Tensor(topk_ids)
             h_layout = None
