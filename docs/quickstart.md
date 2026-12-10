@@ -77,13 +77,15 @@ $ cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr ..
 $ make -j$(nproc)
 ```
 
-For AMD platforms, use HIPCC instead of the default C++ compiler. The HIPCC path is usually `/opt/rocm/bin/hipcc` in official ROCm installations. If the path is different in your environment, please change it accordingly.
+For AMD platforms, we recommend using HIPCC instead of the default C++ compiler. The HIPCC path is usually `/opt/rocm/bin/hipcc` in official ROCm installations. If the path is different in your environment, please change it accordingly.
 
 ```bash
-# For AMD platforms
+# For AMD platforms (recommended)
 $ CXX=/opt/rocm/bin/hipcc cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr ..
 $ make -j$(nproc)
 ```
+
+If your build environment uses a non-Clang C++ compiler (such as `g++` in Spack or system toolchains), you can omit `CXX=/opt/rocm/bin/hipcc`: CMake compiles HIP sources using its `HIP` language support and links against `hip::host`. Code coverage (`-DMSCCLPP_ENABLE_COVERAGE=ON`) on ROCm still requires `hipcc` or Clang as the C++ compiler.
 
 After build succeeds, install the headers and binaries.
 

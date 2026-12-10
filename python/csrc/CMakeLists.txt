@@ -20,8 +20,8 @@ endif()
 
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS *.cpp)
 nanobind_add_module(mscclpp_py ${SOURCES})
+mscclpp_configure_rocm_sources(ALL ${SOURCES})
 if(MSCCLPP_HIP_LANGUAGE STREQUAL "HIP")
-    set_source_files_properties(${SOURCES} PROPERTIES LANGUAGE HIP)
     # nanobind only hides the symbols of C++ sources
     set_target_properties(mscclpp_py PROPERTIES HIP_VISIBILITY_PRESET hidden)
 endif()

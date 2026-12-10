@@ -4,9 +4,7 @@
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS *.cu *.cc *.cpp)
 file(GLOB_RECURSE AUDIT_SHIM CONFIGURE_DEPENDS audit-shim/*)
 
-if(MSCCLPP_USE_ROCM)
-    set_source_files_properties(${SOURCES} PROPERTIES LANGUAGE ${MSCCLPP_HIP_LANGUAGE})
-endif()
+mscclpp_configure_rocm_sources(ALL ${SOURCES} CU ${SOURCES})
 
 add_library(mscclpp_nccl SHARED ${SOURCES})
 target_include_directories(mscclpp_nccl PRIVATE 
@@ -31,11 +29,7 @@ if(MSCCLPP_USE_CUDA)
     target_compile_definitions(mscclpp_nccl PRIVATE MSCCLPP_USE_CUDA)
 elseif(MSCCLPP_USE_ROCM)
     target_compile_definitions(mscclpp_nccl PRIVATE MSCCLPP_USE_ROCM)
-    if(MSCCLPP_HIP_LANGUAGE STREQUAL "CXX")
-        foreach(arch ${MSCCLPP_GPU_ARCHS})
-            target_compile_options(mscclpp_nccl PRIVATE --offload-arch=${arch})
-        endforeach()
-    endif()
+    mscclpp_add_rocm_offload_arch(mscclpp_nccl)
 endif()
 if(MSCCLPP_NPKIT_FLAGS)
     target_compile_definitions(mscclpp_nccl PRIVATE ${MSCCLPP_NPKIT_FLAGS})

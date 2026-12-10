@@ -5,12 +5,8 @@ file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS *.cc *.cpp *.cu)
 
 # Handle ROCm specific source property
 if(MSCCLPP_USE_ROCM)
-    if(MSCCLPP_HIP_LANGUAGE STREQUAL "HIP")
-        set_source_files_properties(${SOURCES} PROPERTIES LANGUAGE HIP)
-    else()
-        file(GLOB_RECURSE CU_SOURCES *.cu)
-        set_source_files_properties(${CU_SOURCES} PROPERTIES LANGUAGE CXX)
-    endif()
+    file(GLOB_RECURSE CU_SOURCES *.cu)
+    mscclpp_configure_rocm_sources(ALL ${SOURCES} CU ${CU_SOURCES})
 endif()
 
 
@@ -53,11 +49,7 @@ if(MSCCLPP_USE_CUDA)
     target_compile_definitions(mscclpp_obj PRIVATE MSCCLPP_USE_CUDA)
 elseif(MSCCLPP_USE_ROCM)
     target_compile_definitions(mscclpp_obj PRIVATE MSCCLPP_USE_ROCM)
-    if(MSCCLPP_HIP_LANGUAGE STREQUAL "CXX")
-        foreach(arch ${MSCCLPP_GPU_ARCHS})
-            target_compile_options(mscclpp_obj PRIVATE --offload-arch=${arch})
-        endforeach()
-    endif()
+    mscclpp_add_rocm_offload_arch(mscclpp_obj)
 endif()
 
 if(MSCCLPP_ENABLE_TRACE)
