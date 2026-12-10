@@ -22,9 +22,12 @@ MSCCLPP_DEVICE_INLINE int hierarchicalNumProduceGroups(int nTokens, int nProduce
   return nTokens <= nProducers ? 1 : (nTokens <= 2 * nProducers ? 2 : 4);
 }
 
+// Count tokens per destination rank and, per connection, tokens with at least one route into that connection's remote
+// domain.
 MSCCLPP_DEVICE_INLINE void dispatchCountRoutes(const int64_t* routes, const Workload& workload,
-                                               const TransportView& transport, int* rankTokenCounts,
-                                               int& nRemoteTokens) {
+                                               const TransportView& transport,
+                                               const HierarchicalDeviceContext& hierarchicalCtx, int* rankTokenCounts,
+                                               int* connectionTokenCounts) {
   static_assert(WARP_SIZE % MaxNumTopk == 0);
   constexpr int NTokensPerWarp = WARP_SIZE / MaxNumTopk;
   const int laneIdx = getLaneId();
@@ -44,9 +47,12 @@ MSCCLPP_DEVICE_INLINE void dispatchCountRoutes(const int64_t* routes, const Work
     const int dstRank = expertIdx >= 0 ? expertIdx / nLocalExperts : -1;
     const unsigned int sameRankMask = __match_any_sync(0xffffffff, dstRank) & subWarpMask;
     if (dstRank >= 0 && (__ffs(sameRankMask) - 1 == laneIdx)) atomicAdd_block(rankTokenCounts + dstRank, 1);
-    const unsigned int remoteMask =
-        __ballot_sync(0xffffffff, dstRank >= 0 && !transport.isIntraDomainPeer(dstRank)) & subWarpMask;
-    if (subLaneIdx == 0 && remoteMask != 0) atomicAdd_block(&nRemoteTokens, 1);
+    const int dstDomain = dstRank >= 0 ? dstRank / hierarchicalCtx.nRanksPerDomain_ : -1;
+    const int remoteDomain = dstDomain != hierarchicalCtx.domainIdx_ ? dstDomain : -1;
+    const unsigned int sameDomainMask = __match_any_sync(0xffffffff, remoteDomain) & subWarpMask;
+    if (remoteDomain >= 0 && (__ffs(sameDomainMask) - 1 == laneIdx)) {
+      atomicAdd_block(connectionTokenCounts + hierarchicalCtx.domainConnIdx(remoteDomain), 1);
+    }
   }
 }
 
@@ -119,13 +125,13 @@ MSCCLPP_DEVICE_INLINE void sendTokenIntraDomain(void* output, void* outputScales
 }
 
 // Producer blocks: quantize or TMA-load input tokens with SM-first token striding, prioritize inter-domain
-// enqueuing into dispatchSendBuffer_ so RDMA chunks post early, and then send intra-domain tokens.
+// enqueuing into each target connection's send buffer so RDMA chunks post early, and then send intra-domain tokens.
 template <int Hidden, DispatchDataType DataType>
 MSCCLPP_DEVICE_INLINE void dispatchProduce(void* output, void* outputScales, int* outputIds, float* outputWeights,
                                            const void* input, const int64_t* routes, const float* weights,
                                            const Workload& workload, const DeviceContext* context,
-                                           const TransportView& transport, const Gateway& gateway,
-                                           uint8_t* sharedMemory, int producerIdx, int nProducers) {
+                                           const TransportView& transport, size_t tokenBytes, uint8_t* sharedMemory,
+                                           int producerIdx, int nProducers) {
   constexpr int MaxProduceGroups = hierarchicalMaxProduceGroups<Hidden, DataType>();
   static_assert(DispatchNWarps % MaxProduceGroups == 0);
   const int nGroups = hierarchicalNumProduceGroups<MaxProduceGroups>(workload.numTokens_, nProducers);
@@ -142,14 +148,20 @@ MSCCLPP_DEVICE_INLINE void dispatchProduce(void* output, void* outputScales, int
   constexpr size_t HiddenBytes = static_cast<size_t>(Hidden) * sizeof(ElementType);
   constexpr size_t ScaleBytes = DataType == DispatchDataType::MXFP8_E4M3 ? Hidden / 32 : 0;
   constexpr size_t PayloadBytes = InterDomainDispatchPayload::payloadBytes(Hidden, sizeof(ElementType), ScaleBytes);
-  const auto& hierarchicalCtx = context->hierarchicalCtx_;
+  // Register copy: reading fields through `context` after barriers or atomics reloads them from global memory on the
+  // critical path.
+  const HierarchicalDeviceContext hierarchicalCtx = context->hierarchicalCtx_;
+  const int nConnections = hierarchicalCtx.nConnections();
   const int nTopk = workload.numTopk_;
   const int nLocalExperts = workload.numExperts_ / context->numRanks_;
   auto* workspaces = reinterpret_cast<WarpForwardWorkspace<HiddenBytes, ScaleBytes>*>(
       sharedMemory + dispatchSharedControlBytes(context->numRanks_, true));
   auto* staged = workspaces[groupIdx].staged;
   auto& barrier = workspaces[groupIdx].barrier;
-  __shared__ int groupRemoteTokenIndices[MaxProduceGroups];
+  // The token's compact slot on each connection, broadcast to the group's enqueuing threads. Producer blocks use the
+  // shared control region for receiving only after the receive loop's __syncthreads().
+  static_assert(MaxProduceGroups * HierarchicalMaxRemoteDomains * sizeof(int) <= dispatchSharedControlBytes(0, true));
+  int* groupRemoteTokenIndices = reinterpret_cast<int*>(sharedMemory) + groupIdx * HierarchicalMaxRemoteDomains;
   const bool quantizeInput =
       DataType == DispatchDataType::MXFP8_E4M3 ||
       (DataType == DispatchDataType::FP8_E4M3_STATIC && workload.inputMode_ == QuantConfig::InputMode::QUANTIZE);
@@ -195,23 +207,36 @@ MSCCLPP_DEVICE_INLINE void dispatchProduce(void* output, void* outputScales, int
       route = prepareRankMajorRoute(workspace, routes, tokenIdx, nTopk, nLocalExperts, workload.maxTokensPerRank_,
                                     laneIdx, workload.numExperts_);
       weight = route.expertIdx >= 0 ? (weights == nullptr ? 1.0f : weights[tokenIdx * nTopk + laneIdx]) : 0.0f;
-      isRemote = route.dstRank >= 0 && !transport.isIntraDomainPeer(route.dstRank);
-      const bool hasRemote = __any_sync(0xffffffff, isRemote);
-      int remoteTokenIdx = -1;
-      if (laneIdx == 0 && hasRemote) remoteTokenIdx = atomicAdd(&hierarchicalCtx.dispatchScratch_->nRemoteTokens, 1);
-      remoteTokenIdx = __shfl_sync(0xffffffff, remoteTokenIdx, 0);
-      if (laneIdx == 0) {
-        hierarchicalCtx.combineRemoteTokenIndices_[tokenIdx] = remoteTokenIdx;
-        groupRemoteTokenIndices[groupIdx] = remoteTokenIdx;
+      const int dstDomain = route.dstRank >= 0 ? route.dstRank / hierarchicalCtx.nRanksPerDomain_ : -1;
+      const int remoteDomain = dstDomain != hierarchicalCtx.domainIdx_ ? dstDomain : -1;
+      isRemote = remoteDomain >= 0;
+      // The first lane routed to each remote domain reserves the token's compact slot on that domain's connection.
+      const unsigned int sameDomainMask = __match_any_sync(0xffffffff, remoteDomain);
+      const bool isDomainLeader = isRemote && __ffs(sameDomainMask) - 1 == laneIdx;
+      const int connIdx = isRemote ? hierarchicalCtx.domainConnIdx(remoteDomain) : -1;
+      int connectionTokenIdx = -1;
+      if (isDomainLeader) connectionTokenIdx = atomicAdd(&hierarchicalCtx.dispatchScratch_->nRemoteTokens[connIdx], 1);
+      int laneConnectionTokenIdx = -1;
+      for (unsigned int leaderMask = __ballot_sync(0xffffffff, isDomainLeader); leaderMask != 0;
+           leaderMask &= leaderMask - 1) {
+        const int leaderLane = __ffs(leaderMask) - 1;
+        const int leaderConnIdx = __shfl_sync(0xffffffff, connIdx, leaderLane);
+        const int leaderTokenIdx = __shfl_sync(0xffffffff, connectionTokenIdx, leaderLane);
+        EP_DEVICE_ASSERT(leaderTokenIdx >= 0 && leaderTokenIdx < hierarchicalCtx.maxTokensPerRank_);
+        if (laneIdx == leaderConnIdx) laneConnectionTokenIdx = leaderTokenIdx;
+        if (laneIdx < nTopk) {
+          auto* sendToken =
+              hierarchicalCtx.dispatchSendBuffer(leaderConnIdx) + static_cast<size_t>(leaderTokenIdx) * tokenBytes;
+          const InterDomainDispatchPayload payload(sendToken, Hidden, nTopk, sizeof(ElementType), ScaleBytes);
+          payload.expertIds_[laneIdx] = route.expertIdx;
+          payload.topkWeights_[laneIdx] = weight;
+          payload.dstSlots_[laneIdx] = route.destinationSlot;
+        }
       }
-      if (hasRemote && laneIdx < nTopk) {
-        EP_DEVICE_ASSERT(remoteTokenIdx < hierarchicalCtx.maxTokensPerRank_);
-        auto* sendToken = static_cast<uint8_t*>(hierarchicalCtx.dispatchSendBuffer_) +
-                          static_cast<size_t>(remoteTokenIdx) * gateway.tokenBytes();
-        const InterDomainDispatchPayload payload(sendToken, Hidden, nTopk, sizeof(ElementType), ScaleBytes);
-        payload.expertIds_[laneIdx] = route.expertIdx;
-        payload.topkWeights_[laneIdx] = weight;
-        payload.dstSlots_[laneIdx] = route.destinationSlot;
+      // Lane l records the token's compact slot on connection l, or -1, for enqueuing and for combine.
+      if (laneIdx < nConnections) {
+        hierarchicalCtx.combineRemoteTokenIndices(tokenIdx)[laneIdx] = laneConnectionTokenIdx;
+        groupRemoteTokenIndices[laneIdx] = laneConnectionTokenIdx;
       }
     }
 
@@ -219,9 +244,13 @@ MSCCLPP_DEVICE_INLINE void dispatchProduce(void* output, void* outputScales, int
     mscclpp::bulkFence();
     syncNamedBarrier(groupBarrierId, nGroupThreads);
 
-    gateway.enqueue<Gateway::Scope::ThreadGroup, PayloadBytes>(
-        groupRemoteTokenIndices[groupIdx], staged, groupThreadIdx, nGroupThreads,
-        [&] { syncNamedBarrier(groupBarrierId, nGroupThreads); });
+    for (int connIdx = 0; connIdx < nConnections; ++connIdx) {
+      const int remoteTokenIdx = groupRemoteTokenIndices[connIdx];
+      if (remoteTokenIdx < 0) continue;
+      makeDispatchGateway(transport, hierarchicalCtx, connIdx, tokenBytes)
+          .enqueue<Gateway::Scope::ThreadGroup, PayloadBytes>(remoteTokenIdx, staged, groupThreadIdx, nGroupThreads,
+                                                              [&] { syncNamedBarrier(groupBarrierId, nGroupThreads); });
+    }
 
     if (subWarpIdx == 0) {
       const bool isLocalLeader = route.dstRank >= 0 && route.isLeader && !isRemote;
@@ -260,48 +289,59 @@ MSCCLPP_DEVICE_INLINE void dispatchPublishIntraDomain(void* recvBuffer, const in
   }
 }
 
-// Block 0 counts routes, publishes intra-domain readiness, and posts gateway RDMA transfers concurrently.
+// Block 0 counts routes, publishes intra-domain readiness, and posts every connection's RDMA transfers concurrently:
+// lane l of warp chanId posts connection l's channel chanId.
 MSCCLPP_DEVICE_INLINE void dispatchControl(const int64_t* routes, const Workload& workload, void* recvBuffer,
                                            const DeviceContext* context, const TransportView& transport,
-                                           Gateway& gateway, uint32_t flag, int* rankTokenCounts) {
+                                           size_t tokenBytes, uint32_t flag, int* rankTokenCounts) {
   const int nRanks = context->numRanks_;
   const int laneIdx = getLaneId();
   const int warpIdx = static_cast<int>(threadIdx.x) / WARP_SIZE;
-  const auto& hierarchicalCtx = context->hierarchicalCtx_;
-  auto* state = hierarchicalCtx.dispatchControl_;
+  // Register copy: reading fields through `context` after barriers or atomics reloads them from global memory on the
+  // critical path.
+  const HierarchicalDeviceContext hierarchicalCtx = context->hierarchicalCtx_;
+  const int nConnections = hierarchicalCtx.nConnections();
+  const int nRanksPerDomain = hierarchicalCtx.nRanksPerDomain_;
+  auto* controls = hierarchicalCtx.dispatchControl_;
   const int nQps = transport.portChannelCtx_->numQpsPerPeer;
-  __shared__ int nRemoteTokens;
+  int* connectionTokenCounts = rankTokenCounts + nRanks;
   WorkspaceView workspace(context->workspace_, nRanks, workload.numExperts_);
-  const Gateway combineGateway(transport, hierarchicalCtx.gatewayRank_, hierarchicalCtx.nTokensPerChunk_, 0,
-                               hierarchicalCtx.combineSendBuffer_, hierarchicalCtx.combineRecvBuffer_,
-                               hierarchicalCtx.combineControl_->qpSignals, hierarchicalCtx.combineChunkReady_, nullptr,
-                               hierarchicalCtx.combineChunkLoadReady_);
+  // Lane l of each posting warp drives connection l. Build its gateway and header endpoints before the barriers so the
+  // header post does not wait on context loads.
+  const int postConnIdx = laneIdx < nConnections ? laneIdx : 0;
+  auto gateway = makeDispatchGateway(transport, hierarchicalCtx, postConnIdx, tokenBytes);
+  auto* remoteRecvHeader = controls[hierarchicalCtx.reverseConnIdx(postConnIdx)].recvHeader.packets();
+  const auto* sendHeader = controls[postConnIdx].sendHeader.packets();
 
-  for (int peerIdx = threadIdx.x; peerIdx < nRanks; peerIdx += blockDim.x) rankTokenCounts[peerIdx] = 0;
-  if (threadIdx.x == 0) nRemoteTokens = 0;
-  combineGateway.reset<Gateway::Scope::ThreadGroup>(hierarchicalCtx.maxTokensPerRank_, static_cast<int>(threadIdx.x),
-                                                    static_cast<int>(blockDim.x));
-  __syncthreads();
-  dispatchCountRoutes(routes, workload, transport, rankTokenCounts, nRemoteTokens);
-  __syncthreads();
-
-  for (int peerIdx = threadIdx.x; peerIdx < nRanks; peerIdx += blockDim.x) {
-    state->sendHeader.nTokensPerRank[peerIdx].write(rankTokenCounts[peerIdx], flag);
+  for (int idx = threadIdx.x; idx < nRanks + nConnections; idx += blockDim.x) rankTokenCounts[idx] = 0;
+  for (int connIdx = 0; connIdx < nConnections; ++connIdx) {
+    makeCombineGateway(transport, hierarchicalCtx, connIdx, 0)
+        .reset<Gateway::Scope::ThreadGroup>(hierarchicalCtx.maxTokensPerRank_, static_cast<int>(threadIdx.x),
+                                            static_cast<int>(blockDim.x));
   }
-  if (threadIdx.x == 0) {
-    state->sendHeader.nRemoteTokens.write(nRemoteTokens, flag);
+  __syncthreads();
+  dispatchCountRoutes(routes, workload, transport, hierarchicalCtx, rankTokenCounts, connectionTokenCounts);
+  __syncthreads();
+
+  // Each connection's header carries its remote token count, then per-rank counts of the connection's domain by local
+  // index.
+  const int nHeaderPackets = static_cast<int>(InterDomainDispatchHeader::nPackets(nRanksPerDomain));
+  for (int idx = threadIdx.x; idx < nConnections * nHeaderPackets; idx += blockDim.x) {
+    const int connIdx = idx / nHeaderPackets;
+    const int packetIdx = idx % nHeaderPackets;
+    const int count =
+        packetIdx == 0 ? connectionTokenCounts[connIdx]
+                       : rankTokenCounts[hierarchicalCtx.connectionDomain(connIdx) * nRanksPerDomain + packetIdx - 1];
+    controls[connIdx].sendHeader.packets()[packetIdx].write(count, flag);
   }
   __syncthreads();
 
   dispatchPublishIntraDomain(recvBuffer, rankTokenCounts, transport, workspace, nQps, flag);
-  if (warpIdx < nQps && laneIdx == 0) {
+  if (warpIdx < nQps && laneIdx < nConnections) {
     const int chanId = warpIdx;
     const bool isControlChan = chanId == HierarchicalDispatchControlChanId;
-    if (isControlChan) {
-      gateway.postPackets(chanId, state->recvHeader.packets(), state->sendHeader.packets(),
-                          InterDomainDispatchHeader::nPackets(nRanks));
-    }
-    gateway.postChunks(chanId, nRemoteTokens, /*flushChannel=*/!isControlChan);
+    if (isControlChan) gateway.postPackets(chanId, remoteRecvHeader, sendHeader, nHeaderPackets);
+    gateway.postChunks(chanId, connectionTokenCounts[postConnIdx], /*flushChannel=*/!isControlChan);
     if (isControlChan) {
       gateway.waitForward();
       gateway.signalForwardComplete(chanId);
@@ -309,34 +349,42 @@ MSCCLPP_DEVICE_INLINE void dispatchControl(const int64_t* routes, const Workload
   }
 }
 
-// Forwarder blocks: receive header, forward incoming gateway tokens within the domain, and signal intra-domain workers.
+// Forwarder blocks: receive every connection's header, forward the tokens each rail peer sent within the domain, and
+// signal intra-domain receivers as each connection finishes forwarding.
 template <int Hidden, DispatchDataType DataType>
 MSCCLPP_DEVICE_INLINE void dispatchForward(void* output, void* outputScales, int* outputIds, float* outputWeights,
                                            const Workload& workload, void* recvBuffer, const DeviceContext* context,
-                                           const TransportView& transport, const Gateway& gateway, uint32_t flag,
+                                           const TransportView& transport, size_t tokenBytes, uint32_t flag,
                                            uint8_t* sharedMemory, int forwarderIdx, int nForwarders) {
   using ElementType = DispatchElementType<DataType>;
   constexpr size_t HiddenBytes = static_cast<size_t>(Hidden) * sizeof(ElementType);
   constexpr size_t ScaleBytes = DataType == DispatchDataType::MXFP8_E4M3 ? Hidden / 32 : 0;
-  const auto& hierarchicalCtx = context->hierarchicalCtx_;
-  auto* state = hierarchicalCtx.dispatchControl_;
+  // Register copy: reading fields through `context` after barriers or atomics reloads them from global memory on the
+  // critical path.
+  const HierarchicalDeviceContext hierarchicalCtx = context->hierarchicalCtx_;
+  auto* controls = hierarchicalCtx.dispatchControl_;
+  const int nConnections = hierarchicalCtx.nConnections();
+  const int nRanksPerDomain = hierarchicalCtx.nRanksPerDomain_;
   const int laneIdx = getLaneId();
   const int nTopk = workload.numTopk_;
   const int nLocalExperts = workload.numExperts_ / context->numRanks_;
   auto* workspaces = reinterpret_cast<WarpForwardWorkspace<HiddenBytes, ScaleBytes>*>(
       sharedMemory + dispatchSharedControlBytes(context->numRanks_, true));
 
-  __shared__ int nIncomingTokens;
-  if (threadIdx.x == 0) {
-    nIncomingTokens = state->recvHeader.nRemoteTokens.read(flag, -1);
-    if (forwarderIdx == 0) *hierarchicalCtx.nIncomingTokens_ = nIncomingTokens;
+  __shared__ int nIncomingTokens[HierarchicalMaxRemoteDomains];
+  for (int connIdx = threadIdx.x; connIdx < nConnections; connIdx += blockDim.x) {
+    nIncomingTokens[connIdx] = controls[connIdx].recvHeader.nRemoteTokens.read(flag, -1);
+    if (forwarderIdx == 0) hierarchicalCtx.nIncomingTokens_[connIdx] = nIncomingTokens[connIdx];
   }
   if (forwarderIdx == 0) {
-    for (int peerIdx = threadIdx.x; peerIdx < context->numRanks_; peerIdx += blockDim.x) {
-      if (transport.isIntraDomainPeer(peerIdx)) {
-        auto* counts = static_cast<mscclpp::LL8Packet*>(transport.mappedBuffer(recvBuffer, peerIdx));
-        counts[gateway.peerRank()].write(state->recvHeader.nTokensPerRank[peerIdx].read(flag, -1), flag);
-      }
+    // Relay each rail peer's per-rank token counts to the intra-domain receivers.
+    const int domainBase = hierarchicalCtx.domainIdx_ * nRanksPerDomain;
+    for (int idx = threadIdx.x; idx < nConnections * nRanksPerDomain; idx += blockDim.x) {
+      const int connIdx = idx / nRanksPerDomain;
+      const int localIdx = idx % nRanksPerDomain;
+      auto* counts = static_cast<mscclpp::LL8Packet*>(transport.mappedBuffer(recvBuffer, domainBase + localIdx));
+      counts[hierarchicalCtx.connectionPeerRank(connIdx)].write(
+          controls[connIdx].recvHeader.nTokensPerRank[localIdx].read(flag, -1), flag);
     }
   }
   __syncthreads();
@@ -346,44 +394,46 @@ MSCCLPP_DEVICE_INLINE void dispatchForward(void* output, void* outputScales, int
   static_assert(NWarpGroupThreads <= DispatchNThreads);
   const int warpGroupThreadIdx = static_cast<int>(threadIdx.x);
   if (warpGroupThreadIdx < NWarpGroupThreads) {
-    constexpr int warpGroupBarrierId = DispatchWarpGroupBarrierBase;
     const int warpIdx = warpGroupThreadIdx / WARP_SIZE;
-    // Stripe tokens across forwarder blocks first to spread small workloads across SMs.
-    const int firstTokenIdx = warpIdx * nForwarders + forwarderIdx;
-    const int tokenStride = nForwarders * NForwardWarps;
-    int expertIdx = -1;
-    int slotIdx = -1;
-    float weight = 0.0f;
-    gateway.forward<Gateway::Scope::Warp, HiddenBytes, ScaleBytes>(
-        firstTokenIdx, tokenStride, nIncomingTokens, workspaces[warpIdx], output, outputScales,
-        [&](int tokenIdx, void* landing) {
-          const InterDomainDispatchPayload payload(landing, Hidden, nTopk, sizeof(ElementType), ScaleBytes);
-          expertIdx = laneIdx < nTopk ? payload.expertIds_[laneIdx] : -1;
-          slotIdx = laneIdx < nTopk ? payload.dstSlots_[laneIdx] : -1;
-          weight = laneIdx < nTopk ? payload.topkWeights_[laneIdx] : 0.0f;
-          if (laneIdx < nTopk) {
-            // Preserve routes for combine before releasing recvBuffer for the next dispatch round.
-            hierarchicalCtx.combineRoutes_[static_cast<size_t>(tokenIdx) * nTopk + laneIdx] = {expertIdx, slotIdx,
-                                                                                               weight};
-          }
-          const int dstRank = expertIdx >= 0 ? expertIdx / nLocalExperts : -1;
-          EP_DEVICE_ASSERT(dstRank < 0 || !transport.isIntraDomainPeer(dstRank) ||
-                           (slotIdx >= 0 && slotIdx < workload.maxTokensPerRank_));
-          const size_t dstSlotIndex =
-              static_cast<size_t>(gateway.peerRank()) * workload.maxTokensPerRank_ + max(0, slotIdx);
-          return Gateway::ForwardRoute{dstRank, dstSlotIndex};
-        },
-        [&](int, const Gateway::ForwardRoute& route, unsigned int leaderMask) {
-          const int outputExpertIdx =
-              workload.emitLocalExpertIds_ && expertIdx >= 0 ? expertIdx % nLocalExperts : expertIdx;
-          sendTokenMetaIntraDomain(transport, outputIds, outputWeights, gateway.peerRank(), route.dstRank, slotIdx,
-                                   outputExpertIdx, weight, leaderMask, nTopk, workload.maxTokensPerRank_,
-                                   workload.invalidTokenExpertId_);
-        });
-    syncNamedBarrier(warpGroupBarrierId, NWarpGroupThreads);
-    if (warpIdx == 0) {
-      gateway.signalIntraDomain<Gateway::Scope::Warp>(&hierarchicalCtx.dispatchScratch_->nCompletedForwarders,
-                                                      nForwarders, state->payloadReady, flag);
+    // Stripe warps across forwarder blocks first, then deal them round-robin to connections: connection c gets the
+    // warps whose global index is c modulo nConnections, so every connection drains concurrently and its tokens spread
+    // across SMs. With fewer warps than connections, each warp forwards several connections in turn.
+    const int globalWarpIdx = warpIdx * nForwarders + forwarderIdx;
+    const int nTotalWarps = nForwarders * NForwardWarps;
+    const int firstTokenIdx = globalWarpIdx / nConnections;
+    for (int connIdx = globalWarpIdx % nConnections; connIdx < nConnections; connIdx += nTotalWarps) {
+      const int nConnectionWarps = nTotalWarps < nConnections ? 1 : (nTotalWarps - 1 - connIdx) / nConnections + 1;
+      const Gateway gateway = makeDispatchGateway(transport, hierarchicalCtx, connIdx, tokenBytes);
+      int expertIdx = -1;
+      int slotIdx = -1;
+      float weight = 0.0f;
+      gateway.forward<Gateway::Scope::Warp, HiddenBytes, ScaleBytes>(
+          firstTokenIdx, nConnectionWarps, nIncomingTokens[connIdx], workspaces[warpIdx], output, outputScales,
+          [&](int tokenIdx, void* landing) {
+            const InterDomainDispatchPayload payload(landing, Hidden, nTopk, sizeof(ElementType), ScaleBytes);
+            expertIdx = laneIdx < nTopk ? payload.expertIds_[laneIdx] : -1;
+            slotIdx = laneIdx < nTopk ? payload.dstSlots_[laneIdx] : -1;
+            weight = laneIdx < nTopk ? payload.topkWeights_[laneIdx] : 0.0f;
+            if (laneIdx < nTopk) {
+              // Preserve routes for combine before releasing the landing buffer for the next dispatch round.
+              hierarchicalCtx.combineRoutes(connIdx, tokenIdx, nTopk)[laneIdx] = {expertIdx, slotIdx, weight};
+            }
+            const int dstRank = expertIdx >= 0 ? expertIdx / nLocalExperts : -1;
+            EP_DEVICE_ASSERT(dstRank < 0 || !transport.isIntraDomainPeer(dstRank) ||
+                             (slotIdx >= 0 && slotIdx < workload.maxTokensPerRank_));
+            const size_t dstSlotIndex =
+                static_cast<size_t>(gateway.peerRank()) * workload.maxTokensPerRank_ + max(0, slotIdx);
+            return Gateway::ForwardRoute{dstRank, dstSlotIndex};
+          },
+          [&](int, const Gateway::ForwardRoute& route, unsigned int leaderMask) {
+            const int outputExpertIdx =
+                workload.emitLocalExpertIds_ && expertIdx >= 0 ? expertIdx % nLocalExperts : expertIdx;
+            sendTokenMetaIntraDomain(transport, outputIds, outputWeights, gateway.peerRank(), route.dstRank, slotIdx,
+                                     outputExpertIdx, weight, leaderMask, nTopk, workload.maxTokensPerRank_,
+                                     workload.invalidTokenExpertId_);
+          });
+      gateway.signalIntraDomain<Gateway::Scope::Warp>(hierarchicalCtx.dispatchScratch_->nCompletedForwarders + connIdx,
+                                                      nConnectionWarps, hierarchicalCtx.dispatchPayloadReady_, flag);
     }
   }
 }
@@ -404,15 +454,10 @@ __global__ __launch_bounds__(DispatchNThreads, 1) void hierarchicalDispatchKerne
   const uint32_t flag = getDispatchFlag(workspace) + 1;
   const TransportView transport(context);
   const auto& hierarchicalCtx = context->hierarchicalCtx_;
-  const size_t stride =
+  const size_t tokenBytes =
       InterDomainDispatchPayload::stride(Hidden, workload.numTopk_, sizeof(DispatchElementType<DataType>), ScaleBytes);
-  Gateway gateway(transport, hierarchicalCtx.gatewayRank_, hierarchicalCtx.nTokensPerChunk_, stride,
-                  hierarchicalCtx.dispatchSendBuffer_, hierarchicalCtx.dispatchRecvBuffer_,
-                  hierarchicalCtx.dispatchControl_->qpSignals, hierarchicalCtx.dispatchScratch_->chunkReadySignals,
-                  &hierarchicalCtx.dispatchControl_->completionSignal, nullptr,
-                  &hierarchicalCtx.dispatchScratch_->forwardComplete);
   if (blockIdx.x == 0) {
-    dispatchControl(routes, workload, recvBuffer, context, transport, gateway, flag,
+    dispatchControl(routes, workload, recvBuffer, context, transport, tokenBytes, flag,
                     reinterpret_cast<int*>(sharedMemory));
   } else {
     const int nGridBlocks = static_cast<int>(gridDim.x);
@@ -421,13 +466,14 @@ __global__ __launch_bounds__(DispatchNThreads, 1) void hierarchicalDispatchKerne
     const int workerIdx = static_cast<int>(blockIdx.x) - 1;
     if (workerIdx < nForwarders) {
       dispatchForward<Hidden, DataType>(output, outputScales, outputIds, outputWeights, workload, recvBuffer, context,
-                                        transport, gateway, flag, sharedMemory, workerIdx, nForwarders);
+                                        transport, tokenBytes, flag, sharedMemory, workerIdx, nForwarders);
     } else {
       const int producerIdx = workerIdx - nForwarders;
       const int nProducers = nWorkers - nForwarders;
       if (producerIdx < workload.numTokens_) {
         dispatchProduce<Hidden, DataType>(output, outputScales, outputIds, outputWeights, input, routes, weights,
-                                          workload, context, transport, gateway, sharedMemory, producerIdx, nProducers);
+                                          workload, context, transport, tokenBytes, sharedMemory, producerIdx,
+                                          nProducers);
       }
     }
     for (int sourceRank = workerIdx; sourceRank < context->numRanks_; sourceRank += nWorkers) {
@@ -435,7 +481,7 @@ __global__ __launch_bounds__(DispatchNThreads, 1) void hierarchicalDispatchKerne
       dispatchRankMajorRecvSource(outputIds, outputWeights, outputCount, transport, workspace, sourceRank,
                                   workload.numTopk_, workload.maxTokensPerRank_, workload.invalidTokenExpertId_,
                                   recvBuffer, flag, reinterpret_cast<int*>(sharedMemory),
-                                  context->hierarchicalCtx_.dispatchControl_->payloadReady);
+                                  hierarchicalCtx.dispatchPayloadReady_);
     }
   }
   updateDispatchFlag(workspace, flag);

@@ -3,11 +3,11 @@
 
 """Correctness coverage for NVLink/IPC + GPUNetIO latency RANK_MAJOR.
 
-Covers RANK_LOCAL_REDUCE within an IPC domain and across domains,
-including chunked dispatch, gateway distribution, and FP32 aggregate combine.
-Example (two nodes, four GPUs each)::
+Covers RANK_LOCAL_REDUCE within an IPC domain and across 2-32 equal domains,
+including chunked dispatch, rail-peer gateway distribution, and FP32 aggregate combine.
+Example (four nodes, four GPUs each)::
 
-    mpirun -np 8 --map-by ppr:4:node \\
+    mpirun -np 16 --map-by ppr:4:node \\
         python3 -m pytest python/test/test_ep_hierarchical.py -vx
 """
 
@@ -167,8 +167,8 @@ def _expected_hierarchical_combine(
     peers = torch.div(routes, NUM_LOCAL_EXPERTS, rounding_mode="floor")
     domain = ep_group.nranks_per_ipc_domain
     my_domain = ep_group.my_rank // domain
-    local_sum = torch.zeros_like(real_input, dtype=torch.float32)
-    remote_sum = torch.zeros_like(real_input, dtype=torch.float32)
+    # One FP32 partial sum per IPC domain; the rail peer in each remote domain reduces that domain's partial.
+    domain_sums = [torch.zeros_like(real_input, dtype=torch.float32) for _ in range(ep_group.nranks // domain)]
 
     def stage(values):
         if combine_scale is not None:
@@ -186,12 +186,15 @@ def _expected_hierarchical_combine(
             same_peer = valid_routes & (peers == peer[:, None])
             rank_weight = torch.where(same_peer, weights, 0.0).sum(dim=-1, keepdim=True)
             contrib = torch.where(active[:, None], stage(real_input * rank_weight), 0.0)
-        is_local = (peer // domain) == my_domain
-        local_sum = local_sum + torch.where(is_local[:, None], contrib, 0.0)
-        remote_sum = remote_sum + torch.where(~is_local[:, None], contrib, 0.0)
-    if inter_domain_dtype == torch.bfloat16 and domain < ep_group.nranks:
-        remote_sum = remote_sum.to(torch.bfloat16).float()
-    return (local_sum + remote_sum).to(torch.bfloat16).float()
+        peer_domain = peer // domain
+        for idx, partial in enumerate(domain_sums):
+            domain_sums[idx] = partial + torch.where((peer_domain == idx)[:, None], contrib, 0.0)
+    # The owner adds each remote domain's partial to its local sum in ascending domain order.
+    total = domain_sums[my_domain]
+    for idx, partial in enumerate(domain_sums):
+        if idx != my_domain:
+            total = total + (partial.to(torch.bfloat16).float() if inter_domain_dtype == torch.bfloat16 else partial)
+    return total.to(torch.bfloat16).float()
 
 
 def _capture_graph(ep_group, stream, op):
@@ -210,17 +213,17 @@ def _capture_graph(ep_group, stream, op):
 def test_latency_hierarchical_send_distribute(
     ep_group, qps_per_peer, chunk_rows, hidden, combine_mode, emit_local_expert_ids
 ):
-    """Single-copy RDMA chunks, gateway-excluding routes, and credit reuse across changing graph rounds."""
+    """Single-copy RDMA chunks, routes that bypass the rail-peer gateways, and credit reuse across graph rounds."""
     domain = ep_group.nranks_per_ipc_domain
-    if not (ep_group.nranks == 2 * domain and domain >= 2):
-        pytest.skip("Requires two equal NVLink domains with at least two ranks each")
+    if not (ep_group.nranks > domain >= 2 and ep_group.nranks % domain == 0):
+        pytest.skip("Requires at least two equal NVLink domains with at least two ranks each")
     capacity, invalid_expert = 272, NUM_LOCAL_EXPERTS * ep_group.nranks
 
     def routes_for(source, tokens, active, rotation, routing="mixed"):
         local_base = source // domain * domain
-        remote_base = domain - local_base
-        gateway = remote_base + source % domain
-        peers = [p for p in range(remote_base, remote_base + domain) if p != gateway]
+        # Remote ranks other than the source's rail peers, so each remote token is forwarded by a gateway. With more
+        # than two domains, a token's routes fan out to several remote domains.
+        peers = [p for p in range(ep_group.nranks) if p // domain != source // domain and p % domain != source % domain]
         if routing == "uneven":
             active = (0, active // 3, active)[source % 3]
         rows = []
@@ -367,22 +370,37 @@ def test_latency_hierarchical_send_distribute(
 def test_latency_hierarchical_aggregate_combine_partials(ep_group, qps_per_peer, combine_inter_domain_dtype):
     """FP32 group sums, random BF16 partials, asymmetric tokens, and optional BF16 inter-domain rounding."""
     domain = ep_group.nranks_per_ipc_domain
-    if not (ep_group.nranks == 2 * domain and domain >= 3):
-        pytest.skip("Requires two NVLink domains with at least three ranks each")
+    if not (ep_group.nranks > domain >= 3 and ep_group.nranks % domain == 0):
+        pytest.skip("Requires at least two equal NVLink domains with at least three ranks each")
+    num_domains = ep_group.nranks // domain
     hidden, capacity, tokens = 2048, 16, 9
     own_tokens = 0 if ep_group.my_rank == 0 else tokens
     invalid_expert = NUM_LOCAL_EXPERTS * ep_group.nranks
 
     def destinations(owner, t):
-        local_base = owner // domain * domain
-        remote_base = domain - local_base
-        peers = [p for p in range(remote_base, remote_base + domain) if p != remote_base + owner % domain]
-        return peers[(owner + t) % len(peers)], peers[(owner + t + 1) % len(peers)], local_base + (owner + 1) % domain
+        """Two non-rail ranks sharing one remote domain, one in another remote domain if any, and a local neighbor."""
+        owner_domain, owner_lane = owner // domain, owner % domain
+        remote_domains = [d for d in range(num_domains) if d != owner_domain]
+
+        def non_rail_peers(d):
+            return [d * domain + lane for lane in range(domain) if lane != owner_lane]
+
+        peers = non_rail_peers(remote_domains[(owner + t) % len(remote_domains)])
+        other = -1
+        if len(remote_domains) > 1:
+            other_peers = non_rail_peers(remote_domains[(owner + t + 1) % len(remote_domains)])
+            other = other_peers[(owner + t) % len(other_peers)]
+        return (
+            peers[(owner + t) % len(peers)],
+            peers[(owner + t + 1) % len(peers)],
+            other,
+            owner_domain * domain + (owner_lane + 1) % domain,
+        )
 
     def routes_for(mode):
         rows = []
         for t in range(own_tokens):
-            a, b, nb = destinations(ep_group.my_rank, t)
+            a, b, c, nb = destinations(ep_group.my_rank, t)
             row = [
                 (
                     p * NUM_LOCAL_EXPERTS + (t + s) % NUM_LOCAL_EXPERTS
@@ -391,7 +409,7 @@ def test_latency_hierarchical_aggregate_combine_partials(ep_group, qps_per_peer,
                     and (mode == "full" or (mode == "local") == (p // domain == ep_group.my_rank // domain))
                     else -1
                 )
-                for s, p in enumerate([a, a, b, ep_group.my_rank, nb, a, -1, -1])
+                for s, p in enumerate([a, a, b, ep_group.my_rank, nb, a, c, -1])
             ]
             row[1] = row[0]
             rows.append(row)
@@ -401,7 +419,7 @@ def test_latency_hierarchical_aggregate_combine_partials(ep_group, qps_per_peer,
         gen = torch.Generator(device="cuda").manual_seed(8191 + owner * ep_group.nranks + peer)
         vals = torch.randn((tokens, hidden), generator=gen, device="cuda").to(torch.bfloat16)
         for t in range(tokens):
-            a, b, _ = destinations(owner, t)
+            a, b, _, _ = destinations(owner, t)
             vals[t, 0] = 256 if peer == a else 1 if peer == b else -256 if peer == owner else 0
         return vals
 
@@ -441,13 +459,17 @@ def test_latency_hierarchical_aggregate_combine_partials(ep_group, qps_per_peer,
                     (routes[:, :, None] >= 0) & (routes[:, :, None] // NUM_LOCAL_EXPERTS == peers[None, None, :])
                 ).any(dim=1)
                 masked = exp_partials * routed.T[:, :, None]
-                same_dom = (peers // domain == ep_group.my_rank // domain)[:, None, None]
-                local_sum, remote_sum = torch.where(same_dom, masked, 0.0).sum(dim=0), torch.where(
-                    ~same_dom, masked, 0.0
-                ).sum(dim=0)
-                if combine_inter_domain_dtype == torch.bfloat16:
-                    remote_sum = remote_sum.to(torch.bfloat16).float()
-                return (local_sum + remote_sum).to(torch.bfloat16).float()
+                peer_domains, my_domain = peers // domain, ep_group.my_rank // domain
+                total = masked[peer_domains == my_domain].sum(dim=0)
+                # Remote partials are added in ascending domain order, each rounded on the wire if BF16.
+                for remote_domain in range(num_domains):
+                    if remote_domain == my_domain:
+                        continue
+                    remote_sum = masked[peer_domains == remote_domain].sum(dim=0)
+                    if combine_inter_domain_dtype == torch.bfloat16:
+                        remote_sum = remote_sum.to(torch.bfloat16).float()
+                    total = total + remote_sum
+                return total.to(torch.bfloat16).float()
 
             def op():
                 res, h = runtime.dispatch(inp, routes, weights)

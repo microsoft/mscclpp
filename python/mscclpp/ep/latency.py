@@ -89,6 +89,10 @@ class LatencyContext(Context):
             raise NotImplementedError("unsupported latency output layout")
         if cross_domain and self.output_layout != DispatchLayout.RANK_MAJOR:
             raise ValueError("EP across multiple CUDA IPC domains requires LATENCY mode with RANK_MAJOR layout")
+        if cross_domain:
+            domain_size = comm.nranks_per_ipc_domain
+            if not 0 < domain_size <= 64 or self.world_size % domain_size or self.world_size // domain_size > 32:
+                raise ValueError("EP across multiple CUDA IPC domains requires 2-32 equal domains of at most 64 ranks")
         if self.emit_local_expert_ids and self.output_layout != DispatchLayout.RANK_MAJOR:
             raise ValueError("emit_local_expert_ids requires latency RANK_MAJOR dispatch")
         if type(self.qps_per_peer) is not int or not 1 <= self.qps_per_peer <= 4:

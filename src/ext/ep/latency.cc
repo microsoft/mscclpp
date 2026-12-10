@@ -58,8 +58,7 @@ LatencyRuntimeContext::LatencyRuntimeContext(mscclpp::Communicator& communicator
   EP_HOST_ASSERT(symmetricBufferBytes_ % BufferAlignmentBytes == 0);
   available_ = isSupportedRanks(numRanks_, isHierarchical_) &&
                (!isHierarchical_ ? numRanksPerIpcDomain_ >= numRanks_
-                                 : (numRanks_ > 1 && numRanks_ == 2 * numRanksPerIpcDomain_ &&
-                                    numRanksPerIpcDomain_ <= MaxSingleDomainRanks));
+                                 : isSupportedHierarchicalTopology(numRanks_, numRanksPerIpcDomain_));
 }
 
 LatencyRuntimeContext::~LatencyRuntimeContext() noexcept(false) {
@@ -67,6 +66,9 @@ LatencyRuntimeContext::~LatencyRuntimeContext() noexcept(false) {
   portChannelCtx_.reset();
   portChannelHandles_.reset();
   portChannels_.clear();
+  baseMemoryChannels_.clear();
+  rdmaLocalMemory_ = {};
+  peerBufferMemories_.clear();
   if (deviceContext_.devicePtr_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(deviceContext_.devicePtr_));
   if (peerMappedBufferBasesGpu_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(peerMappedBufferBasesGpu_));
   if (workspace_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(workspace_));
@@ -89,8 +91,10 @@ void LatencyRuntimeContext::initialize() {
   };
 
   if (isHierarchical_) {
-    if (numRanks_ <= 1 || numRanks_ > MaxNumRanks || numRanks_ % 2 != 0 || numRanks_ != 2 * numRanksPerIpcDomain_) {
-      EP_THROW("Hierarchical dispatch requires exactly two equal, fully IPC-mapped domains");
+    if (!isSupportedHierarchicalTopology(numRanks_, numRanksPerIpcDomain_)) {
+      EP_THROW("Hierarchical dispatch requires 2-" + std::to_string(HierarchicalMaxDomains) +
+               " equal, fully IPC-mapped domains with at most " + std::to_string(MaxSingleDomainRanks) +
+               " ranks each and at most " + std::to_string(MaxNumRanks) + " ranks in total");
     }
     if (deviceId_ < 0 || deviceId_ >= static_cast<int>(IbTransports.size())) {
       EP_THROW("CUDA device ID " + std::to_string(deviceId_) + " exceeds supported IB transports (IB0-IB7)");
@@ -129,7 +133,11 @@ void LatencyRuntimeContext::initialize() {
     rdmaTransport = IbTransports[static_cast<size_t>(deviceId_)];
     rdmaLocalMemory_ = communicator_.registerMemory(symmetricBuffer_.get(), symmetricBufferBytes_, rdmaTransport);
   }
-  const int gatewayRank = isHierarchical_ ? (rank_ + ipcDomainSize) % numRanks_ : -1;
+  // Inter-domain traffic flows only between rail peers: ranks with the same local index in different domains.
+  auto isRailPeer = [&](int peer) {
+    return isHierarchical_ && peer % ipcDomainSize == rank_ % ipcDomainSize &&
+           peer / ipcDomainSize != rank_ / ipcDomainSize;
+  };
   std::vector<std::shared_future<mscclpp::RegisteredMemory>> remoteFutures(numRanks_);
   std::vector<std::shared_future<mscclpp::Connection>> ipcConnectionFutures(numRanks_);
   std::vector<std::vector<std::shared_future<mscclpp::Connection>>> rdmaConnectionFutures(numRanks_);
@@ -139,7 +147,7 @@ void LatencyRuntimeContext::initialize() {
       communicator_.sendMemory(peerBufferMemories_[rank_], r, MemoryTag);
       remoteFutures[r] = communicator_.recvMemory(r, MemoryTag);
       ipcConnectionFutures[r] = communicator_.connect(ipcConfig, r, ConnectTagBase);
-    } else if (r == gatewayRank) {
+    } else if (isRailPeer(r)) {
       communicator_.sendMemory(rdmaLocalMemory_, r, MemoryTag);
       remoteFutures[r] = communicator_.recvMemory(r, MemoryTag);
       for (int q = 0; q < qpsPerPeer_; ++q) {
@@ -164,7 +172,7 @@ void LatencyRuntimeContext::initialize() {
           std::make_shared<mscclpp::MemoryDevice2DeviceSemaphore>(communicator_, ipcConnectionFutures[r].get());
       baseMemoryChannels_.emplace_back(semaphore);
       baseMemoryChannelHandles[r] = baseMemoryChannels_.back().deviceHandle();
-    } else if (r == gatewayRank) {
+    } else if (isRailPeer(r)) {
       peerBufferMemories_[r] = remoteFutures[r].get();
       for (int q = 0; q < qpsPerPeer_; ++q) {
         auto semaphore =
@@ -205,26 +213,37 @@ void LatencyRuntimeContext::initialize() {
     const ChannelCtx portChannelCtx{portChannelHandles_.get(), numRanks_, qpsPerPeer_};
     portChannelCtx_ = mscclpp::GpuBuffer<ChannelCtx>(1).memory();
     mscclpp::gpuMemcpy<ChannelCtx>(portChannelCtx_.get(), &portChannelCtx, 1, cudaMemcpyHostToDevice);
+    const int nDomains = numRanks_ / numRanksPerIpcDomain_;
+    const int nConnections = nDomains - 1;
     hierarchicalDispatchScratch_ = mscclpp::detail::gpuCallocShared<int>(
-        HierarchicalDispatchScratch::numInts(maxTokensPerRank_, nTokensPerChunk_));
+        HierarchicalDispatchScratch::numInts(maxTokensPerRank_, nTokensPerChunk_, nConnections));
     const auto storage = storageLayout();
     const int maxCombineChunks = configCellDiv(maxTokensPerRank_, nTokensPerChunk_);
-    hierarchicalCombineMetadata_ = mscclpp::detail::gpuCallocShared<int>(1 + static_cast<size_t>(maxTokensPerRank_));
+    const size_t nConnectionTokens = static_cast<size_t>(nConnections) * maxTokensPerRank_;
+    const size_t nConnectionChunks = static_cast<size_t>(nConnections) * maxCombineChunks;
+    // [nIncomingTokens: int[nConnections]][combineRemoteTokenIndices: int[maxTokensPerRank][nConnections]]
+    hierarchicalCombineMetadata_ = mscclpp::detail::gpuCallocShared<int>(nConnections + nConnectionTokens);
     hierarchicalCombineRoutes_ =
-        mscclpp::detail::gpuCallocShared<HierarchicalCombineRoute>(static_cast<size_t>(maxTokensPerRank_) * numTopk_);
+        mscclpp::detail::gpuCallocShared<HierarchicalCombineRoute>(nConnectionTokens * numTopk_);
     hierarchicalCombineLocal_ =
         mscclpp::detail::gpuCallocShared<float>(static_cast<size_t>(maxTokensPerRank_) * hidden_);
-    hierarchicalCombineChunkReady_ = mscclpp::detail::gpuCallocShared<int>(2 * static_cast<size_t>(maxCombineChunks));
+    hierarchicalCombineChunkReady_ = mscclpp::detail::gpuCallocShared<int>(2 * nConnectionChunks);
     deviceContext_.hierarchicalCtx_ = {
         .portChannelCtx_ = portChannelCtx_.get(),
         .nTokensPerChunk_ = nTokensPerChunk_,
-        .gatewayRank_ = gatewayRank,
+        .nDomains_ = nDomains,
+        .nRanksPerDomain_ = numRanksPerIpcDomain_,
+        .domainIdx_ = rank_ / numRanksPerIpcDomain_,
+        .localIdx_ = rank_ % numRanksPerIpcDomain_,
         .maxTokensPerRank_ = maxTokensPerRank_,
+        .dispatchBufferBytes_ = storage.hierarchicalDispatchBufferBytes_,
+        .combineBufferBytes_ = storage.hierarchicalCombineBufferBytes_,
         .dispatchSendBuffer_ = storage.hierarchicalDispatchSendBuffer_,
         .dispatchRecvBuffer_ = storage.hierarchicalDispatchRecvBuffer_,
         .dispatchControl_ = storage.hierarchicalDispatchControl_,
+        .dispatchPayloadReady_ = storage.hierarchicalDispatchPayloadReady_,
         .dispatchScratch_ = reinterpret_cast<HierarchicalDispatchScratch*>(hierarchicalDispatchScratch_.get()),
-        .combineRemoteTokenIndices_ = hierarchicalCombineMetadata_.get() + 1,
+        .combineRemoteTokenIndices_ = hierarchicalCombineMetadata_.get() + nConnections,
         .nIncomingTokens_ = hierarchicalCombineMetadata_.get(),
         .combineRoutes_ = hierarchicalCombineRoutes_.get(),
         .combineLocalBuffer_ = hierarchicalCombineLocal_.get(),
@@ -232,7 +251,7 @@ void LatencyRuntimeContext::initialize() {
         .combineRecvBuffer_ = storage.hierarchicalCombineRecvBuffer_,
         .combineControl_ = storage.hierarchicalCombineControl_,
         .combineChunkReady_ = hierarchicalCombineChunkReady_.get(),
-        .combineChunkLoadReady_ = hierarchicalCombineChunkReady_.get() + maxCombineChunks,
+        .combineChunkLoadReady_ = hierarchicalCombineChunkReady_.get() + nConnectionChunks,
         .combineInterDomainDtype_ = combineInterDomainDtype_};
   }
   deviceContext_.devicePtr_ = static_cast<DeviceContext*>(mscclpp::detail::gpuCalloc(sizeof(DeviceContext)));
