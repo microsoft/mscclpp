@@ -11,7 +11,7 @@ A GPU-driven communication stack for scalable AI applications.
 | [Quick Start](https://microsoft.github.io/mscclpp/quickstart.html)
 | [Tutorials](https://microsoft.github.io/mscclpp/tutorials.html)
 | [API Reference](https://microsoft.github.io/mscclpp/cpp_api.html)
-| [Paper](https://arxiv.org/abs/2504.09014)
+| [Paper (ASPLOS '26)](https://doi.org/10.1145/3779212.3790188)
 |
 
 ## Overview
@@ -210,15 +210,16 @@ Any use of third-party trademarks or logos are subject to those third-party's po
 
 ## Citation
 
-If you use this project for your work, please cite our [paper](https://arxiv.org/abs/2504.09014):
+If you use this project for your work, please cite our [ASPLOS '26 paper](https://doi.org/10.1145/3779212.3790188):
+
 ```bibtex
-@misc{ShahJLRHJMSCZDMY2025,
-      title={MSCCL++: Rethinking GPU Communication Abstractions for Cutting-edge AI Applications}, 
-      author={Aashaka Shah and Abhinav Jangda and Binyang Li and Caio Rocha and Changho Hwang and Jithin Jose and Madan Musuvathi and Olli Saarikivi and Peng Cheng and Qinghua Zhou and Roshan Dathathri and Saeed Maleki and Ziyue Yang},
-      year={2025},
-      eprint={2504.09014},
-      archivePrefix={arXiv},
-      primaryClass={cs.DC},
-      url={https://arxiv.org/abs/2504.09014}, 
+@inproceedings{hwang2026mscclpp,
+  author    = {Hwang, Changho and Cheng, Peng and Dathathri, Roshan and Jangda, Abhinav and Maleki, Saeed and Musuvathi, Madan and Saarikivi, Olli and Shah, Aashaka and Yang, Ziyue and Li, Binyang and Rocha, Caio and Zhou, Qinghua and Ghazimirsaeed, Mahdieh and Anantharamu, Sreevatsa and Jose, Jithin},
+  title     = {MSCCL++: Rethinking GPU Communication Abstractions for AI Inference},
+  booktitle = {Proceedings of the 31st ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 2 (ASPLOS '26)},
+  year      = {2026},
+  pages     = {1201--1215},
+  publisher = {Association for Computing Machinery},
+  doi       = {10.1145/3779212.3790188}
 }
 ```
