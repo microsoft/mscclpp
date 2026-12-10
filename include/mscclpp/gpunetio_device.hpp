@@ -22,24 +22,18 @@
 namespace mscclpp {
 
 namespace detail {
-struct alignas(16) GpuNetIoWqeSlot {
+// 64-byte alignment keeps every 64-byte BlueFlame WQE slot within a single 128-byte shared-memory line.
+struct alignas(64) GpuNetIoWqeSlot {
   uint64_t storage[8];
 };
-
-// Extra per-block shared bytes that gpuNetIoWqeSlot() reserves to move its slots off a 64-byte-aligned offset.
-constexpr uint32_t GpuNetIoWqeSlotSkewBytes = alignof(GpuNetIoWqeSlot);
 
 #if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && MSCCLPP_BULK_AVAILABLE
 template <uint32_t MaxExclusiveThreadsPerBlock>
 MSCCLPP_DEVICE_INLINE doca_gpu_dev_verbs_wqe* gpuNetIoWqeSlot(uint32_t slotIdx) {
   static_assert(MaxExclusiveThreadsPerBlock > 0 && MaxExclusiveThreadsPerBlock <= 1024);
   static_assert(sizeof(GpuNetIoWqeSlot) == sizeof(doca_gpu_dev_verbs_wqe));
-  constexpr uint32_t SlotBytes = sizeof(GpuNetIoWqeSlot);
-  // BlueFlame posts staged from 64-byte-aligned shared offsets run as slowly as doorbell posts (measured on H200 with
-  // ConnectX-7). The compiler picks this array's offset, so apply the skew only when the array starts 64-byte aligned.
-  __shared__ alignas(GpuNetIoWqeSlot) uint8_t slots[MaxExclusiveThreadsPerBlock * SlotBytes + GpuNetIoWqeSlotSkewBytes];
-  const uint32_t skew = (__cvta_generic_to_shared(slots) % 64 == 0) ? GpuNetIoWqeSlotSkewBytes : 0;
-  return reinterpret_cast<doca_gpu_dev_verbs_wqe*>(slots + skew + slotIdx * SlotBytes);
+  __shared__ GpuNetIoWqeSlot slots[MaxExclusiveThreadsPerBlock];
+  return reinterpret_cast<doca_gpu_dev_verbs_wqe*>(slots[slotIdx].storage);
 }
 #endif
 
@@ -365,10 +359,21 @@ struct GpuNetIoDeviceHandle {
                                                              [[maybe_unused]] uint64_t index,
                                                              [[maybe_unused]] doca_gpu_dev_verbs_wqe* sharedWqe) {
 #if MSCCLPP_BULK_AVAILABLE
-    bulkFence();
-    doca_gpu_dev_verbs_submit_bf<Sharing, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>(q, index + 1, sharedWqe);
-    bulkStoreCommit();
-    bulkStoreWaitSource();
+    if constexpr (Sharing == DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE) {
+      const uint64_t prodIndex = index + 1;
+      // Update sq_wqe_pi and dbrec before ringing BlueFlame so a missed BlueFlame write falls back to SQ fetch without
+      // DOCA submit_bf's redundant second doorbell MMIO write.
+      const unsigned long long int prevProdIndex = doca_gpu_dev_verbs_atomic_max<unsigned long long int, Sharing, true>(
+          reinterpret_cast<unsigned long long int*>(&q->sq_wqe_pi), static_cast<unsigned long long int>(prodIndex));
+      if (prevProdIndex < prodIndex) {
+        doca_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, DOCA_GPUNETIO_VERBS_QP_SQ>(
+            q, static_cast<uint32_t>(prodIndex));
+        bulkFence();
+        doca_gpu_dev_verbs_ring_bf<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>(q, sharedWqe);
+        bulkStoreCommit();
+        bulkStoreWaitSource();
+      }
+    }
 #else
     MSCCLPP_ASSERT_DEVICE(false, "BlueFlame requires SM90 bulk copy");
 #endif

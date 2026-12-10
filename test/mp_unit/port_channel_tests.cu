@@ -1786,8 +1786,7 @@ TEST(PortChannelOneToOneTest, PutWithAccumulateIbDeviceMode) {
   cudaFuncAttributes attrSlots0{};
   MSCCLPP_CUDATHROW(cudaFuncGetAttributes(&attrSlots8, kernelGpuNetIoPutWithAccumulate<true, 8>));
   MSCCLPP_CUDATHROW(cudaFuncGetAttributes(&attrSlots0, kernelGpuNetIoPutWithAccumulate<true, 0>));
-  EXPECT_EQ(attrSlots8.sharedSizeBytes,
-            8 * sizeof(mscclpp::detail::GpuNetIoWqeSlot) + mscclpp::detail::GpuNetIoWqeSlotSkewBytes);
+  EXPECT_EQ(attrSlots8.sharedSizeBytes, 8 * sizeof(mscclpp::detail::GpuNetIoWqeSlot));
   EXPECT_EQ(attrSlots0.sharedSizeBytes, 0u);
 
   kernelGpuNetIoPutWithAccumulate<true, 8><<<1, 32>>>(buffs[0].get(), rank, 0, 256, ret.get());

@@ -38,8 +38,7 @@ constexpr size_t OptimizedDynamicSharedMemoryBytes = 226 * 1024;
 // Static shared memory of the BlueFlame WQE slots in every kernel that posts through a Gateway. Hierarchical kernels
 // carve it out of their dynamic shared-memory budget.
 constexpr size_t HierarchicalWqeSlotSharedBytes =
-    static_cast<size_t>(HierarchicalMaxWqeSlots) * sizeof(mscclpp::detail::GpuNetIoWqeSlot) +
-    mscclpp::detail::GpuNetIoWqeSlotSkewBytes;
+    static_cast<size_t>(HierarchicalMaxWqeSlots) * sizeof(mscclpp::detail::GpuNetIoWqeSlot);
 constexpr size_t TmaWorkerControlBytes = DispatchMaxNWarpGroups * WARP_SIZE * sizeof(int);
 static_assert(DispatchNWarps % DispatchMinNWarpsPerGroup == 0);
 static_assert(DispatchFlagSlots >= MaxDispatchBlocks);
