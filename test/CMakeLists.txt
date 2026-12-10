@@ -27,13 +27,13 @@ function(add_test_executable name sources)
     endif()
     target_include_directories(${name} ${TEST_INC_COMMON} ${TEST_INC_INTERNAL})
     target_compile_definitions(${name} PRIVATE MSCCLPP_USE_MPI_FOR_TESTS)
-    add_test(NAME ${name} COMMAND ${CMAKE_CURRENT_BINARY_DIR}/run_mpi_test.sh ${name} 2)
+    add_test(NAME ${name} COMMAND ${CMAKE_CURRENT_BINARY_DIR}/run_mpi_test.sh ${name} 2 ${ARGN})
 endfunction()
 
-add_test_executable(allgather_test_cpp allgather_test_cpp.cu)
+add_test_executable(allgather_test_cpp allgather_test_cpp.cu -ip_port 127.0.0.1:50505 -datasize 1048576)
 add_test_executable(allgather_test_host_offloading allgather_test_host_offloading.cu)
 add_test_executable(nvls_test nvls_test.cu)
-add_test_executable(executor_test executor_test.cc)
+add_test_executable(executor_test executor_test.cc 1M ${CMAKE_CURRENT_SOURCE_DIR}/executor-tests/execution-plans/reduce.json 10 2)
 
 configure_file(run_mpi_test.sh.in run_mpi_test.sh)
 
