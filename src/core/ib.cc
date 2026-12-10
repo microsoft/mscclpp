@@ -958,7 +958,7 @@ std::string getHcaDevices(int deviceIndex) {
 template <typename Backend>
 static std::string getVerbsDeviceName(Transport transport) {
   using Verbs = typename Backend::Verbs;
-  const auto transports = Backend::nativeMrc ? AllMRCTransports : AllIBTransports;
+  const auto transports = Backend::nativeMrc ? AllMRCTransports : AllRDMATransports;
   if (!transports.has(transport)) {
     THROW(NET, Error, ErrorCode::InvalidUsage, "Not an ", Backend::name, " transport");
   }
@@ -987,21 +987,21 @@ MSCCLPP_API_CPP Transport getIBTransportByDeviceName(const std::string& ibDevice
     if (ibDeviceName == devices[i]->name) {
       switch (i) {  // TODO: get rid of this ugly switch
         case 0:
-          return Transport::IB0;
+          return Transport::RDMA0;
         case 1:
-          return Transport::IB1;
+          return Transport::RDMA1;
         case 2:
-          return Transport::IB2;
+          return Transport::RDMA2;
         case 3:
-          return Transport::IB3;
+          return Transport::RDMA3;
         case 4:
-          return Transport::IB4;
+          return Transport::RDMA4;
         case 5:
-          return Transport::IB5;
+          return Transport::RDMA5;
         case 6:
-          return Transport::IB6;
+          return Transport::RDMA6;
         case 7:
-          return Transport::IB7;
+          return Transport::RDMA7;
         default:
           THROW(NET, Error, ErrorCode::InvalidUsage, "IB device index out of range");
       }
@@ -1258,33 +1258,39 @@ static const IbMemory& getVerbsMemory(const TransportInfo& info) {
 }
 
 const IbMemory& getIbMemory(const TransportInfo& info) {
-  if (!AllIBTransports.has(info.transport) || !info.rdmaMemory) {
+  if (!AllRDMATransports.has(info.transport) || !info.rdmaMemory) {
     THROW(NET, Error, ErrorCode::InvalidUsage, "Expected IB memory");
   }
   return getVerbsMemory(info);
 }
 
 template <typename Backend>
-static std::shared_ptr<RdmaEndpoint> deserializeVerbsEndpoint(std::vector<char>::const_iterator& it) {
+static std::vector<char>::const_iterator deserializeVerbsEndpoint(const std::vector<char>::const_iterator& pos,
+                                                                  std::shared_ptr<RdmaEndpoint>& endpoint) {
   IbQpInfo info;
   bool noAtomic;
-  it = detail::deserialize(it, info);
+  auto it = detail::deserialize(pos, info);
   it = detail::deserialize(it, noAtomic);
-  return std::make_shared<VerbsEndpoint<Backend>>(info, noAtomic);
+  endpoint = std::make_shared<VerbsEndpoint<Backend>>(info, noAtomic);
+  return it;
 }
 
-std::shared_ptr<RdmaEndpoint> deserializeIbEndpoint(std::vector<char>::const_iterator& it) {
-  return deserializeVerbsEndpoint<Ib>(it);
+std::vector<char>::const_iterator deserializeIbEndpoint(const std::vector<char>::const_iterator& pos,
+                                                        std::shared_ptr<RdmaEndpoint>& endpoint) {
+  return deserializeVerbsEndpoint<Ib>(pos, endpoint);
 }
 
-std::shared_ptr<RdmaEndpoint> deserializeMrcEndpoint(std::vector<char>::const_iterator& it) {
-  return deserializeVerbsEndpoint<Mrc>(it);
+std::vector<char>::const_iterator deserializeMrcEndpoint(const std::vector<char>::const_iterator& pos,
+                                                         std::shared_ptr<RdmaEndpoint>& endpoint) {
+  return deserializeVerbsEndpoint<Mrc>(pos, endpoint);
 }
 
-std::shared_ptr<RdmaMemory> deserializeIbMemory(std::vector<char>::const_iterator& it) {
+std::vector<char>::const_iterator deserializeIbMemory(const std::vector<char>::const_iterator& pos,
+                                                      std::shared_ptr<RdmaMemory>& memory) {
   IbMrInfo info;
-  it = detail::deserialize(it, info);
-  return std::make_shared<IbMemory>(info);
+  auto it = detail::deserialize(pos, info);
+  memory = std::make_shared<IbMemory>(info);
+  return it;
 }
 
 // Shared host connection protocol for IB and native MRC.

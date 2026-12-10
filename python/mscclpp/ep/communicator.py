@@ -34,12 +34,14 @@ from .utils import (
 
 
 class MoECommunicator:
-    """Collective MoE dispatch/combine on one caller-owned CUDA stream.
+    """Collective MoE dispatch/combine on caller-owned CUDA streams.
 
     LATENCY defaults to EXPERT_MAJOR; THROUGHPUT defaults to TOKEN_MAJOR.
     Construction and collective initialization must precede graph capture.
-    Operations otherwise initialize lazily. Host calls must be serialized, and
-    expert computation must use the same stream as communication. This interface
+    Operations otherwise initialize lazily. Host calls must be serialized.
+    Expert computation and combine must use the stream of their dispatch.
+    Later operations may use another stream only if the caller orders them
+    after all earlier work, including CUDA graph replays. This interface
     supplies no autograd backward.
     """
 
@@ -48,7 +50,6 @@ class MoECommunicator:
             raise TypeError("config must be a MoECommunicatorConfig")
         self._config = config
         self._initialized = False
-        self._stream: Optional[torch.cuda.Stream] = None
         with torch.cuda.device(self.device):
             self._runtime = _cpp.create_moe_runtime(
                 comm=self.comm.communicator,
@@ -200,7 +201,6 @@ class MoECommunicator:
             )
             record_stream((topk_ids, output_count), caller_stream)
             native = self._runtime.prepare(**arguments)
-            self._bind_stream(caller_stream)
         return PrepareHandle(
             _native=native,
             _runtime=self._runtime,
@@ -234,7 +234,7 @@ class MoECommunicator:
         by this operation. Aliasing is a caller precondition and is not checked.
         A captured latency dispatch must include its matching expert work and
         combine before another dispatch; one or more complete pairs are
-        supported per graph.
+        supported per graph. Expert work and combine must use this stream.
         """
         if prepare_handle is not None:
             if self.mode != MoEMode.THROUGHPUT:
@@ -262,7 +262,6 @@ class MoECommunicator:
                 launch = self._runtime.dispatch_throughput
             record_stream(request.tensors, caller_stream)
             native = launch(**request.arguments)
-            self._bind_stream(caller_stream)
 
         handle = DispatchHandle(
             output_info=DispatchOutputInfo(layout=request.output.layout, quant=request.output.quant),
@@ -300,9 +299,12 @@ class MoECommunicator:
         There is no implicit copy from external expert-output tensors.
         The output must not overlap expert inputs or runtime combine storage.
         The caller must ensure these conditions; buffer aliasing is not checked.
+        Combine must use the stream of the dispatch that returned ``handle``.
         """
         self._validate_handle(handle, DispatchHandle)
         caller_stream = self._resolve_stream(stream)
+        if caller_stream.cuda_stream != handle._stream.cuda_stream:
+            raise ValueError("combine must use the CUDA stream of its dispatch")
         with torch.cuda.stream(caller_stream):
             if self.mode == MoEMode.LATENCY:
                 request = self._request_builder.build_latency_combine(
@@ -314,7 +316,6 @@ class MoECommunicator:
                 launch = self._runtime.combine_throughput
             record_stream((*handle._tensors, expert_output, request.output), caller_stream)
             launch(**request.arguments)
-            self._bind_stream(caller_stream)
         return request.output
 
     def _resolve_stream(self, stream: Optional[torch.cuda.Stream]) -> torch.cuda.Stream:
@@ -324,16 +325,7 @@ class MoECommunicator:
             raise TypeError("stream must be a torch.cuda.Stream or None")
         if stream.device != self.device:
             raise ValueError(f"stream must be on {self.device}, got {stream.device}")
-        if self._stream is not None and stream.cuda_stream != self._stream.cuda_stream:
-            raise ValueError(
-                "this MoECommunicator is bound to another CUDA stream; "
-                "prepare, dispatch, expert compute, and combine must use the same caller stream"
-            )
         return stream
-
-    def _bind_stream(self, stream: torch.cuda.Stream) -> None:
-        if self._stream is None:
-            self._stream = stream
 
     def _validate_handle(self, handle: Union[PrepareHandle, DispatchHandle], expected_type: type) -> None:
         if not isinstance(handle, expected_type):

@@ -9,15 +9,15 @@
 namespace mscclpp {
 
 // Classification includes metadata imports even when a local backend is disabled.
-TransportFlags getRdmaTransports() { return AllIBTransports | AllMRCTransports; }
+TransportFlags getRdmaTransports() { return AllRDMATransports | AllMRCTransports; }
 
 bool areRdmaTransportsCompatible(Transport local, Transport remote) {
-  return (AllIBTransports.has(local) && AllIBTransports.has(remote)) ||
+  return (AllRDMATransports.has(local) && AllRDMATransports.has(remote)) ||
          (AllMRCTransports.has(local) && AllMRCTransports.has(remote));
 }
 
 std::shared_ptr<RdmaProvider> createRdmaProvider(Transport transport) {
-  if (AllIBTransports.has(transport)) {
+  if (AllRDMATransports.has(transport)) {
 #if defined(MSCCLPP_USE_IB)
     return std::make_shared<IbProvider>(transport);
 #else
@@ -34,22 +34,31 @@ std::shared_ptr<RdmaProvider> createRdmaProvider(Transport transport) {
   THROW(NET, Error, ErrorCode::InvalidUsage, "Unsupported RDMA transport: ", transport);
 }
 
-std::shared_ptr<RdmaEndpoint> deserializeRdmaEndpoint(const EndpointConfig& config,
-                                                      std::vector<char>::const_iterator& it) {
-  if (AllIBTransports.has(config.transport)) {
-    return deserializeIbEndpoint(it);
+namespace detail {
+
+void serialize(std::vector<char>& buffer, const RdmaEndpoint& endpoint) { endpoint.serialize(buffer); }
+
+void serialize(std::vector<char>& buffer, const RdmaMemory& memory) { memory.serialize(buffer); }
+
+std::vector<char>::const_iterator deserialize(const std::vector<char>::const_iterator& pos,
+                                              const EndpointConfig& config, std::shared_ptr<RdmaEndpoint>& endpoint) {
+  if (AllRDMATransports.has(config.transport)) {
+    return deserializeIbEndpoint(pos, endpoint);
   }
   if (AllMRCTransports.has(config.transport)) {
-    return deserializeMrcEndpoint(it);
+    return deserializeMrcEndpoint(pos, endpoint);
   }
   THROW(NET, Error, ErrorCode::InvalidUsage, "Unsupported RDMA transport: ", config.transport);
 }
 
-std::shared_ptr<RdmaMemory> deserializeRdmaMemory(Transport transport, std::vector<char>::const_iterator& it) {
+std::vector<char>::const_iterator deserialize(const std::vector<char>::const_iterator& pos, Transport transport,
+                                              std::shared_ptr<RdmaMemory>& memory) {
   if (getRdmaTransports().has(transport)) {
-    return deserializeIbMemory(it);
+    return deserializeIbMemory(pos, memory);
   }
   THROW(NET, Error, ErrorCode::InvalidUsage, "Unsupported RDMA transport: ", transport);
 }
+
+}  // namespace detail
 
 }  // namespace mscclpp

@@ -48,7 +48,7 @@ struct Ib {
   using Verbs = VerbsLib<false>;
   static constexpr bool nativeMrc = false;
   static constexpr std::string_view name = "IB";
-  static constexpr Transport firstTransport = Transport::IB0;
+  static constexpr Transport firstTransport = Transport::RDMA0;
 
   static Context* createContext(ibv_context* context);
   static void destroyContext(Context* context);
@@ -337,9 +337,13 @@ using MrcProvider = VerbsProvider<Mrc>;
 
 const IbEndpoint& getIbEndpoint(const RdmaEndpoint& endpoint);
 const IbMemory& getIbMemory(const TransportInfo& info);
-std::shared_ptr<RdmaEndpoint> deserializeIbEndpoint(std::vector<char>::const_iterator& it);
-std::shared_ptr<RdmaEndpoint> deserializeMrcEndpoint(std::vector<char>::const_iterator& it);
-std::shared_ptr<RdmaMemory> deserializeIbMemory(std::vector<char>::const_iterator& it);
+
+std::vector<char>::const_iterator deserializeIbEndpoint(const std::vector<char>::const_iterator& pos,
+                                                        std::shared_ptr<RdmaEndpoint>& endpoint);
+std::vector<char>::const_iterator deserializeMrcEndpoint(const std::vector<char>::const_iterator& pos,
+                                                         std::shared_ptr<RdmaEndpoint>& endpoint);
+std::vector<char>::const_iterator deserializeIbMemory(const std::vector<char>::const_iterator& pos,
+                                                      std::shared_ptr<RdmaMemory>& memory);
 
 }  // namespace mscclpp
 

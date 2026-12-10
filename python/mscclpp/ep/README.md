@@ -232,12 +232,15 @@ Runtime views are reused by later operations, not independent results.
 
 ## Streams, handles, and limitations
 
-* The first successful preparation or dispatch binds the runtime to the supplied
-  stream (`None` means the device's current PyTorch stream). Dispatch, expert
-  computation, and combine must then use that same stream. The wrapper creates
-  no internal CUDA stream or event, inserts no cross-stream dependencies, and
-  performs no host count readback. Host calls sharing a communicator must be
-  serialized.
+* Each operation runs on the supplied stream (`None` means the device's current
+  PyTorch stream). Expert computation and combine must use the stream of their
+  dispatch; combine raises `ValueError` on a different stream. A dispatch that
+  reuses a `PrepareHandle` must use the preparation stream. Later operations may
+  use another stream only if the caller orders them after all earlier work on
+  the communicator, including CUDA graph replays, which the wrapper cannot see.
+  The wrapper creates no internal CUDA stream or event, inserts no cross-stream
+  dependencies, and performs no host count readback. Host calls sharing a
+  communicator must be serialized.
 * `prepare` is throughput-only. Pass an `output_count` CUDA int32 tensor only
   when per-expert or per-rank counts are needed. Omit `prepare_handle` for
   count-free automatic GPU preparation, or reuse a `PrepareHandle` for unchanged
@@ -293,86 +296,64 @@ Runtime views are reused by later operations, not independent results.
 
 ## Unified EP benchmark
 
-`python -m mscclpp_benchmark.ep.bench` compares MSCCL++ EP, NVIDIA NCCL-EP,
-and DeepEP V2.5 (`EPBuffer`) through their Python APIs using the same BF16
-tokens, routing IDs, and weights. Install PyTorch and `mpi4py`, plus the backends
-being compared: this project's EP extension, NCCL's `nccl4py` package exposing
-`nccl.core` and `nccl.ep`, and DeepEP V2.5 exposing `deep_ep.EPBuffer`.
-NCCL-EP also needs compatible `libnccl_ep.so`/`libnccl.so` libraries and its
-JIT kernel build environment. Follow each backend's installation instructions.
-The JIT compiler must also find NCCL-EP's public headers, including `ep_enums.h`;
-if necessary, add `-I<nccl-build>/include` through `NVCC_PREPEND_FLAGS`.
-After fixing a JIT configuration error, use a fresh `NCCL_EP_JIT_CACHE_DIR`
-to avoid reusing cached compilation failures.
+`python -m mscclpp_benchmark.moe_bench` compares MSCCL++ EP (`--comm mscclpp-ep`),
+NVIDIA NCCL-EP (`--comm nccl-ep`), and DeepEP V2.5 (`--comm deepep`, `EPBuffer`)
+using the same BF16 tokens, routing IDs, and weights. Pass `--compute none` for
+comm-only dispatch+combine benchmarking and `--profile-kernels` (with optional
+`--flush-l2`) for per-kernel Kineto CUDA timings. Install PyTorch plus the
+communication backends being compared: this project's EP extension, NCCL's
+`nccl4py` package exposing `nccl.core` and `nccl.ep`, or DeepEP V2.5 exposing
+`deep_ep.EPBuffer`. NCCL-EP also needs compatible `libnccl_ep.so`/`libnccl.so`
+libraries and its JIT kernel build environment (if necessary, add
+`-I<nccl-build>/include` through `NVCC_PREPEND_FLAGS` and use a fresh
+`NCCL_EP_JIT_CACHE_DIR` after fixing JIT errors).
 
-For a single-node run, use a loopback rendezvous address and one process per GPU:
+Launch with `torchrun`, `mpirun`, or `srun` (one process per GPU):
 
 ```bash
-export MASTER_ADDR=127.0.0.1
+# Latency rank_major comm-only comparison (repeat with --comm nccl-ep or --comm deepep)
+torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
+    --backend unfused --comm mscclpp-ep --comm-mode latency --layout rank_major \
+    --compute none --tokens 128 --hidden 7168 --num-experts 256 --top-k 8 \
+    --graph-batch 1 --profile-kernels --flush-l2
 
-mpirun -np 8 --bind-to none python -m mscclpp_benchmark.ep.bench \
-    --backend all --mode latency --ep-layout rank_major \
-    --num-tokens 128 --hidden 7168 --num-experts 256 --num-topk 8
+# Latency expert_major FP8 dispatch (also supported with --comm nccl-ep or --comm deepep)
+torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
+    --backend unfused --comm mscclpp-ep --comm-mode latency --layout expert_major \
+    --compute none --dispatch-dtype fp8_e4m3 \
+    --tokens 128 --hidden 7168 --num-experts 256 --top-k 8 --profile-kernels
 
-mpirun -np 8 --bind-to none python -m mscclpp_benchmark.ep.bench \
-    --backend all --mode latency --ep-layout expert_major --dispatch-dtype fp8_e4m3 \
-    --num-tokens 128 --hidden 7168 --num-experts 256 --num-topk 8
-
-mpirun -np 8 --bind-to none python -m mscclpp_benchmark.ep.bench \
-    --backend mscclpp --mode throughput --ep-layout rank_major \
-    --num-tokens 128 --hidden 7168 --num-experts 256 --num-topk 8 \
-    --cuda-graph --iters-per-graph 50 --validate
+# Throughput rank_major with CUDA graph replay and combine correctness check
+torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
+    --backend unfused --comm mscclpp-ep --comm-mode throughput --layout rank_major \
+    --compute none --tokens 128 --hidden 7168 --num-experts 256 --top-k 8 \
+    --graph layer --graph-batch 50 --check --profile-kernels
 ```
 
-`--backend all` runs NCCL-EP, MSCCL++, then DeepEP, reporting missing optional
-packages explicitly; installed-backend setup or execution errors stop the run.
-Use `--backend nccl`, `mscclpp`, or `deepep` to run one backend. The benchmark
-uses MPI bootstrap and is launched only with `mpirun`.
-DeepEP and the NCCL profiling barrier require `MASTER_ADDR` on rank 0. For
-multi-node runs, set it to rank 0's IP or hostname reachable by every rank
-instead of a loopback address. `MASTER_PORT` defaults to `29700`.
+For multi-node `mpirun` or `srun` launches, set `MASTER_ADDR` to rank 0's IP or
+hostname reachable by every rank (`MASTER_PORT` defaults to `29500`).
 
-The MSCCL++ backend still requires SM90+ and one IPC domain; this benchmark
-does not add inter-domain transport support.
+The MSCCL++ backend still requires SM90+ and one IPC domain; the benchmark does
+not add inter-domain transport support.
 
-Latency accepts `expert_major` or `rank_major`; MSCCL++ throughput accepts
-`token_major` or `rank_major`, and NCCL-EP throughput accepts `token_major`
-(`Layout.FLAT`, default) or `expert_major`. DeepEP accepts `rank_major` or
-`expert_major`, so omit `--ep-layout` for a three-backend throughput run.
-When `--ep-layout` is omitted in latency mode with `--backend all`, the
-benchmark defaults to `expert_major` so all three backends share the same
-layout and dtype; single-backend runs keep each backend's default.
-`--num-sms 0` keeps backend defaults; a positive value sets MSCCL++'s scalar
-dispatch/combine block configuration or DeepEP's communication SM budget.
-`--combine-mode` selects reduction for MSCCL++ latency (`rank_local_reduce` or
-`direct_send`) and DeepEP `EPBuffer` (`allow_multiple_reduction=1` vs `0`).
-`--dispatch-dtype` selects the dispatch wire format: `bf16` (default),
-`fp8_e4m3` (128-element FP32 block-scaled on `expert_major`/`token_major`, or
-mapped to static FP8 on `rank_major` for MSCCL++ latency and DeepEP),
-`fp8_e4m3_static` (`rank_major` static FP8 for MSCCL++ latency and DeepEP), or
-`mxfp8_e4m3` (`rank_major` MXFP8 for MSCCL++ latency and DeepEP). NCCL-EP
-supports `bf16` and `fp8_e4m3` (latency `expert_major`). For
-static FP8, `--fp8-scale` sets the scalar multiplier (default `1.0`),
-`--fp8-input-mode` selects MSCCL++ fused BF16 quantization (`quantize`,
-default) or prequantized E4M3 input (`prequantized`), and `--combine-dtype`
-selects MSCCL++ latency `rank_major` combine input (`bf16` default or
-`fp8_e4m3_static`). `--validate` checks MSCCL++'s identity-expert combine
-result before timing.
+Key EP knobs in `moe_bench`:
+- `--comm-mode`: `latency` or `throughput` (ignored by `deepep`, which always uses `EPBuffer`).
+- `--layout`: `expert_major` or `rank_major` for latency; `token_major` or
+  `rank_major` for MSCCL++ throughput; `token_major` (`Layout.FLAT`) or
+  `expert_major` for NCCL-EP throughput; `rank_major` (default) or `expert_major`
+  for DeepEP.
+- `--comm-blocks`: optional `N` or `D,C` block grid for `mscclpp-ep`, or scalar
+  `N` (`num_sms`) for `deepep`.
+- `--combine-mode`: `rank_local_reduce` or `direct_send` (for `mscclpp-ep`
+  latency `expert_major` and `deepep` `allow_multiple_reduction=1` vs `0`).
+- `--dispatch-dtype`: `bf16` (default), `fp8_e4m3`, `fp8_e4m3_static`, or
+  `mxfp8_e4m3`; paired with `--fp8-scale`, `--fp8-input-mode`
+  (`quantize`/`prequantized`), and `--combine-dtype` (`bf16`/`fp8_e4m3_static`).
+- `--graph layer --graph-batch N`: captures `N` dispatch+combine pairs in one
+  CUDA graph (MSCCL++ latency/throughput, NCCL-EP latency, and DeepEP with
+  `EP_DISABLE_GIN=1`; `deepep` rejects `--graph layer` when `EP_DISABLE_GIN=0`).
+  `--check` validates combine output before and after timing.
 
-CUDA events measure paired dispatch/combine, excluding input generation and
-synthetic expert-output construction. NCCL-EP uses a prebuilt routing handle;
-throughput MSCCL++ reuses a fixed-routing prepare handle. DeepEP eager dispatch
-recomputes layout with CPU count synchronization; its graph path uses cached
-routing. These API costs are part of the measured dispatch time. The first timed
-iteration is discarded when more than one is requested.
-Kineto adds kernel-only measurements with L2 flushing and GPU barriers.
-Bandwidth uses logical routed bytes (`tokens * topk * hidden * element_bytes`),
-not measured link traffic; kernel-only times are not end-to-end latency.
-
-MSCCL++ supports both latency and throughput graph replay.
-NCCL-EP graph timing is wired for latency, and DeepEP graph capture uses the
-NVLink path (`EP_DISABLE_GIN=1`). A captured graph contains
-`--iters-per-graph` pairs; event timing reports total D+C only, normalized per
-pair. The harness replays the graph directly as one operation during warmup,
-timing, and profiling, while Kineto attributes kernel times to each phase.
-Capture errors stop the benchmark rather than silently falling back.
+See `python/mscclpp_benchmark/moe_bench/README.md` for full CLI options,
+routing presets, end-to-end MoE layer benchmarking (FlashInfer MXFP8/MXFP4
+grouped GEMM), and JSON reporting.

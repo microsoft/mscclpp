@@ -12,6 +12,7 @@
 #include <mscclpp/gpu_data_types.hpp>
 #include <mscclpp/version.hpp>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mscclpp {
@@ -209,26 +210,34 @@ class TcpBootstrap : public Bootstrap {
 
 /// Enumerates the available transport types.
 enum class Transport {
-  Unknown,        // Unknown transport type.
-  CudaIpc,        // CUDA IPC transport type.
-  IB0,            // InfiniBand device 0 transport type.
-  IB1,            // InfiniBand device 1 transport type.
-  IB2,            // InfiniBand device 2 transport type.
-  IB3,            // InfiniBand device 3 transport type.
-  IB4,            // InfiniBand device 4 transport type.
-  IB5,            // InfiniBand device 5 transport type.
-  IB6,            // InfiniBand device 6 transport type.
-  IB7,            // InfiniBand device 7 transport type.
-  Ethernet,       // Ethernet transport type.
-  MRC0,           ///< Native MRC device 0; host write/write-with-immediate only.
-  MRC1,           ///< Native MRC device 1; uses the same HCA index mapping as IB1.
-  MRC2,           ///< Native MRC device 2; uses the same HCA index mapping as IB2.
-  MRC3,           ///< Native MRC device 3; uses the same HCA index mapping as IB3.
-  MRC4,           ///< Native MRC device 4; uses the same HCA index mapping as IB4.
-  MRC5,           ///< Native MRC device 5; uses the same HCA index mapping as IB5.
-  MRC6,           ///< Native MRC device 6; uses the same HCA index mapping as IB6.
-  MRC7,           ///< Native MRC device 7; uses the same HCA index mapping as IB7.
-  NumTransports,  // The number of transports.
+  Unknown,                                           // Unknown transport type.
+  CudaIpc,                                           // CUDA IPC transport type.
+  RDMA0,                                             ///< RDMA device 0 transport type.
+  RDMA1,                                             ///< RDMA device 1 transport type.
+  RDMA2,                                             ///< RDMA device 2 transport type.
+  RDMA3,                                             ///< RDMA device 3 transport type.
+  RDMA4,                                             ///< RDMA device 4 transport type.
+  RDMA5,                                             ///< RDMA device 5 transport type.
+  RDMA6,                                             ///< RDMA device 6 transport type.
+  RDMA7,                                             ///< RDMA device 7 transport type.
+  IB0 [[deprecated("Use RDMA0 instead.")]] = RDMA0,  ///< Deprecated compatibility alias for RDMA0.
+  IB1 [[deprecated("Use RDMA1 instead.")]] = RDMA1,  ///< Deprecated compatibility alias for RDMA1.
+  IB2 [[deprecated("Use RDMA2 instead.")]] = RDMA2,  ///< Deprecated compatibility alias for RDMA2.
+  IB3 [[deprecated("Use RDMA3 instead.")]] = RDMA3,  ///< Deprecated compatibility alias for RDMA3.
+  IB4 [[deprecated("Use RDMA4 instead.")]] = RDMA4,  ///< Deprecated compatibility alias for RDMA4.
+  IB5 [[deprecated("Use RDMA5 instead.")]] = RDMA5,  ///< Deprecated compatibility alias for RDMA5.
+  IB6 [[deprecated("Use RDMA6 instead.")]] = RDMA6,  ///< Deprecated compatibility alias for RDMA6.
+  IB7 [[deprecated("Use RDMA7 instead.")]] = RDMA7,  ///< Deprecated compatibility alias for RDMA7.
+  Ethernet,                                          // Ethernet transport type.
+  MRC0,                                              ///< Native MRC device 0; host write/write-with-immediate only.
+  MRC1,                                              ///< Native MRC device 1; uses the same HCA index mapping as RDMA1.
+  MRC2,                                              ///< Native MRC device 2; uses the same HCA index mapping as RDMA2.
+  MRC3,                                              ///< Native MRC device 3; uses the same HCA index mapping as RDMA3.
+  MRC4,                                              ///< Native MRC device 4; uses the same HCA index mapping as RDMA4.
+  MRC5,                                              ///< Native MRC device 5; uses the same HCA index mapping as RDMA5.
+  MRC6,                                              ///< Native MRC device 6; uses the same HCA index mapping as RDMA6.
+  MRC7,                                              ///< Native MRC device 7; uses the same HCA index mapping as RDMA7.
+  NumTransports,                                     // The number of transports.
 };
 
 namespace detail {
@@ -392,11 +401,11 @@ struct Device {
 
 /// Configuration for creating communication endpoints.
 struct EndpointConfig {
-  /// Verbs queue pair configuration, shared by InfiniBand (IB0-IB7) and native MRC (MRC0-MRC7).
+  /// Verbs queue pair configuration, shared by InfiniBand (RDMA0-RDMA7) and native MRC (MRC0-MRC7).
   /// Native MRC always uses host write-with-immediate signaling, even for Default or Host mode;
   /// Device mode and network atomics are unsupported. Other transports ignore these settings.
   struct Ib {
-    /// IB mode for signaling, used to select between different implementations.
+    /// RDMA mode for signaling, used to select between different implementations.
     enum class Mode {
       Default,       // Use the MSCCLPP_IBV_MODE environment variable (or "host" if unset).
       Host,          // Use the host stack with RDMA atomics.
@@ -412,7 +421,7 @@ struct EndpointConfig {
     static constexpr int DefaultMaxRecvWr = 1025;
     static constexpr int DefaultMaxWrPerSend = 64;
 
-    /// Device index. Currently ignored; use transport type (IB0-IB7 or MRC0-MRC7) to select device.
+    /// Device index. Currently ignored; use transport type (RDMA0-RDMA7 or MRC0-MRC7) to select device.
     int deviceIndex;
     /// Port number.
     int port;
@@ -428,7 +437,7 @@ struct EndpointConfig {
     int maxRecvWr;
     /// Maximum number of work requests per send operation.
     int maxWrPerSend;
-    /// IB mode for signaling. When set to Default, uses the MSCCLPP_IBV_MODE environment variable.
+    /// Signaling mode. When set to Default, uses the MSCCLPP_IBV_MODE environment variable.
     Mode mode;
 
     /// Constructor.
@@ -440,7 +449,7 @@ struct EndpointConfig {
     /// @param maxSendWr Maximum outstanding send work requests.
     /// @param maxRecvWr Maximum outstanding receive work requests (for HostNoAtomic mode).
     /// @param maxWrPerSend Maximum work requests per send operation.
-    /// @param mode IB mode for signaling (Default uses MSCCLPP_IBV_MODE env variable).
+    /// @param mode Signaling mode (Default uses MSCCLPP_IBV_MODE env variable).
     Ib(int deviceIndex = -1, int port = DefaultPort, int gidIndex = DefaultGidIndex, int maxCqSize = DefaultMaxCqSize,
        int maxCqPollNum = DefaultMaxCqPollNum, int maxSendWr = DefaultMaxSendWr, int maxRecvWr = DefaultMaxRecvWr,
        int maxWrPerSend = DefaultMaxWrPerSend, Mode mode = Mode::Default)
@@ -455,13 +464,13 @@ struct EndpointConfig {
           mode(mode) {}
   };
 
-  /// Communication transport type (e.g., CudaIpc, IB0-IB7, MRC0-MRC7, Ethernet).
+  /// Communication transport type (e.g., CudaIpc, RDMA0-RDMA7, MRC0-MRC7, Ethernet).
   Transport transport;
   /// Target device for the endpoint (GPU or CPU with optional device ID).
   Device device;
   /// Maximum number of write requests that can be queued (-1 for default).
   int maxWriteQueueSize;
-  /// Verbs options (used for Transport::IBx and Transport::MRCx).
+  /// Verbs options (used for Transport::RDMAx and Transport::MRCx).
   Ib ib;
 
   /// Constructs endpoint configuration with specified transport, device, and optional settings.
@@ -991,8 +1000,8 @@ class Communicator {
 /// A constant TransportFlags object representing no transports.
 extern const TransportFlags NoTransports;
 
-/// A constant TransportFlags object representing all InfiniBand transports.
-extern const TransportFlags AllIBTransports;
+/// A constant TransportFlags object representing all RDMA device slots.
+extern const TransportFlags AllRDMATransports;
 
 /// A constant TransportFlags object representing all native MRC transports.
 /// Native MRC requires MSCCLPP_USE_MRC and does not interoperate with IB endpoints.
@@ -1001,14 +1010,41 @@ extern const TransportFlags AllMRCTransports;
 /// A constant TransportFlags object representing all transports.
 extern const TransportFlags AllTransports;
 
-/// A type which could be safely used on the device side.
+namespace detail {
+// Keep member-expression deduction in class scope: HIP rejects host-only calls in a kernel's type aliases.
+template <class T, auto... Backend>
+struct DeviceHandleResult {};
+
 template <class T>
-using DeviceHandle = typename T::DeviceHandle;
+  requires requires(T& t) { t.deviceHandle(); }
+struct DeviceHandleResult<T> {
+  using type = decltype(std::declval<T&>().deviceHandle());
+};
+
+template <class T, auto Backend>
+  requires requires(T& t) { t.template deviceHandle<Backend>(); }
+struct DeviceHandleResult<T, Backend> {
+  using type = decltype(std::declval<T&>().template deviceHandle<Backend>());
+};
+}  // namespace detail
+
+/// Result type of the owner's fixed or backend-selected member extractor.
+/// @tparam T Owner type, preserving const and reference qualifiers.
+/// @tparam Backend Optional member selector; Port requires Host or Device.
+template <class T, auto... Backend>
+using DeviceHandle = typename detail::DeviceHandleResult<T, Backend...>::type;
 
 /// Retrieve the deviceHandle instance from a host object.
 template <typename T>
-DeviceHandle<std::remove_reference_t<T>> deviceHandle(T&& t) {
+DeviceHandle<T> deviceHandle(T&& t) {
   return t.deviceHandle();
+}
+
+/// Retrieve the deviceHandle instance using the owner's templated member extractor.
+/// @tparam Backend The member's backend selector (no default).
+template <auto Backend, typename T>
+DeviceHandle<T, Backend> deviceHandle(T&& t) {
+  return t.template deviceHandle<Backend>();
 }
 
 /// Packet value type.

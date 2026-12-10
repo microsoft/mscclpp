@@ -32,11 +32,24 @@ own wrappers, avoiding ownership cycles. User backing buffers are not owned.
 
 ## Metadata and dispatch
 
+`RDMA0`-`RDMA7` name the eight RDMA device slots, covered by
+`AllRDMATransports`. The `IB0`-`IB7` names remain compatibility aliases in C++
+and Python; C++ use is deprecated in favor of `RDMA0`-`RDMA7`.
+Historical RDMA/IB and Ethernet wire tags remain unchanged. This branch also
+retains `MRC0`-`MRC7` and `AllMRCTransports` for explicit native MRC selection,
+with their existing tags appended after Ethernet. The 19 transport flags fit
+in the same storage size as the original 11 flags. `getRdmaTransports()` covers
+both families; they cannot connect to each other. Diagnostics print the canonical
+`RDMA0`-`RDMA7` or `MRC0`-`MRC7` names.
+
 Registered-memory records contain a transport tag, IPC metadata and an owning
 `RdmaMemory` pointer, with no IB fields or header dependency. Generic serialization
-delegates to the resource's virtual `serialize()` method; the IB implementation
-uses `detail::serialize` on its concrete wire values. The raw-byte helper cannot
-serialize a polymorphic resource or its owning pointer as metadata.
+uses `detail::serialize` overloads that dispatch to the resource's virtual
+`serialize()` method; the IB implementation uses the same helpers on its
+concrete wire values. `detail::deserialize` overloads select the provider and
+return the advanced iterator. Raw-byte templates require trivially copyable
+types, preventing accidental serialization of polymorphic resources or owning
+pointers.
 
 Per-record ownership preserves imported duplicate transports and their order.
 IB imports preserve metadata bytes, including padding, and work in IB-disabled
