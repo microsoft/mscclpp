@@ -8,6 +8,7 @@
 #include <mscclpp/core.hpp>
 #include <mscclpp/gpunetio_immediate_device.hpp>
 #include <sstream>
+#include <thread>
 
 #include "../framework.hpp"
 #include "connection.hpp"
@@ -541,12 +542,64 @@ TEST(RdmaProviderTest, DeviceConnectionUsesProviderResources) {
   EXPECT_EQ(remoteHandle.addr, ibMemory.info().addr);
   EXPECT_EQ(remoteHandle.key, htobe32(ibMemory.info().rkey));
 
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  auto first = connImpl->getImmediateBackendInfo();
+  const auto& memoryRecord = RdmaTestAccess::getImpl(memory).getTransportInfo(Transport::RDMA0).rdmaMemory;
+  const auto references = memoryRecord.use_count();
+  std::array<detail::GpuNetIoImmediateDeviceHandle, 8> repeated{};
+  std::vector<std::thread> extractors;
+  for (auto& handle : repeated) {
+    extractors.emplace_back([&connImpl, &handle] { handle = connImpl->getImmediateBackendInfo(); });
+  }
+  for (auto& thread : extractors) thread.join();
+  for (const auto& handle : repeated) {
+    EXPECT_EQ(handle.regions, first.regions);
+    EXPECT_EQ(handle.regionCount, first.regionCount);
+  }
+  EXPECT_EQ(memoryRecord.use_count(), references);
+
+  auto extraBuffer = detail::gpuCallocShared<uint64_t>();
+  std::weak_ptr<RdmaMemory> extraRegistration;
+  {
+    auto extraMemory = context->registerMemory(extraBuffer.get(), sizeof(uint64_t), Transport::RDMA0);
+    extraRegistration = RdmaTestAccess::getImpl(extraMemory).getTransportInfo(Transport::RDMA0).rdmaMemory;
+  }
+  EXPECT_TRUE(extraRegistration.expired());
+  EXPECT_EQ(connImpl->getImmediateBackendInfo().regions, first.regions);
+
+  auto extraMemory = context->registerMemory(extraBuffer.get(), sizeof(uint64_t), Transport::RDMA0);
+  extraRegistration = RdmaTestAccess::getImpl(extraMemory).getTransportInfo(Transport::RDMA0).rdmaMemory;
+  auto refreshed = connImpl->getImmediateBackendInfo();
+  EXPECT_NE(refreshed.regions, first.regions);
+  EXPECT_EQ(refreshed.regionCount, first.regionCount + 1);
+  EXPECT_EQ(connImpl->getImmediateBackendInfo().regions, refreshed.regions);
+  extraMemory = RegisteredMemory();
+  EXPECT_FALSE(extraRegistration.expired());
+  EXPECT_EQ(connImpl->getImmediateBackendInfo().regions, refreshed.regions);
+
+  std::vector<detail::ImmediateRegion> oldRegions(first.regionCount), newRegions(refreshed.regionCount);
+  MSCCLPP_CUDATHROW(
+      cudaMemcpy(oldRegions.data(), first.regions, oldRegions.size() * sizeof(oldRegions[0]), cudaMemcpyDeviceToHost));
+  MSCCLPP_CUDATHROW(cudaMemcpy(newRegions.data(), refreshed.regions, newRegions.size() * sizeof(newRegions[0]),
+                               cudaMemcpyDeviceToHost));
+  for (size_t i = 0; i < oldRegions.size(); ++i) {
+    EXPECT_EQ(oldRegions[i].address, newRegions[i].address);
+    EXPECT_EQ(oldRegions[i].bytes, newRegions[i].bytes);
+    EXPECT_EQ(oldRegions[i].key, newRegions[i].key);
+  }
+  EXPECT_EQ(newRegions.back().address, reinterpret_cast<uint64_t>(extraBuffer.get()));
+  EXPECT_EQ(newRegions.back().bytes, sizeof(uint64_t));
+#endif
+
   std::weak_ptr<Context> outerContext = context;
   std::weak_ptr<RdmaProvider> provider = RdmaTestAccess::getImpl(*context).rdmaProviders_.at(Transport::RDMA0);
   context.reset();
   EXPECT_FALSE(outerContext.expired());
   connection = Connection();
   EXPECT_TRUE(outerContext.expired());
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  EXPECT_TRUE(extraRegistration.expired());
+#endif
   endpoint = Endpoint();
   EXPECT_FALSE(provider.expired());
   memory = RegisteredMemory();
