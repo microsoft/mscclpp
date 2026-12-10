@@ -7,9 +7,9 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
-#include <scal/cuda/sm100/alu.hpp>
 #include <mscclpp/gpu_data_types.hpp>
 #include <mscclpp/gpu_utils.hpp>
+#include <scal/cuda/sm100/alu.hpp>
 #include <type_traits>
 
 #include "hal/arch.cuh"

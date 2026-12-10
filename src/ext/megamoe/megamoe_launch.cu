@@ -4,10 +4,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <scal/cuda/sm100/host.hpp>
 #include <limits>
 #include <mscclpp/gpu_utils.hpp>
 #include <numeric>
+#include <scal/cuda/sm100/host.hpp>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -435,7 +435,8 @@ KernelResources preflightKernel(const Config& c) {
       throw std::runtime_error(name + " entry register allocation is too small for warpgroup reconfiguration");
     if (resources.sharedBytes + attributes.sharedSizeBytes > properties.sharedMemPerBlockOptin)
       throw std::invalid_argument(name + " specialization exceeds the device's shared memory limit");
-    MSCCLPP_CUDATHROW(scal::cuda::sm100::launch_set_smem_host(reinterpret_cast<const void*>(kernel), resources.sharedBytes));
+    MSCCLPP_CUDATHROW(
+        scal::cuda::sm100::launch_set_smem_host(reinterpret_cast<const void*>(kernel), resources.sharedBytes));
     std::array<cudaLaunchAttribute, 2> launchAttributes{};
     auto launch =
         makeLaunchConfig(resources.ctas, threads, resources.sharedBytes, nullptr, launchAttributes, clusterSize);

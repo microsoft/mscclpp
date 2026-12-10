@@ -9,9 +9,9 @@
 
 #include <cassert>
 #include <cstdint>
+#include <mscclpp/device.hpp>
 #include <scal/cuda/sm100/host.hpp>
 #include <scal/cuda/sm100/tma.hpp>
-#include <mscclpp/device.hpp>
 #include <stdexcept>
 #include <string>
 #include <type_traits>

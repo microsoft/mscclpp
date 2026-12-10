@@ -6,11 +6,11 @@
 
 #include <cassert>
 #include <cstdint>
-#include <scal/cuda/sm100/sched.hpp>
-#include <scal/cuda/sm100/sync.hpp>
 #include <mscclpp/bulk_device.hpp>
 #include <mscclpp/gpu_utils.hpp>
 #include <mscclpp/memory_channel_device.hpp>
+#include <scal/cuda/sm100/sched.hpp>
+#include <scal/cuda/sm100/sync.hpp>
 #include <type_traits>
 
 #include "hal/arch.cuh"

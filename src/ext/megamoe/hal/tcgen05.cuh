@@ -5,10 +5,10 @@
 #define MSCCLPP_EXT_MEGAMOE_HAL_TCGEN05_CUH_
 
 #include <cstdint>
+#include <mscclpp/device.hpp>
 #include <scal/cuda/sm100/sync.hpp>
 #include <scal/cuda/sm100/tmem.hpp>
 #include <scal/cuda/sm100/umma.hpp>
-#include <mscclpp/device.hpp>
 
 #include "hal/arch.cuh"
 
@@ -99,8 +99,8 @@ MSCCLPP_DEVICE_INLINE void issueMmaBlockScaled(uint32_t destination, uint64_t de
                                                uint32_t instruction, uint32_t scaleA, uint32_t scaleB,
                                                uint32_t accumulate) {
   static_assert(ClusterSize == 1 || ClusterSize == 2);
-  scal::cuda::sm100::umma_mma_mxfp4_mxfp8<ClusterSize>(destination, descriptorA, descriptorB, instruction, scaleA, scaleB,
-                                                  accumulate);
+  scal::cuda::sm100::umma_mma_mxfp4_mxfp8<ClusterSize>(destination, descriptorA, descriptorB, instruction, scaleA,
+                                                       scaleB, accumulate);
 }
 
 template <int ClusterSize, class Arch = ActiveArch>
