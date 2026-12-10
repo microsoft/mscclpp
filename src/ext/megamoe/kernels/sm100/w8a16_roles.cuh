@@ -133,9 +133,10 @@ MSCCLPP_DEVICE_INLINE void transformWeights(
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      korpa::sm100::tmem_store_32x32b<8>(w8WeightAddress(weightBase, transformState.index(), i, lane), converted[i]);
+      scal::cuda::sm100::tmem_store_32x32b<8>(w8WeightAddress(weightBase, transformState.index(), i, lane),
+                                              converted[i]);
     }
-    korpa::sm100::tmem_wait_store();
+    scal::cuda::sm100::tmem_wait_store();
     transformed.producerCommit(transformState);
     ++transformState;
   }

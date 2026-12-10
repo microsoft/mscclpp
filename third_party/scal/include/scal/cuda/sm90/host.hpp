@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#ifndef KORPA_SM100_HOST_HPP_
-#define KORPA_SM100_HOST_HPP_
+#ifndef SCAL_CUDA_SM90_HOST_HPP_
+#define SCAL_CUDA_SM90_HOST_HPP_
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -10,11 +10,15 @@
 #include <cstddef>
 #include <cstdint>
 
-static_assert(alignof(CUtensorMap) >= 64 && (alignof(CUtensorMap) % 64 == 0),
+#include "../host.hpp"
+
+static_assert(alignof(CUtensorMap) >= 64,
               "CUtensorMap must be at least 64-byte aligned (64 in CUDA 12, 128 in CUDA 13+)");
 static_assert(sizeof(CUtensorMap) == 128, "CUtensorMap must be 128 bytes");
 
-namespace korpa::sm100 {
+namespace scal::cuda::sm90 {
+
+using cuda::launch_set_smem_host;
 
 // Encode a Rank-D CUtensorMap via dynamic driver entry point lookup (no -lcuda link dependency).
 template <int Rank>
@@ -55,33 +59,6 @@ inline cudaError_t tmap_encode_host(CUtensorMap* out, void* global_addr, CUtenso
   return (res == CUDA_SUCCESS) ? cudaSuccess : cudaErrorInvalidValue;
 }
 
-// Opt a kernel into >48 KB dynamic shared memory (up to 228 KB on SM100).
-inline cudaError_t launch_set_smem_host(const void* kernel, size_t smem_bytes) {
-  return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));
-}
+}  // namespace scal::cuda::sm90
 
-// Launch a 2-CTA cooperative cluster kernel (2x1x1) with optional PDL programmatic stream serialization.
-inline cudaError_t launch_cluster_cta2_host(const void* kernel, dim3 grid, dim3 block, void** args, size_t smem_bytes,
-                                            cudaStream_t stream = nullptr, bool enable_pdl = false) {
-  cudaLaunchAttribute attrs[2]{};
-  attrs[0].id = cudaLaunchAttributeClusterDimension;
-  attrs[0].val.clusterDim = {2u, 1u, 1u};
-  int num_attrs = 1;
-  if (enable_pdl) {
-    attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attrs[1].val.programmaticStreamSerializationAllowed = 1;
-    num_attrs = 2;
-  }
-  cudaLaunchConfig_t cfg{};
-  cfg.gridDim = grid;
-  cfg.blockDim = block;
-  cfg.dynamicSmemBytes = smem_bytes;
-  cfg.stream = stream;
-  cfg.attrs = attrs;
-  cfg.numAttrs = num_attrs;
-  return cudaLaunchKernelExC(&cfg, kernel, args);
-}
-
-}  // namespace korpa::sm100
-
-#endif  // KORPA_SM100_HOST_HPP_
+#endif  // SCAL_CUDA_SM90_HOST_HPP_

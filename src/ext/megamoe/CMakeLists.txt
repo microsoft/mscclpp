@@ -11,8 +11,8 @@ if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.0")
     message(FATAL_ERROR "Native MegaMoE requires CUDA nvcc/ptxas >=13.0.")
 endif()
 
-if(NOT TARGET korpa::korpa)
-    add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/korpa" "${CMAKE_CURRENT_BINARY_DIR}/korpa" EXCLUDE_FROM_ALL)
+if(NOT TARGET scal::scal)
+    add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/scal" "${CMAKE_CURRENT_BINARY_DIR}/scal" EXCLUDE_FROM_ALL)
 endif()
 
 add_library(mscclpp_megamoe SHARED
@@ -30,7 +30,7 @@ target_include_directories(mscclpp_megamoe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
 target_compile_options(mscclpp_megamoe PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;--expt-extended-lambda>
 )
-target_link_libraries(mscclpp_megamoe PUBLIC mscclpp PRIVATE korpa::korpa ${GPU_LIBRARIES} ${CMAKE_DL_LIBS})
+target_link_libraries(mscclpp_megamoe PUBLIC mscclpp PRIVATE scal::scal ${GPU_LIBRARIES} ${CMAKE_DL_LIBS})
 target_compile_definitions(mscclpp_megamoe PRIVATE MSCCLPP_USE_CUDA)
 set_target_properties(mscclpp_megamoe PROPERTIES
     CUDA_ARCHITECTURES "100f-real"
@@ -53,20 +53,8 @@ install(FILES
     hal/tcgen05.cuh
     hal/tma.cuh
     DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/hal")
-install(FILES
-    "${PROJECT_SOURCE_DIR}/third_party/korpa/include/korpa/debug.hpp"
-    "${PROJECT_SOURCE_DIR}/third_party/korpa/include/korpa/version.hpp"
-    DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/include/korpa")
-install(FILES
-    "${PROJECT_SOURCE_DIR}/third_party/korpa/include/korpa/sm100/alu.hpp"
-    "${PROJECT_SOURCE_DIR}/third_party/korpa/include/korpa/sm100/host.hpp"
-    "${PROJECT_SOURCE_DIR}/third_party/korpa/include/korpa/sm100/loops.hpp"
-    "${PROJECT_SOURCE_DIR}/third_party/korpa/include/korpa/sm100/sched.hpp"
-    "${PROJECT_SOURCE_DIR}/third_party/korpa/include/korpa/sm100/sync.hpp"
-    "${PROJECT_SOURCE_DIR}/third_party/korpa/include/korpa/sm100/tma.hpp"
-    "${PROJECT_SOURCE_DIR}/third_party/korpa/include/korpa/sm100/tmem.hpp"
-    "${PROJECT_SOURCE_DIR}/third_party/korpa/include/korpa/sm100/umma.hpp"
-    DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/include/korpa/sm100")
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/third_party/scal/include/scal"
+    DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/include")
 install(FILES
     kernels/sm100/collective.cuh
     kernels/sm100/megamoe_w4a8.cu

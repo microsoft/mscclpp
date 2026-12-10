@@ -433,10 +433,10 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600):
             raise FileNotFoundError(f"Required MegaMoE JIT source not found: {source}")
     installed_include = _package_root() / "include"
     checkout_include = source_root.parents[2] / "include"
-    checkout_korpa_include = source_root.parents[2] / "third_party/korpa/include"
-    korpa_include = (
-        checkout_korpa_include
-        if not (source_root / "include/korpa").is_dir() and (checkout_korpa_include / "korpa").is_dir()
+    checkout_scal_include = source_root.parents[2] / "third_party/scal/include"
+    scal_include = (
+        checkout_scal_include
+        if not (source_root / "include/scal").is_dir() and (checkout_scal_include / "scal").is_dir()
         else None
     )
     build_include = _library("mscclpp").parent.parent / "include"
@@ -477,8 +477,8 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600):
         "compiler": compiler_version,
         "cxx": _version(cxx),
         "megamoe_sources_sha256": _tree_hash(source_root, {".h", ".hpp", ".cuh", ".inl", ".cu"}),
-        "korpa_headers_sha256": (
-            _tree_hash(korpa_include, {".h", ".hpp", ".cuh", ".inl"}) if korpa_include is not None else ""
+        "scal_headers_sha256": (
+            _tree_hash(scal_include, {".h", ".hpp", ".cuh", ".inl"}) if scal_include is not None else ""
         ),
         "mscclpp_headers_sha256": _tree_hash(include_root, {".h", ".hpp", ".cuh", ".inl"}),
         "extra_cuda_headers_sha256": [_tree_hash(path, {".h", ".hpp", ".cuh", ".inl"}) for path in extra_includes],
@@ -524,7 +524,7 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600):
                 include_root,
                 source_root,
                 source_root / "include",
-                *((korpa_include,) if korpa_include is not None else ()),
+                *((scal_include,) if scal_include is not None else ()),
             ):
                 command.extend(["-I", str(include)])
             commands = [

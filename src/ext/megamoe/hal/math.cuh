@@ -5,9 +5,9 @@
 #define MSCCLPP_EXT_MEGAMOE_HAL_MATH_CUH_
 
 #include <cstdint>
-#include <korpa/sm100/alu.hpp>
 #include <mscclpp/device.hpp>
 #include <mscclpp/gpu_data_types.hpp>
+#include <scal/cuda/sm100/alu.hpp>
 
 #include "hal/arch.cuh"
 
@@ -17,11 +17,11 @@ template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE float2 swigluPair(float2 gate, float2 up) {
   float2 product = __fmul2_rn(gate, up);
   float2 exponent = __fmul2_rn(gate, make_float2(-1.4426950408889634f, -1.4426950408889634f));
-  float2 denominator =
-      make_float2(korpa::sm100::math_ex2_f32_approx(exponent.x), korpa::sm100::math_ex2_f32_approx(exponent.y));
+  float2 denominator = make_float2(scal::cuda::sm100::math_ex2_f32_approx(exponent.x),
+                                   scal::cuda::sm100::math_ex2_f32_approx(exponent.y));
   denominator = __fadd2_rn(denominator, make_float2(1.0f, 1.0f));
-  float2 inverse =
-      make_float2(korpa::sm100::math_rcp_f32_approx(denominator.x), korpa::sm100::math_rcp_f32_approx(denominator.y));
+  float2 inverse = make_float2(scal::cuda::sm100::math_rcp_f32_approx(denominator.x),
+                               scal::cuda::sm100::math_rcp_f32_approx(denominator.y));
   return __fmul2_rn(product, inverse);
 }
 
