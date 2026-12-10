@@ -82,9 +82,9 @@ void LatencyRuntimeContext::initialize() {
   EP_HOST_ASSERT(symmetricBuffer_ == nullptr);
   AvoidCudaGraphCaptureGuard captureGuard;
 
-  static constexpr std::array<mscclpp::Transport, 8> IbTransports = {
-      mscclpp::Transport::IB0, mscclpp::Transport::IB1, mscclpp::Transport::IB2, mscclpp::Transport::IB3,
-      mscclpp::Transport::IB4, mscclpp::Transport::IB5, mscclpp::Transport::IB6, mscclpp::Transport::IB7,
+  static constexpr std::array<mscclpp::Transport, 8> RdmaTransports = {
+      mscclpp::Transport::RDMA0, mscclpp::Transport::RDMA1, mscclpp::Transport::RDMA2, mscclpp::Transport::RDMA3,
+      mscclpp::Transport::RDMA4, mscclpp::Transport::RDMA5, mscclpp::Transport::RDMA6, mscclpp::Transport::RDMA7,
   };
 
   if (isHierarchical_) {
@@ -93,8 +93,8 @@ void LatencyRuntimeContext::initialize() {
                " equal, fully IPC-mapped domains with at most " + std::to_string(MaxSingleDomainRanks) +
                " ranks each and at most " + std::to_string(MaxNumRanks) + " ranks in total");
     }
-    if (deviceId_ < 0 || deviceId_ >= static_cast<int>(IbTransports.size())) {
-      EP_THROW("CUDA device ID " + std::to_string(deviceId_) + " exceeds supported IB transports (IB0-IB7)");
+    if (deviceId_ < 0 || deviceId_ >= static_cast<int>(RdmaTransports.size())) {
+      EP_THROW("CUDA device ID " + std::to_string(deviceId_) + " exceeds supported RDMA transports (RDMA0-RDMA7)");
     }
     if (qpsPerPeer_ < 1 || qpsPerPeer_ > MaxQpsPerPeer) {
       EP_THROW("Hierarchical dispatch requires qpsPerPeer in [1, 4]");
@@ -127,7 +127,7 @@ void LatencyRuntimeContext::initialize() {
       communicator_.registerMemory(symmetricBuffer_.get(), symmetricBufferBytes_, ipcTransport);
   mscclpp::Transport rdmaTransport = mscclpp::Transport::Unknown;
   if (isHierarchical_) {
-    rdmaTransport = IbTransports[static_cast<size_t>(deviceId_)];
+    rdmaTransport = RdmaTransports[static_cast<size_t>(deviceId_)];
     rdmaLocalMemory_ = communicator_.registerMemory(symmetricBuffer_.get(), symmetricBufferBytes_, rdmaTransport);
   }
   // Inter-domain traffic flows only between rail peers: ranks with the same local index in different domains.
