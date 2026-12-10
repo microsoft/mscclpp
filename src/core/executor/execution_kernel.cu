@@ -3,7 +3,7 @@
 
 #include "execution_kernel.hpp"
 
-#if defined(MSCCLPP_DEVICE_CUDA)
+#if defined(MSCCLPP_DEVICE_COMPILE)
 namespace mscclpp {
 
 template <typename PacketType, bool ReuseScratch>
@@ -78,6 +78,77 @@ void ExecutionKernel::launchKernel(int rank, int nthreadblocks, int nthreads, vo
       );
 #endif
       break;
+#if defined(MSCCLPP_DEVICE_HIP)
+#if defined(__FP8_TYPES_EXIST__)
+    case DataType::FLOAT8_E4M3FN:
+    case DataType::FLOAT8_E4M3FNUZ:
+#if defined(__FP8_E4M3_IS_FNUZ__)
+      if (dataType == DataType::FLOAT8_E4M3FN) {
+        THROW(LogSubsys::EXEC, Error, ErrorCode::InvalidUsage,
+              "FLOAT8_E4M3FN is not natively supported on this platform; use FLOAT8_E4M3FNUZ");
+      }
+#else
+      if (dataType == DataType::FLOAT8_E4M3FNUZ) {
+        THROW(LogSubsys::EXEC, Error, ErrorCode::InvalidUsage,
+              "FLOAT8_E4M3FNUZ is not natively supported on this platform; use FLOAT8_E4M3FN");
+      }
+#endif
+      executionKernel<__fp8_e4m3, PacketType, ReuseScratch><<<nthreadblocks, nthreads, sharedMemSize, stream>>>(
+          rank, (__fp8_e4m3*)src, (__fp8_e4m3*)dst, (__fp8_e4m3*)scratch, scratchOffset, scratchChunkSize, plan,
+          semaphores, localMemoryIdBegin, flag
+#if defined(ENABLE_NPKIT)
+          ,
+          NpKit::GetGpuEventCollectContexts(), NpKit::GetCpuTimestamp());
+#else
+      );
+#endif
+      break;
+    case DataType::FLOAT8_E5M2:
+    case DataType::FLOAT8_E5M2FNUZ:
+#if defined(__FP8_E5M2_IS_FNUZ__)
+      if (dataType == DataType::FLOAT8_E5M2) {
+        THROW(LogSubsys::EXEC, Error, ErrorCode::InvalidUsage,
+              "FLOAT8_E5M2 is not natively supported on this platform; use FLOAT8_E5M2FNUZ");
+      }
+#else
+      if (dataType == DataType::FLOAT8_E5M2FNUZ) {
+        THROW(LogSubsys::EXEC, Error, ErrorCode::InvalidUsage,
+              "FLOAT8_E5M2FNUZ is not natively supported on this platform; use FLOAT8_E5M2");
+      }
+#endif
+      executionKernel<__fp8_e5m2, PacketType, ReuseScratch><<<nthreadblocks, nthreads, sharedMemSize, stream>>>(
+          rank, (__fp8_e5m2*)src, (__fp8_e5m2*)dst, (__fp8_e5m2*)scratch, scratchOffset, scratchChunkSize, plan,
+          semaphores, localMemoryIdBegin, flag
+#if defined(ENABLE_NPKIT)
+          ,
+          NpKit::GetGpuEventCollectContexts(), NpKit::GetCpuTimestamp());
+#else
+      );
+#endif
+      break;
+#else   // !defined(__FP8_TYPES_EXIST__)
+    case DataType::FLOAT8_E4M3FN:
+    case DataType::FLOAT8_E4M3FNUZ:
+    case DataType::FLOAT8_E5M2:
+    case DataType::FLOAT8_E5M2FNUZ:
+      // Without native FP8 types (HIP < 6) there is no kernel to launch. Returning here would look like success with
+      // the output buffer left untouched, so fail loudly instead.
+      THROW(LogSubsys::EXEC, Error, ErrorCode::InvalidUsage,
+            "Native FP8 data types are not supported by the execution kernel on this platform");
+      break;
+#endif  // __FP8_TYPES_EXIST__
+    case DataType::FLOAT8_E4M3B15:
+      executionKernel<__fp8_e4m3b15, PacketType, ReuseScratch><<<nthreadblocks, nthreads, sharedMemSize, stream>>>(
+          rank, (__fp8_e4m3b15*)src, (__fp8_e4m3b15*)dst, (__fp8_e4m3b15*)scratch, scratchOffset, scratchChunkSize, plan,
+          semaphores, localMemoryIdBegin, flag
+#if defined(ENABLE_NPKIT)
+          ,
+          NpKit::GetGpuEventCollectContexts(), NpKit::GetCpuTimestamp());
+#else
+      );
+#endif
+      break;
+#else   // !defined(MSCCLPP_DEVICE_HIP)
     case DataType::FLOAT8_E4M3FN:
     case DataType::FLOAT8_E4M3FNUZ:
     case DataType::FLOAT8_E5M2:
@@ -88,6 +159,7 @@ void ExecutionKernel::launchKernel(int rank, int nthreadblocks, int nthreads, vo
       THROW(LogSubsys::EXEC, Error, ErrorCode::InvalidUsage,
             "The CUDA execution kernel does not support FP8 data types");
       break;
+#endif  // !defined(MSCCLPP_DEVICE_HIP)
     case DataType::AUTO:
       THROW(LogSubsys::EXEC, Error, ErrorCode::InvalidUsage, "DataType::AUTO must be resolved before kernel launch");
       break;

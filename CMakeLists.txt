@@ -113,18 +113,9 @@ if(MSCCLPP_ENABLE_COVERAGE)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         message(STATUS "Code coverage enabled")
         
-        # Add coverage flags to C++ targets only (not CUDA). For ROCm, keep
-        # coverage on the host compilation so HIP device linking does not look
-        # for gcov runtime symbols.
-        if(MSCCLPP_USE_ROCM)
-            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Xarch_host>)
-            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:--coverage>)
-            add_link_options($<$<LINK_LANGUAGE:CXX>:-Xarch_host>)
-            add_link_options($<$<LINK_LANGUAGE:CXX>:--coverage>)
-        else()
-            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:--coverage>)
-            add_link_options($<$<LINK_LANGUAGE:CXX>:--coverage>)
-        endif()
+        # Add coverage flags to C++ targets only (not CUDA or HIP).
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:--coverage>)
+        add_link_options($<$<LINK_LANGUAGE:CXX>:--coverage>)
         add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-O0>)
         add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-g>)
         
@@ -233,11 +224,11 @@ if(MSCCLPP_USE_CUDA)
     list(APPEND GPU_LIBRARIES CUDA::nvml)
 else()
     set(CMAKE_HIP_STANDARD 20)
-    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Wall -Wextra")
-
     set(CMAKE_HIP_ARCHITECTURES ${MSCCLPP_GPU_ARCHS})
+    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Wall -Wextra")
+    enable_language(HIP)
 
-    set(GPU_LIBRARIES hip::device)
+    set(GPU_LIBRARIES hip::host)
     set(GPU_INCLUDE_DIRS ${hip_INCLUDE_DIRS})
 endif()
 

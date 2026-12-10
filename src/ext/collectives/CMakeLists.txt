@@ -4,8 +4,8 @@
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS *.cc *.cpp *.cu)
 
 if(MSCCLPP_USE_ROCM)
-    file(GLOB_RECURSE CU_SOURCES *.cu)
-    set_source_files_properties(${CU_SOURCES} PROPERTIES LANGUAGE CXX)
+    file(GLOB_RECURSE CU_SOURCES CONFIGURE_DEPENDS *.cu)
+    set_source_files_properties(${CU_SOURCES} PROPERTIES LANGUAGE HIP)
 endif()
 
 add_library(mscclpp_collectives SHARED ${SOURCES})
@@ -26,9 +26,6 @@ if(MSCCLPP_USE_CUDA)
     target_compile_definitions(mscclpp_collectives PRIVATE MSCCLPP_USE_CUDA)
 elseif(MSCCLPP_USE_ROCM)
     target_compile_definitions(mscclpp_collectives PRIVATE MSCCLPP_USE_ROCM)
-    foreach(arch ${MSCCLPP_GPU_ARCHS})
-        target_compile_options(mscclpp_collectives PRIVATE --offload-arch=${arch})
-    endforeach()
 endif()
 
 install(TARGETS mscclpp_collectives
