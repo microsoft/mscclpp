@@ -113,9 +113,18 @@ if(MSCCLPP_ENABLE_COVERAGE)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         message(STATUS "Code coverage enabled")
         
-        # Add coverage flags to C++ targets only (not CUDA or HIP).
-        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:--coverage>)
-        add_link_options($<$<LINK_LANGUAGE:CXX>:--coverage>)
+        # Add coverage flags to C++ targets only (not CUDA). For ROCm, keep
+        # coverage on the host compilation so HIP device linking does not look
+        # for gcov runtime symbols.
+        if(MSCCLPP_USE_ROCM)
+            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Xarch_host>)
+            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:--coverage>)
+            add_link_options($<$<LINK_LANGUAGE:CXX>:-Xarch_host>)
+            add_link_options($<$<LINK_LANGUAGE:CXX>:--coverage>)
+        else()
+            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:--coverage>)
+            add_link_options($<$<LINK_LANGUAGE:CXX>:--coverage>)
+        endif()
         add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-O0>)
         add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-g>)
         
@@ -224,11 +233,23 @@ if(MSCCLPP_USE_CUDA)
     list(APPEND GPU_LIBRARIES CUDA::nvml)
 else()
     set(CMAKE_HIP_STANDARD 20)
-    set(CMAKE_HIP_ARCHITECTURES ${MSCCLPP_GPU_ARCHS})
     set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Wall -Wextra")
-    enable_language(HIP)
 
-    set(GPU_LIBRARIES hip::host)
+    set(CMAKE_HIP_ARCHITECTURES ${MSCCLPP_GPU_ARCHS})
+
+    # Compiling HIP sources as C++ requires a HIP capable C++ compiler (hipcc or Clang).
+    # With any other C++ compiler, compile them with CMake's HIP language support.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set(MSCCLPP_HIP_LANGUAGE CXX)
+        set(GPU_LIBRARIES hip::device)
+    else()
+        if(MSCCLPP_ENABLE_COVERAGE)
+            message(FATAL_ERROR "Code coverage on ROCm requires hipcc or Clang as C++ compiler")
+        endif()
+        set(MSCCLPP_HIP_LANGUAGE HIP)
+        enable_language(HIP)
+        set(GPU_LIBRARIES hip::host)
+    endif()
     set(GPU_INCLUDE_DIRS ${hip_INCLUDE_DIRS})
 endif()
 
@@ -238,6 +259,7 @@ if(MSCCLPP_USE_CUDA)
     message(STATUS "CUDA language standard: C++${CMAKE_CUDA_STANDARD}")
 else()
     message(STATUS "HIP language standard: C++${CMAKE_HIP_STANDARD}")
+    message(STATUS "HIP sources compiled as: ${MSCCLPP_HIP_LANGUAGE}")
 endif()
 
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")

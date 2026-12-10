@@ -46,13 +46,13 @@ constexpr auto memoryOrderRelease = __ATOMIC_RELEASE;
 constexpr auto memoryOrderAcqRel = __ATOMIC_ACQ_REL;
 constexpr auto memoryOrderSeqCst = __ATOMIC_SEQ_CST;
 
-#if defined(__HIP_MEMORY_SCOPE_SYSTEM)
+#if defined(MSCCLPP_DEVICE_HIP)
 constexpr auto scopeSystem = __HIP_MEMORY_SCOPE_SYSTEM;
 constexpr auto scopeDevice = __HIP_MEMORY_SCOPE_AGENT;
 #else
 constexpr auto scopeSystem = 0;
 constexpr auto scopeDevice = 0;
-#endif  // defined(__HIP_MEMORY_SCOPE_SYSTEM)
+#endif  // defined(MSCCLPP_DEVICE_HIP)
 
 template <typename T, int scope = scopeSystem>
 MSCCLPP_HOST_DEVICE_INLINE T atomicLoad(const T* ptr, int memoryOrder) {
