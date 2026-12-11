@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <filesystem>
 #include <mscclpp/algorithm.hpp>
 #include <mscclpp/errors.hpp>
@@ -39,6 +40,13 @@ NativeAlgorithm::NativeAlgorithm(std::string name, std::string collective, InitF
       tags_(tags),
       constraint_(constraint) {}
 
+namespace {
+template <typename Vec>
+void reserveOneMore(Vec& v) {
+  if (v.size() == v.capacity()) v.reserve(v.capacity() < 16 ? 16 : 2 * v.capacity());
+}
+}  // namespace
+
 CommResult NativeAlgorithm::execute(std::shared_ptr<Communicator> comm, const void* input, void* output,
                                     size_t inputSize, size_t outputSize, DataType dtype, ReduceOp op,
                                     cudaStream_t stream, std::shared_ptr<Executor>, int nBlocks, int nThreadsPerBlock,
@@ -49,7 +57,49 @@ CommResult NativeAlgorithm::execute(std::shared_ptr<Communicator> comm, const vo
     initFunc_(comm);
     initialized_ = true;
   }
+  // CUDA errors in the context bookkeeping below are returned, not thrown: execute() is called from C APIs such as
+  // the NCCL shim.
+  cudaStreamCaptureStatus captureStatus;
+  cudaError_t cudaStatus = cudaStreamIsCapturing(stream, &captureStatus);
+  if (cudaStatus != cudaSuccess) {
+    WARN(ALGO, name_, ": cudaStreamIsCapturing failed: ", cudaGetErrorString(cudaStatus));
+    return CommResult::CommUnhandledCudaError;
+  }
+  const bool capturing = captureStatus != cudaStreamCaptureStatusNone;
+  // Querying events is not permitted while a stream is being captured.
+  if (!capturing && (cudaStatus = releaseCompletedContexts()) != cudaSuccess) {
+    WARN(ALGO, name_, ": releasing completed contexts failed: ", cudaGetErrorString(cudaStatus));
+    return CommResult::CommUnhandledCudaError;
+  }
   AlgorithmCtxKey ctxKey = contextKeyGenFunc_(input, output, inputSize, outputSize, dtype, symmetricMemory);
+  if (!ctxKey.cacheable()) {
+    // The algorithm redoes its setup on every call, so the context is never looked up again. Keep it only as long
+    // as the work launched below may use it; caching it would grow contexts_ (and the device memory and IPC
+    // mappings each context holds) by one entry per call.
+    auto ctx = contextInitFunc_(comm, input, output, inputSize, outputSize, dtype);
+    // Make room before launching, so storing the context afterwards cannot fail with an allocation error and drop a
+    // context that queued work or a captured graph still uses.
+    if (capturing) {
+      reserveOneMore(capturedContexts_);
+    } else {
+      reserveOneMore(pendingReleaseContexts_);
+    }
+    CommResult result;
+    try {
+      result = kernelLaunchFunc_(ctx, input, output, inputSize, outputSize, dtype, op, stream, nBlocks,
+                                 nThreadsPerBlock, extras, accumDtype);
+    } catch (...) {
+      // The launch may have enqueued work before throwing; do not release the context before that work is done.
+      releaseUntracked(std::move(ctx), stream, capturing);
+      throw;
+    }
+    cudaStatus = holdUncachedContext(std::move(ctx), stream, capturing);
+    if (cudaStatus != cudaSuccess) {
+      WARN(ALGO, name_, ": tracking the context of this call failed: ", cudaGetErrorString(cudaStatus));
+      if (result == CommResult::CommSuccess) result = CommResult::CommUnhandledCudaError;
+    }
+    return result;
+  }
   auto it = contexts_.find(ctxKey);
   if (it == contexts_.end()) {
     INFO(ALGO, name_, " context cache MISS (creating new context, this triggers collective setup): rank=",
@@ -88,7 +138,81 @@ const CollectiveBufferMode& NativeAlgorithm::bufferMode() const { return bufferM
 
 Algorithm::Constraint NativeAlgorithm::constraint() const { return constraint_; }
 
-void NativeAlgorithm::reset() { contexts_.clear(); }
+cudaError_t NativeAlgorithm::holdUncachedContext(std::shared_ptr<void> ctx, cudaStream_t stream, bool capturing) {
+  if (capturing) {
+    // Every replay of the captured graph uses this context, and we cannot tell when the graph is destroyed.
+    capturedContexts_.push_back(std::move(ctx));
+    return cudaSuccess;
+  }
+  cudaEvent_t event;
+  cudaError_t status = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+  if (status == cudaSuccess) {
+    status = cudaEventRecord(event, stream);
+    if (status != cudaSuccess) (void)cudaEventDestroy(event);
+  }
+  if (status != cudaSuccess) {
+    releaseUntracked(std::move(ctx), stream, capturing);
+    return status;
+  }
+  pendingReleaseContexts_.emplace_back(event, std::move(ctx));
+  return cudaSuccess;
+}
+
+void NativeAlgorithm::releaseUntracked(std::shared_ptr<void> ctx, cudaStream_t stream, bool capturing) {
+  if (capturing) {
+    capturedContexts_.push_back(std::move(ctx));
+    return;
+  }
+  // There is no event to tell when the work using this context finishes, so wait for its stream before releasing it.
+  (void)cudaStreamSynchronize(stream);
+  ctx.reset();
+}
+
+cudaError_t NativeAlgorithm::releaseCompletedContexts() {
+  // Destroying a context frees device memory and closes IPC mappings, which synchronizes the device and stops the
+  // host from running ahead of the GPU. Release in batches so that cost is paid once per kReleaseBatch calls.
+  // Each pending context holds a few KB of device memory, so the batch bounds the growth.
+  constexpr size_t kReleaseBatch = 256;
+  if (pendingReleaseContexts_.size() < kReleaseBatch) return cudaSuccess;
+  // Each event is destroyed exactly once and removed in the same pass; the first error is returned after the vector
+  // is consistent again.
+  cudaError_t firstError = cudaSuccess;
+  auto done = [&firstError](const std::pair<cudaEvent_t, std::shared_ptr<void>>& pending) {
+    cudaError_t status = cudaEventQuery(pending.first);
+    if (status == cudaErrorNotReady) return false;
+    if (status != cudaSuccess) {
+      // Keep the entry: its work may still be running, and reset() or the destructor waits for it.
+      if (firstError == cudaSuccess) firstError = status;
+      return false;
+    }
+    (void)cudaEventDestroy(pending.first);
+    return true;
+  };
+  pendingReleaseContexts_.erase(std::remove_if(pendingReleaseContexts_.begin(), pendingReleaseContexts_.end(), done),
+                                pendingReleaseContexts_.end());
+  return firstError;
+}
+
+void NativeAlgorithm::reset() {
+  cudaError_t firstError = cudaSuccess;
+  for (auto& pending : pendingReleaseContexts_) {
+    cudaError_t status = cudaEventSynchronize(pending.first);
+    if (status != cudaSuccess && firstError == cudaSuccess) firstError = status;
+    (void)cudaEventDestroy(pending.first);
+  }
+  pendingReleaseContexts_.clear();
+  capturedContexts_.clear();
+  contexts_.clear();
+  MSCCLPP_CUDATHROW(firstError);
+}
+
+NativeAlgorithm::~NativeAlgorithm() {
+  // Do not throw from the destructor; the CUDA runtime may already be shutting down at process exit.
+  for (auto& pending : pendingReleaseContexts_) {
+    (void)cudaEventSynchronize(pending.first);
+    (void)cudaEventDestroy(pending.first);
+  }
+}
 
 void AlgorithmCollection::registerAlgorithm(const std::string collective, const std::string algoName,
                                             std::shared_ptr<Algorithm> algorithm) {

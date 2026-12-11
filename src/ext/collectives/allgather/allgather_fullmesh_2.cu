@@ -234,11 +234,10 @@ std::shared_ptr<void> AllgatherFullmesh2::initAllgatherContext(std::shared_ptr<m
 
 mscclpp::AlgorithmCtxKey AllgatherFullmesh2::generateAllgatherContextKey(const void*, void* output, size_t,
                                                                          mscclpp::DataType, bool symmetricMemory) {
-  static int tag = 0;
   symmetricMemory_ = symmetricMemory;
   if (!symmetricMemory_) {
-    // always return a new key if symmetric memory is not enabled.
-    return mscclpp::AlgorithmCtxKey{nullptr, nullptr, 0, 0, tag++};
+    // Without symmetric memory, peers' buffers may change between calls, so set up a new context every call.
+    return mscclpp::AlgorithmCtxKey::uncached();
   }
   size_t recvBytes;
   CUdeviceptr recvBasePtr;
