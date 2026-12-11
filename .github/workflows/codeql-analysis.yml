@@ -86,6 +86,10 @@ jobs:
       matrix:
         language: [ 'cpp', 'python' ]
         version: [ 'rocm6.2', 'rocm7.2' ]
+        include:
+          - language: 'cpp'
+            version: 'rocm7.2'
+            cxx: 'default'
 
     steps:
     - name: Checkout repository
@@ -107,14 +111,14 @@ jobs:
     - name: Build
       run: |
         rm -rf build && mkdir build && cd build
-        if [ "${{ matrix.version }}" = "rocm6.2" ]; then
-          CXX=/opt/rocm/bin/hipcc cmake -DMSCCLPP_BYPASS_GPU_CHECK=ON -DMSCCLPP_USE_ROCM=ON -DMSCCLPP_BUILD_TESTS=OFF ..
-        else
+        if [ "${{ matrix.cxx }}" = "default" ]; then
           cmake -DMSCCLPP_BYPASS_GPU_CHECK=ON -DMSCCLPP_USE_ROCM=ON -DMSCCLPP_BUILD_TESTS=OFF ..
+        else
+          CXX=/opt/rocm/bin/hipcc cmake -DMSCCLPP_BYPASS_GPU_CHECK=ON -DMSCCLPP_USE_ROCM=ON -DMSCCLPP_BUILD_TESTS=OFF ..
         fi
         make -j4
 
     - name: Perform CodeQL Analysis
       uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
-        category: "/language:${{matrix.language}}/version:${{matrix.version}}"
+        category: "/language:${{matrix.language}}/version:${{matrix.version}}${{ matrix.cxx == 'default' && '-gcc' || '' }}"
