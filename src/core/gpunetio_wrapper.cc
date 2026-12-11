@@ -6,7 +6,10 @@
 #include "gpunetio_wrapper.hpp"
 
 #include <dlfcn.h>
+#include <link.h>
+#include <unistd.h>
 
+#include <climits>
 #include <mutex>
 #include <string>
 
@@ -43,8 +46,18 @@ void* openGpuNetIoLibrary() {
   // Prefer the copy installed next to libmscclpp, so a GPUNetIO library elsewhere in the loader path is not used by
   // accident. When libmscclpp is linked statically, this is the directory of the consumer binary instead.
   Dl_info info;
-  if (::dladdr(reinterpret_cast<void*>(&openGpuNetIoLibrary), &info) && info.dli_fname) {
+  struct link_map* map = nullptr;
+  if (::dladdr1(reinterpret_cast<void*>(&openGpuNetIoLibrary), &info, reinterpret_cast<void**>(&map),
+                RTLD_DL_LINKMAP) &&
+      info.dli_fname) {
     std::string self(info.dli_fname);
+    // For the main executable, dli_fname is argv[0], which is a bare name when launched through PATH. Its link map
+    // entry has an empty name, so resolve its real location through /proc/self/exe instead.
+    if (map && (!map->l_name || map->l_name[0] == '\0')) {
+      char exe[PATH_MAX];
+      ssize_t len = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+      if (len > 0) self.assign(exe, static_cast<size_t>(len));
+    }
     auto pos = self.find_last_of('/');
     if (pos != std::string::npos) {
       void* handle = tryOpen(self.substr(0, pos + 1) + MSCCLPP_GPUNETIO_LIB_NAME, errors);
