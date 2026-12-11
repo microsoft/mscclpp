@@ -402,7 +402,8 @@ void BaseTestEngine::setupMeshConnections(
     std::vector<mscclpp::PortChannelDeviceHandle<mscclpp::PortChannelBackend::Host>>& portChannels, void* inputBuff,
     size_t inputBuffBytes, void* outputBuff, size_t outputBuffBytes, SetupChannelFunc setupChannel) {
   mscclpp::TransportFlags allTransports = mscclpp::Transport::CudaIpc;
-  if (mscclpp::getIBDeviceCount() > 0) allTransports |= rdmaTransports[args_.gpuNum];
+  if (args_.totalRanks > args_.nRanksPerNode && mscclpp::getIBDeviceCount() > 0)
+    allTransports |= rdmaTransports[args_.gpuNum];
   mscclpp::RegisteredMemory inputBufRegMem = comm_->registerMemory(inputBuff, inputBuffBytes, allTransports);
   mscclpp::RegisteredMemory outputBufRegMem;
   if (outputBuff) {
@@ -436,7 +437,8 @@ void BaseTestEngine::setupMeshConnections(std::vector<mscclpp::MemoryChannel>& m
                                           size_t inputBuffBytes, void* outputBuff, size_t outputBuffBytes,
                                           ChannelSemantic semantic, size_t nChannelPerConnection) {
   mscclpp::TransportFlags allTransports = mscclpp::Transport::CudaIpc;
-  if (mscclpp::getIBDeviceCount() > 0) allTransports |= rdmaTransports[args_.gpuNum];
+  if (args_.totalRanks > args_.nRanksPerNode && mscclpp::getIBDeviceCount() > 0)
+    allTransports |= rdmaTransports[args_.gpuNum];
   mscclpp::RegisteredMemory inputBufRegMem = comm_->registerMemory(inputBuff, inputBuffBytes, allTransports);
   mscclpp::RegisteredMemory outputBufRegMem;
   if (outputBuff) {
@@ -479,7 +481,8 @@ void BaseTestEngine::setupMeshConnections(
     size_t inputBuffBytes, void* putPacketBuff, size_t putPacketBuffBytes, void* getPacketBuff,
     size_t getPacketBuffBytes, void* outputBuff, size_t outputBuffBytes) {
   mscclpp::TransportFlags allTransports = mscclpp::Transport::CudaIpc;
-  if (mscclpp::getIBDeviceCount() > 0) allTransports |= rdmaTransports[args_.gpuNum];
+  if (args_.totalRanks > args_.nRanksPerNode && mscclpp::getIBDeviceCount() > 0)
+    allTransports |= rdmaTransports[args_.gpuNum];
   mscclpp::RegisteredMemory inputBufRegMem = comm_->registerMemory(inputBuff, inputBuffBytes, allTransports);
   mscclpp::RegisteredMemory putPacketBufRegMem;
   mscclpp::RegisteredMemory getPacketBufRegMem;

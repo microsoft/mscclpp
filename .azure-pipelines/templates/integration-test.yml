@@ -57,6 +57,29 @@ steps:
 
 - template: run-remote-task.yml
   parameters:
+    name: SingleNodeNoRdmaRegistration
+    displayName: Check that single-node mscclpp-test runs register no RDMA memory
+    remoteScript: |
+      # On one node every peer uses CUDA IPC, so the tests must not register buffers for RDMA (that needs GPUDirect,
+      # e.g. nvidia_peermem, and aborts hosts without it). allreduce kernels 0 and 2 cover the three mesh setup paths,
+      # and sendrecv covers its own registration. Fail if a run fails or logs an RDMA registration.
+      # Without InfiniBand devices nothing would be registered anyway and the check would prove nothing.
+      if ! ibv_devinfo -l | grep -q "^[1-9][0-9]* HCA"; then
+        echo "Setup error: this check needs at least one InfiniBand device in the test container"
+        exit 1
+      fi
+      : > rdma_check.log
+      for args in "allreduce_test_perf -k 0" "allreduce_test_perf -k 2" "sendrecv_test_perf"; do
+        set -- $args
+        mpirun --allow-run-as-root -np 8 --bind-to numa -x MSCCLPP_LOG_LEVEL=INFO ./build/bin/mscclpp-test/$1 -b 1M -e 1M "${@:2}" 2>&1 | tee -a rdma_check.log
+      done
+      if grep -q "RDMA mr for address" rdma_check.log; then
+        echo "A single-node mscclpp-test run registered memory for RDMA"
+        exit 1
+      fi
+
+- template: run-remote-task.yml
+  parameters:
     name: CheckPerfNumber
     displayName: Check collective primitives performance
     remoteScript: |
