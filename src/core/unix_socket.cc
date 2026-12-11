@@ -192,8 +192,9 @@ void UnixSocketServer::mainLoop(int listenUnixSockFd) {
       if (abortFlag_ && *abortFlag_) {
         break;
       }
-      WARN(NET, "poll() failed on unix socket server: ", std::strerror(errno));
-      THROW(NET, SysError, errno, "poll() failed on unix socket server");
+      const int err = errno;
+      WARN(NET, "poll() failed on unix socket server: ", std::strerror(err));
+      THROW(NET, SysError, err, "poll() failed on unix socket server");
     }
     if (rc == 0) {
       continue;
@@ -216,8 +217,9 @@ void UnixSocketServer::mainLoop(int listenUnixSockFd) {
         if (abortFlag_ && *abortFlag_) {
           break;
         }
-        WARN(NET, "accept() failed for unix socket: ", std::strerror(errno));
-        THROW(NET, SysError, errno, "accept() failed for unix socket");
+        const int err = errno;
+        WARN(NET, "accept() failed for unix socket: ", std::strerror(err));
+        THROW(NET, SysError, err, "accept() failed for unix socket");
       }
     }
 
@@ -255,6 +257,11 @@ UnixSocketServer::UnixSocketServer() : abortFlagStorage_(new uint32_t(0)), abort
 std::string UnixSocketServer::getSocketPath() const { return listenUnixSockPath_; }
 
 struct UnixSocketClient::Connection {
+  struct Reply {
+    int status;
+    int fd;
+  };
+
   std::mutex mutex;
   int fd = -1;
 
@@ -266,7 +273,7 @@ struct UnixSocketClient::Connection {
     }
   }
   void open(const std::string& socketPath);
-  int request(uint32_t fdId);
+  Reply request(uint32_t fdId);
 };
 
 UnixSocketClient& UnixSocketClient::instance() {
@@ -292,10 +299,10 @@ int UnixSocketClient::requestFd(const std::string& socketPath, uint32_t fdId) {
 
   // The reply carries an fd, not a request ID. Keep one request in flight per stream.
   std::lock_guard<std::mutex> lock(connection->mutex);
-  int receivedFd;
+  Connection::Reply reply{-1, -1};
   try {
     if (connection->fd == -1) connection->open(socketPath);
-    receivedFd = connection->request(fdId);
+    reply = connection->request(fdId);
   } catch (...) {
     connection->close();
     std::lock_guard<std::mutex> cacheLock(mutex_);
@@ -303,11 +310,14 @@ int UnixSocketClient::requestFd(const std::string& socketPath, uint32_t fdId) {
     if (it != connections_.end() && it->second == connection) connections_.erase(it);
     throw;
   }
-  if (receivedFd < 0) THROW(NET, SysError, -receivedFd, "Failed to request fd from unix socket server");
-  return receivedFd;
+  if (reply.status < 0) THROW(NET, SysError, -reply.status, "Failed to request fd from unix socket server");
+  return reply.fd;
 }
 
 void UnixSocketClient::Connection::open(const std::string& socketPath) {
+  if (socketPath.size() > kUnixPathMax) {
+    THROW(NET, Error, ErrorCode::InvalidUsage, "Unix socket path is too long: ", socketPath);
+  }
   fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) THROW(NET, SysError, errno, "socket() failed for unix domain socket");
 
@@ -322,7 +332,7 @@ void UnixSocketClient::Connection::open(const std::string& socketPath) {
   }
 }
 
-int UnixSocketClient::Connection::request(uint32_t fdId) {
+UnixSocketClient::Connection::Reply UnixSocketClient::Connection::request(uint32_t fdId) {
   sendAll(fd, &fdId, sizeof(fdId));
 
   struct msghdr msg;
@@ -337,7 +347,7 @@ int UnixSocketClient::Connection::request(uint32_t fdId) {
 
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
   msg.msg_control = control;
-  msg.msg_controllen = CMSG_LEN(sizeof(int));
+  msg.msg_controllen = sizeof(control);
 
   ssize_t bytes;
   do {
@@ -357,11 +367,11 @@ int UnixSocketClient::Connection::request(uint32_t fdId) {
     if (receivedFd != -1) ::close(receivedFd);
     THROW(NET, Error, ErrorCode::RemoteError, "Invalid file descriptor response from unix socket server");
   }
-  if (response < 0) return response;
+  if (response < 0) return {response, -1};
   if (response != 0 || receivedFd == -1) {
     THROW(NET, Error, ErrorCode::RemoteError, "Did not receive file descriptor over unix socket");
   }
-  return receivedFd;
+  return {0, receivedFd};
 }
 
 }  // namespace mscclpp

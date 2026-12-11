@@ -7,7 +7,6 @@
 #include <unistd.h>
 
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <fstream>
 #include <future>
@@ -205,35 +204,54 @@ TEST(Socket, BlockedReceiverShutdownJoinCloseIsBounded) {
 TEST(UnixSocket, ConcurrentFdRequests) {
   auto& server = mscclpp::UnixSocketServer::instance();
   auto& client = mscclpp::UnixSocketClient::instance();
-  const auto path = server.getSocketPath();
-  int ends[2];
+  int ends[2] = {-1, -1};
   ASSERT_EQ(pipe(ends), 0);
-  for (int fd : ends) server.registerFd(fd);
-  auto cleanup = [&] {
-    for (int fd : ends) {
-      server.unregisterFd(fd);
-      close(fd);
-    }
-  };
-  try {
-    close(client.requestFd(path, ends[0]));
-    std::vector<std::future<void>> requests;
-    for (int i = 0; i < 4; ++i) {
-      requests.emplace_back(std::async(std::launch::async, [&, end = i % 2] {
-        for (int round = 0; round < 32; ++round) {
-          int fd = client.requestFd(path, ends[end]);
-          int flags = fcntl(fd, F_GETFL);
-          close(fd);
-          if (flags < 0 || (flags & O_ACCMODE) != (end == 0 ? O_RDONLY : O_WRONLY)) {
-            throw std::runtime_error("received the wrong pipe end");
-          }
+
+  struct CleanupGuard {
+    mscclpp::UnixSocketServer& server;
+    mscclpp::UnixSocketClient& client;
+    int (&ends)[2];
+    bool started = false;
+    bool registered = false;
+    ~CleanupGuard() {
+      client.reset();
+      for (int fd : ends) {
+        if (fd != -1) {
+          if (registered) server.unregisterFd(fd);
+          ::close(fd);
         }
-      }));
+      }
+      if (started) server.stop();
     }
-    for (auto& request : requests) request.get();
-  } catch (...) {
-    cleanup();
-    throw;
+  } guard{server, client, ends};
+
+  server.start();
+  guard.started = true;
+  for (int fd : ends) server.registerFd(fd);
+  guard.registered = true;
+
+  const auto path = server.getSocketPath();
+  ASSERT_FALSE(path.empty());
+
+  int warmFd = client.requestFd(path, ends[0]);
+  ASSERT_GE(warmFd, 0);
+  ::close(warmFd);
+
+  std::atomic<int> mismatches{0};
+  std::vector<std::future<void>> requests;
+  for (int i = 0; i < 4; ++i) {
+    requests.emplace_back(std::async(std::launch::async, [&, end = i % 2] {
+      const int expectedMode = end == 0 ? O_RDONLY : O_WRONLY;
+      for (int round = 0; round < 32; ++round) {
+        int fd = client.requestFd(path, ends[end]);
+        int flags = ::fcntl(fd, F_GETFL);
+        ::close(fd);
+        if (flags < 0 || (flags & O_ACCMODE) != expectedMode) {
+          mismatches.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }));
   }
-  cleanup();
+  for (auto& request : requests) request.get();
+  EXPECT_EQ(mismatches.load(), 0);
 }
