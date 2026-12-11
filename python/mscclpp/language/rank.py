@@ -278,7 +278,8 @@ class Rank:
             op = SyncOperation()
             get_program().add_operation(self.rank, tb_list[0], op)
         else:
-            op = BarrierOperation(self.rank, tb_list)
+            barrier_id = get_program().get_barrier_id(self.rank, tb_list)
+            op = BarrierOperation(barrier_id, len(tb_list))
             for tb in tb_list:
                 get_program().add_operation(self.rank, tb, op)
 
