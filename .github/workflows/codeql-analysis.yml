@@ -86,6 +86,7 @@ jobs:
       matrix:
         language: [ 'cpp', 'python' ]
         version: [ 'rocm6.2', 'rocm7.2' ]
+        cxx: [ 'hipcc' ]
         include:
           - language: 'cpp'
             version: 'rocm7.2'
