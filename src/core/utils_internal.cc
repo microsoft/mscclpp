@@ -286,6 +286,12 @@ int parseStringList(const char* string, netIf* ifList, int maxList) {
         ifC = 0;
       }
     } else {
+      const int maxLen = static_cast<int>(sizeof(ifList[ifNum].prefix)) - 1;  // leave room for '\0'
+      if (ifC >= maxLen) {
+        throw Error("Net : \"" + std::string(ifList[ifNum].prefix, ifC) + "...\" is longer than " +
+                        std::to_string(maxLen) + " characters",
+                    ErrorCode::InvalidUsage);
+      }
       ifList[ifNum].prefix[ifC] = c;
       ifC++;
     }
