@@ -66,28 +66,50 @@ set_target_properties(mscclpp_gpunetio PROPERTIES
     VERSION ${MSCCLPP_VERSION}
     SOVERSION ${MSCCLPP_SOVERSION})
 
-# Export only the DOCA GPUNetIO/Verbs host functions that libmscclpp calls, i.e. the MSCCLPP_GPUNETIO_FUNCS list in
-# src/core/include/gpunetio_wrapper.hpp (the single source of truth). Everything else, including the internal
-# ibverbs/mlx5dv/CUDA/DOCA SDK wrappers, stays local, and -Bsymbolic binds the library's own references to its own
-# definitions, so the vendored copy can neither interpose nor be interposed by another DOCA library loaded in the same
-# process (e.g. the DOCA SDK or MRC's libdoca_verbs.so). --no-undefined-version makes the linker fail if any listed
-# function is not defined.
-set(_gpunetio_funcs_header ${PROJECT_SOURCE_DIR}/src/core/include/gpunetio_wrapper.hpp)
-file(READ ${_gpunetio_funcs_header} _gpunetio_funcs_content)
-string(REGEX MATCHALL "[ \t]X\\(doca_[a-z0-9_]+\\)" _gpunetio_func_entries "${_gpunetio_funcs_content}")
+# Export only the DOCA GPUNetIO/Verbs host functions listed in cmake/gpunetio_symbols.txt (the single source of truth
+# used both for the linker version script and to generate MSCCLPP_GPUNETIO_FUNCS for gpunetio_wrapper.hpp). Everything
+# else, including the internal ibverbs/mlx5dv/CUDA/DOCA SDK wrappers, stays local, and -Bsymbolic binds the library's
+# own references to its own definitions, so the vendored copy can neither interpose nor be interposed by another DOCA
+# library loaded in the same process (e.g. the DOCA SDK or MRC's libdoca_verbs.so). --no-undefined-version makes the
+# linker fail if any listed function is not defined.
+set(_gpunetio_symbols_file ${PROJECT_SOURCE_DIR}/cmake/gpunetio_symbols.txt)
+file(STRINGS "${_gpunetio_symbols_file}" _gpunetio_raw_lines)
 set(_gpunetio_api_symbols "")
-foreach(_entry ${_gpunetio_func_entries})
-    string(REGEX REPLACE "^[ \t]X\\((doca_[a-z0-9_]+)\\)$" "\\1" _symbol "${_entry}")
-    list(APPEND _gpunetio_api_symbols ${_symbol})
+foreach(_line ${_gpunetio_raw_lines})
+    string(STRIP "${_line}" _line)
+    if(_line STREQUAL "")
+        continue()
+    endif()
+    string(SUBSTRING "${_line}" 0 1 _first_char)
+    if(_first_char STREQUAL "#")
+        continue()
+    endif()
+    list(APPEND _gpunetio_api_symbols "${_line}")
 endforeach()
 list(LENGTH _gpunetio_api_symbols _gpunetio_api_count)
 if(_gpunetio_api_count EQUAL 0)
-    message(FATAL_ERROR "No MSCCLPP_GPUNETIO_FUNCS entries found in ${_gpunetio_funcs_header}")
+    message(FATAL_ERROR "No symbols found in ${_gpunetio_symbols_file}")
 endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_gpunetio_symbols_file}")
+
 list(JOIN _gpunetio_api_symbols ";\n    " _gpunetio_api_list)
 set(_gpunetio_version_script ${CMAKE_CURRENT_BINARY_DIR}/mscclpp_gpunetio.map)
 file(CONFIGURE OUTPUT ${_gpunetio_version_script} CONTENT "{\n  global:\n    ${_gpunetio_api_list};\n  local:\n    *;\n};\n")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_gpunetio_funcs_header})
+
+set(_gpunetio_macro_entries "")
+foreach(_symbol ${_gpunetio_api_symbols})
+    list(APPEND _gpunetio_macro_entries "  X(${_symbol})")
+endforeach()
+list(JOIN _gpunetio_macro_entries " \\\n" MSCCLPP_GPUNETIO_FUNCS_MACRO_BODY)
+set(_gpunetio_generated_dir ${CMAKE_CURRENT_BINARY_DIR}/gpunetio_generated)
+configure_file(
+    "${PROJECT_SOURCE_DIR}/src/core/include/gpunetio_funcs.hpp.in"
+    "${_gpunetio_generated_dir}/gpunetio_funcs.hpp"
+    @ONLY
+)
+target_include_directories(mscclpp_gpunetio_headers INTERFACE
+    $<BUILD_INTERFACE:${_gpunetio_generated_dir}>)
+
 include(CheckLinkerFlag)
 check_linker_flag(CXX "-Wl,--no-undefined-version" MSCCLPP_LINKER_SUPPORTS_NO_UNDEFINED_VERSION)
 target_link_options(mscclpp_gpunetio PRIVATE
