@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <fstream>
 #include <memory>
+#include <mscclpp/errors.hpp>
 #include <mscclpp/utils.hpp>
 #include <thread>
 
@@ -58,6 +60,43 @@ TEST(Socket, ListenAndConnect) {
   auto sockets = connectSockets();
   ASSERT_EQ(sockets.sender->getState(), mscclpp::SocketStateReady);
   ASSERT_EQ(sockets.receiver->getState(), mscclpp::SocketStateReady);
+}
+
+TEST(Socket, ConnectRetryPreservesSocketOptions) {
+  mscclpp::SocketAddress addr;
+  mscclpp::SocketGetAddrFromString(&addr, "127.0.0.1:0");
+
+  // Reserve a loopback port without listening, so connects are refused.
+  mscclpp::Socket bound(&addr);
+  bound.bind();
+  addr = bound.getAddr();
+
+  // A non-null abort flag selects non-blocking I/O even in synchronous mode.
+  volatile uint32_t abortFlag = 0;
+  mscclpp::Socket client(&addr, MSCCLPP_SOCKET_MAGIC, mscclpp::SocketTypeUnknown, &abortFlag);
+  struct stat original {};
+  ASSERT_EQ(::fstat(client.getFd(), &original), 0);
+  try {
+    client.connect(20'000);  // microseconds
+    FAIL() << "Expected connect to time out on a bound, non-listening port";
+  } catch (const mscclpp::Error& error) {
+    ASSERT_TRUE(error.getErrorCode() == mscclpp::ErrorCode::Timeout);
+  }
+  ASSERT_GT(client.getConnectRetries(), 0);
+
+  // The numeric fd can be reused; the inode identifies the replacement.
+  struct stat replacement {};
+  ASSERT_EQ(::fstat(client.getFd(), &replacement), 0);
+  ASSERT_NE(replacement.st_ino, original.st_ino);
+
+  const int flags = ::fcntl(client.getFd(), F_GETFL);
+  ASSERT_NE(flags, -1);
+  EXPECT_NE(flags & O_NONBLOCK, 0);
+
+  int noDelay = 0;
+  socklen_t len = sizeof(noDelay);
+  ASSERT_EQ(::getsockopt(client.getFd(), IPPROTO_TCP, TCP_NODELAY, &noDelay, &len), 0);
+  EXPECT_EQ(noDelay, 1);
 }
 
 TEST(Socket, RecvUntilEndRetriesUntilExactSize) {
