@@ -161,9 +161,10 @@ std::shared_ptr<Algorithm> selectSingleNodeAllgather(
   // AMD platform always uses fullmesh2
   return algoMap.at("default_allgather_fullmesh2");
 #else
-  // NVIDIA: use fullmesh for large messages if no NCCL fallback is available
+  // NVIDIA: use fullmesh for large messages if no NCCL fallback is available. It moves 16-byte words, so sizes that are
+  // not a multiple of 16 stay on fullmesh2.
   if (!config.ncclDlopenSharedLib) {
-    return algoMap.at("default_allgather_fullmesh");
+    return algoMap.at(messageSize % 16 == 0 ? "default_allgather_fullmesh" : "default_allgather_fullmesh2");
   }
   return nullptr;
 #endif
