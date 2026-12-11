@@ -11,8 +11,10 @@ namespace collective {
 
 class AllgatherFullmesh : public AlgorithmBuilder {
  public:
-  AllgatherFullmesh(uintptr_t scratchBuffer, size_t scratchBufferSize)
-      : scratchBuffer_(reinterpret_cast<void*>(scratchBuffer)), scratchBufferSize_(scratchBufferSize) {}
+  // The shared scratch buffer is not used: this algorithm writes raw payload into scratch, and packet algorithms
+  // that share the communicator's scratch buffer could mistake leftover payload words for their ready flags. It
+  // allocates its own staging buffer on first use instead. The parameters are kept for API compatibility.
+  AllgatherFullmesh([[maybe_unused]] uintptr_t scratchBuffer, [[maybe_unused]] size_t scratchBufferSize) {}
   std::shared_ptr<mscclpp::Algorithm> build() override;
 
  private:
@@ -27,8 +29,9 @@ class AllgatherFullmesh : public AlgorithmBuilder {
                                              size_t, mscclpp::DataType);
   mscclpp::AlgorithmCtxKey generateAllgatherContextKey(const void*, void*, size_t, mscclpp::DataType, bool);
 
-  void* scratchBuffer_;
-  size_t scratchBufferSize_;
+  std::shared_ptr<char> scratch_;  // staging buffer owned by this algorithm
+  void* scratchBuffer_ = nullptr;
+  size_t scratchBufferSize_ = 0;
 };
 }  // namespace collective
 }  // namespace mscclpp

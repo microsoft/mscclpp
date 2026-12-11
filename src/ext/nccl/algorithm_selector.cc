@@ -144,11 +144,20 @@ std::shared_ptr<Algorithm> selectSingleNodeAllreduce(
 
 std::shared_ptr<Algorithm> selectSingleNodeAllgather(
     const std::unordered_map<std::string, std::shared_ptr<Algorithm>>& algoMap, const CollectiveRequest& request,
-    [[maybe_unused]] const AlgorithmSelectorConfig& config) {
+    const AlgorithmSelectorConfig& config) {
   const size_t messageSize = request.messageSize;
 
-  // For messages up to 32MB, use fullmesh2 algorithm
   if (messageSize <= 32 * (1 << 20)) {
+    // Without symmetric memory, fullmesh2 (zero-copy) registers the buffers and exchanges their handles with every
+    // peer on each call, which dominates small and medium messages. fullmesh stages the data through its own
+    // pre-registered buffer and keeps one context, so it skips that setup, at the cost of an extra copy that grows
+    // with the total size. Under CUDA graph capture the setup is paid once at capture time, so fullmesh2 stays faster
+    // there. Every condition here must be the same on all ranks (buffer addresses are not), and the fullmesh kernel
+    // moves 16-byte words, so the size must be a multiple of 16 bytes; it handles any buffer alignment itself.
+    if (!config.symmetricMemory && !config.inCaptureMode && messageSize * request.worldSize <= (16 << 20) &&
+        messageSize % 16 == 0) {
+      return algoMap.at("default_allgather_fullmesh");
+    }
     return algoMap.at("default_allgather_fullmesh2");
   }
 
