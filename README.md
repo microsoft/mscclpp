@@ -30,7 +30,7 @@ MSCCL++ exposes lightweight, GPU-driven inter-GPU communication abstractions acr
   <img src="./docs/figs/abstractions.png" alt="MSCCL++ Abstractions" width="800"/>
 </p>
 
-- **Device-initiated, one-sided, zero-copy primitives:** Issue `put`, `get`, `signal`, `flush`, and `wait` directly from GPU kernels over user buffers without requiring matching receive calls on peer GPUs.
+- **Device-initiated, one-sided, zero-copy primitives:** Issue `put`, `get`, `accumulate`, `signal`, `flush`, and `wait` directly from GPU kernels over user buffers without requiring matching receive calls on peer GPUs.
 - **Unified channels across links:** Write against one consistent device model across intra-node NVLink/xGMI and inter-node InfiniBand/RoCE using [`MemoryChannel`](./include/mscclpp/memory_channel_device.hpp) (direct peer memory access), [`PortChannel`](./include/mscclpp/port_channel_device.hpp) (host proxy or [GPUNetIO](./docs/guide/gpunetio.md) device-initiated RDMA), and [`SwitchChannel`](./include/mscclpp/switch_channel_device.hpp) (NVLink SHARP multicast and in-network reduction).
 - **Multiple entry points:** Use the drop-in NCCL/RCCL API shim, author custom collectives in Python with the MSCCL++ DSL, run native Expert-Parallel (`mscclpp.ep`) dispatch/combine for MoE models, or program CUDA/HIP device handles directly.
 
