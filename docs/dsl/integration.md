@@ -83,12 +83,12 @@ Example source directory:
 ```
 examples/torch-integration
 ```
-Key file: `customized_comm.py`.
+Key file: `customized_comm_with_dsl.py`.
 
 
 #### Launch (single node)
 ```bash
-MSCCLPP_MASTER_ADDR=<master_ip> MSCCLPP_MASTER_PORT=<port> torchrun --nnodes=1 --nproc_per_node=8  customized_comm.py
+MSCCLPP_MASTER_ADDR=<master_ip> MSCCLPP_MASTER_PORT=<port> torchrun --nnodes=1 --nproc_per_node=8 customized_comm_with_dsl.py
 ```
 
 ### Integrate via NCCL Interposition

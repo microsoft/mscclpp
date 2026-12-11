@@ -89,7 +89,7 @@ mock_mscclpp.env.return_value.cache_dir = "_mscclpp"
 sys.modules["mscclpp._mscclpp"] = mock_mscclpp
 
 templates_path = ["_templates"]
-exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
+exclude_patterns = ["_build", ".venv", "Thumbs.db", ".DS_Store"]
 
 # Breathe configuration
 breathe_projects = {"mscclpp": "./doxygen/xml"}

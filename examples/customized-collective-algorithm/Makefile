@@ -16,7 +16,7 @@ SRC = customized_allgather.cu
 all: $(TARGET)
 
 $(TARGET): $(SRC)
-	$(COMPILER) $(ARCH_FLAG) -o $@ $< -lmscclpp_collectives -lmscclpp -lnccl
+	$(COMPILER) -std=c++20 $(ARCH_FLAG) -o $@ $< -lmscclpp_collectives -lmscclpp -lnccl
 
 clean:
 	rm -f $(TARGET)
