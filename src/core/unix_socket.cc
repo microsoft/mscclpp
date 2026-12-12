@@ -41,9 +41,12 @@ void recvAll(int fd, void* buffer, size_t size) {
   size_t received = 0;
   while (received < size) {
     ssize_t n = ::recv(fd, data + received, size - received, 0);
-    if (n <= 0) {
+    if (n < 0) {
       if (errno == EINTR) continue;
       THROW(NET, SysError, errno, "recv() on unix socket failed");
+    }
+    if (n == 0) {
+      THROW(NET, Error, ErrorCode::RemoteError, "Unix socket peer closed before sending complete data");
     }
     received += static_cast<size_t>(n);
   }
@@ -257,7 +260,7 @@ UnixSocketServer::UnixSocketServer() : abortFlagStorage_(new uint32_t(0)), abort
 std::string UnixSocketServer::getSocketPath() const { return listenUnixSockPath_; }
 
 struct UnixSocketClient::Connection {
-  struct Reply {
+  struct Response {
     int status;
     int fd;
   };
@@ -273,7 +276,7 @@ struct UnixSocketClient::Connection {
     }
   }
   void open(const std::string& socketPath);
-  Reply request(uint32_t fdId);
+  Response request(uint32_t fdId);
 };
 
 UnixSocketClient& UnixSocketClient::instance() {
@@ -299,10 +302,10 @@ int UnixSocketClient::requestFd(const std::string& socketPath, uint32_t fdId) {
 
   // The reply carries an fd, not a request ID. Keep one request in flight per stream.
   std::lock_guard<std::mutex> lock(connection->mutex);
-  Connection::Reply reply{-1, -1};
+  Connection::Response response{-1, -1};
   try {
     if (connection->fd == -1) connection->open(socketPath);
-    reply = connection->request(fdId);
+    response = connection->request(fdId);
   } catch (...) {
     connection->close();
     std::lock_guard<std::mutex> cacheLock(mutex_);
@@ -310,16 +313,16 @@ int UnixSocketClient::requestFd(const std::string& socketPath, uint32_t fdId) {
     if (it != connections_.end() && it->second == connection) connections_.erase(it);
     throw;
   }
-  if (reply.status < 0) THROW(NET, SysError, -reply.status, "Failed to request fd from unix socket server");
-  return reply.fd;
+  if (response.status < 0) THROW(NET, SysError, -response.status, "Failed to request fd from unix socket server");
+  return response.fd;
 }
 
 void UnixSocketClient::Connection::open(const std::string& socketPath) {
   if (socketPath.size() > kUnixPathMax) {
     THROW(NET, Error, ErrorCode::InvalidUsage, "Unix socket path is too long: ", socketPath);
   }
-  fd = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (fd < 0) THROW(NET, SysError, errno, "socket() failed for unix domain socket");
+  int sockFd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (sockFd < 0) THROW(NET, SysError, errno, "socket() failed for unix domain socket");
 
   sockaddr_un addr;
   std::memset(&addr, 0, sizeof(addr));
@@ -327,12 +330,15 @@ void UnixSocketClient::Connection::open(const std::string& socketPath) {
   std::strncpy(addr.sun_path, socketPath.c_str(), sizeof(addr.sun_path) - 1);
 
   INFO(NET, "Connecting to unix socket server at ", socketPath);
-  if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-    THROW(NET, SysError, errno, "connect() failed for unix socket to ", socketPath);
+  if (connect(sockFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    const int err = errno;
+    ::close(sockFd);
+    THROW(NET, SysError, err, "connect() failed for unix socket to ", socketPath);
   }
+  fd = sockFd;
 }
 
-UnixSocketClient::Connection::Reply UnixSocketClient::Connection::request(uint32_t fdId) {
+UnixSocketClient::Connection::Response UnixSocketClient::Connection::request(uint32_t fdId) {
   sendAll(fd, &fdId, sizeof(fdId));
 
   struct msghdr msg;

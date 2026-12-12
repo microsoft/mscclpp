@@ -233,10 +233,6 @@ TEST(UnixSocket, ConcurrentFdRequests) {
   const auto path = server.getSocketPath();
   ASSERT_FALSE(path.empty());
 
-  int warmFd = client.requestFd(path, ends[0]);
-  ASSERT_GE(warmFd, 0);
-  ::close(warmFd);
-
   std::atomic<int> mismatches{0};
   std::vector<std::future<void>> requests;
   for (int i = 0; i < 4; ++i) {
