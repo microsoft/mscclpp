@@ -12,9 +12,9 @@ using namespace mscclpp;
 
 void register_env(nb::module_& m) {
   nb::class_<Env>(m, "CppEnv")
-      .def_ro("debug", &Env::debug)
-      .def_ro("debug_subsys", &Env::debugSubsys)
-      .def_ro("debug_file", &Env::debugFile)
+      .def_ro("log_level", &Env::logLevel)
+      .def_ro("log_subsys", &Env::logSubsys)
+      .def_ro("log_file", &Env::logFile)
       .def_ro("hca_devices", &Env::hcaDevices)
       .def_ro("hostid", &Env::hostid)
       .def_ro("socket_family", &Env::socketFamily)

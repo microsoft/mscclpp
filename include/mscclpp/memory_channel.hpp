@@ -81,9 +81,6 @@ struct MemoryChannel : public BaseMemoryChannel {
   DeviceHandle deviceHandle() const;
 };
 
-/// @deprecated Use MemoryChannel instead.
-[[deprecated("Use MemoryChannel instead.")]] typedef MemoryChannel SmChannel;
-
 }  // namespace mscclpp
 
 #endif  // MSCCLPP_MEMORY_CHANNEL_HPP_

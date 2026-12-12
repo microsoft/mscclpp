@@ -288,10 +288,6 @@ struct SwitchDevice2DeviceSemaphoreDeviceHandle {
   int nRanks;
 };
 
-/// @deprecated Use MemoryDevice2DeviceSemaphoreDeviceHandle instead.
-[[deprecated("Use MemoryDevice2DeviceSemaphoreDeviceHandle instead.")]] typedef MemoryDevice2DeviceSemaphoreDeviceHandle
-    SmDevice2DeviceSemaphoreDeviceHandle;
-
 }  // namespace mscclpp
 
 #endif  // MSCCLPP_SEMAPHORE_DEVICE_HPP_
