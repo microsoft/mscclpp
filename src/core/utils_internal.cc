@@ -260,46 +260,40 @@ uint64_t getIpcDomainHash(void) {
   return getHostHash();
 }
 
-int parseStringList(const char* string, netIf* ifList, int maxList) {
-  if (!string) return 0;
+std::vector<netIf> parseStringList(const char* string, size_t maxList) {
+  std::vector<netIf> ifList;
+  if (!string || maxList == 0) return ifList;
 
   const char* ptr = string;
-
-  int ifNum = 0;
-  int ifC = 0;
+  std::string current;
   char c;
   do {
     c = *ptr;
     if (c == ':') {
-      if (ifC > 0) {
-        ifList[ifNum].prefix[ifC] = '\0';
-        ifList[ifNum].port = atoi(ptr + 1);
-        ifNum++;
-        ifC = 0;
+      if (!current.empty()) {
+        ifList.push_back({std::move(current), atoi(ptr + 1)});
+        current.clear();
       }
       while (c != ',' && c != '\0') c = *(++ptr);
     } else if (c == ',' || c == '\0') {
-      if (ifC > 0) {
-        ifList[ifNum].prefix[ifC] = '\0';
-        ifList[ifNum].port = -1;
-        ifNum++;
-        ifC = 0;
+      if (!current.empty()) {
+        ifList.push_back({std::move(current), -1});
+        current.clear();
       }
     } else {
-      ifList[ifNum].prefix[ifC] = c;
-      ifC++;
+      current.push_back(c);
     }
     ptr++;
-  } while (ifNum < maxList && c);
-  return ifNum;
+  } while (ifList.size() < maxList && c);
+  return ifList;
 }
 
-bool matchIfList(const char* string, int port, netIf* ifList, int listSize, bool matchExact) {
+bool matchIfList(const char* string, int port, const std::vector<netIf>& ifList, bool matchExact) {
   // Make an exception for the case where no user list is defined
-  if (listSize == 0) return true;
+  if (ifList.empty()) return true;
 
-  for (int i = 0; i < listSize; i++) {
-    if (matchIf(string, ifList[i].prefix, matchExact) && matchPort(port, ifList[i].port)) {
+  for (const auto& entry : ifList) {
+    if (matchIf(string, entry.prefix.c_str(), matchExact) && matchPort(port, entry.port)) {
       return true;
     }
   }

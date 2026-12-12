@@ -8,7 +8,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <mscclpp/utils.hpp>
+#include <string>
+#include <vector>
 
 namespace mscclpp {
 
@@ -41,12 +44,12 @@ uint64_t getIpcDomainHash();
 void getRandomData(void* buffer, size_t bytes);
 
 struct netIf {
-  char prefix[64];
+  std::string prefix;
   int port;
 };
 
-int parseStringList(const char* string, struct netIf* ifList, int maxList);
-bool matchIfList(const char* string, int port, struct netIf* ifList, int listSize, bool matchExact);
+std::vector<netIf> parseStringList(const char* string, size_t maxList = std::numeric_limits<size_t>::max());
+bool matchIfList(const char* string, int port, const std::vector<netIf>& ifList, bool matchExact);
 
 template <class T>
 inline void hashCombine(std::size_t& hash, const T& v) {
