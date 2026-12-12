@@ -204,6 +204,10 @@ TEST(Socket, GetAddrFromStringIPv6) {
   EXPECT_EQ(ntohs(addr.sin6.sin6_port), 50000);
   EXPECT_EQ(addr.sin6.sin6_scope_id, 0U);
 
+  mscclpp::SocketAddress plusPortAddr{};
+  mscclpp::SocketGetAddrFromString(&plusPortAddr, "[::1]:+50000");
+  EXPECT_EQ(ntohs(plusPortAddr.sin6.sin6_port), 50000);
+
   mscclpp::SocketAddress scopedAddr{};
   mscclpp::SocketGetAddrFromString(&scopedAddr, "[fe80::1%lo]:50001");
   EXPECT_EQ(scopedAddr.sin6.sin6_family, AF_INET6);
@@ -221,7 +225,7 @@ TEST(Socket, GetAddrFromStringIPv6) {
       mscclpp::SocketGetAddrFromString(&bad, invalid);
       FAIL() << "Expected invalid IPv6 address to throw: " << invalid;
     } catch (const mscclpp::Error& error) {
-      EXPECT_EQ(error.getErrorCode(), mscclpp::ErrorCode::InvalidUsage);
+      EXPECT_TRUE(error.getErrorCode() == mscclpp::ErrorCode::InvalidUsage);
     }
   }
 }

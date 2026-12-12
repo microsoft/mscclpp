@@ -11,7 +11,6 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <charconv>
 #include <fstream>
 #include <mscclpp/env.hpp>
 #include <mscclpp/errors.hpp>
@@ -288,9 +287,7 @@ void SocketGetAddrFromString(union SocketAddress* ua, const char* ip_port_pair) 
     const std::string ipStr(bracketed.substr(0, scopeSep));
     const std::string ifName = globalScope ? std::string() : std::string(bracketed.substr(scopeSep + 1));
 
-    int port = 0;
-    const std::string_view portView = addrView.substr(closeBracket + 2);
-    std::from_chars(portView.data(), portView.data() + portView.size(), port);
+    const int port = parsePort(addrView.substr(closeBracket + 2));
 
     struct sockaddr_in6& sin6 = ua->sin6;
     sin6.sin6_family = AF_INET6;

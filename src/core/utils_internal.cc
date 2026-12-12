@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstring>
 #include <fstream>
@@ -260,6 +261,16 @@ uint64_t getIpcDomainHash(void) {
   return getHostHash();
 }
 
+int parsePort(std::string_view portStr) {
+  while (!portStr.empty() && std::isspace(static_cast<unsigned char>(portStr.front()))) {
+    portStr.remove_prefix(1);
+  }
+  if (portStr.starts_with('+')) portStr.remove_prefix(1);
+  int port = 0;
+  std::from_chars(portStr.data(), portStr.data() + portStr.size(), port);
+  return port;
+}
+
 std::vector<netIf> parseStringList(std::string_view input, size_t maxList) {
   std::vector<netIf> ifList;
   if (input.empty() || maxList == 0) return ifList;
@@ -273,12 +284,7 @@ std::vector<netIf> parseStringList(std::string_view input, size_t maxList) {
     const size_t colon = token.find(':');
     const std::string_view prefix = token.substr(0, colon);
     if (!prefix.empty()) {
-      int port = -1;
-      if (colon != std::string_view::npos) {
-        port = 0;
-        const std::string_view portStr = token.substr(colon + 1);
-        std::from_chars(portStr.data(), portStr.data() + portStr.size(), port);
-      }
+      const int port = (colon == std::string_view::npos) ? -1 : parsePort(token.substr(colon + 1));
       ifList.push_back({std::string(prefix), port});
     }
 

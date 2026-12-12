@@ -51,6 +51,7 @@ struct netIf {
 
 std::vector<netIf> parseStringList(std::string_view input, size_t maxList = std::numeric_limits<size_t>::max());
 bool matchIfList(std::string_view name, int port, const std::vector<netIf>& ifList, bool matchExact);
+int parsePort(std::string_view portStr);
 
 template <class T>
 inline void hashCombine(std::size_t& hash, const T& v) {

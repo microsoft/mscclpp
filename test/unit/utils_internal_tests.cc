@@ -31,6 +31,10 @@ TEST(UtilsInternalTest, parseStringList) {
   EXPECT_TRUE(mscclpp::parseStringList("", 4).empty());
   EXPECT_TRUE(mscclpp::parseStringList("eth0:123", 0).empty());
   EXPECT_EQ(mscclpp::parseStringList("eth0:123,ib:456", 1).size(), 1U);
+  auto plusList = mscclpp::parseStringList("eth0:+50000,ib: 456", 4);
+  ASSERT_EQ(plusList.size(), 2U);
+  EXPECT_EQ(plusList[0].port, 50000);
+  EXPECT_EQ(plusList[1].port, 456);
   EXPECT_TRUE(mscclpp::matchIfList("eth0", 123, list, true));
   EXPECT_FALSE(mscclpp::matchIfList("eth01", 123, list, true));
   EXPECT_TRUE(mscclpp::matchIfList("eth01", 123, list, false));
