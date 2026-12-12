@@ -162,6 +162,10 @@ class MoECommunicatorConfig:
             raise ValueError(f"EP requires 1-{max_ranks} ranks")
         if cross_domain and not (latency and layout == DispatchLayout.RANK_MAJOR):
             raise ValueError("EP across multiple CUDA IPC domains requires LATENCY mode with RANK_MAJOR layout")
+        if cross_domain:
+            domain_size = self.comm.nranks_per_ipc_domain
+            if not 0 < domain_size <= 64 or world_size % domain_size or world_size // domain_size > 32:
+                raise ValueError("EP across multiple CUDA IPC domains requires 2-32 equal domains of at most 64 ranks")
         if self.num_experts % world_size:
             raise ValueError("num_experts must be divisible by world_size")
         num_local = self.num_experts // world_size
