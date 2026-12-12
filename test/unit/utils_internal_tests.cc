@@ -28,16 +28,18 @@ TEST(UtilsInternalTest, parseStringList) {
   EXPECT_EQ(list[1].prefix, "ib");
   EXPECT_EQ(list[1].port, -1);
 
-  EXPECT_TRUE(mscclpp::parseStringList(nullptr, 4).empty());
   EXPECT_TRUE(mscclpp::parseStringList("", 4).empty());
   EXPECT_TRUE(mscclpp::parseStringList("eth0:123", 0).empty());
   EXPECT_EQ(mscclpp::parseStringList("eth0:123,ib:456", 1).size(), 1U);
+  EXPECT_TRUE(mscclpp::matchIfList("eth0", 123, list, true));
+  EXPECT_FALSE(mscclpp::matchIfList("eth01", 123, list, true));
+  EXPECT_TRUE(mscclpp::matchIfList("eth01", 123, list, false));
 }
 
 TEST(UtilsInternalTest, parseStringListLongEntries) {
   for (size_t len : {size_t{63}, size_t{64}, size_t{253}, size_t{4096}}) {
     const std::string host(len, 'a');
-    auto list = mscclpp::parseStringList((host + ":50000,eth0").c_str(), 2);
+    auto list = mscclpp::parseStringList(host + ":50000,eth0", 2);
     ASSERT_EQ(list.size(), 2U);
     EXPECT_EQ(list[0].prefix, host);
     EXPECT_EQ(list[0].port, 50000);

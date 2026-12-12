@@ -11,6 +11,7 @@
 #include <limits>
 #include <mscclpp/utils.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mscclpp {
@@ -48,8 +49,8 @@ struct netIf {
   int port;
 };
 
-std::vector<netIf> parseStringList(const char* string, size_t maxList = std::numeric_limits<size_t>::max());
-bool matchIfList(const char* string, int port, const std::vector<netIf>& ifList, bool matchExact);
+std::vector<netIf> parseStringList(std::string_view input, size_t maxList = std::numeric_limits<size_t>::max());
+bool matchIfList(std::string_view name, int port, const std::vector<netIf>& ifList, bool matchExact);
 
 template <class T>
 inline void hashCombine(std::size_t& hash, const T& v) {

@@ -10,6 +10,8 @@
 #include <nvml.h>
 #endif
 
+#include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -30,10 +32,8 @@ static void sigalrmTimeoutHandler(int) {
 
 constexpr char HOSTID_FILE[32] = "/proc/sys/kernel/random/boot_id";
 
-static bool matchIf(const char* string, const char* ref, bool matchExact) {
-  // Make sure to include '\0' in the exact case
-  int matchLen = matchExact ? strlen(string) + 1 : strlen(ref);
-  return strncmp(string, ref, matchLen) == 0;
+static bool matchIf(std::string_view name, std::string_view prefix, bool matchExact) {
+  return matchExact ? (name == prefix) : name.starts_with(prefix);
 }
 
 static bool matchPort(const int port1, const int port2) {
@@ -260,44 +260,41 @@ uint64_t getIpcDomainHash(void) {
   return getHostHash();
 }
 
-std::vector<netIf> parseStringList(const char* string, size_t maxList) {
+std::vector<netIf> parseStringList(std::string_view input, size_t maxList) {
   std::vector<netIf> ifList;
-  if (!string || maxList == 0) return ifList;
+  if (input.empty() || maxList == 0) return ifList;
 
-  const char* ptr = string;
-  std::string current;
-  char c;
-  do {
-    c = *ptr;
-    if (c == ':') {
-      if (!current.empty()) {
-        ifList.push_back({std::move(current), atoi(ptr + 1)});
-        current.clear();
+  size_t pos = 0;
+  while (pos <= input.size() && ifList.size() < maxList) {
+    const size_t comma = input.find(',', pos);
+    const std::string_view token =
+        (comma == std::string_view::npos) ? input.substr(pos) : input.substr(pos, comma - pos);
+
+    const size_t colon = token.find(':');
+    const std::string_view prefix = token.substr(0, colon);
+    if (!prefix.empty()) {
+      int port = -1;
+      if (colon != std::string_view::npos) {
+        port = 0;
+        const std::string_view portStr = token.substr(colon + 1);
+        std::from_chars(portStr.data(), portStr.data() + portStr.size(), port);
       }
-      while (c != ',' && c != '\0') c = *(++ptr);
-    } else if (c == ',' || c == '\0') {
-      if (!current.empty()) {
-        ifList.push_back({std::move(current), -1});
-        current.clear();
-      }
-    } else {
-      current.push_back(c);
+      ifList.push_back({std::string(prefix), port});
     }
-    ptr++;
-  } while (ifList.size() < maxList && c);
+
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
   return ifList;
 }
 
-bool matchIfList(const char* string, int port, const std::vector<netIf>& ifList, bool matchExact) {
+bool matchIfList(std::string_view name, int port, const std::vector<netIf>& ifList, bool matchExact) {
   // Make an exception for the case where no user list is defined
   if (ifList.empty()) return true;
 
-  for (const auto& entry : ifList) {
-    if (matchIf(string, entry.prefix.c_str(), matchExact) && matchPort(port, entry.port)) {
-      return true;
-    }
-  }
-  return false;
+  return std::any_of(ifList.begin(), ifList.end(), [&](const netIf& entry) {
+    return matchIf(name, entry.prefix, matchExact) && matchPort(port, entry.port);
+  });
 }
 
 /* get any bytes of random data from /dev/urandom */
