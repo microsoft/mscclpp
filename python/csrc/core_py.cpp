@@ -305,19 +305,10 @@ void register_core(nb::module_& m) {
            static_cast<std::shared_future<Connection> (Communicator::*)(const EndpointConfig&, int, int)>(
                &Communicator::connect),
            nb::arg("local_config"), nb::arg("remote_rank"), nb::arg("tag") = 0)
-      .def(
-          "connect_on_setup",
-          [](Communicator* self, int remoteRank, int tag, EndpointConfig localConfig) {
-            return self->connect(std::move(localConfig), remoteRank, tag);
-          },
-          nb::arg("remote_rank"), nb::arg("tag"), nb::arg("local_config"))
-      .def("send_memory_on_setup", &Communicator::sendMemory, nb::arg("memory"), nb::arg("remote_rank"), nb::arg("tag"))
-      .def("recv_memory_on_setup", &Communicator::recvMemory, nb::arg("remote_rank"), nb::arg("tag"))
       .def("build_semaphore", &Communicator::buildSemaphore, nb::arg("connection"), nb::arg("remote_rank"),
            nb::arg("tag") = 0)
       .def("remote_rank_of", &Communicator::remoteRankOf)
-      .def("tag_of", &Communicator::tagOf)
-      .def("setup", [](Communicator*) {});
+      .def("tag_of", &Communicator::tagOf);
 }
 
 NB_MODULE(_mscclpp, m) {

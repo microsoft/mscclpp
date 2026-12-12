@@ -271,7 +271,12 @@ def convert_npkit_dump_to_trace(npkit_dump_dir, output_dir, npkit_event_def):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--npkit_dump_dir", type=str, required=True, help="NPKit dump directory.")
-    parser.add_argument("--npkit_event_header_path", type=str, required=True, help="Path to npkit_event.h.")
+    parser.add_argument(
+        "--npkit_event_header_path",
+        type=str,
+        required=True,
+        help="Path to npkit_event.hpp (for example, include/mscclpp/npkit/npkit_event.hpp).",
+    )
     parser.add_argument("--output_dir", type=str, required=True, help="Path to output directory.")
     args = parser.parse_args()
 

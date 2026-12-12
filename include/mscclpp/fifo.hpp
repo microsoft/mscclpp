@@ -48,9 +48,6 @@ class Fifo {
   /// @return FifoDeviceHandle for device access.
   FifoDeviceHandle deviceHandle() const;
 
-  [[deprecated("flushTail() is now no-op and no longer needed. This will be removed in a future release.")]] void
-  flushTail([[maybe_unused]] bool sync = false) {}
-
  private:
   struct Impl;
   std::unique_ptr<Impl> pimpl_;

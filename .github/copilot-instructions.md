@@ -3,9 +3,9 @@
 This document outlines a few useful informations for contributing to this project.
 
 ## C/C++ Headers Layout
-This project has two C/C++ header directories: `include/mscclpp/` and `src/include/`. Headers in `include/mscclpp/` are public headers that define the public API of the project. Headers in `src/include/` are internal headers used only within the project.
+This project places public C/C++ API headers under `include/mscclpp/` and internal headers under `src/core/include/` and `src/ext/*/include/` (for example, `src/ext/collectives/include/` and `src/ext/ep/include/`). Headers in `include/mscclpp/` define the public API of the project; headers under `src/**/include/` are internal headers used only within the project.
 
-When adding new headers, place them in the appropriate directory based on their intended usage (public API vs. internal use). To prevent confusion, do not have duplicate names for headers in these two directories.
+When adding new headers, place them in the appropriate directory based on their intended usage (public API vs. internal use). To prevent confusion, do not use duplicate header names across public and internal include directories.
 
 Symbols declared in public headers must be properly documented using Doxygen-style comments, except forward declarations and private class members. In a few cases, we may need to add declarations in public headers that are not intended for public use. In such cases, declare them under `mscclpp::detail` namespace, where we do not necessarily document every symbol.
 
@@ -33,7 +33,7 @@ The following commands are commonly used for building and testing the project. S
 For building libraries and tests:
 ```bash
 mkdir -p build && cd build
-cmake -DCMAKE_BUILD_TYPE=Release ..
+cmake -DCMAKE_BUILD_TYPE=Release -DMSCCLPP_BUILD_TESTS=ON ..
 make -j$(nproc)
 cd ..
 ```
@@ -43,16 +43,17 @@ For testing after successful build:
 # To run tests with two GPUs - two is enough for most tests
 mpirun -np 2 ./build/bin/mp_unit_tests
 # To run tests excluding IB-related ones (when IB is not available)
-mpirun -np 2 ./build/bin/mp_unit_tests --filter=-*Ib*
+mpirun -np 2 ./build/bin/mp_unit_tests --filter=-Ib
 ```
 
-For building a Python package:
+For building a Python package (select the matching platform extra: `cuda12`, `cuda13`, `rocm6`, or `rocm7`):
 ```bash
-python3 -m pip install -e .
+python3 -m pip install -e ".[cuda12]"
 ```
 
-For Python tests after building the package:
+For Python tests (build the native test extension with `MSCCLPP_BUILD_TESTS=ON`):
 ```bash
+CMAKE_ARGS="-DMSCCLPP_BUILD_TESTS=ON" python3 -m pip install -e ".[cuda12,test]"
 # Run tests with 8 GPUs - adjust the number as needed
 mpirun -np 8 python3 -m pytest ./python/test/test_mscclpp.py -vx
 ```
