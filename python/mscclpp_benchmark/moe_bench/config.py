@@ -90,6 +90,19 @@ class MoEBenchConfig:
     fp8_input_mode: str = "quantize"
     comm_blocks: int | tuple[int, int] | None = None
     compute: str = "flashinfer"
+    activation_dtype: str = "mxfp8"
+    weight_dtype: str = "mxfp4"
+    sm_margin: int = 32
+    gate_up_clamp: float = -1.0
+    input_mode: str = "staged"
+    combine_route_weights: bool = False
+    activation_scale: float | None = None
+    cache_dir: str | None = None
+    w4_profile: str | None = None
+    w4_profile_out: str | None = None
+    trace_out: str | None = None
+    bootstrap_port: int | None = None
+    bootstrap_retries: int = 3
     autotune: bool = False
     graph: str = "layer"
     graph_batch: int = 10
@@ -193,6 +206,8 @@ class MoEBenchConfig:
             raise ValueError("--flush-l2 with --graph layer requires --graph-batch 1")
         if self.warmup < 0 or self.iterations < 1 or self.frame < 0 or not 0 <= self.seed < 2**63:
             raise ValueError("Invalid warmup, iterations, frame, or seed")
+        if type(self.bootstrap_retries) is not int or self.bootstrap_retries < 1:
+            raise ValueError(f"bootstrap_retries must be a positive integer; got {self.bootstrap_retries!r}")
         if self.dispatch_dtype not in DISPATCH_DTYPES:
             raise ValueError(f"Unsupported dispatch_dtype={self.dispatch_dtype!r}; expected one of {DISPATCH_DTYPES}")
         if self.combine_dtype not in COMBINE_DTYPES:
@@ -227,6 +242,18 @@ class MoEBenchConfig:
             raise ValueError("idle_half leaves fewer receiving experts than top_k")
         if self.routing in ("intra_node_heavy", "cross_node_heavy") and self.world_size <= self.gpus_per_node:
             raise ValueError(f"routing={self.routing!r} requires multiple nodes (world_size > gpus_per_node)")
+
+        if self.trace_out is not None and self.backend != "megamoe":
+            raise ValueError("--trace-out is supported only for --backend megamoe")
+        if self.w4_profile_out is not None:
+            if self.backend != "megamoe":
+                raise ValueError("--w4-profile-out is supported only for --backend megamoe")
+            if self.weight_dtype == "mxfp8":
+                raise ValueError("--w4-profile-out is not supported for MegaMoE W8A16 (weight_dtype='mxfp8')")
+            if not self.autotune:
+                raise ValueError("--w4-profile-out requires --autotune")
+            if self.gate_up_clamp >= 0:
+                raise ValueError("--w4-profile-out requires an unclamped activation (--gate-up-clamp < 0)")
 
         if self.backend == "unfused":
             if self.comm not in SUPPORTED_UNFUSED_LAYOUTS or self.comm_mode not in ("latency", "throughput"):
@@ -312,8 +339,34 @@ class MoEBenchConfig:
                     "--graph mlp is not supported when dispatch allocates fresh receive/scale buffers per call "
                     "(deepep or mscclpp-ep latency expert_major FP8); use --graph layer or --graph none"
                 )
-            if self.compute == "flashinfer" and (self.hidden % 128 or self.intermediate % 128):
-                raise ValueError("flashinfer compute requires hidden and intermediate divisible by 128")
+            if self.compute == "flashinfer":
+                if (self.activation_dtype, self.weight_dtype) != ("mxfp8", "mxfp4"):
+                    raise ValueError("flashinfer compute requires mxfp8 activations and mxfp4 weights")
+                if self.hidden % 128 or self.intermediate % 128:
+                    raise ValueError("flashinfer compute requires hidden and intermediate divisible by 128")
+        elif self.backend == "megamoe":
+            if self.graph == "mlp":
+                raise ValueError("megamoe backend does not support --graph mlp; use layer or none")
+            if self.combine_mode != "rank_local_reduce":
+                raise ValueError("megamoe backend does not support --combine-mode direct_send")
+            if self.input_mode not in ("staged", "direct"):
+                raise ValueError(f"Invalid megamoe input_mode={self.input_mode!r}; expected 'staged' or 'direct'")
+            valid_pairs = (("mxfp4", "mxfp8"), ("mxfp4", "fp8_static"), ("mxfp8", "bf16"))
+            if (self.weight_dtype, self.activation_dtype) not in valid_pairs:
+                raise ValueError(
+                    f"Unsupported megamoe dtype pair ({self.weight_dtype!r}, {self.activation_dtype!r}); "
+                    f"supported: {valid_pairs}"
+                )
+            if self.activation_scale is not None:
+                if self.activation_dtype != "fp8_static":
+                    raise ValueError("activation_scale is valid only when activation_dtype='fp8_static'")
+                if (
+                    isinstance(self.activation_scale, bool)
+                    or not isinstance(self.activation_scale, (int, float))
+                    or not math.isfinite(self.activation_scale)
+                    or self.activation_scale <= 0
+                ):
+                    raise ValueError("activation_scale must be a finite positive number")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -362,11 +415,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional EP block/SM budget: 'N' or 'D,C' for mscclpp-ep, scalar 'N' (num_sms) for deepep",
     )
     p.add_argument("--compute", choices=("flashinfer", "identity", "none"), default="flashinfer")
+    p.add_argument("--activation-dtype", choices=("mxfp8", "fp8_static", "bf16"), default="mxfp8")
+    p.add_argument("--weight-dtype", choices=("mxfp4", "mxfp8"), default="mxfp4")
+    p.add_argument("--sm-margin", type=int, default=32)
+    p.add_argument("--gate-up-clamp", type=float, default=-1.0)
+    p.add_argument("--input-mode", choices=("staged", "direct"), default="staged")
+    p.add_argument("--combine-route-weights", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--activation-scale", type=float, default=None)
+    p.add_argument("--cache-dir", default=None)
+    p.add_argument("--w4-profile", nargs="?", const="", default=None)
+    p.add_argument(
+        "--w4-profile-out",
+        default=None,
+        help="Optional output path to write/merge the winning MegaMoE W4A8 policy in w4a8 profile JSON format",
+    )
+    p.add_argument(
+        "--trace-out",
+        default=None,
+        help="Optional Perfetto flame-graph output path (.json or .json.gz) for --backend megamoe "
+        "(requires -DMSCCLPP_MEGAMOE_TRACE=1/2 build)",
+    )
+    p.add_argument("--bootstrap-port", type=int, default=None)
+    p.add_argument("--bootstrap-retries", type=int, default=3)
     p.add_argument(
         "--autotune",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Enable FlashInfer warmup autotuning during setup",
+        help="Enable FlashInfer warmup autotuning, or MegaMoE W4A8/W8A16 online policy search",
     )
     p.add_argument("--graph", choices=("none", "mlp", "layer"), default="layer")
     p.add_argument("--graph-batch", type=int, default=10)
