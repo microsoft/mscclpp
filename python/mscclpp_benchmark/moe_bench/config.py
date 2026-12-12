@@ -29,6 +29,7 @@ SUPPORTED_UNFUSED_LAYOUTS = {
 }
 DISPATCH_DTYPES = ("bf16", "fp8_e4m3", "fp8_e4m3_static", "mxfp8_e4m3")
 COMBINE_DTYPES = ("bf16", "fp8_e4m3_static")
+COMBINE_INTER_DOMAIN_DTYPES = ("fp32", "bf16")
 FP8_INPUT_MODES = ("quantize", "prequantized")
 
 
@@ -86,9 +87,12 @@ class MoEBenchConfig:
     combine_mode: str = "rank_local_reduce"
     dispatch_dtype: str = "bf16"
     combine_dtype: str = "bf16"
+    combine_inter_domain_dtype: str = "fp32"
     fp8_scale: float = 1.0
     fp8_input_mode: str = "quantize"
     comm_blocks: int | tuple[int, int] | None = None
+    qps_per_peer: int | None = None
+    n_tokens_per_chunk: int | None = None
     compute: str = "flashinfer"
     autotune: bool = False
     graph: str = "layer"
@@ -197,6 +201,17 @@ class MoEBenchConfig:
             raise ValueError(f"Unsupported dispatch_dtype={self.dispatch_dtype!r}; expected one of {DISPATCH_DTYPES}")
         if self.combine_dtype not in COMBINE_DTYPES:
             raise ValueError(f"Unsupported combine_dtype={self.combine_dtype!r}; expected one of {COMBINE_DTYPES}")
+        if self.combine_inter_domain_dtype not in COMBINE_INTER_DOMAIN_DTYPES:
+            raise ValueError(
+                f"Unsupported combine_inter_domain_dtype={self.combine_inter_domain_dtype!r}; "
+                f"expected one of {COMBINE_INTER_DOMAIN_DTYPES}"
+            )
+        if self.qps_per_peer is not None and (type(self.qps_per_peer) is not int or self.qps_per_peer < 1):
+            raise ValueError(f"qps_per_peer must be a positive integer; got {self.qps_per_peer!r}")
+        if self.n_tokens_per_chunk is not None and (
+            type(self.n_tokens_per_chunk) is not int or not 1 <= self.n_tokens_per_chunk <= 128
+        ):
+            raise ValueError(f"n_tokens_per_chunk must be an integer in [1, 128]; got {self.n_tokens_per_chunk!r}")
         if (
             isinstance(self.fp8_scale, bool)
             or not isinstance(self.fp8_scale, (int, float))
@@ -265,6 +280,16 @@ class MoEBenchConfig:
                     raise ValueError("--comm-blocks is supported only for mscclpp-ep and deepep")
                 if self.comm == "deepep" and isinstance(self.comm_blocks, tuple):
                     raise ValueError("--comm-blocks for deepep must be a single integer (num_sms), not 'D,C'")
+            if self.qps_per_peer is not None:
+                if self.comm not in ("mscclpp-ep", "nccl-ep"):
+                    raise ValueError("--qps-per-peer is supported only for mscclpp-ep and nccl-ep")
+                if self.comm == "mscclpp-ep" and self.qps_per_peer > 4:
+                    raise ValueError("mscclpp-ep --qps-per-peer must be in [1, 4]")
+            if self.n_tokens_per_chunk is not None and self.comm != "mscclpp-ep":
+                raise ValueError("--n-tokens-per-chunk is supported only for mscclpp-ep")
+            if self.combine_inter_domain_dtype != "fp32":
+                if self.comm != "mscclpp-ep" or self.comm_mode != "latency" or layout != "rank_major":
+                    raise ValueError("--combine-inter-domain-dtype bf16 requires mscclpp-ep latency rank_major")
             if self.dispatch_dtype in ("fp8_e4m3_static", "mxfp8_e4m3"):
                 if self.comm == "deepep":
                     if layout != "rank_major":
@@ -273,12 +298,8 @@ class MoEBenchConfig:
                     raise ValueError(
                         f"--dispatch-dtype {self.dispatch_dtype} requires mscclpp-ep latency rank_major or deepep rank_major"
                     )
-            if (
-                self.dispatch_dtype == "fp8_e4m3"
-                and self.comm == "nccl-ep"
-                and (self.comm_mode != "latency" or layout != "expert_major")
-            ):
-                raise ValueError("nccl-ep --dispatch-dtype fp8_e4m3 requires latency expert_major")
+            if self.dispatch_dtype == "fp8_e4m3" and self.comm == "nccl-ep" and self.comm_mode != "latency":
+                raise ValueError("nccl-ep --dispatch-dtype fp8_e4m3 requires latency mode")
             if self.combine_dtype == "fp8_e4m3_static":
                 if self.comm != "mscclpp-ep" or self.comm_mode != "latency" or layout != "rank_major":
                     raise ValueError("--combine-dtype fp8_e4m3_static requires mscclpp-ep latency rank_major")
@@ -354,12 +375,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--combine-mode", choices=("rank_local_reduce", "direct_send"), default="rank_local_reduce")
     p.add_argument("--dispatch-dtype", choices=DISPATCH_DTYPES, default="bf16")
     p.add_argument("--combine-dtype", choices=COMBINE_DTYPES, default="bf16")
+    p.add_argument(
+        "--combine-inter-domain-dtype",
+        choices=COMBINE_INTER_DOMAIN_DTYPES,
+        default="fp32",
+        help="MSCCL++ hierarchical latency rank_major combine inter-domain partial-sum transfer format",
+    )
     p.add_argument("--fp8-scale", type=float, default=1.0)
     p.add_argument("--fp8-input-mode", choices=FP8_INPUT_MODES, default="quantize")
     p.add_argument(
         "--comm-blocks",
         default=None,
         help="Optional EP block/SM budget: 'N' or 'D,C' for mscclpp-ep, scalar 'N' (num_sms) for deepep",
+    )
+    p.add_argument(
+        "--qps-per-peer",
+        type=int,
+        default=None,
+        help="Optional QPs per remote peer (1-4 for mscclpp-ep hierarchical) or QPs per rank (nccl-ep)",
+    )
+    p.add_argument(
+        "--n-tokens-per-chunk",
+        type=int,
+        default=None,
+        help="Optional tokens per RDMA chunk (1-128) for mscclpp-ep hierarchical latency",
     )
     p.add_argument("--compute", choices=("flashinfer", "identity", "none"), default="flashinfer")
     p.add_argument(

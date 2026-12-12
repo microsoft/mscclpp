@@ -97,6 +97,7 @@ class NcclEPComm:
                     max_dispatch_tokens_per_rank=tokens,
                     max_recv_tokens_per_rank=cap,
                     max_token_bytes=config.hidden * 2,
+                    num_qp_per_rank=config.qps_per_peer or 0,
                     alloc=ep.AllocConfig(),
                 ),
             )
@@ -124,8 +125,17 @@ class NcclEPComm:
 
             if self.adapt_layout:
                 shape = (cap, config.hidden) if throughput else (world, tokens, config.hidden)
-                self.recv = torch.empty(shape, dtype=inputs.dtype, device=inputs.device)
-                self.combine_buffer = torch.empty_like(self.recv)
+                self.recv = torch.empty(
+                    shape, dtype=torch.float8_e4m3fn if use_fp8 else inputs.dtype, device=inputs.device
+                )
+                self.combine_buffer = torch.empty(shape, dtype=inputs.dtype, device=inputs.device)
+                recv_scales_t = None
+                if use_fp8:
+                    self.recv_scales = torch.empty(
+                        (*shape[:-1], config.hidden // 128), dtype=torch.float32, device=inputs.device
+                    )
+                    self.last_quant = SimpleNamespace(scale=None, block_scales=self.recv_scales, combine_format=None)
+                    recv_scales_t = ep.Tensor(self.recv_scales)
                 if throughput and self.layout_name == "expert_major":
                     self.route_weights = torch.empty((cap, 1), dtype=torch.float32, device=inputs.device)
                     self.route_ids = torch.full((cap, 1), -1, dtype=torch.int32, device=inputs.device)
@@ -154,6 +164,7 @@ class NcclEPComm:
                         else self.route_weights
                     ),
                     topk_idx=out_ids,
+                    scales=recv_scales_t,
                 )
                 if throughput:
                     self.layout_info = None
@@ -184,7 +195,12 @@ class NcclEPComm:
                     self.dispatch_outputs = ep.DispatchOutputs(tokens=ep.Tensor(recv))
                 self.dispatch_inputs = ep.DispatchInputs(tokens=ep.Tensor(inputs))
                 self.layout_info = ep.LayoutInfo(expert_counters=ep.Tensor(self.counts))
-            self.dispatch_config, self.combine_config = ep.DispatchConfig(), ep.CombineConfig()
+            self.dispatch_config = (
+                ep.DispatchConfig(quantization_recipe=ep.DispatchQuantizationRecipe.DS_FP8E3M4)
+                if use_fp8
+                else ep.DispatchConfig()
+            )
+            self.combine_config = ep.CombineConfig()
             self.combine_inputs = ep.CombineInputs(tokens=ep.Tensor(self.combine_buffer))
             self.combine_outputs = ep.CombineOutputs(
                 tokens=ep.Tensor(output), topk_weights=None if self.adapt_layout else ep.Tensor(topk_weights)
@@ -201,7 +217,12 @@ class NcclEPComm:
             "combine_mode": "preweighted_local_reduce" if self.adapt_layout else "weighted_topk",
             "dispatch_dtype": config.dispatch_dtype,
             "combine_dtype": config.combine_dtype,
+            "qps_per_peer": config.qps_per_peer,
         }
+        if hasattr(self.comm, "n_lsa_teams"):
+            self._meta["lsa_teams"] = int(self.comm.n_lsa_teams)
+        if hasattr(self.comm, "gin_type"):
+            self._meta["gin_type"] = str(self.comm.gin_type)
 
     def dispatch(self) -> tuple[Any, Any]:
         import torch

@@ -1715,17 +1715,21 @@ TEST(PortChannelOneToOneTest, HostAccumulateIbDeviceModeRejected) {
 }
 
 #if defined(MSCCLPP_DEVICE_CUDA)
-// Buffer layout of the putWithAccumulate test: two payload ints, then one flag word per (run, rank).
-static constexpr int kPutWithAccumulateFlagInts = 2;
-static constexpr int kPutWithAccumulateRuns = 3;
+// Buffer layout of the putWithAccumulate test: two payload regions (up to 64 ints each), then one flag word per
+// (run, rank).
+static constexpr int kPutWithAccumulateMaxPayloadElems = 64;
+static constexpr int kPutWithAccumulateFlagInts = 2 * kPutWithAccumulateMaxPayloadElems;
+static constexpr int kPutWithAccumulateRuns = 5;
 static constexpr int kPutWithAccumulateElems =
     kPutWithAccumulateFlagInts + 2 * kPutWithAccumulateRuns * sizeof(uint64_t) / sizeof(int);
 
 // Each rank adds to its own flag word in the peer with putWithAccumulate and a standalone accumulate. The peer checks
 // that every addition is counted and that the payload is no older than the flag.
 template <bool BlueFlame,
-          uint32_t MaxExclusiveThreadsPerBlock = mscclpp::DeviceBackendHandle::kDefaultMaxExclusiveThreadsPerBlock>
+          uint32_t MaxExclusiveThreadsPerBlock = mscclpp::DeviceBackendHandle::kDefaultMaxExclusiveThreadsPerBlock,
+          int PayloadElems = 1>
 __global__ void kernelGpuNetIoPutWithAccumulate(int* buff, int rank, int run, int nIters, int* ret) {
+  static_assert(PayloadElems <= kPutWithAccumulateMaxPayloadElems);
   if (threadIdx.x != 0) return;
   constexpr auto kExclusive = Concurrency::Exclusive;
   auto chan = gMultiQpDevicePortChans[0];
@@ -1734,15 +1738,22 @@ __global__ void kernelGpuNetIoPutWithAccumulate(int* buff, int rank, int run, in
   auto* flags = reinterpret_cast<uint64_t*>(buff + kPutWithAccumulateFlagInts);
   const uint64_t flagOffset = kPutWithAccumulateFlagInts * sizeof(int) + (2 * run + rank) * sizeof(uint64_t);
   volatile int* payload = buff;
+  constexpr size_t PayloadBytes = PayloadElems * sizeof(int);
   for (int i = 1; i <= nIters; ++i) {
-    payload[rank] = (rank + 1) * 1000000 + run * 10000 + i;
-    chan.putWithAccumulate<kExclusive, MaxExclusiveThreadsPerBlock>(rank * sizeof(int), rank * sizeof(int), sizeof(int),
-                                                                    flagOffset, 2);
+    const int sendBase = (rank + 1) * 10000000 + run * 100000 + i * PayloadElems;
+    for (int e = 0; e < PayloadElems; ++e) {
+      payload[rank * PayloadElems + e] = sendBase + e;
+    }
+    chan.putWithAccumulate<kExclusive, MaxExclusiveThreadsPerBlock>(rank * PayloadBytes, rank * PayloadBytes,
+                                                                    PayloadBytes, flagOffset, 2);
     chan.accumulate<kExclusive, MaxExclusiveThreadsPerBlock>(flagOffset, 1);
     while (mscclpp::atomicLoad<uint64_t, mscclpp::scopeSystem>(flags + 2 * run + peer, mscclpp::memoryOrderAcquire) <
            3ULL * i) {
     }
-    if (payload[peer] < (peer + 1) * 1000000 + run * 10000 + i) *ret = 1;
+    const int expectedBase = (peer + 1) * 10000000 + run * 100000 + i * PayloadElems;
+    for (int e = 0; e < PayloadElems; ++e) {
+      if (payload[peer * PayloadElems + e] < expectedBase + e) *ret = 1;
+    }
   }
   if (mscclpp::atomicLoad<uint64_t, mscclpp::scopeSystem>(flags + 2 * run + peer, mscclpp::memoryOrderAcquire) !=
       3ULL * nIters) {
@@ -1787,6 +1798,17 @@ TEST(PortChannelOneToOneTest, PutWithAccumulateIbDeviceMode) {
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
   communicator->bootstrap()->barrier();
   kernelGpuNetIoPutWithAccumulate<true, 0><<<1, 32>>>(buffs[0].get(), rank, 2, 256, ret.get());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  communicator->bootstrap()->barrier();
+  kernelGpuNetIoPutWithAccumulate<true, 8, kPutWithAccumulateMaxPayloadElems>
+      <<<1, 32>>>(buffs[0].get(), rank, 3, 256, ret.get());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  communicator->bootstrap()->barrier();
+  kernelGpuNetIoPutWithAccumulate<false, mscclpp::DeviceBackendHandle::kDefaultMaxExclusiveThreadsPerBlock,
+                                  kPutWithAccumulateMaxPayloadElems>
+      <<<1, 32>>>(buffs[0].get(), rank, 4, 256, ret.get());
   MSCCLPP_CUDATHROW(cudaGetLastError());
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
   EXPECT_EQ(*ret, 0);
