@@ -23,6 +23,6 @@ target_sources(unit_tests PRIVATE
 )
 
 if(TARGET mscclpp_ep)
-    target_sources(unit_tests PRIVATE ep_quantization_tests.cu)
+    target_sources(unit_tests PRIVATE ep_quantization_tests.cu ep_mrc_tests.cc)
     target_include_directories(unit_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/ext/ep ${PROJECT_SOURCE_DIR}/src/ext/ep/include)
 endif()

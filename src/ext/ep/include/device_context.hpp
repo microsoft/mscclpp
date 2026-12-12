@@ -11,11 +11,13 @@ namespace mscclpp {
 namespace ep {
 
 using PortChannelDeviceHandle = mscclpp::PortChannelDeviceHandle<mscclpp::PortChannelBackend::Device>;
+using MrcChannelDeviceHandle = mscclpp::PortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>;
 
 struct ChannelCtx {
   PortChannelDeviceHandle* channels;
   int numPeers;
   int numQpsPerPeer;
+  MrcChannelDeviceHandle* mrcChannels = nullptr;
 
 #if defined(MSCCLPP_DEVICE_COMPILE)
   MSCCLPP_DEVICE_INLINE PortChannelDeviceHandle channel(int peer, int queue) const {
@@ -55,6 +57,11 @@ struct HierarchicalDeviceContext {
   int* combineChunkReady_ = nullptr;
   int* combineChunkLoadReady_ = nullptr;
   mscclpp::DataType combineInterDomainDtype_ = mscclpp::DataType::FLOAT32;
+  bool mrc_ = false;
+  uint64_t* mrcCompleted_ = nullptr;
+  int mrcWindowDepth_ = 1;
+  int hidden_ = 0;
+  int topk_ = 0;
 };
 
 /// Persistent device resources shared by every dispatch and combine algorithm.

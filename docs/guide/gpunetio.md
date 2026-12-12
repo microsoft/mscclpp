@@ -22,6 +22,38 @@ The GPUNetIO license is installed to `share/licenses/mscclpp/gpunetio`.
 
 ## Requirements
 
+### Optional DOCA SDK provider
+
+`-DMSCCLPP_GPUNETIO_SDK=ON -DMSCCLPP_DOCA_SDK_ROOT=/path/to/doca`
+selects the matching SDK host/device ABI instead of the embedded OSS provider.
+It requires CUDA 12.8+, SM90+, mlx5 Data Direct, and PCIe DMA-BUF registrations.
+Use `EndpointConfig::Ib::Mode::DeviceNoAtomic`, a
+`PortDevice2DeviceSemaphore`, and
+`channel.deviceHandle<PortChannelBackend::DeviceNoAtomic>()`.
+Atomic `Mode::Device` is unavailable in this build; the ordinary host paths
+remain available. Consumers must use the matching SDK definitions, headers
+and libraries.
+
+DeviceNoAtomic has exactly one exclusive GPU QP owner. `putWithSignal` uses
+WRITE-with-Immediate. `wait`/`poll`/`progress` service the receive CQ; no
+background progress service is created. `ReceiveVisibility::Explicit` is the
+default and establishes payload visibility with DUMP. Software `accumulate`
+applies aligned 64-bit integer control updates on the receiving GPU, not
+floating-point expert reduction. Waits for such counters must call
+`progress()`. `flush()` drains local sends, while `flushAccumulates()` also
+waits for peer application ACKs; neither proves application payload consumption.
+`pollAccumulates()` services one receive and sends any deferred ACK without
+blocking for outgoing ACKs. It reports whether all posted accumulations have
+peer application ACKs, but does not drain local sends. A single Exclusive
+owner can use it to progress several QPs fairly before draining them.
+Register all memory before extracting a handle; immutable registration
+snapshots retain registrations until connection destruction.
+
+See [opt-in cross-domain EP](ep_mrc.md) for the BF16 paired-gateway integration
+and its stricter stream, topology, format and progress contract.
+
+### Embedded OSS provider
+
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR
   (`DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_BF`). Device code must target `sm_90` or newer.
 - RDMA atomics on both sides for `accumulate`; a GPUNetIO endpoint cannot connect to an endpoint in `HostNoAtomic`

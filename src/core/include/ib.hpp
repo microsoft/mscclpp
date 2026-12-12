@@ -7,6 +7,7 @@
 #include <list>
 #include <memory>
 #include <mscclpp/core.hpp>
+#include <mutex>
 #include <string>
 
 #include "rdma_provider.hpp"
@@ -40,6 +41,7 @@ class IbMr {
   IbMrInfo getInfo() const;
   const void* getBuff() const;
   uint32_t getLkey() const;
+  ibv_pd* getPd() const;
 
  private:
   IbMr(ibv_pd* pd, void* buff, std::size_t size, bool isDataDirect);
@@ -212,7 +214,7 @@ class IbMemory final : public RdmaMemory {
 class IbEndpoint final : public RdmaEndpoint {
  public:
   IbEndpoint(std::shared_ptr<RdmaProvider> provider, IbCtx& context, EndpointConfig& config);
-  IbEndpoint(const IbQpInfo& info, bool noAtomic);
+  IbEndpoint(const IbQpInfo& info, bool noAtomic, bool immediate = false);
   bool isLocal() const override { return qp_ != nullptr || gpuNetIoQp_ != nullptr; }
   void serialize(std::vector<char>& data) const override;
   std::shared_ptr<BaseConnection> createConnection(std::shared_ptr<Context> context, const Endpoint& local,
@@ -221,6 +223,7 @@ class IbEndpoint final : public RdmaEndpoint {
   const std::shared_ptr<GpuNetIoQp>& gpuNetIoQp() const { return gpuNetIoQp_; }
   const IbQpInfo& info() const { return info_; }
   bool noAtomic() const { return noAtomic_; }
+  bool immediate() const { return immediate_; }
   const IbCtx& context() const { return *context_; }
 
  private:
@@ -229,6 +232,7 @@ class IbEndpoint final : public RdmaEndpoint {
   std::shared_ptr<GpuNetIoQp> gpuNetIoQp_;
   IbQpInfo info_;
   bool noAtomic_;
+  bool immediate_ = false;
 };
 
 class IbProvider final : public RdmaProvider {
@@ -236,16 +240,29 @@ class IbProvider final : public RdmaProvider {
   explicit IbProvider(Transport transport);
   std::shared_ptr<RdmaEndpoint> createEndpoint(EndpointConfig& config) override;
   std::shared_ptr<RdmaMemory> registerMemory(void* data, size_t size) override;
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  std::vector<std::pair<std::shared_ptr<IbMemory>, size_t>> immediateMemorySnapshot(int gpuId);
+#endif
 
  private:
   IbCtx context_;
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  struct ImmediateMemory {
+    std::weak_ptr<IbMemory> memory;
+    size_t bytes;
+    int gpuId;
+  };
+  std::mutex immediateMemoryMutex_;
+  std::vector<ImmediateMemory> immediateMemories_;
+#endif
 };
 
 const IbEndpoint& getIbEndpoint(const RdmaEndpoint& endpoint);
 const IbMemory& getIbMemory(const TransportInfo& info);
 
 std::vector<char>::const_iterator deserializeIbEndpoint(const std::vector<char>::const_iterator& pos,
-                                                        std::shared_ptr<RdmaEndpoint>& endpoint);
+                                                        std::shared_ptr<RdmaEndpoint>& endpoint,
+                                                        bool immediate = false);
 std::vector<char>::const_iterator deserializeIbMemory(const std::vector<char>::const_iterator& pos,
                                                       std::shared_ptr<RdmaMemory>& memory);
 

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #ifndef MSCCLPP_EP_DISPATCH_COMMON_CUH_
 #define MSCCLPP_EP_DISPATCH_COMMON_CUH_
+#include <cstdlib>
 #include <mscclpp/bulk_device.hpp>
 #include <mscclpp/memory_channel_device.hpp>
 
@@ -10,6 +11,7 @@
 #include "common/latency.cuh"
 #include "exception.hpp"
 #include "kernels.hpp"
+#include "mrc_settings.hpp"
 
 namespace mscclpp {
 namespace ep {
@@ -122,11 +124,28 @@ inline void dispatchHiddenMode(void* output, void* outputScales, int* outputSrcI
   static thread_local KernelConfigCache kernelConfig;
   auto kernel = KernelSelector::template get<Hidden, DataType, ScaleBlockSize>();
   const int residentBlocks = configureKernel(kernel, DispatchNThreads, dynamicSharedBytes, context, kernelConfig);
-  EP_HOST_ASSERT(residentBlocks >= numBlocks);
-  kernel<<<dim3(numBlocks), dim3(DispatchNThreads), dynamicSharedBytes, stream>>>(
-      output, outputScales, outputSrcInfo, outputTopkIdx, outputTopkWeights, outputLayout, outputCount, topkIdx,
-      topkWeights, input, workload, recvBuffer, context.devicePtr_);
-  MSCCLPP_CUDATHROW(cudaGetLastError());
+  const bool staged = Hierarchical && context.hierarchicalCtx_.mrc_;
+  const int blockLimit = staged ? parseMrcWorkerBlocks(std::getenv("MSCCLPP_EP_MRC_WORKER_BLOCKS")) : 0;
+  if (blockLimit < 0) EP_THROW("MSCCLPP_EP_MRC_WORKER_BLOCKS must be an integer in [1,128]");
+  EP_HOST_ASSERT(residentBlocks > 0 && (staged || residentBlocks >= numBlocks));
+  for (int stage = 0; stage < (staged ? 5 : 1); ++stage) {
+    if (staged && stage == 2) {
+      launchMrcGatewayExchange(context, true, stream);
+      continue;
+    }
+    auto launchWorkload = workload;
+    if (staged) launchWorkload.gatewayStage_ = stage;
+    const int groups =
+        stage == 0 ? hierarchicalMaxProduceGroups<Hidden, DataType>() : hierarchicalForwardWarps<Hidden, DataType>();
+    const int launchBlocks = staged
+                                 ? stagedGatewayBlocks(true, stage, workload.numTokens_, workload.maxTokensPerRank_,
+                                                       groups, numBlocks, residentBlocks, context.numSms_, blockLimit)
+                                 : numBlocks;
+    kernel<<<dim3(launchBlocks), dim3(DispatchNThreads), dynamicSharedBytes, stream>>>(
+        output, outputScales, outputSrcInfo, outputTopkIdx, outputTopkWeights, outputLayout, outputCount, topkIdx,
+        topkWeights, input, launchWorkload, recvBuffer, context.devicePtr_);
+    MSCCLPP_CUDATHROW(cudaGetLastError());
+  }
 }
 
 template <int Hidden, DispatchLayout Layout, typename KernelSelector, bool Hierarchical = false>

@@ -3,6 +3,7 @@
 #ifndef MSCCLPP_EP_COMBINE_COMMON_CUH_
 #define MSCCLPP_EP_COMBINE_COMMON_CUH_
 
+#include <cstdlib>
 #include <mscclpp/bulk_device.hpp>
 #include <mscclpp/gpu_data_types.hpp>
 
@@ -10,7 +11,9 @@
 #include "common/latency.cuh"
 #include "common/quantization.cuh"
 #include "exception.hpp"
+#include "gateway_workers.hpp"
 #include "kernels.hpp"
+#include "mrc_settings.hpp"
 
 namespace mscclpp {
 namespace ep {
@@ -73,7 +76,14 @@ MSCCLPP_HOST_DEVICE_INLINE constexpr size_t hierarchicalCombineGroupSharedBytesF
 template <int Hidden, DispatchDataType DispatchType, int MaxNTopk>
 MSCCLPP_HOST_DEVICE_INLINE constexpr int hierarchicalCombineGroupStageSlots() {
   static_assert(MaxNTopk == 8 || MaxNTopk == MaxNumTopk);
-  constexpr size_t MaxGroupBytes = OptimizedDynamicSharedMemoryBytes / HierarchicalCombineNWarpGroups;
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  // SDK signaling also reserves static WQE staging outside the dynamic token tiles.
+  constexpr size_t StaticSharedHeadroomBytes = 8 * 1024;
+#else
+  constexpr size_t StaticSharedHeadroomBytes = 0;
+#endif
+  constexpr size_t MaxGroupBytes =
+      (OptimizedDynamicSharedMemoryBytes - StaticSharedHeadroomBytes) / HierarchicalCombineNWarpGroups;
   int nSlots = MaxNTopk;
   while (nSlots > 1 &&
          configAlign<size_t>(static_cast<size_t>(nSlots) * Hidden * sizeof(DispatchElementType<DispatchType>) +
@@ -329,12 +339,30 @@ inline void combineHiddenMode(void* output, const void* expertOutput, const int6
   EP_HOST_ASSERT(Layout != DispatchLayout::RANK_MAJOR || numBlocks > 1);
   static thread_local KernelConfigCache kernelConfig;
   const int residentBlocks = configureKernel(combineFunc, CombineNThreads, sharedBytes, context, kernelConfig);
-  EP_HOST_ASSERT(residentBlocks >= numBlocks);
-
-  combineFunc<<<dim3(numBlocks), dim3(CombineNThreads), sharedBytes, stream>>>(
-      output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer, dispatchRecvBuffer,
-      context.devicePtr_);
-  MSCCLPP_CUDATHROW(cudaGetLastError());
+  const bool staged = Hierarchical && context.hierarchicalCtx_.mrc_;
+  const int blockLimit = staged ? parseMrcWorkerBlocks(std::getenv("MSCCLPP_EP_MRC_WORKER_BLOCKS")) : 0;
+  if (blockLimit < 0) EP_THROW("MSCCLPP_EP_MRC_WORKER_BLOCKS must be an integer in [1,128]");
+  EP_HOST_ASSERT(residentBlocks > 0 && (staged || residentBlocks >= numBlocks));
+  for (int stage = 0; stage < (staged ? 5 : 1); ++stage) {
+    if (staged && stage == 2) {
+      launchMrcGatewayExchange(context, false, stream);
+      continue;
+    }
+    if (staged && stage == 4) {
+      launchMrcGatewayFinish(context, stream);
+      continue;
+    }
+    auto launchWorkload = workload;
+    if (staged) launchWorkload.gatewayStage_ = stage;
+    const int launchBlocks = staged ? stagedGatewayBlocks(false, stage, workload.numTokens_, workload.maxTokensPerRank_,
+                                                          HierarchicalCombineNWarpGroups, numBlocks, residentBlocks,
+                                                          context.numSms_, blockLimit)
+                                    : numBlocks;
+    combineFunc<<<dim3(launchBlocks), dim3(CombineNThreads), sharedBytes, stream>>>(
+        output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, launchWorkload, recvBuffer,
+        dispatchRecvBuffer, context.devicePtr_);
+    MSCCLPP_CUDATHROW(cudaGetLastError());
+  }
 }
 
 template <CombineMode Mode, int Hidden, DispatchDataType DispatchType, int ScaleBlockSize, DispatchLayout Layout,

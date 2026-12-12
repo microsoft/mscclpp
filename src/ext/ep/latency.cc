@@ -14,6 +14,7 @@
 #include "exception.hpp"
 #include "kernels.hpp"
 #include "moe_runtime_context.hpp"
+#include "mrc.hpp"
 
 namespace mscclpp {
 namespace ep {
@@ -66,6 +67,7 @@ LatencyRuntimeContext::~LatencyRuntimeContext() noexcept(false) {
   CudaDeviceGuard deviceGuard(deviceId_);
   portChannelCtx_.reset();
   portChannelHandles_.reset();
+  mrcChannelHandles_.reset();
   portChannels_.clear();
   baseMemoryChannels_.clear();
   rdmaLocalMemory_ = {};
@@ -109,13 +111,7 @@ void LatencyRuntimeContext::initialize() {
     }
   }
 
-  workspace_ = mscclpp::detail::gpuCalloc(workspaceBytes_);
-
   const auto ipcTransport = mscclpp::Transport::CudaIpc;
-  const size_t allocationGranularity = mscclpp::detail::getCuAllocationGranularity(CU_MEM_ALLOC_GRANULARITY_MINIMUM);
-  symmetricBuffer_ = mscclpp::detail::gpuCallocPhysicalUnique<uint8_t>(static_cast<size_t>(symmetricBufferBytes_),
-                                                                       allocationGranularity, allocationGranularity);
-
   const mscclpp::EndpointConfig ipcConfig(ipcTransport);
   const int ipcDomainSize = numRanksPerIpcDomain_;
   auto isMappedPeer = [&](int peer) {
@@ -125,14 +121,36 @@ void LatencyRuntimeContext::initialize() {
   constexpr int MemoryTag = 1;
   constexpr int ConnectTagBase = 2;
   peerBufferMemories_.resize(numRanks_);
-  peerBufferMemories_[rank_] =
-      communicator_.registerMemory(symmetricBuffer_.get(), symmetricBufferBytes_, ipcTransport);
   mscclpp::Transport rdmaTransport = mscclpp::Transport::Unknown;
-  if (isHierarchical_) {
-    rdmaTransport = RdmaTransports[static_cast<size_t>(deviceId_)];
-    rdmaLocalMemory_ = communicator_.registerMemory(symmetricBuffer_.get(), symmetricBufferBytes_, rdmaTransport);
-  }
   const int gatewayRank = isHierarchical_ ? (rank_ + ipcDomainSize) % numRanks_ : -1;
+  std::vector<std::vector<mscclpp::Endpoint>> endpoints(numRanks_);
+  gatewayStage(communicator_, mrc_, "resources", [&] {
+    workspace_ = mscclpp::detail::gpuCalloc(workspaceBytes_);
+    const size_t granularity = mscclpp::detail::getCuAllocationGranularity(CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+    symmetricBuffer_ = mscclpp::detail::gpuCallocPhysicalUnique<uint8_t>(static_cast<size_t>(symmetricBufferBytes_),
+                                                                         granularity, granularity);
+    peerBufferMemories_[rank_] =
+        communicator_.registerMemory(symmetricBuffer_.get(), symmetricBufferBytes_, ipcTransport);
+    if (isHierarchical_) {
+      // SDK selection uses the configured local HCA list, not CUDA ordinal == NIC ordinal.
+      rdmaTransport = mrc_ ? mscclpp::Transport::RDMA0 : RdmaTransports[static_cast<size_t>(deviceId_)];
+      rdmaLocalMemory_ = communicator_.registerMemory(symmetricBuffer_.get(), symmetricBufferBytes_, rdmaTransport);
+    }
+    if (mrc_) mrcCompleted_ = mscclpp::detail::gpuCallocShared<uint64_t>(qpsPerPeer_);
+    for (int r = 0; r < numRanks_; ++r) {
+      if (isMappedPeer(r)) {
+        endpoints[r].push_back(communicator_.context()->createEndpoint(ipcConfig));
+      } else if (r == gatewayRank) {
+        for (int q = 0; q < qpsPerPeer_; ++q) {
+          mscclpp::EndpointConfig config(rdmaTransport, {mscclpp::DeviceType::GPU, deviceId_});
+          config.ib.mode =
+              mrc_ ? mscclpp::EndpointConfig::Ib::Mode::DeviceNoAtomic : mscclpp::EndpointConfig::Ib::Mode::Device;
+          config.ib.receiveVisibility = mrc_ ? mrcReceiveVisibility_ : mscclpp::ReceiveVisibility::Explicit;
+          endpoints[r].push_back(communicator_.context()->createEndpoint(config));
+        }
+      }
+    }
+  });
   std::vector<std::shared_future<mscclpp::RegisteredMemory>> remoteFutures(numRanks_);
   std::vector<std::shared_future<mscclpp::Connection>> ipcConnectionFutures(numRanks_);
   std::vector<std::vector<std::shared_future<mscclpp::Connection>>> rdmaConnectionFutures(numRanks_);
@@ -141,14 +159,12 @@ void LatencyRuntimeContext::initialize() {
     if (isMappedPeer(r)) {
       communicator_.sendMemory(peerBufferMemories_[rank_], r, MemoryTag);
       remoteFutures[r] = communicator_.recvMemory(r, MemoryTag);
-      ipcConnectionFutures[r] = communicator_.connect(ipcConfig, r, ConnectTagBase);
+      ipcConnectionFutures[r] = communicator_.connect(endpoints[r][0], r, ConnectTagBase);
     } else if (r == gatewayRank) {
       communicator_.sendMemory(rdmaLocalMemory_, r, MemoryTag);
       remoteFutures[r] = communicator_.recvMemory(r, MemoryTag);
       for (int q = 0; q < qpsPerPeer_; ++q) {
-        mscclpp::EndpointConfig rdmaConfig(rdmaTransport, {mscclpp::DeviceType::GPU, deviceId_});
-        rdmaConfig.ib.mode = mscclpp::EndpointConfig::Ib::Mode::Device;
-        rdmaConnectionFutures[r].push_back(communicator_.connect(rdmaConfig, r, ConnectTagBase + q));
+        rdmaConnectionFutures[r].push_back(communicator_.connect(endpoints[r][q], r, ConnectTagBase + q));
       }
     }
   }
@@ -158,26 +174,43 @@ void LatencyRuntimeContext::initialize() {
   std::vector<mscclpp::BaseMemoryChannelDeviceHandle> baseMemoryChannelHandles(numRanks_);
   std::vector<PortChannelDeviceHandle> portChannelHandles(isHierarchical_ ? static_cast<size_t>(numRanks_) * qpsPerPeer_
                                                                           : 0);
-  for (int r = 0; r < numRanks_; ++r) {
-    if (r == rank_) continue;
-    if (isMappedPeer(r)) {
-      peerBufferMemories_[r] = remoteFutures[r].get();
-      peerMappedBufferBases_[r] = peerBufferMemories_[r].data();
-      auto semaphore =
-          std::make_shared<mscclpp::MemoryDevice2DeviceSemaphore>(communicator_, ipcConnectionFutures[r].get());
-      baseMemoryChannels_.emplace_back(semaphore);
-      baseMemoryChannelHandles[r] = baseMemoryChannels_.back().deviceHandle();
-    } else if (r == gatewayRank) {
-      peerBufferMemories_[r] = remoteFutures[r].get();
-      for (int q = 0; q < qpsPerPeer_; ++q) {
-        auto semaphore =
-            std::make_shared<mscclpp::PortDevice2DeviceSemaphore>(communicator_, rdmaConnectionFutures[r][q].get());
-        portChannels_.emplace_back(semaphore, peerBufferMemories_[r], rdmaLocalMemory_);
-        portChannelHandles[static_cast<size_t>(r) * qpsPerPeer_ + q] =
-            portChannels_.back().deviceHandle<mscclpp::PortChannelBackend::Device>();
+  std::vector<MrcChannelDeviceHandle> mrcHandles(mrc_ ? static_cast<size_t>(numRanks_) * qpsPerPeer_ : 0);
+  gatewayStage(communicator_, mrc_, "connections", [&] {
+    for (int r = 0; r < numRanks_; ++r) {
+      if (isMappedPeer(r)) {
+        (void)ipcConnectionFutures[r].get();
+      } else if (r == gatewayRank) {
+        for (const auto& future : rdmaConnectionFutures[r]) (void)future.get();
       }
     }
-  }
+  });
+  gatewayStage(communicator_, mrc_, "channels", [&] {
+    for (int r = 0; r < numRanks_; ++r) {
+      if (r == rank_) continue;
+      if (isMappedPeer(r)) {
+        peerBufferMemories_[r] = remoteFutures[r].get();
+        peerMappedBufferBases_[r] = peerBufferMemories_[r].data();
+        auto semaphore =
+            std::make_shared<mscclpp::MemoryDevice2DeviceSemaphore>(communicator_, ipcConnectionFutures[r].get());
+        baseMemoryChannels_.emplace_back(semaphore);
+        baseMemoryChannelHandles[r] = baseMemoryChannels_.back().deviceHandle();
+      } else if (r == gatewayRank) {
+        peerBufferMemories_[r] = remoteFutures[r].get();
+        for (int q = 0; q < qpsPerPeer_; ++q) {
+          auto semaphore =
+              std::make_shared<mscclpp::PortDevice2DeviceSemaphore>(communicator_, rdmaConnectionFutures[r][q].get());
+          portChannels_.emplace_back(semaphore, peerBufferMemories_[r], rdmaLocalMemory_);
+          if (mrc_) {
+            mrcHandles[static_cast<size_t>(r) * qpsPerPeer_ + q] =
+                portChannels_.back().deviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>();
+          } else {
+            portChannelHandles[static_cast<size_t>(r) * qpsPerPeer_ + q] =
+                portChannels_.back().deviceHandle<mscclpp::PortChannelBackend::Device>();
+          }
+        }
+      }
+    }
+  });
 
   peerMappedBufferBasesGpu_ =
       static_cast<void**>(mscclpp::detail::gpuCalloc(sizeof(void*) * static_cast<size_t>(numRanks_)));
@@ -205,7 +238,12 @@ void LatencyRuntimeContext::initialize() {
     portChannelHandles_ = mscclpp::GpuBuffer<PortChannelDeviceHandle>(portChannelHandles.size()).memory();
     mscclpp::gpuMemcpy<PortChannelDeviceHandle>(portChannelHandles_.get(), portChannelHandles.data(),
                                                 portChannelHandles.size(), cudaMemcpyHostToDevice);
-    const ChannelCtx portChannelCtx{portChannelHandles_.get(), numRanks_, qpsPerPeer_};
+    if (mrc_) {
+      mrcChannelHandles_ = mscclpp::GpuBuffer<MrcChannelDeviceHandle>(mrcHandles.size()).memory();
+      mscclpp::gpuMemcpy<MrcChannelDeviceHandle>(mrcChannelHandles_.get(), mrcHandles.data(), mrcHandles.size(),
+                                                 cudaMemcpyHostToDevice);
+    }
+    const ChannelCtx portChannelCtx{portChannelHandles_.get(), numRanks_, qpsPerPeer_, mrcChannelHandles_.get()};
     portChannelCtx_ = mscclpp::GpuBuffer<ChannelCtx>(1).memory();
     mscclpp::gpuMemcpy<ChannelCtx>(portChannelCtx_.get(), &portChannelCtx, 1, cudaMemcpyHostToDevice);
     hierarchicalDispatchScratch_ = mscclpp::detail::gpuCallocShared<int>(
@@ -236,7 +274,12 @@ void LatencyRuntimeContext::initialize() {
         .combineControl_ = storage.hierarchicalCombineControl_,
         .combineChunkReady_ = hierarchicalCombineChunkReady_.get(),
         .combineChunkLoadReady_ = hierarchicalCombineChunkReady_.get() + maxCombineChunks,
-        .combineInterDomainDtype_ = combineInterDomainDtype_};
+        .combineInterDomainDtype_ = combineInterDomainDtype_,
+        .mrc_ = mrc_,
+        .mrcCompleted_ = mrcCompleted_.get(),
+        .mrcWindowDepth_ = mrcWindowDepth_,
+        .hidden_ = hidden_,
+        .topk_ = numTopk_};
   }
   deviceContext_.devicePtr_ = static_cast<DeviceContext*>(mscclpp::detail::gpuCalloc(sizeof(DeviceContext)));
   mscclpp::gpuMemcpy<DeviceContext>(deviceContext_.devicePtr_, &deviceContext_, 1, cudaMemcpyHostToDevice);
@@ -349,6 +392,16 @@ DispatchHandle MoERuntime::launchLatencyDispatch(const LatencyDispatchRequest& r
     }
   }
   if (context.isHierarchical_) {
+    if (context.mrc_) {
+      cudaStreamCaptureStatus capture;
+      MSCCLPP_CUDATHROW(cudaStreamIsCapturing(stream, &capture));
+      if (capture != cudaStreamCaptureStatusNone || dispatchDataType != DispatchDataType::BF16 ||
+          combineDataType != DispatchDataType::BF16 || maxTokensPerRank != context.maxTokensPerRank_ ||
+          (request.numBlocks != 0 && request.numBlocks != DefaultLatencyDispatchBlocks) ||
+          context.mrcDispatchOutstanding_ || (context.mrcStreamBound_ && stream != context.mrcStream_)) {
+        EP_THROW("MRC EP requires eager BF16, fixed capacity, default blocks, one stream and dispatch/combine pairs");
+      }
+    }
     if (dispatchDataType != DispatchDataType::BF16 && dispatchDataType != DispatchDataType::FP8_E4M3_STATIC &&
         dispatchDataType != DispatchDataType::MXFP8_E4M3) {
       EP_THROW("Hierarchical latency dispatch supports BF16, FP8_E4M3_STATIC, and MXFP8_E4M3 only");
@@ -357,6 +410,11 @@ DispatchHandle MoERuntime::launchLatencyDispatch(const LatencyDispatchRequest& r
     hierarchicalDispatch(output, outputScales, outputTopkIdx, outputTopkWeights, outputCount, input, topkIdx,
                          topkWeights, workload, allocationLayout.dispatchRecvBuffer_, context.deviceContext_, numBlocks,
                          stream);
+    if (context.mrc_) {
+      context.mrcStream_ = stream;
+      context.mrcStreamBound_ = true;
+      context.mrcDispatchOutstanding_ = true;
+    }
     return handle;
   }
 
@@ -439,11 +497,20 @@ void MoERuntime::launchLatencyCombine(const LatencyCombineRequest& request) {
   const auto allocationLayout = context.storageLayout();
   EP_HOST_ASSERT(allocationLayout.totalBytes_ <= static_cast<size_t>(context.symmetricBufferBytes_));
   if (context.isHierarchical_) {
+    if (context.mrc_) {
+      cudaStreamCaptureStatus capture;
+      MSCCLPP_CUDATHROW(cudaStreamIsCapturing(stream, &capture));
+      if (capture != cudaStreamCaptureStatusNone || !context.mrcDispatchOutstanding_ || stream != context.mrcStream_ ||
+          (request.numBlocks != 0 && request.numBlocks != DefaultLatencyCombineBlocks)) {
+        EP_THROW("MRC EP combine requires the dispatch stream, default blocks and an outstanding eager dispatch");
+      }
+    }
     EP_HOST_ASSERT(numBlocks >= context.numRanks_);
     EP_HOST_ASSERT(input == allocationLayout.combineBuffer_);
     hierarchicalCombine(output, input, topkIdx, topkWeights, workload, mode, allocationLayout.combineBuffer_,
                         allocationLayout.dispatchRecvBuffer_, context.deviceContext_, numBlocks, stream);
     ++context.epoch_;
+    if (context.mrc_) context.mrcDispatchOutstanding_ = false;
     return;
   }
 

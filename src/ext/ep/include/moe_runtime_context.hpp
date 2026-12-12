@@ -115,6 +115,12 @@ struct LatencyRuntimeContext {
   int nTokensPerChunk_ = 8;
   mscclpp::DataType combineInterDomainDtype_ = mscclpp::DataType::FLOAT32;
   bool isHierarchical_ = false;
+  bool mrc_ = false;
+  mscclpp::ReceiveVisibility mrcReceiveVisibility_ = mscclpp::ReceiveVisibility::Explicit;
+  int mrcWindowDepth_ = 1;
+  cudaStream_t mrcStream_ = nullptr;
+  bool mrcStreamBound_ = false;
+  bool mrcDispatchOutstanding_ = false;
   int64_t symmetricBufferBytes_;
   size_t workspaceBytes_;
   uint32_t epoch_ = 1;
@@ -130,6 +136,8 @@ struct LatencyRuntimeContext {
   std::shared_ptr<mscclpp::BaseMemoryChannelDeviceHandle> baseMemoryChannelHandles_;
   std::vector<mscclpp::PortChannel> portChannels_;
   std::shared_ptr<PortChannelDeviceHandle> portChannelHandles_;
+  std::shared_ptr<MrcChannelDeviceHandle> mrcChannelHandles_;
+  std::shared_ptr<uint64_t> mrcCompleted_;
   std::shared_ptr<ChannelCtx> portChannelCtx_;
   std::shared_ptr<int> hierarchicalDispatchScratch_;
   std::shared_ptr<int> hierarchicalCombineMetadata_;

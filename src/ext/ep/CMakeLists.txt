@@ -52,6 +52,7 @@ set(MSCCLPP_EP_SOURCES
     combine/hierarchical_combine.cu
     dispatch/hierarchical_dispatch.cu
     latency.cc
+    mrc.cu
     moe_runtime.cc
     throughput.cc
 )

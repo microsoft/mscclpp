@@ -388,7 +388,7 @@ MSCCLPP_DEVICE_INLINE void combineControl(const DeviceContext* context, const Tr
       hierarchicalCtx.dispatchScratch_->chunkReadySignals, &hierarchicalCtx.dispatchControl_->completionSignal);
   dispatchGateway.reset<Gateway::Scope::ThreadGroup>(hierarchicalCtx.maxTokensPerRank_, static_cast<int>(threadIdx.x),
                                                      static_cast<int>(blockDim.x), /*resetRecv=*/false);
-  if (threadIdx.x == 0) dispatchGateway.waitForwardComplete();
+  if (threadIdx.x == 0 && !hierarchicalCtx.mrc_) dispatchGateway.waitForwardComplete();
 }
 
 #endif
@@ -435,6 +435,43 @@ __global__ __launch_bounds__(CombineNThreads, 1) void hierarchicalCombineKernel(
     }
     group.sync();
 
+#if defined(MSCCLPP_GPUNETIO_SDK)
+    if (hierarchicalCtx.mrc_) {
+      switch (workload.gatewayStage_) {
+        case 0:
+          combineControl(context, transport, workspace, flag);
+          break;
+        case 1: {
+          const GatewayWorker worker(static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x), groupIdx,
+                                     HierarchicalCombineNWarpGroups);
+          // No concurrent exchange/local work needs priority; retain old pacing only for the one-CTA fallback.
+          gateway.reduce<Gateway::Scope::ThreadGroup>(
+              worker.first, worker.stride, *hierarchicalCtx.nIncomingTokens_, group.threadIdx,
+              HierarchicalCombineGroupThreads, [&] { group.sync(); },
+              [&](uint8_t* dst, int idx, auto&& markLoadReady) {
+                combineGatewayToken<Mode, Hidden, DispatchType, MaxNTopk>(dst, expertOutput, idx, workload, context,
+                                                                          transport, gateway, workspace, flag,
+                                                                          dequantScale, group, markLoadReady);
+              },
+              /*paceLoads=*/gridDim.x == 1);
+          break;
+        }
+        case 3: {
+          const GatewayWorker worker(static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x), groupIdx,
+                                     HierarchicalCombineNWarpGroups);
+          combineLocalTokens<Mode, Hidden, DispatchType, MaxNTopk>(
+              output, expertOutput, topkIndices, topkWeights, workload, context, transport, gateway, workspace, flag,
+              dequantScale, group, worker.first, worker.stride);
+          break;
+        }
+        default:
+          EP_DEVICE_ASSERT(false);
+      }
+      __syncthreads();
+      if (group.threadIdx == 0) group.control.barrier.invalidate();
+      return;
+    }
+#endif
     if (blockIdx.x == 0) {
       combineControl(context, transport, workspace, flag);
       const int chanId = warpIdx - configCellDiv(context->numRanks_, WARP_SIZE);

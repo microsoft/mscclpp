@@ -6,14 +6,16 @@
 
 #include "fifo_device.hpp"
 #include "gpunetio_device.hpp"
+#include "gpunetio_immediate_device.hpp"
 #include "semaphore_device.hpp"
 
 namespace mscclpp {
 
 /// Backend that services a PortChannel's device-side operations.
 enum class PortChannelBackend : uint8_t {
-  Host = 0,    ///< The device pushes triggers to a FIFO that a host proxy thread consumes.
-  Device = 1,  ///< The device posts RDMA work requests to the connection's queue pair directly.
+  Host = 0,            ///< The device pushes triggers to a FIFO that a host proxy thread consumes.
+  Device = 1,          ///< The device posts RDMA work requests to the connection's queue pair directly.
+  DeviceNoAtomic = 2,  ///< SDK GPU-initiated WRITE_WITH_IMM with a single exclusive owner per QP.
 };
 
 /// Numeric ID of Semaphore. ProxyService has an internal array indexed by these handles mapping to the
@@ -623,6 +625,129 @@ struct PortChannelDeviceHandle<PortChannelBackend::Device>
         dstMemory_, dstOffset, srcMemory_, srcOffset, size, dstMemory_, accOffset, value, slotIdx);
   }
 #endif  // defined(MSCCLPP_DEVICE_COMPILE)
+};
+
+/// Device-backend base handle without NIC atomics. Concurrent QP ownership is unsupported.
+template <>
+struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
+  /// Caller concurrency scope; only Exclusive is supported.
+  using Concurrency = BasePortChannelDeviceHandle<PortChannelBackend::Host>::Concurrency;
+  detail::GpuNetIoImmediateDeviceHandle immediate_;  ///< Non-owning QP/progress state retained by the channel owner.
+  DeviceMemoryHandle signalTarget_{};                ///< Remote registered semaphore region for zero-byte signals.
+
+#if defined(MSCCLPP_DEVICE_COMPILE)
+  /// Send a signal without a payload.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void signal() {
+    immediate_.write<Mode>(signalTarget_, 0, immediate_.scratch, 0, 0, true);
+  }
+  /// Wait for strict local completion of all posted sends.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void flush(int64_t maxSpinCount = 100000000) {
+    immediate_.flush<Mode>(maxSpinCount);
+  }
+  /// Progress one receive completion without consuming a semaphore notification.
+  /// Accumulation requires the receiving QP owner to call progress(), poll() or wait().
+  MSCCLPP_DEVICE_INLINE bool progress() { return immediate_.progress(); }
+  /// Progress incoming control and send deferred ACKs without blocking on peer application.
+  /// Returns true when every posted accumulation has a peer application ACK.
+  /// This does not drain local sends or establish application payload consumption.
+  MSCCLPP_DEVICE_INLINE bool pollAccumulates() { return immediate_.pollAccumulates(); }
+  /// Wait for peer application of posted accumulations, then drain local sends.
+  /// Unlike flush(), this requires continued progress by the peer's QP owner.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void flushAccumulates(int64_t maxSpinCount = 100000000) {
+    immediate_.flushAccumulates<Mode>(maxSpinCount);
+  }
+  /// Consume one validated peer notification, if available.
+  MSCCLPP_DEVICE_INLINE bool poll() { return immediate_.poll(); }
+  /// Wait for a validated peer notification and payload visibility.
+  MSCCLPP_DEVICE_INLINE void wait(int64_t maxSpinCount = 100000000) { immediate_.wait(maxSpinCount); }
+#endif
+};
+
+/// Atomic-free channel handle with registered-memory bindings.
+template <>
+struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
+    : BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
+  DeviceMemoryHandle dstMemory_{};  ///< Bound remote region.
+  DeviceMemoryHandle srcMemory_{};  ///< Bound local region.
+  uint64_t dstBytes_ = 0;           ///< Destination capacity in bytes.
+  uint64_t srcBytes_ = 0;           ///< Source capacity in bytes.
+
+#if defined(MSCCLPP_DEVICE_COMPILE)
+  /// Put bytes without signaling. Offsets and byte counts need not be word aligned.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void put(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {
+    validate(dstOffset, srcOffset, size);
+    immediate_.write<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, false);
+  }
+  /// Put bytes at the same offset in each region.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void put(uint64_t offset, uint64_t size) {
+    put<Mode>(offset, offset, size);
+  }
+  /// Put bytes and send an ordered peer notification.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignal(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {
+    validate(dstOffset, srcOffset, size);
+    immediate_.write<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, true);
+  }
+  /// Put and signal using the same offset in each region.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignal(uint64_t offset, uint64_t size) {
+    putWithSignal<Mode>(offset, offset, size);
+  }
+  /// Put, signal and wait for strict local send completion.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignalAndFlush(uint64_t dstOffset, uint64_t srcOffset, uint64_t size,
+                                                   int64_t maxSpinCount = 100000000) {
+    putWithSignal<Mode>(dstOffset, srcOffset, size);
+    flush<Mode>(maxSpinCount);
+  }
+  /// Put, signal and flush using the same offset in each region.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignalAndFlush(uint64_t offset, uint64_t size) {
+    putWithSignalAndFlush<Mode>(offset, offset, size);
+  }
+  /// Add a signed delta modulo 2^64 to an aligned remote word using receiver-local GPU atomics.
+  /// General commands use one acknowledged slot; repeated +1 updates to its cached target use bounded credits.
+  /// Local flush() alone does not establish peer application. Keep both QP owners progressing.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void accumulate(uint64_t dstOffset, int64_t value) {
+    validateAccumulate(dstOffset);
+    immediate_.reserveAccumulate(dstMemory_, dstOffset, value);
+    immediate_.submitCommand<Mode>(dstMemory_, dstOffset, value);
+  }
+  /// Put bytes followed by a receiver-applied addition to the bound destination region.
+  /// The receiver establishes payload visibility before release-publishing the addition.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithAccumulate(uint64_t dstOffset, uint64_t srcOffset, uint64_t size,
+                                               uint64_t accOffset, int64_t value) {
+    validate(dstOffset, srcOffset, size);
+    validateAccumulate(accOffset);
+    immediate_.reserveAccumulate(dstMemory_, accOffset, value);
+    if (immediate_.useCompact(dstMemory_, accOffset, value)) {
+      immediate_.submitCompact<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size);
+    } else {
+      put<Mode>(dstOffset, srcOffset, size);
+      immediate_.submitCommand<Mode>(dstMemory_, accOffset, value);
+    }
+  }
+
+ private:
+  MSCCLPP_DEVICE_INLINE void validateAccumulate(uint64_t offset) {
+    detail::immediateRequire(offset <= dstBytes_ && sizeof(uint64_t) <= dstBytes_ - offset &&
+                                 (dstMemory_.addr + offset) % sizeof(uint64_t) == 0,
+                             "Immediate accumulation destination bounds/alignment error");
+  }
+
+  MSCCLPP_DEVICE_INLINE void validate(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {
+    detail::immediateRequire(dstOffset <= dstBytes_ && size <= dstBytes_ - dstOffset && srcOffset <= srcBytes_ &&
+                                 size <= srcBytes_ - srcOffset,
+                             "Immediate WRITE out of bounds");
+  }
+#endif
 };
 
 }  // namespace mscclpp

@@ -6,7 +6,9 @@
 #include <array>
 #include <cstring>
 #include <mscclpp/core.hpp>
+#include <mscclpp/gpunetio_immediate_device.hpp>
 #include <sstream>
+#include <thread>
 
 #include "../framework.hpp"
 #include "connection.hpp"
@@ -61,6 +63,94 @@ class OpaqueRdmaProvider : public mscclpp::RdmaProvider {
 };
 
 }  // namespace
+
+TEST(GpuImmediateProtocolTest, AcknowledgmentWindowAndWrap) {
+  using Handle = mscclpp::detail::GpuNetIoImmediateDeviceHandle;
+  uint64_t next = 0;
+  EXPECT_TRUE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 6, 5, 9, next));
+  EXPECT_EQ(next, 6);
+  const uint64_t beforeWrap = Handle::sequenceMask - 1ULL;
+  EXPECT_TRUE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 2, beforeWrap, beforeWrap + 4, next));
+  EXPECT_EQ(next, beforeWrap + 4);
+  EXPECT_TRUE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 69, 5, 69, next));
+  EXPECT_EQ(next, 69);
+  EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::commandTag | 6, 5, 9, next));
+  EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 5, 5, 9, next));
+  EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 10, 5, 9, next));
+  EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 6, 9, 5, next));
+  EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 6, 5, 5 + Handle::compactWindow + 1, next));
+}
+
+TEST(ReceiveVisibilityTest, PreservesLegacyEndpointWireFormat) {
+  using namespace mscclpp;
+  struct LegacyConfig {
+    Transport transport;
+    Device device;
+    int maxWriteQueueSize;
+    std::array<int, 9> ib;
+  };
+  static_assert(sizeof(LegacyConfig) == detail::endpointModeWireOffset + sizeof(EndpointConfig::Ib::Mode));
+  for (auto mode :
+       {EndpointConfig::Ib::Mode::Default, EndpointConfig::Ib::Mode::Host, EndpointConfig::Ib::Mode::HostNoAtomic,
+        EndpointConfig::Ib::Mode::Device, EndpointConfig::Ib::Mode::DeviceNoAtomic}) {
+    for (auto visibility : {ReceiveVisibility::Explicit, ReceiveVisibility::Implicit}) {
+      if (visibility == ReceiveVisibility::Implicit && mode != EndpointConfig::Ib::Mode::DeviceNoAtomic) continue;
+      EndpointConfig config(Transport::RDMA7, Device(DeviceType::GPU, 2), 13);
+      config.ib.mode = mode;
+      config.ib.gidIndex = 3;
+      if (visibility == ReceiveVisibility::Implicit) config.ib.receiveVisibility = visibility;
+      LegacyConfig legacy;
+      std::memcpy(&legacy, &config, sizeof(legacy));
+      if (visibility == ReceiveVisibility::Implicit) legacy.ib[8] = 5;
+      std::vector<char> expected;
+      detail::serialize(expected, legacy);
+      std::vector<char> bytes;
+      detail::serialize(bytes, config);
+      EXPECT_TRUE(bytes == expected);
+      EndpointConfig decoded;
+      EXPECT_TRUE(detail::deserialize(bytes.cbegin(), decoded) == bytes.cend());
+      EXPECT_TRUE(decoded.ib.mode == mode);
+      EXPECT_TRUE(decoded.ib.receiveVisibility == visibility);
+      if (mode == EndpointConfig::Ib::Mode::DeviceNoAtomic) {
+        detail::serialize(bytes, uint64_t{17});
+        detail::serialize(bytes, uint64_t{19});
+        detail::serialize(bytes, IbQpInfo{});
+        detail::serialize(bytes, true);
+        detail::serialize(bytes, uint32_t{0x494d0003});
+        auto endpoint = Endpoint::deserialize(bytes);
+        EXPECT_TRUE(endpoint.config().ib.mode == mode);
+        EXPECT_TRUE(endpoint.config().ib.receiveVisibility == visibility);
+        EXPECT_TRUE(endpoint.serialize() == bytes);
+      }
+    }
+  }
+}
+
+TEST(ReceiveVisibilityTest, RejectsInvalidPoliciesBeforeEndpointCreation) {
+  using namespace mscclpp;
+  auto context = Context::create();
+  auto rejected = [&](const EndpointConfig& config, const char* message) {
+    try {
+      context->createEndpoint(config);
+      FAIL() << "Expected invalid receive visibility to be rejected";
+    } catch (const Error& error) {
+      EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
+      EXPECT_TRUE(std::string(error.what()).find(message) != std::string::npos);
+    }
+  };
+  EndpointConfig config(Transport::RDMA0, DeviceType::CPU);
+  config.ib.receiveVisibility = ReceiveVisibility::Implicit;
+  for (auto mode : {EndpointConfig::Ib::Mode::Default, EndpointConfig::Ib::Mode::Host,
+                    EndpointConfig::Ib::Mode::HostNoAtomic, EndpointConfig::Ib::Mode::Device}) {
+    config.ib.mode = mode;
+    rejected(config, "Implicit receive visibility requires RDMA DeviceNoAtomic mode");
+  }
+  config.ib.mode = EndpointConfig::Ib::Mode::DeviceNoAtomic;
+  config.transport = Transport::Ethernet;
+  rejected(config, "Implicit receive visibility requires RDMA DeviceNoAtomic mode");
+  config.ib.receiveVisibility = static_cast<ReceiveVisibility>(123);
+  rejected(config, "Invalid receive visibility policy");
+}
 
 class LocalCommunicatorTest : public ::mscclpp::test::TestCase {
  protected:
@@ -362,7 +452,11 @@ TEST(RdmaProviderTest, DeviceModeRequiresGpuEndpoint) {
   }
   auto context = Context::create();
   EndpointConfig config(Transport::RDMA0, DeviceType::CPU);
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  config.ib.mode = EndpointConfig::Ib::Mode::DeviceNoAtomic;
+#else
   config.ib.mode = EndpointConfig::Ib::Mode::Device;
+#endif
   try {
     context->createEndpoint(config);
     FAIL() << "Expected IB Device mode to reject a CPU endpoint";
@@ -372,6 +466,26 @@ TEST(RdmaProviderTest, DeviceModeRequiresGpuEndpoint) {
   }
 }
 
+#if defined(MSCCLPP_GPUNETIO_SDK)
+TEST(RdmaProviderTest, SdkProviderRejectsAtomicDeviceMode) {
+  using namespace mscclpp;
+  if (getIBDeviceCount() == 0) {
+    SKIP_TEST() << "Requires an IB device";
+  }
+  auto context = Context::create();
+  EndpointConfig config(Transport::RDMA0, Device(DeviceType::GPU, 0));
+  config.ib.mode = EndpointConfig::Ib::Mode::Device;
+  try {
+    context->createEndpoint(config);
+    FAIL() << "Expected the SDK provider to reject the OSS atomic protocol";
+  } catch (const Error& error) {
+    EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
+    EXPECT_TRUE(std::string(error.what()).find("Atomic Device mode requires the default OSS provider") !=
+                std::string::npos);
+  }
+}
+#endif
+
 #if !defined(__HIP_PLATFORM_AMD__)
 TEST(RdmaProviderTest, DeviceConnectionUsesProviderResources) {
   using namespace mscclpp;
@@ -380,9 +494,15 @@ TEST(RdmaProviderTest, DeviceConnectionUsesProviderResources) {
   }
   {
     IbCtx ibContext(getIBDeviceName(Transport::RDMA0));
+#if defined(MSCCLPP_GPUNETIO_SDK)
+    if (!ibContext.isMlx5() || !ibContext.isDataDirect()) {
+      SKIP_TEST() << "Requires an mlx5 Data Direct device";
+    }
+#else
     if (!ibContext.supportsRdmaAtomics()) {
       SKIP_TEST() << "Requires an IB device with RDMA atomics";
     }
+#endif
   }
   MSCCLPP_CUDATHROW(cudaSetDevice(0));
   int major = 0;
@@ -392,7 +512,11 @@ TEST(RdmaProviderTest, DeviceConnectionUsesProviderResources) {
   }
   auto context = Context::create();
   EndpointConfig config(Transport::RDMA0, Device(DeviceType::GPU, 0));
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  config.ib.mode = EndpointConfig::Ib::Mode::DeviceNoAtomic;
+#else
   config.ib.mode = EndpointConfig::Ib::Mode::Device;
+#endif
   auto endpoint = context->createEndpoint(config);
   ASSERT_TRUE(RdmaTestAccess::getImpl(endpoint).rdmaEndpoint_->isLocal());
   auto remote = Endpoint::deserialize(endpoint.serialize());
@@ -400,7 +524,12 @@ TEST(RdmaProviderTest, DeviceConnectionUsesProviderResources) {
   auto connection = context->connect(endpoint, remote);
   auto& connImpl = RdmaTestAccess::getImpl(connection);
   ASSERT_TRUE(connImpl->isDeviceBackend());
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  ASSERT_TRUE(connImpl->isImmediateBackend());
+  ASSERT_NE(connImpl->getImmediateBackendInfo().qp, nullptr);
+#else
   ASSERT_NE(connImpl->getDeviceBackendInfo().qp, nullptr);
+#endif
 
   auto buffer = detail::gpuCallocShared<uint64_t>();
   auto memory = context->registerMemory(buffer.get(), sizeof(uint64_t), Transport::RDMA0);
@@ -413,12 +542,64 @@ TEST(RdmaProviderTest, DeviceConnectionUsesProviderResources) {
   EXPECT_EQ(remoteHandle.addr, ibMemory.info().addr);
   EXPECT_EQ(remoteHandle.key, htobe32(ibMemory.info().rkey));
 
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  auto first = connImpl->getImmediateBackendInfo();
+  const auto& memoryRecord = RdmaTestAccess::getImpl(memory).getTransportInfo(Transport::RDMA0).rdmaMemory;
+  const auto references = memoryRecord.use_count();
+  std::array<detail::GpuNetIoImmediateDeviceHandle, 8> repeated{};
+  std::vector<std::thread> extractors;
+  for (auto& handle : repeated) {
+    extractors.emplace_back([&connImpl, &handle] { handle = connImpl->getImmediateBackendInfo(); });
+  }
+  for (auto& thread : extractors) thread.join();
+  for (const auto& handle : repeated) {
+    EXPECT_EQ(handle.regions, first.regions);
+    EXPECT_EQ(handle.regionCount, first.regionCount);
+  }
+  EXPECT_EQ(memoryRecord.use_count(), references);
+
+  auto extraBuffer = detail::gpuCallocShared<uint64_t>();
+  std::weak_ptr<RdmaMemory> extraRegistration;
+  {
+    auto extraMemory = context->registerMemory(extraBuffer.get(), sizeof(uint64_t), Transport::RDMA0);
+    extraRegistration = RdmaTestAccess::getImpl(extraMemory).getTransportInfo(Transport::RDMA0).rdmaMemory;
+  }
+  EXPECT_TRUE(extraRegistration.expired());
+  EXPECT_EQ(connImpl->getImmediateBackendInfo().regions, first.regions);
+
+  auto extraMemory = context->registerMemory(extraBuffer.get(), sizeof(uint64_t), Transport::RDMA0);
+  extraRegistration = RdmaTestAccess::getImpl(extraMemory).getTransportInfo(Transport::RDMA0).rdmaMemory;
+  auto refreshed = connImpl->getImmediateBackendInfo();
+  EXPECT_NE(refreshed.regions, first.regions);
+  EXPECT_EQ(refreshed.regionCount, first.regionCount + 1);
+  EXPECT_EQ(connImpl->getImmediateBackendInfo().regions, refreshed.regions);
+  extraMemory = RegisteredMemory();
+  EXPECT_FALSE(extraRegistration.expired());
+  EXPECT_EQ(connImpl->getImmediateBackendInfo().regions, refreshed.regions);
+
+  std::vector<detail::ImmediateRegion> oldRegions(first.regionCount), newRegions(refreshed.regionCount);
+  MSCCLPP_CUDATHROW(
+      cudaMemcpy(oldRegions.data(), first.regions, oldRegions.size() * sizeof(oldRegions[0]), cudaMemcpyDeviceToHost));
+  MSCCLPP_CUDATHROW(cudaMemcpy(newRegions.data(), refreshed.regions, newRegions.size() * sizeof(newRegions[0]),
+                               cudaMemcpyDeviceToHost));
+  for (size_t i = 0; i < oldRegions.size(); ++i) {
+    EXPECT_EQ(oldRegions[i].address, newRegions[i].address);
+    EXPECT_EQ(oldRegions[i].bytes, newRegions[i].bytes);
+    EXPECT_EQ(oldRegions[i].key, newRegions[i].key);
+  }
+  EXPECT_EQ(newRegions.back().address, reinterpret_cast<uint64_t>(extraBuffer.get()));
+  EXPECT_EQ(newRegions.back().bytes, sizeof(uint64_t));
+#endif
+
   std::weak_ptr<Context> outerContext = context;
   std::weak_ptr<RdmaProvider> provider = RdmaTestAccess::getImpl(*context).rdmaProviders_.at(Transport::RDMA0);
   context.reset();
   EXPECT_FALSE(outerContext.expired());
   connection = Connection();
   EXPECT_TRUE(outerContext.expired());
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  EXPECT_TRUE(extraRegistration.expired());
+#endif
   endpoint = Endpoint();
   EXPECT_FALSE(provider.expired());
   memory = RegisteredMemory();

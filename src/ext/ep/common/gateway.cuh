@@ -10,6 +10,7 @@
 #include "common/device_helpers.cuh"
 #include "config.hpp"
 #include "device_context.hpp"
+#include "gateway_workers.hpp"
 
 namespace mscclpp {
 namespace ep {
@@ -236,13 +237,8 @@ class Gateway {
     const int nQps = transport_.portChannelCtx_->numQpsPerPeer;
     bool isLast = false;
     if (laneIdx == 0) {
-      const int nCompleted =
-          mscclpp::atomicFetchAdd<int, mscclpp::scopeDevice>(nCompletedForwarders, 1, mscclpp::memoryOrderAcqRel);
-      isLast = nCompleted == nForwarders - 1;
-      if (isLast) {
-        for (int chanId = 0; chanId < nQps; ++chanId) qpSignals_[chanId] = 0;
-        mscclpp::atomicStore<int, mscclpp::scopeDevice>(forwardComplete_, 1, mscclpp::memoryOrderRelease);
-      }
+      ForwardCompletion completion{nCompletedForwarders, qpSignals_, nQps, forwardComplete_};
+      isLast = completeGatewayForwarder(completion, nForwarders);
     }
     if (__shfl_sync(0xffffffffu, isLast, 0)) {
       // Transfer lane 0's AcqRel ordering on nCompletedForwarders to all warp lanes before publishing readiness.
@@ -289,10 +285,11 @@ class Gateway {
   }
 
   // Cooperative reduction into sendBuffer_: all nThreads threads pass the same (tokenIdx, tokenStride, nTokens),
-  // wave-pace intra-domain TMA loads across chunks, synchronize via threadBarrierFn, and publish ready chunks.
+  // optionally wave-pace intra-domain TMA loads across chunks, synchronize via threadBarrierFn, and publish chunks.
   template <Scope Mode, typename SyncFn, typename ReduceTokenFn>
   MSCCLPP_DEVICE_INLINE void reduce(int tokenIdx, int tokenStride, int nTokens, int tid, int nThreads,
-                                    SyncFn&& threadBarrierFn, ReduceTokenFn&& reduceTokenFn) const {
+                                    SyncFn&& threadBarrierFn, ReduceTokenFn&& reduceTokenFn,
+                                    bool paceLoads = true) const {
     static_assert(Mode == Scope::ThreadGroup);
     EP_DEVICE_ASSERT(chunkLoadReadySignals_ != nullptr);
     EP_DEVICE_ASSERT(tokenIdx >= 0 && tokenStride > 0 && nTokens >= 0);
@@ -308,7 +305,7 @@ class Gateway {
     auto* sendBase = static_cast<uint8_t*>(sendBuffer_);
     for (int idx = tokenIdx; idx < nTokens; idx += tokenStride) {
       const int chunkIdx = idx / nTokensPerChunk_;
-      if (chunkIdx > 0) {
+      if (paceLoads && chunkIdx > 0) {
         if (tid == 0) {
           // Launch chunk 0 uncontested to kick off RDMA immediately, then pace by one 1-CTA-per-SM grid wave.
           const int prevLoadChunk = max(0, chunkIdx - loadWindowChunks);
@@ -324,7 +321,7 @@ class Gateway {
     }
     // Wait for priority gateway TMA loads before local reductions compete intra-domain, skipping any partial tail wave.
     const int nPriorityTokens = nTokens <= tokenStride ? nTokens : (nTokens / tokenStride) * tokenStride;
-    if (tid == 0) {
+    if (paceLoads && tid == 0) {
       for (int tokenBegin = 0; tokenBegin < nPriorityTokens; tokenBegin += nTokensPerChunk_) {
         if (nTokens > tokenStride && tokenBegin + nTokensPerChunk_ > nPriorityTokens) break;
         const int nChunkTokens = min(nTokensPerChunk_, nTokens - tokenBegin);
@@ -335,6 +332,22 @@ class Gateway {
   }
 
  private:
+  struct ForwardCompletion {
+    int* completed;
+    uint64_t* signals;
+    int nQps;
+    int* forwardComplete;
+
+    MSCCLPP_DEVICE_INLINE int arrive() const {
+      return mscclpp::atomicFetchAdd<int, mscclpp::scopeDevice>(completed, 1, mscclpp::memoryOrderAcqRel);
+    }
+
+    MSCCLPP_DEVICE_INLINE void publish() const {
+      for (int q = 0; q < nQps; ++q) signals[q] = 0;
+      mscclpp::atomicStore<int, mscclpp::scopeDevice>(forwardComplete, 1, mscclpp::memoryOrderRelease);
+    }
+  };
+
   MSCCLPP_DEVICE_INLINE PortChannelDeviceHandle& getChannel(int chanId) {
     if (cachedChanId_ != chanId) {
       cachedChannel_ = transport_.portChannelCtx_->channel(peerRank_, chanId);

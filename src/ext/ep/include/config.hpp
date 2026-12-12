@@ -122,6 +122,7 @@ constexpr int HierarchicalDispatchControlChanId = 0;
 struct alignas(BufferAlignmentBytes) HierarchicalDispatchControl {
   uint64_t qpSignals[MaxQpsPerPeer];
   uint64_t completionSignal;
+  uint64_t mrcReceived[MaxQpsPerPeer];
   alignas(BufferAlignmentBytes) uint32_t payloadReady[MaxNumRanks];
   InterDomainDispatchHeader sendHeader;
   InterDomainDispatchHeader recvHeader;

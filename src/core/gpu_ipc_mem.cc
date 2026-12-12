@@ -348,16 +348,24 @@ UniqueGpuIpcMemHandle GpuIpcMemHandle::create(const CUdeviceptr ptr) {
   handle->baseSize = sz;
   handle->offsetFromBase = size_t(ptr) - size_t(basePtr);
 
-  // Runtime IPC handle
-  cudaError_t err = cudaIpcGetMemHandle(&handle->runtimeIpc.handle, (void*)basePtr);
-  if (err == cudaSuccess) {
-    handle->typeFlags |= GpuIpcMemHandle::Type::RuntimeIpc;
-  } else {
-    // The VMM fallback below handles this failure, so do not leak it as CUDA's last error.
-    (void)cudaGetLastError();
-    WARN(GPU, "Failed to create runtime CUDA IPC handle for pointer ", (void*)basePtr,
-         ": error=", static_cast<int>(err), " (", std::string(cudaGetErrorString(err)), ")");
+  // VMM allocations cannot use the legacy runtime exporter.
+#if !defined(MSCCLPP_DEVICE_HIP)
+  unsigned int legacyIpcCapable = 0;
+  MSCCLPP_CUTHROW(cuPointerGetAttribute(&legacyIpcCapable, CU_POINTER_ATTRIBUTE_IS_LEGACY_CUDA_IPC_CAPABLE, basePtr));
+  if (legacyIpcCapable) {
+#endif
+    cudaError_t err = cudaIpcGetMemHandle(&handle->runtimeIpc.handle, (void*)basePtr);
+    if (err == cudaSuccess) {
+      handle->typeFlags |= GpuIpcMemHandle::Type::RuntimeIpc;
+    } else {
+      // The VMM fallback below handles this failure, so do not leak it as CUDA's last error.
+      (void)cudaGetLastError();
+      WARN(GPU, "Failed to create runtime CUDA IPC handle for pointer ", (void*)basePtr,
+           ": error=", static_cast<int>(err), " (", std::string(cudaGetErrorString(err)), ")");
+    }
+#if !defined(MSCCLPP_DEVICE_HIP)
   }
+#endif
 
 #if !defined(MSCCLPP_DEVICE_HIP)  // Remove when HIP fully supports virtual memory management APIs
   CUmemGenericAllocationHandle allocHandle;

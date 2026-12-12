@@ -58,7 +58,12 @@ struct Workload {
   bool applyRouterWeights_ = true;
   /// Input representation for latency rank-major static FP8.
   QuantConfig::InputMode inputMode_ = QuantConfig::InputMode::PREQUANTIZED;
+  // Internal stream-ordered native gateway stages; never an application progress service.
+  int gatewayStage_ = -1;
 };
+
+void launchMrcGatewayExchange(const DeviceContext& context, bool dispatch, cudaStream_t stream);
+void launchMrcGatewayFinish(const DeviceContext& context, cudaStream_t stream);
 
 struct KernelConfigCache {
   int deviceId_ = -1;

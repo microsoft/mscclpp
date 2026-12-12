@@ -154,8 +154,9 @@ MSCCLPP_DEVICE_INLINE void dispatchProduce(void* output, void* outputScales, int
       DataType == DispatchDataType::MXFP8_E4M3 ||
       (DataType == DispatchDataType::FP8_E4M3_STATIC && workload.inputMode_ == QuantConfig::InputMode::QUANTIZE);
   // Stripe tokens across producer blocks first to spread small workloads across SMs.
-  const int firstTokenIdx = groupIdx * nProducers + producerIdx;
-  const int tokenStride = nProducers * nGroups;
+  const GatewayWorker worker(producerIdx, nProducers, groupIdx, nGroups);
+  const int firstTokenIdx = worker.first;
+  const int tokenStride = worker.stride;
   if (firstTokenIdx >= workload.numTokens_) return;
   if (!quantizeInput && groupThreadIdx == 0) barrier.init();
   syncNamedBarrier(groupBarrierId, nGroupThreads);
@@ -294,6 +295,7 @@ MSCCLPP_DEVICE_INLINE void dispatchControl(const int64_t* routes, const Workload
   __syncthreads();
 
   dispatchPublishIntraDomain(recvBuffer, rankTokenCounts, transport, workspace, nQps, flag);
+  if (hierarchicalCtx.mrc_) return;
   if (warpIdx < nQps && laneIdx == 0) {
     const int chanId = warpIdx;
     const bool isControlChan = chanId == HierarchicalDispatchControlChanId;
@@ -349,8 +351,9 @@ MSCCLPP_DEVICE_INLINE void dispatchForward(void* output, void* outputScales, int
     constexpr int warpGroupBarrierId = DispatchWarpGroupBarrierBase;
     const int warpIdx = warpGroupThreadIdx / WARP_SIZE;
     // Stripe tokens across forwarder blocks first to spread small workloads across SMs.
-    const int firstTokenIdx = warpIdx * nForwarders + forwarderIdx;
-    const int tokenStride = nForwarders * NForwardWarps;
+    const GatewayWorker worker(forwarderIdx, nForwarders, warpIdx, NForwardWarps);
+    const int firstTokenIdx = worker.first;
+    const int tokenStride = worker.stride;
     int expertIdx = -1;
     int slotIdx = -1;
     float weight = 0.0f;
@@ -380,6 +383,8 @@ MSCCLPP_DEVICE_INLINE void dispatchForward(void* output, void* outputScales, int
                                    outputExpertIdx, weight, leaderMask, nTopk, workload.maxTokensPerRank_,
                                    workload.invalidTokenExpertId_);
         });
+    // Every forwarding lane's IPC metadata must be visible before the last CTA publishes peer readiness.
+    if (hierarchicalCtx.mrc_) __threadfence_system();
     syncNamedBarrier(warpGroupBarrierId, NWarpGroupThreads);
     if (warpIdx == 0) {
       gateway.signalIntraDomain<Gateway::Scope::Warp>(&hierarchicalCtx.dispatchScratch_->nCompletedForwarders,
@@ -411,6 +416,39 @@ __global__ __launch_bounds__(DispatchNThreads, 1) void hierarchicalDispatchKerne
                   hierarchicalCtx.dispatchControl_->qpSignals, hierarchicalCtx.dispatchScratch_->chunkReadySignals,
                   &hierarchicalCtx.dispatchControl_->completionSignal, nullptr,
                   &hierarchicalCtx.dispatchScratch_->forwardComplete);
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  if (hierarchicalCtx.mrc_) {
+    switch (workload.gatewayStage_) {
+      case 0:
+        dispatchProduce<Hidden, DataType>(output, outputScales, outputIds, outputWeights, input, routes, weights,
+                                          workload, context, transport, gateway, sharedMemory,
+                                          static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x));
+        break;
+      case 1:
+        dispatchControl(routes, workload, recvBuffer, context, transport, gateway, flag,
+                        reinterpret_cast<int*>(sharedMemory));
+        break;
+      case 3:
+        dispatchForward<Hidden, DataType>(output, outputScales, outputIds, outputWeights, workload, recvBuffer, context,
+                                          transport, gateway, flag, sharedMemory, static_cast<int>(blockIdx.x),
+                                          static_cast<int>(gridDim.x));
+        break;
+      case 4:
+        for (int source = 0; source < context->numRanks_; ++source) {
+          __syncthreads();
+          dispatchRankMajorRecvSource(outputIds, outputWeights, outputCount, transport, workspace, source,
+                                      workload.numTopk_, workload.maxTokensPerRank_, workload.invalidTokenExpertId_,
+                                      recvBuffer, flag, reinterpret_cast<int*>(sharedMemory),
+                                      hierarchicalCtx.dispatchControl_->payloadReady);
+        }
+        updateDispatchFlag(workspace, flag);
+        break;
+      default:
+        EP_DEVICE_ASSERT(false);
+    }
+    return;
+  }
+#endif
   if (blockIdx.x == 0) {
     dispatchControl(routes, workload, recvBuffer, context, transport, gateway, flag,
                     reinterpret_cast<int*>(sharedMemory));
