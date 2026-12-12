@@ -80,12 +80,12 @@ static int findInterfaces(const char* prefixList, char* names, union SocketAddre
 #ifdef MSCCLPP_ENABLE_TRACE
   char line[SOCKET_NAME_MAXLEN + 1];
 #endif
-  struct netIf userIfs[MAX_IFS];
-  bool searchNot = prefixList && prefixList[0] == '^';
-  if (searchNot) prefixList++;
-  bool searchExact = prefixList && prefixList[0] == '=';
-  if (searchExact) prefixList++;
-  int nUserIfs = parseStringList(prefixList, userIfs, MAX_IFS);
+  std::string_view prefixes = prefixList ? std::string_view(prefixList) : std::string_view();
+  const bool searchNot = prefixes.starts_with('^');
+  if (searchNot) prefixes.remove_prefix(1);
+  const bool searchExact = prefixes.starts_with('=');
+  if (searchExact) prefixes.remove_prefix(1);
+  const std::vector<netIf> userIfs = parseStringList(prefixes, MAX_IFS);
 
   int found = 0;
   struct ifaddrs *interfaces, *interface;
@@ -112,7 +112,7 @@ static int findInterfaces(const char* prefixList, char* names, union SocketAddre
     }
 
     // check against user specified interfaces
-    if (!(matchIfList(interface->ifa_name, -1, userIfs, nUserIfs, searchExact) ^ searchNot)) {
+    if (!(matchIfList(interface->ifa_name, -1, userIfs, searchExact) ^ searchNot)) {
       continue;
     }
 
@@ -234,11 +234,12 @@ void SocketGetAddrFromString(union SocketAddress* ua, const char* ip_port_pair) 
   bool ipv6 = ip_port_pair[0] == '[';
   /* Construct the sockaddress structure */
   if (!ipv6) {
-    struct netIf ni;
     // parse <ip_or_hostname>:<port> string, expect one pair
-    if (parseStringList(ip_port_pair, &ni, 1) != 1) {
+    std::vector<netIf> nis = parseStringList(ip_port_pair, 1);
+    if (nis.size() != 1) {
       THROW(NET, Error, ErrorCode::InvalidUsage, "Net : No valid <IPv4_or_hostname>:<port> pair found");
     }
+    const netIf& ni = nis[0];
 
     struct addrinfo hints, *p;
     int rv;
@@ -246,7 +247,7 @@ void SocketGetAddrFromString(union SocketAddress* ua, const char* ip_port_pair) 
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
-    if ((rv = getaddrinfo(ni.prefix, NULL, &hints, &p)) != 0) {
+    if ((rv = getaddrinfo(ni.prefix.c_str(), NULL, &hints, &p)) != 0) {
       THROW(NET, Error, ErrorCode::InvalidUsage,
             "Net : error encountered when getting address info : ", std::string_view(gai_strerror(rv)));
     }
@@ -272,32 +273,28 @@ void SocketGetAddrFromString(union SocketAddress* ua, const char* ip_port_pair) 
     freeaddrinfo(p);  // all done with this structure
 
   } else {
-    int i, j = -1, len = strlen(ip_port_pair);
-    for (i = 1; i < len; i++) {
-      if (ip_port_pair[i] == '%') j = i;
-      if (ip_port_pair[i] == ']') break;
-    }
-    if (i == len) {
+    const std::string_view addrView(ip_port_pair);
+    const size_t closeBracket = addrView.find(']', 1);
+    if (closeBracket == std::string_view::npos || closeBracket + 1 >= addrView.size() ||
+        addrView[closeBracket + 1] != ':') {
       WARN(NET, "No valid [IPv6]:port pair found");
       THROW(NET, Error, ErrorCode::InvalidUsage, "Net : No valid [IPv6]:port pair found");
     }
-    bool global_scope = (j == -1 ? true : false);  // If no % found, global scope; otherwise, link scope
 
-    char ip_str[NI_MAXHOST], port_str[NI_MAXSERV], if_name[IFNAMSIZ];
-    memset(ip_str, '\0', sizeof(ip_str));
-    memset(port_str, '\0', sizeof(port_str));
-    memset(if_name, '\0', sizeof(if_name));
-    strncpy(ip_str, ip_port_pair + 1, global_scope ? i - 1 : j - 1);
-    strncpy(port_str, ip_port_pair + i + 2, len - i - 1);
-    int port = atoi(port_str);
-    if (!global_scope) strncpy(if_name, ip_port_pair + j + 1, i - j - 1);  // If not global scope, we need the intf name
+    const std::string_view bracketed = addrView.substr(1, closeBracket - 1);
+    const size_t scopeSep = bracketed.find('%');
+    const bool globalScope = (scopeSep == std::string_view::npos);
+    const std::string ipStr(bracketed.substr(0, scopeSep));
+    const std::string ifName = globalScope ? std::string() : std::string(bracketed.substr(scopeSep + 1));
+
+    const int port = parsePort(addrView.substr(closeBracket + 2));
 
     struct sockaddr_in6& sin6 = ua->sin6;
-    sin6.sin6_family = AF_INET6;                                      // IPv6
-    inet_pton(AF_INET6, ip_str, &(sin6.sin6_addr));                   // IP address
-    sin6.sin6_port = htons(port);                                     // port
-    sin6.sin6_flowinfo = 0;                                           // needed by IPv6, but possibly obsolete
-    sin6.sin6_scope_id = global_scope ? 0 : if_nametoindex(if_name);  // 0 if global scope; intf index if link scope
+    sin6.sin6_family = AF_INET6;
+    inet_pton(AF_INET6, ipStr.c_str(), &(sin6.sin6_addr));
+    sin6.sin6_port = htons(port);
+    sin6.sin6_flowinfo = 0;
+    sin6.sin6_scope_id = globalScope ? 0 : if_nametoindex(ifName.c_str());
   }
 }
 
