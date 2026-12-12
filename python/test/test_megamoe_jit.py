@@ -99,6 +99,7 @@ def compiler_fixture(tmp_path, monkeypatch):
         package / "include/mscclpp/version.hpp",
         package / "lib/libmscclpp.so.0",
         source / "kernels/sm100/megamoe_w4a8.cu",
+        source / "kernels/sm100/megamoe_w8a16.cu",
         source / "megamoe_launch.cu",
         source / "megamoe_jit.cu",
         source / "include/megamoe_kernel.hpp",
@@ -249,6 +250,70 @@ def test_cache_policies_have_distinct_keys_and_preserve_task_order(compiler_fixt
         assert len(commands) == before + 4
     assert len(keys) == len(policies)
     assert jit.W4A8KernelConfig().adaptive_cache_weights is False
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"tile_n": 64},
+        {"tile_n": 256},
+        {"load_stages": 7},
+        {"transform_stages": 5},
+        {"accum_stages": 4},
+        {"tile_n": 192, "transform_stages": 3, "accum_stages": 2},
+        {"tile_n": 160, "transform_stages": 4, "accum_stages": 2},
+        {"tile_n": 128, "transform_stages": 3, "accum_stages": 3},
+        {"cache_weights": True, "adaptive_cache_weights": True},
+    ],
+)
+def test_w8a16_kernel_config_rejects_invalid(fields):
+    with pytest.raises(ValueError):
+        jit.W8A16KernelConfig(**fields)
+
+
+def test_w8a16_jit_compile_definitions_and_cache(compiler_fixture):
+    cache, commands, _ = compiler_fixture
+    builtin = jit.compile_kernel(jit.W8A16KernelConfig(), cache_dir=cache)
+    assert builtin.key == "builtin" and builtin.path == "" and not commands
+
+    config = jit.W8A16KernelConfig(
+        tile_n=192,
+        load_stages=5,
+        transform_stages=2,
+        accum_stages=2,
+        dispatch_chunk=2560,
+        dispatch_stages=1,
+        fixed_token_count=True,
+        balanced_token_tiles=True,
+        spread_cluster_scheduling=True,
+        adaptive_cache_weights=True,
+        expert_major_tasks=True,
+    )
+    compiled = jit.compile_kernel(config, cache_dir=cache)
+    assert compiled.key != "builtin" and not compiled.cache_hit and len(commands) == 4
+    assert [Path(command[command.index("-c") + 1]).name for command in commands[:-1]] == [
+        "megamoe_w8a16.cu",
+        "megamoe_launch.cu",
+        "megamoe_jit.cu",
+    ]
+    expected = {
+        "-DMSCCLPP_MEGAMOE_JIT_W8=1",
+        "-DMSCCLPP_MEGAMOE_W8_TILE_N=192",
+        "-DMSCCLPP_MEGAMOE_W8_LOAD_STAGES=5",
+        "-DMSCCLPP_MEGAMOE_W8_TRANSFORM_STAGES=2",
+        "-DMSCCLPP_MEGAMOE_W8_ACCUM_STAGES=2",
+        "-DMSCCLPP_MEGAMOE_W8_DISPATCH_CHUNK=2560",
+        "-DMSCCLPP_MEGAMOE_W8_DISPATCH_STAGES=1",
+        "-DMSCCLPP_MEGAMOE_W8_FIXED_TOKEN_COUNT=1",
+        "-DMSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_TILES=1",
+        "-DMSCCLPP_MEGAMOE_W8_SPREAD_CLUSTER_SCHEDULING=1",
+        "-DMSCCLPP_MEGAMOE_W8_ADAPTIVE_CACHE_WEIGHTS=1",
+        "-DMSCCLPP_MEGAMOE_W8_EXPERT_MAJOR_TASKS=1",
+    }
+    for command in commands[:-1]:
+        assert expected <= set(command)
+    assert jit.load_cached_kernel(compiled.key, cache_dir=cache).config == config
+    assert jit.compile_kernel(config, cache_dir=cache).cache_hit
 
 
 @pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7)])

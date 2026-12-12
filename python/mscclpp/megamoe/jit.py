@@ -140,21 +140,75 @@ class W4A8KernelConfig:
 
 
 @dataclass(frozen=True)
+class W8A16KernelConfig:
+    """Compile-time W8A16 policy for one external native JIT module.
+
+    ``tile_n`` selects the N128 (default), N160, or N192 upper bound with runtime
+    sub-tile row sizing. TMEM must satisfy ``accum_stages * tile_n + transform_stages * 64 <= 512``.
+    """
+
+    tile_n: int = 128
+    load_stages: int = 5
+    transform_stages: int = 4
+    accum_stages: int = 2
+    dispatch_chunk: int = 4096
+    dispatch_stages: int = 2
+    fixed_token_count: bool = False
+    expert_major_tasks: bool = False
+    cache_weights: bool = False
+    adaptive_cache_weights: bool = False
+    balanced_token_tiles: bool = False
+    spread_cluster_scheduling: bool = False
+
+    def __post_init__(self):
+        allowed = (
+            ("tile_n", (128, 160, 192)),
+            ("dispatch_chunk", (512, 1024, 2048, 2560, 3072, 4096)),
+            ("dispatch_stages", (1, 2)),
+        )
+        for name, values in allowed:
+            value = getattr(self, name)
+            if type(value) is not int or value not in values:
+                raise ValueError(f"{name} must be one of {values}")
+        if type(self.load_stages) is not int or not 2 <= self.load_stages <= 6:
+            raise ValueError("load_stages must be an integer in [2, 6]")
+        if type(self.transform_stages) is not int or not 2 <= self.transform_stages <= 4:
+            raise ValueError("transform_stages must be an integer in [2, 4]")
+        if type(self.accum_stages) is not int or not 2 <= self.accum_stages <= 3:
+            raise ValueError("accum_stages must be an integer in [2, 3]")
+        if self.accum_stages * self.tile_n + self.transform_stages * 64 > 512:
+            raise ValueError("W8A16 configuration exceeds the 512-column TMEM budget")
+        for name in (
+            "fixed_token_count",
+            "expert_major_tasks",
+            "cache_weights",
+            "adaptive_cache_weights",
+            "balanced_token_tiles",
+            "spread_cluster_scheduling",
+        ):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be bool")
+        if self.cache_weights and self.adaptive_cache_weights:
+            raise ValueError("cache_weights and adaptive_cache_weights are mutually exclusive")
+
+
+@dataclass(frozen=True)
 class CompiledKernel:
     """Prepared native module; retained by a context, never rebuilt by forward."""
 
-    config: W4A8KernelConfig
+    config: W4A8KernelConfig | W8A16KernelConfig
     path: str
     key: str
     cache_hit: bool
 
     def __post_init__(self):
-        if not isinstance(self.config, W4A8KernelConfig):
-            raise TypeError("config must be W4A8KernelConfig")
+        if not isinstance(self.config, (W4A8KernelConfig, W8A16KernelConfig)):
+            raise TypeError("config must be W4A8KernelConfig or W8A16KernelConfig")
         if not isinstance(self.path, str) or type(self.cache_hit) is not bool:
             raise TypeError("path must be a string and cache_hit must be bool")
         if self.key == "builtin":
-            if self.path or self.config != W4A8KernelConfig():
+            default = W8A16KernelConfig() if isinstance(self.config, W8A16KernelConfig) else W4A8KernelConfig()
+            if self.path or self.config != default:
                 raise ValueError("builtin kernel must use the default configuration and an empty path")
         elif not isinstance(self.key, str) or not re.fullmatch(r"[0-9a-f]{64}", self.key):
             raise ValueError("kernel key must be 'builtin' or a SHA256 hexadecimal digest")
@@ -165,7 +219,9 @@ class CompiledKernel:
 def _config_kind(config):
     if isinstance(config, W4A8KernelConfig):
         return "w4a8"
-    raise TypeError("config must be W4A8KernelConfig")
+    if isinstance(config, W8A16KernelConfig):
+        return "w8a16"
+    raise TypeError("config must be W4A8KernelConfig or W8A16KernelConfig")
 
 
 def _config_from_build(build):
@@ -175,6 +231,8 @@ def _config_from_build(build):
         raise ValueError("MegaMoE JIT manifest has an invalid configuration")
     if kind == "w4a8":
         return W4A8KernelConfig(**values)
+    if kind == "w8a16":
+        return W8A16KernelConfig(**values)
     raise ValueError("MegaMoE JIT manifest has an unsupported kernel kind")
 
 
@@ -210,7 +268,30 @@ def _compile_definitions(config):
                 for name, value in values.items()
             ],
         ]
-    raise TypeError("config must be W4A8KernelConfig")
+    if isinstance(config, W8A16KernelConfig):
+        values = asdict(config)
+        names = {
+            "tile_n": "TILE_N",
+            "load_stages": "LOAD_STAGES",
+            "transform_stages": "TRANSFORM_STAGES",
+            "accum_stages": "ACCUM_STAGES",
+            "dispatch_chunk": "DISPATCH_CHUNK",
+            "dispatch_stages": "DISPATCH_STAGES",
+            "fixed_token_count": "FIXED_TOKEN_COUNT",
+            "expert_major_tasks": "EXPERT_MAJOR_TASKS",
+            "cache_weights": "CACHE_WEIGHTS",
+            "adaptive_cache_weights": "ADAPTIVE_CACHE_WEIGHTS",
+            "balanced_token_tiles": "BALANCED_TOKEN_TILES",
+            "spread_cluster_scheduling": "SPREAD_CLUSTER_SCHEDULING",
+        }
+        return [
+            "-DMSCCLPP_MEGAMOE_JIT_W8=1",
+            *[
+                f"-DMSCCLPP_MEGAMOE_W8_{names[name]}={int(value) if isinstance(value, bool) else value}"
+                for name, value in values.items()
+            ],
+        ]
+    raise TypeError("config must be W4A8KernelConfig or W8A16KernelConfig")
 
 
 def _digest(value):
@@ -347,7 +428,7 @@ def _load_cached(key, cache_dir, environment):
         or _digest(build) != key
         or build.get("environment") != environment
         or build.get("version") != _BUILD_FORMAT_VERSION
-        or build.get("kernel_kind") != "w4a8"
+        or build.get("kernel_kind") not in ("w4a8", "w8a16")
         or not isinstance(build.get("config"), dict)
         or not isinstance(build.get("definitions"), list)
         or not isinstance(manifest.get("module_sha256"), str)
@@ -362,10 +443,11 @@ def _load_cached(key, cache_dir, environment):
     return CompiledKernel(config, str(module), key, True)
 
 
-def load_cached_kernel(key, *, cache_dir=None):
+def load_cached_kernel(key, *, cache_dir=None, weight_dtype="mxfp4"):
     """Load a prepared module without nvcc; reject stale/corrupt entries."""
     if key == "builtin":
-        return CompiledKernel(W4A8KernelConfig(), "", "builtin", True)
+        default = W8A16KernelConfig() if weight_dtype == "mxfp8" else W4A8KernelConfig()
+        return CompiledKernel(default, "", "builtin", True)
     return _load_cached(key, cache_dir, runtime_fingerprint())
 
 
@@ -419,15 +501,19 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600):
     ``MSCCLPP_MEGAMOE_CUDA_INCLUDE_DIRS`` supplies path-separated matching runtime
     include directories when compiler and runtime packages are installed separately.
     """
-    if not isinstance(config, W4A8KernelConfig):
-        raise TypeError("config must be W4A8KernelConfig")
+    if not isinstance(config, (W4A8KernelConfig, W8A16KernelConfig)):
+        raise TypeError("config must be W4A8KernelConfig or W8A16KernelConfig")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float("inf"):
         raise ValueError("timeout must be finite and positive")
-    if config == W4A8KernelConfig():
+    default = W8A16KernelConfig() if isinstance(config, W8A16KernelConfig) else W4A8KernelConfig()
+    if config == default:
         return CompiledKernel(config, "", "builtin", True)
     environment = runtime_fingerprint()
     source_root = _source_root()
-    sources = [source_root / name for name in ("kernels/sm100/megamoe_w4a8.cu", "megamoe_launch.cu", "megamoe_jit.cu")]
+    kernel_cu = (
+        "kernels/sm100/megamoe_w8a16.cu" if isinstance(config, W8A16KernelConfig) else "kernels/sm100/megamoe_w4a8.cu"
+    )
+    sources = [source_root / name for name in (kernel_cu, "megamoe_launch.cu", "megamoe_jit.cu")]
     for source in sources:
         if not source.is_file():
             raise FileNotFoundError(f"Required MegaMoE JIT source not found: {source}")

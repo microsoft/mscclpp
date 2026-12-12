@@ -67,6 +67,9 @@
 #ifndef MSCCLPP_MEGAMOE_W4_CLUSTER_SIZE
 #define MSCCLPP_MEGAMOE_W4_CLUSTER_SIZE 2
 #endif
+#ifndef MSCCLPP_MEGAMOE_W8_TILE_N
+#define MSCCLPP_MEGAMOE_W8_TILE_N 128
+#endif
 #ifndef MSCCLPP_MEGAMOE_W8_LOAD_STAGES
 #define MSCCLPP_MEGAMOE_W8_LOAD_STAGES 5
 #endif
@@ -76,22 +79,56 @@
 #ifndef MSCCLPP_MEGAMOE_W8_ACCUM_STAGES
 #define MSCCLPP_MEGAMOE_W8_ACCUM_STAGES 2
 #endif
+#ifndef MSCCLPP_MEGAMOE_W8_DISPATCH_CHUNK
+#define MSCCLPP_MEGAMOE_W8_DISPATCH_CHUNK 4096
+#endif
 #ifndef MSCCLPP_MEGAMOE_W8_DISPATCH_STAGES
 #define MSCCLPP_MEGAMOE_W8_DISPATCH_STAGES 2
+#endif
+#ifndef MSCCLPP_MEGAMOE_W8_FIXED_TOKEN_COUNT
+#define MSCCLPP_MEGAMOE_W8_FIXED_TOKEN_COUNT 0
+#endif
+#ifndef MSCCLPP_MEGAMOE_W8_EXPERT_MAJOR_TASKS
+#define MSCCLPP_MEGAMOE_W8_EXPERT_MAJOR_TASKS 0
+#endif
+#ifndef MSCCLPP_MEGAMOE_W8_CACHE_WEIGHTS
+#define MSCCLPP_MEGAMOE_W8_CACHE_WEIGHTS 0
+#endif
+#ifndef MSCCLPP_MEGAMOE_W8_ADAPTIVE_CACHE_WEIGHTS
+#define MSCCLPP_MEGAMOE_W8_ADAPTIVE_CACHE_WEIGHTS 0
+#endif
+#ifndef MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_TILES
+#define MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_TILES 0
+#endif
+#ifndef MSCCLPP_MEGAMOE_W8_SPREAD_CLUSTER_SCHEDULING
+#define MSCCLPP_MEGAMOE_W8_SPREAD_CLUSTER_SCHEDULING 0
 #endif
 
 namespace mscclpp::megamoe {
 
+constexpr int W8TileN = MSCCLPP_MEGAMOE_W8_TILE_N;
 constexpr int W8LoadStages = MSCCLPP_MEGAMOE_W8_LOAD_STAGES;
 constexpr int W8TransformStages = MSCCLPP_MEGAMOE_W8_TRANSFORM_STAGES;
 constexpr int W8AccumStages = MSCCLPP_MEGAMOE_W8_ACCUM_STAGES;
+constexpr int W8DispatchChunk = MSCCLPP_MEGAMOE_W8_DISPATCH_CHUNK;
 constexpr int W8DispatchStages = MSCCLPP_MEGAMOE_W8_DISPATCH_STAGES;
+constexpr bool W8FixedTokenCount = MSCCLPP_MEGAMOE_W8_FIXED_TOKEN_COUNT != 0;
+constexpr bool W8ExpertMajorTasks = MSCCLPP_MEGAMOE_W8_EXPERT_MAJOR_TASKS != 0;
+constexpr bool W8CacheWeights = MSCCLPP_MEGAMOE_W8_CACHE_WEIGHTS != 0;
+constexpr bool W8AdaptiveCacheWeights = MSCCLPP_MEGAMOE_W8_ADAPTIVE_CACHE_WEIGHTS != 0;
+constexpr bool W8BalancedTokenTiles = MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_TILES != 0;
+constexpr bool W8SpreadClusterScheduling = MSCCLPP_MEGAMOE_W8_SPREAD_CLUSTER_SCHEDULING != 0;
 
+static_assert(W8TileN == 128 || W8TileN == 160 || W8TileN == 192,
+              "MegaMoE W8A16 supports N128, N160, and N192 upper bounds with runtime row sizing");
 static_assert(W8LoadStages >= 2 && W8LoadStages <= 6);
 static_assert(W8TransformStages >= 2 && W8TransformStages <= 4);
 static_assert(W8AccumStages >= 2 && W8AccumStages <= 3);
-static_assert(W8AccumStages * 128 + W8TransformStages * 64 <= 512, "W8A16 TMEM budget is 512 columns");
+static_assert(W8AccumStages * W8TileN + W8TransformStages * 64 <= 512, "W8A16 TMEM budget is 512 columns");
+static_assert(W8DispatchChunk == 512 || W8DispatchChunk == 1024 || W8DispatchChunk == 2048 || W8DispatchChunk == 2560 ||
+              W8DispatchChunk == 3072 || W8DispatchChunk == 4096);
 static_assert(W8DispatchStages == 1 || W8DispatchStages == 2);
+static_assert(!(W8CacheWeights && W8AdaptiveCacheWeights), "Static and adaptive weight caching are mutually exclusive");
 
 constexpr int W4ClusterSize = MSCCLPP_MEGAMOE_W4_CLUSTER_SIZE;
 constexpr int W4TileM = 128 * W4ClusterSize;

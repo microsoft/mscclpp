@@ -13,7 +13,7 @@ from typing import Any
 
 from ..config import MoEBenchConfig
 from .base import MoELayerBackend
-from .megamoe_autotune import _dist_all_gather, autotune_w4a8_kernel, save_w4a8_profile_entry
+from .megamoe_autotune import _dist_all_gather, autotune_megamoe_kernel, save_w4a8_profile_entry
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,7 @@ class _MegaMoEAPI:
     MegaMoE: Any
     MegaMoEConfig: Any
     W4A8KernelConfig: Any
+    W8A16KernelConfig: Any
     quantize_mxfp4: Any
     quantize_mxfp8: Any
     compile_kernel: Any
@@ -56,7 +57,7 @@ class MegaMoELayer(MoELayerBackend):
             from mscclpp import Communicator, TcpBootstrap
             from mscclpp.megamoe import MegaMoE, MegaMoEConfig, is_available
             from mscclpp.megamoe._quantization import quantize_mxfp4, quantize_mxfp8
-            from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
+            from mscclpp.megamoe.jit import W4A8KernelConfig, W8A16KernelConfig, compile_kernel
             from mscclpp.megamoe.w4a8 import W4A8KernelProfileMismatchError, resolve_w4a8_kernel_config
         except ImportError as exc:
             raise RuntimeError("Backend 'megamoe' requires mscclpp built with MSCCLPP_BUILD_EXT_MEGAMOE=ON.") from exc
@@ -68,6 +69,7 @@ class MegaMoELayer(MoELayerBackend):
             MegaMoE=MegaMoE,
             MegaMoEConfig=MegaMoEConfig,
             W4A8KernelConfig=W4A8KernelConfig,
+            W8A16KernelConfig=W8A16KernelConfig,
             quantize_mxfp4=quantize_mxfp4,
             quantize_mxfp8=quantize_mxfp8,
             compile_kernel=compile_kernel,
@@ -77,7 +79,17 @@ class MegaMoELayer(MoELayerBackend):
 
     def _resolve_w4a8_kernel(self, mm: _MegaMoEAPI, device_name: str | None) -> tuple[Any, str]:
         cfg = self.config
-        if self.mm_config.is_w8a16 or (cfg.w4_profile is None and not cfg.autotune):
+        if self.mm_config.is_w8a16:
+            is_local = (
+                not self.mm_config.combine_route_weights
+                and self.mm_config.world_size == 1
+                and self.mm_config.num_experts == 1
+                and self.mm_config.top_k == 1
+            )
+            if cfg.autotune and not is_local:
+                return None, "needs_autotune"
+            return None, "builtin_aot"
+        if cfg.w4_profile is None and not cfg.autotune:
             return None, "builtin_aot"
         explicit_path = bool(cfg.w4_profile)
         try:
@@ -169,7 +181,7 @@ class MegaMoELayer(MoELayerBackend):
 
         autotune_results: list[dict[str, Any]] | None = None
         if kernel_selection == "needs_autotune":
-            kernel, autotune_results = autotune_w4a8_kernel(
+            kernel, autotune_results = autotune_megamoe_kernel(
                 mm=mm,
                 mm_config=self.mm_config,
                 bench_config=cfg,

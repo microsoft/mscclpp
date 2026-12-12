@@ -67,11 +67,46 @@ def estimate_w4a8_shared_bytes(config: Any) -> int:
     return _align_up(offset, 1024)
 
 
+def estimate_w8a16_shared_bytes(config: Any) -> int:
+    """Estimate ``sizeof(KernelSharedStorage<WeightDtype::Mxfp8, W8A16CollectiveTypesT<false>>)`` in bytes."""
+    tile_n = config.tile_n
+    load_stages = config.load_stages
+    transform_stages = config.transform_stages
+    accum_stages = config.accum_stages
+    dispatch_chunk = config.dispatch_chunk
+    dispatch_stages = config.dispatch_stages
+
+    tensors = _align_up(16384 * load_stages, 1024) + tile_n * 128 * load_stages + 512 * load_stages
+    offset = _align_up(tensors, 1024)
+    offset += 16 * (2 * load_stages + transform_stages + accum_stages)
+    offset += 4
+    offset = _align_up(offset, 8) + 8
+    offset = _align_up(offset, 128)
+    offset += _align_up(272 * 32, 128)
+    offset = _align_up(offset, 128)
+
+    req_scale = ((dispatch_chunk // 32) + 15) // 16 * 16
+    scale_stage = max(128, req_scale)
+    disp = 4 * dispatch_stages * dispatch_chunk
+    disp = _align_up(disp, 8) + 4 * dispatch_stages * 8
+    disp = _align_up(disp, 128) + 4 * dispatch_stages * scale_stage
+    disp += 2 * 4 * 4
+    offset += _align_up(disp, 128)
+    return _align_up(offset, 1024)
+
+
+def estimate_shared_bytes(config: Any) -> int:
+    if hasattr(config, "transform_stages"):
+        return estimate_w8a16_shared_bytes(config)
+    return estimate_w4a8_shared_bytes(config)
+
+
 def max_load_stages(base: Any, max_shared_bytes: int = DEFAULT_SM100_OPTIN_SHARED_BYTES) -> int | None:
-    """Return the largest ``load_stages`` in [2, 10] whose dynamic SMEM fits in ``max_shared_bytes``."""
-    for stages in range(10, 1, -1):
+    """Return the largest ``load_stages`` whose dynamic SMEM fits in ``max_shared_bytes``."""
+    upper = 6 if hasattr(base, "transform_stages") else 10
+    for stages in range(upper, 1, -1):
         cand = replace(base, load_stages=stages)
-        if estimate_w4a8_shared_bytes(cand) <= max_shared_bytes:
+        if estimate_shared_bytes(cand) <= max_shared_bytes:
             return stages
     return None
 
@@ -156,12 +191,101 @@ def stage1_skeleton_candidates(
     return _dedupe(raw)
 
 
+def _best_w8a16_chunk_config(
+    config_cls: type,
+    *,
+    tile_n: int,
+    transform_stages: int,
+    accum_stages: int,
+    hidden: int,
+    dispatch_stages: int,
+    fixed_token_count: bool,
+    max_shared_bytes: int,
+    prefer_large_chunk: bool = False,
+) -> Any | None:
+    row_bytes = hidden * 2
+    best = None
+    best_rank = None
+    for chunk in _DISPATCH_CHUNKS:
+        if chunk > row_bytes:
+            continue
+        probe = config_cls(
+            tile_n=tile_n,
+            load_stages=2,
+            transform_stages=transform_stages,
+            accum_stages=accum_stages,
+            dispatch_chunk=chunk,
+            dispatch_stages=dispatch_stages,
+            fixed_token_count=fixed_token_count,
+        )
+        stages = max_load_stages(probe, max_shared_bytes)
+        if stages is None:
+            continue
+        exact_div = int(row_bytes % chunk == 0)
+        rank = (exact_div, chunk, stages) if prefer_large_chunk else (stages, exact_div, chunk)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best = replace(probe, load_stages=stages)
+    return best
+
+
+def stage1_w8a16_skeleton_candidates(
+    config_cls: type,
+    hidden: int,
+    *,
+    fixed_token_count: bool,
+    max_shared_bytes: int = DEFAULT_SM100_OPTIN_SHARED_BYTES,
+) -> list[Any]:
+    """Generate SMEM/TMEM-pruned W8A16 skeletons covering N128, N160, and N192."""
+    common = dict(hidden=hidden, fixed_token_count=fixed_token_count, max_shared_bytes=max_shared_bytes)
+    raw = [
+        config_cls(),
+        _best_w8a16_chunk_config(
+            config_cls, tile_n=128, transform_stages=4, accum_stages=2, dispatch_stages=2, **common
+        ),
+        _best_w8a16_chunk_config(
+            config_cls, tile_n=128, transform_stages=2, accum_stages=3, dispatch_stages=2, **common
+        ),
+        _best_w8a16_chunk_config(
+            config_cls, tile_n=160, transform_stages=3, accum_stages=2, dispatch_stages=2, **common
+        ),
+        _best_w8a16_chunk_config(
+            config_cls, tile_n=160, transform_stages=3, accum_stages=2, dispatch_stages=1, **common
+        ),
+        _best_w8a16_chunk_config(
+            config_cls, tile_n=192, transform_stages=2, accum_stages=2, dispatch_stages=1, **common
+        ),
+        _best_w8a16_chunk_config(
+            config_cls,
+            tile_n=192,
+            transform_stages=2,
+            accum_stages=2,
+            dispatch_stages=2,
+            prefer_large_chunk=True,
+            **common,
+        ),
+    ]
+    return _dedupe(raw)
+
+
 def stage2_scheduler_candidates(
     winner: Any,
     *,
     runner_up: Any | None = None,
 ) -> list[Any]:
-    """Enumerate all valid (balanced_token_tiles, offload_output_store, spread_cluster_scheduling) tuples."""
+    """Enumerate all valid scheduler flag combinations on top of ``winner``."""
+    is_w8 = hasattr(winner, "transform_stages")
+    if is_w8:
+        cands = [
+            replace(winner, balanced_token_tiles=bal, spread_cluster_scheduling=spr)
+            for bal in (False, True)
+            for spr in (False, True)
+            if (bal, spr) != (winner.balanced_token_tiles, winner.spread_cluster_scheduling)
+        ]
+        if runner_up is not None and runner_up.tile_n != winner.tile_n:
+            cands.append(replace(runner_up, balanced_token_tiles=True, spread_cluster_scheduling=True))
+        return _dedupe(cands)
+
     offload_choices = (False, True) if _supports_offload(winner) else (False,)
     cands = [
         replace(
@@ -207,20 +331,30 @@ def stage3_cache_candidates(winner: Any) -> list[Any]:
 
 
 def format_kernel_label(config: Any) -> str:
-    """Compact human-readable label summarizing one ``W4A8KernelConfig``."""
-    parts = [
-        f"N{config.tile_n}",
-        f"k{config.tile_k}",
-        f"s{config.load_stages}",
-        f"dc{config.dispatch_chunk}",
-        f"dw{config.dispatch_warps}",
-        f"ds{config.dispatch_stages}",
-    ]
+    """Compact human-readable label summarizing one ``W4A8KernelConfig`` or ``W8A16KernelConfig``."""
+    if hasattr(config, "transform_stages"):
+        parts = [
+            f"N{config.tile_n}",
+            f"ls{config.load_stages}",
+            f"ts{config.transform_stages}",
+            f"as{config.accum_stages}",
+            f"dc{config.dispatch_chunk}",
+            f"ds{config.dispatch_stages}",
+        ]
+    else:
+        parts = [
+            f"N{config.tile_n}",
+            f"k{config.tile_k}",
+            f"s{config.load_stages}",
+            f"dc{config.dispatch_chunk}",
+            f"dw{config.dispatch_warps}",
+            f"ds{config.dispatch_stages}",
+        ]
     if config.fixed_token_count:
         parts.append("fixed")
     if config.balanced_token_tiles:
         parts.append("bal")
-    if config.offload_output_store:
+    if getattr(config, "offload_output_store", False):
         parts.append("off")
     if config.spread_cluster_scheduling:
         parts.append("spr")
@@ -230,7 +364,7 @@ def format_kernel_label(config: Any) -> str:
         parts.append("adapt")
     if config.expert_major_tasks:
         parts.append("em")
-    if config.bulk_reduce_combine:
+    if getattr(config, "bulk_reduce_combine", False):
         parts.append("bulk_red")
     return " ".join(parts)
 
@@ -243,6 +377,7 @@ def run_staged_search(
     evaluate_batch: Callable[[int, list[Any]], list[dict[str, Any]]],
     max_shared_bytes: int = DEFAULT_SM100_OPTIN_SHARED_BYTES,
     runner_up_margin: float = 0.05,
+    is_w8a16: bool = False,
 ) -> tuple[Any, list[dict[str, Any]]]:
     """Run 3-stage coordinate search and return ``(best_config, all_records)``."""
     records: list[dict[str, Any]] = []
@@ -260,13 +395,13 @@ def run_staged_search(
         src = records if pool is None else pool
         return sorted((r for r in src if r["status"] == "ok"), key=lambda r: r["median_us"])
 
-    s1 = stage1_skeleton_candidates(
-        config_cls, hidden, fixed_token_count=fixed_token_count, max_shared_bytes=max_shared_bytes
-    )
+    stage1_fn = stage1_w8a16_skeleton_candidates if is_w8a16 else stage1_skeleton_candidates
+    s1 = stage1_fn(config_cls, hidden, fixed_token_count=fixed_token_count, max_shared_bytes=max_shared_bytes)
     _run_stage(1, s1)
     ok1 = _ok_sorted()
     if not ok1:
-        raise RuntimeError("MegaMoE autotune failed: no valid W4A8 candidate succeeded in stage 1")
+        kind = "W8A16" if is_w8a16 else "W4A8"
+        raise RuntimeError(f"MegaMoE autotune failed: no valid {kind} candidate succeeded in stage 1")
 
     best1 = ok1[0]
     runner_up_cfg = None
@@ -473,7 +608,7 @@ def _time_candidate(
     return med, p95, cta_count, shared_bytes, None
 
 
-def autotune_w4a8_kernel(
+def autotune_megamoe_kernel(
     *,
     mm: Any,
     mm_config: Any,
@@ -489,8 +624,12 @@ def autotune_w4a8_kernel(
     device: Any,
     rank: int,
 ) -> tuple[Any, list[dict[str, Any]]]:
-    """Run distributed 3-stage W4A8 autotuning and return ``(best_compiled_kernel, records)``."""
+    """Run distributed 3-stage W4A8 or W8A16 autotuning and return ``(best_compiled_kernel, records)``."""
     import torch
+
+    is_w8 = bool(mm_config.is_w8a16)
+    kind = "W8A16" if is_w8 else "W4A8"
+    config_cls = mm.W8A16KernelConfig if is_w8 else mm.W4A8KernelConfig
 
     world_size = bench_config.world_size
     local_world = bench_config.gpus_per_node
@@ -502,8 +641,9 @@ def autotune_w4a8_kernel(
 
     compiled_map: dict[Any, Any] = {}
     if rank == 0:
+        header = f"Exploring {kind} policies" if is_w8 else f"No matching profile JSON entry; exploring {kind} policies"
         print(
-            f"[MegaMoE autotune] No matching profile JSON entry; exploring W4A8 policies "
+            f"[MegaMoE autotune] {header} "
             f"(H={mm_config.hidden}, I={mm_config.intermediate}, T={mm_config.max_tokens}, "
             f"E_local={mm_config.local_experts}, top_k={mm_config.top_k}, sm_margin={mm_config.sm_margin})...",
             flush=True,
@@ -527,7 +667,7 @@ def autotune_w4a8_kernel(
         out_recs: list[dict[str, Any]] = []
         for cfg in batch:
             label = format_kernel_label(cfg)
-            est_smem = estimate_w4a8_shared_bytes(cfg)
+            est_smem = estimate_shared_bytes(cfg)
             if cfg in compile_errs:
                 rec = {
                     "_config": cfg,
@@ -585,11 +725,12 @@ def autotune_w4a8_kernel(
         return out_recs
 
     best_cfg, records = run_staged_search(
-        config_cls=mm.W4A8KernelConfig,
+        config_cls=config_cls,
         hidden=mm_config.hidden,
         fixed_token_count=bench_config.volume == "uniform",
         evaluate_batch=_evaluate_batch,
         max_shared_bytes=max_shared_bytes,
+        is_w8a16=is_w8,
     )
     if rank == 0:
         best_med = records[0]["median_us"]
@@ -598,6 +739,9 @@ def autotune_w4a8_kernel(
             flush=True,
         )
     return compiled_map[best_cfg], records
+
+
+autotune_w4a8_kernel = autotune_megamoe_kernel
 
 
 def save_w4a8_profile_entry(

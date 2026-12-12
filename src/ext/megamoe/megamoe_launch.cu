@@ -19,6 +19,20 @@
 #include "megamoe_device.cuh"
 #include "megamoe_kernel.hpp"
 
+#if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
+#define MSCCLPP_MEGAMOE_COMPILE_W4 1
+#define MSCCLPP_MEGAMOE_COMPILE_W8 1
+#define MSCCLPP_MEGAMOE_COMPILE_W8_LOCAL 1
+#elif defined(MSCCLPP_MEGAMOE_JIT_W8) && MSCCLPP_MEGAMOE_JIT_W8
+#define MSCCLPP_MEGAMOE_COMPILE_W4 0
+#define MSCCLPP_MEGAMOE_COMPILE_W8 1
+#define MSCCLPP_MEGAMOE_COMPILE_W8_LOCAL 0
+#else
+#define MSCCLPP_MEGAMOE_COMPILE_W4 1
+#define MSCCLPP_MEGAMOE_COMPILE_W8 0
+#define MSCCLPP_MEGAMOE_COMPILE_W8_LOCAL 0
+#endif
+
 namespace mscclpp::megamoe {
 
 constexpr bool isLocalExpert(const Config& c) {
@@ -65,9 +79,10 @@ Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   Workspace w{};
   bytes = 0;
   const bool isW4 = c.weightDtype == WeightDtype::Mxfp4;
-  const size_t tileN = isW4 ? W4TileN : 128;
-  const size_t effectiveTileN = isW4 ? W4A8CollectiveTypes::EffectiveTileN : 128;
-  const size_t tokenStride = isW4 ? W4TokenStride : 128;
+  const size_t tileM = isW4 ? W4TileM : 256;
+  const size_t tileN = isW4 ? W4TileN : W8TileN;
+  const size_t effectiveTileN = isW4 ? W4A8CollectiveTypes::EffectiveTileN : W8TileN;
+  const size_t tokenStride = isW4 ? W4TokenStride : W8TileN;
   constexpr size_t ScaleAtomRows = 128;
   const size_t rowsAlign = isW4 ? std::lcm(tileN, ScaleAtomRows) : tileN;
   const size_t elemBytes = isW4 ? sizeof(uint8_t) : sizeof(__bfloat16);
@@ -82,7 +97,7 @@ Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
     throw std::invalid_argument("MegaMoE activation workspace exceeds 32-bit row indexing");
   if (rows > size_t(std::numeric_limits<int>::max()) ||
       (rows + tileN - 1) / tileN *
-              ((2 * size_t(c.intermediate) + W4TileM - 1) / W4TileM + (size_t(c.hidden) + W4TileM - 1) / W4TileM) >
+              ((2 * size_t(c.intermediate) + tileM - 1) / tileM + (size_t(c.hidden) + tileM - 1) / tileM) >
           size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument("MegaMoE routing workspace exceeds 32-bit tile indexing");
 
@@ -349,10 +364,16 @@ void validateConfig(const Config& c) {
       throw std::invalid_argument("MegaMoE local experts exceed the specialization's routing scratch");
   }
   if (c.weightDtype == WeightDtype::Mxfp4) {
+#if MSCCLPP_MEGAMOE_COMPILE_W4
     (void)w4a8KernelEntry(c);
+#else
+    throw std::invalid_argument("MegaMoE W8A16 JIT module requires weightDtype=Mxfp8");
+#endif
   } else {
-#if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
+#if MSCCLPP_MEGAMOE_COMPILE_W8
     (void)w8a16KernelEntry<0>(c);
+#else
+    throw std::invalid_argument("MegaMoE W4A8 JIT module requires weightDtype=Mxfp4");
 #endif
   }
 }
@@ -446,22 +467,31 @@ KernelResources preflightKernel(const Config& c) {
     if (resources.ctas < clusterSize) throw std::runtime_error(name + " cannot keep the selected cluster resident");
   };
   if (c.weightDtype == WeightDtype::Mxfp4) {
+#if MSCCLPP_MEGAMOE_COMPILE_W4
     constexpr int W4EntryRegisters = KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
     configure(w4a8KernelEntry(c), W4A8Parameters::ThreadCount, W4EntryRegisters, sizeof(W4A8Parameters::SharedStorage));
     configure(w4a8KernelEntry(c, true), W4A8Parameters::ThreadCount, W4EntryRegisters,
               sizeof(W4A8Parameters::SharedStorage));
+#endif
     return resources;
   }
-#if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
+#if MSCCLPP_MEGAMOE_COMPILE_W8
   if (isLocalExpert(c)) {
+#if MSCCLPP_MEGAMOE_COMPILE_W8_LOCAL
     constexpr int W8LocalEntryRegisters = KernelLaunchConfig<WeightDtype::Mxfp8, true>::EntryRegisters;
     configure(w8a16KernelEntry<1>(c), W8A16LocalParameters::ThreadCount, W8LocalEntryRegisters,
               sizeof(W8A16LocalParameters::SharedStorage));
     configure(w8a16KernelEntry<2>(c), W8A16LocalParameters::ThreadCount, W8LocalEntryRegisters,
               sizeof(W8A16LocalParameters::SharedStorage));
+#else
+    throw std::invalid_argument("MegaMoE W8A16 JIT module supports routed experts only");
+#endif
   } else {
-    configure(w8a16KernelEntry<0>(c), W8A16Parameters::ThreadCount,
-              KernelLaunchConfig<WeightDtype::Mxfp8, false>::EntryRegisters, sizeof(W8A16Parameters::SharedStorage));
+    constexpr int W8EntryRegisters = KernelLaunchConfig<WeightDtype::Mxfp8, false>::EntryRegisters;
+    configure(w8a16KernelEntry<0>(c, false), W8A16Parameters::ThreadCount, W8EntryRegisters,
+              sizeof(W8A16Parameters::SharedStorage));
+    configure(w8a16KernelEntry<0>(c, true), W8A16Parameters::ThreadCount, W8EntryRegisters,
+              sizeof(W8A16Parameters::SharedStorage));
   }
 #endif
   return resources;
@@ -540,6 +570,7 @@ void launchStandaloneCombine(const Config& config, void* local, const SymmetricL
   }
 }
 
+#if MSCCLPP_MEGAMOE_COMPILE_W4
 void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, const int32_t* ids, const float* scores,
                 int tokens, void* output, cudaStream_t stream, uint32_t* kernelEntrySignal,
                 const uint8_t* inputScales) {
@@ -616,8 +647,9 @@ void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, cons
                             stream, triggerNextQuantize);
   }
 }
+#endif
 
-#if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
+#if MSCCLPP_MEGAMOE_COMPILE_W8
 template <int LocalMode>
 void launchW8A16Mode(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids, const float* scores, int tokens,
                      void* output, cudaStream_t stream, uint32_t* kernelEntrySignal = nullptr,
@@ -631,6 +663,7 @@ void launchW8A16Mode(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids
   if (tokens < 0 || tokens > params.config.maxTokens || (tokens && !output))
     throw std::invalid_argument("MegaMoE token count or output pointer is invalid");
   if constexpr (LocalMode != 0) {
+#if MSCCLPP_MEGAMOE_COMPILE_W8_LOCAL
     if (tokens) {
       const size_t nTokenTiles = (tokens + Parameters::Tiles::N - 1) / Parameters::Tiles::N;
       MSCCLPP_CUDATHROW(
@@ -641,26 +674,43 @@ void launchW8A16Mode(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids
                                    Parameters::Tiles::ClusterSize);
     MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&launch, w8a16KernelEntry<LocalMode>(params.config), params, tokens,
                                          static_cast<__bfloat16*>(output), kernelEntrySignal, input, ids, scores));
+#else
+    throw std::invalid_argument("MegaMoE W8A16 JIT module supports routed experts only");
+#endif
   } else {
+    cudaStreamCaptureStatus capture;
+    MSCCLPP_CUDATHROW(cudaStreamIsCapturing(stream, &capture));
     const bool useStandaloneCombine =
         tokens > 0 && !params.config.computeOnly &&
         !(!params.config.combineRouteWeights && params.config.worldSize == 1 && params.config.topK == 1);
-    std::array<cudaLaunchAttribute, 3> launchAttributes{};
-    launchAttributes[0].id = cudaLaunchAttributeClusterDimension;
-    launchAttributes[0].val.clusterDim = {static_cast<unsigned int>(Parameters::Tiles::ClusterSize), 1, 1};
-    launchAttributes[1].id = cudaLaunchAttributeCooperative;
-    launchAttributes[1].val.cooperative = 1;
-    launchAttributes[2].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    launchAttributes[2].val.programmaticStreamSerializationAllowed = 1;
+    std::array<cudaLaunchAttribute, 4> launchAttributes{};
+    int numAttrs = 0;
+    launchAttributes[numAttrs].id = cudaLaunchAttributeClusterDimension;
+    launchAttributes[numAttrs].val.clusterDim = {static_cast<unsigned int>(Parameters::Tiles::ClusterSize), 1, 1};
+    ++numAttrs;
+    launchAttributes[numAttrs].id = cudaLaunchAttributeCooperative;
+    launchAttributes[numAttrs].val.cooperative = 1;
+    ++numAttrs;
+    if constexpr (W8SpreadClusterScheduling) {
+      launchAttributes[numAttrs].id = cudaLaunchAttributeClusterSchedulingPolicyPreference;
+      launchAttributes[numAttrs].val.clusterSchedulingPolicyPreference = cudaClusterSchedulingPolicySpread;
+      ++numAttrs;
+    }
+    if (useStandaloneCombine) {
+      launchAttributes[numAttrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      launchAttributes[numAttrs].val.programmaticStreamSerializationAllowed = 1;
+      ++numAttrs;
+    }
     cudaLaunchConfig_t launch{};
     launch.gridDim = dim3(plan->ctas);
     launch.blockDim = dim3(Parameters::ThreadCount);
     launch.dynamicSmemBytes = plan->sharedBytes;
     launch.stream = stream;
     launch.attrs = launchAttributes.data();
-    launch.numAttrs = useStandaloneCombine ? 3 : 2;
-    MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&launch, w8a16KernelEntry<0>(params.config), params, tokens,
-                                         static_cast<__bfloat16*>(output), kernelEntrySignal, input, ids, scores));
+    launch.numAttrs = numAttrs;
+    MSCCLPP_CUDATHROW(
+        cudaLaunchKernelEx(&launch, w8a16KernelEntry<0>(params.config, capture == cudaStreamCaptureStatusActive),
+                           params, tokens, static_cast<__bfloat16*>(output), kernelEntrySignal, input, ids, scores));
     if (useStandaloneCombine) {
       const size_t outputBytes = size_t(tokens) * params.config.hidden * sizeof(__bfloat16);
       const size_t routingBytes = size_t(tokens) * params.config.topK * sizeof(int32_t);
@@ -687,10 +737,12 @@ void launchW8A16(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids, co
   launchW8A16Mode<0>(plan, ids, scores, tokens, output, stream, kernelEntrySignal, input);
 }
 
+#if MSCCLPP_MEGAMOE_COMPILE_W8_LOCAL
 void launchSharedExpert(const std::shared_ptr<KernelPlan>& plan, int tokens, void* output, cudaStream_t stream) {
   if (!plan || !plan->localExpert) throw std::invalid_argument("Shared forward requires a single local W8A16 expert");
   launchW8A16Mode<2>(plan, nullptr, nullptr, tokens, output, stream);
 }
+#endif
 #endif
 
 }  // namespace mscclpp::megamoe

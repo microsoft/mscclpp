@@ -70,7 +70,7 @@ MSCCLPP_DEVICE_INLINE W8A16Pipelines<Local> initW8A16PipelinesAndStorage(Storage
   return W8A16Pipelines<Local>{aPipeline, bPipeline, tPipeline, cPipeline, allocator};
 }
 
-template <bool Local, class KernelParams>
+template <bool Local, bool FixedTokenCount = false, class KernelParams>
 MSCCLPP_DEVICE_INLINE int runW8A16RoutingStage(const KernelParams& params, int nTokens, const int32_t* ids,
                                                const float* scores) {
   if constexpr (Local) {
@@ -82,7 +82,7 @@ MSCCLPP_DEVICE_INLINE int runW8A16RoutingStage(const KernelParams& params, int n
     if (params.config.computeOnly) {
       prepareLocalRoutes(params, nTokens, ids);
     } else {
-      prepareRoutes<false>(params, nTokens, ids, scores);
+      prepareRoutes<FixedTokenCount>(params, nTokens, ids, scores);
     }
     traceKernel(KernelTracePhase::Routing, false);
     return params.workspace.control->numTokenTiles;
@@ -97,7 +97,7 @@ MSCCLPP_DEVICE_INLINE void transformWeights(
     typename W8A16CollectiveTypesT<Local>::LoadA::PipelineState& loadState,
     typename W8A16CollectiveTypesT<Local>::Transform& transformed,
     typename W8A16CollectiveTypesT<Local>::Transform::PipelineState& transformState,
-    const W8A16Mainloop::TensorStorage& shared, uint32_t weightBase, int kTiles) {
+    const typename W8A16CollectiveTypesT<Local>::Mainloop::TensorStorage& shared, uint32_t weightBase, int kTiles) {
   const int lane = threadIdx.x % 128;
 #pragma unroll 1
   for (int k = 0; k < kTiles; ++k) {
@@ -150,7 +150,7 @@ MSCCLPP_DEVICE_INLINE void runW8A16TransformRole(const KernelParams& params, int
   hal::regAlloc<KernelParams::Collective::TransformRegisters>();
   typename LoadA::PipelineState loadState;
   auto transformState = hal::producerStartState<Transform>();
-  const uint32_t weightBase = W8A16Mainloop::weightTmemBase(accumulators);
+  const uint32_t weightBase = W8A16CollectiveTypesT<Local>::Mainloop::weightTmemBase(accumulators);
   const auto scheduler = makeTaskScheduler<KernelParams>(nTokenTiles, nLocalExperts, hidden, intermediate);
   const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
   if (clusterIdx < nTasks) {
@@ -230,8 +230,9 @@ MSCCLPP_DEVICE_INLINE void runW8A16LoadAStage(const KernelParams& params, Storag
   const int hidden = params.config.hidden;
   const int intermediate = params.config.intermediate;
   auto state = hal::producerStartState<LoadA>();
-  W8A16Mainloop::prefetch(params.fc1);
-  W8A16Mainloop::prefetch(params.fc2);
+  using Mainloop = typename KernelParams::Collective::Mainloop;
+  Mainloop::prefetch(params.fc1);
+  Mainloop::prefetch(params.fc2);
   const auto scheduler =
       makeTaskScheduler<KernelParams>(computeCtx.numTokenTiles, computeCtx.numLocalExperts, hidden, intermediate);
   const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
@@ -243,7 +244,9 @@ MSCCLPP_DEVICE_INLINE void runW8A16LoadAStage(const KernelParams& params, Storag
       auto coord = taskCoord(params, task, threadLoc.ctaIdx);
       int kTiles = numTaskKTiles(params, task, hidden, intermediate);
       const bool weightEvictNormal =
-          KernelParams::LocalExpert ? (nTokens > KernelParams::Tiles::N) : task.tokenTile.weightEvictNormal();
+          KernelParams::LocalExpert
+              ? (nTokens > KernelParams::Tiles::N)
+              : (W8CacheWeights || (W8AdaptiveCacheWeights && task.tokenTile.weightEvictNormal()));
       auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
       traceKernel(phase, true, i);
       state = task.isFc1 ? computeCtx.fc1.load_A(params.fc1, aPipeline, state, sharedStorage.tensors, coord, 0, kTiles,
@@ -264,9 +267,10 @@ MSCCLPP_DEVICE_INLINE void runW8A16LoadBStage(const KernelParams& params, Storag
   if (threadLoc.laneIdx != 0) return;
   const int hidden = params.config.hidden;
   const int intermediate = params.config.intermediate;
+  using Mainloop = typename KernelParams::Collective::Mainloop;
   auto state = hal::producerStartState<LoadB>();
-  W8A16Mainloop::prefetch(params.fc1);
-  W8A16Mainloop::prefetch(params.fc2);
+  Mainloop::prefetch(params.fc1);
+  Mainloop::prefetch(params.fc2);
   const auto scheduler =
       makeTaskScheduler<KernelParams>(computeCtx.numTokenTiles, computeCtx.numLocalExperts, hidden, intermediate);
   const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;

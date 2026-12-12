@@ -55,6 +55,12 @@ int jitCall(char* error, size_t capacity, Function&& function) noexcept {
   }
 }
 
+#if defined(MSCCLPP_MEGAMOE_JIT_W8) && MSCCLPP_MEGAMOE_JIT_W8
+constexpr bool IsW8Jit = true;
+#else
+constexpr bool IsW8Jit = false;
+#endif
+
 Config makeConfig(const MegaMoeJitConfigV1* c) {
   if (!c) throw std::invalid_argument("Invalid MegaMoE JIT configuration");
   if (c->combineRouteWeights != 0 && c->combineRouteWeights != 1)
@@ -69,8 +75,8 @@ Config makeConfig(const MegaMoeJitConfigV1* c) {
                 c->topK,
                 c->smMargin,
                 c->gateUpClamp,
-                WeightDtype::Mxfp4,
-                static_cast<ActivationDtype>(c->activationDtype),
+                IsW8Jit ? WeightDtype::Mxfp8 : WeightDtype::Mxfp4,
+                IsW8Jit ? ActivationDtype::Bf16 : static_cast<ActivationDtype>(c->activationDtype),
                 c->activationScale,
                 bool(c->combineRouteWeights),
                 bool(c->computeOnly)};
@@ -130,8 +136,14 @@ int jitLaunchDirect(void* plan, const void* input, const uint8_t* inputScales, c
                     size_t capacity) noexcept {
   return jitCall(error, capacity, [&] {
     if (!plan) throw std::invalid_argument("Invalid MegaMoE JIT launch");
+#if defined(MSCCLPP_MEGAMOE_JIT_W8) && MSCCLPP_MEGAMOE_JIT_W8
+    (void)inputScales;
+    launchW8A16(*static_cast<JitPlan*>(plan), ids, scores, tokens, output, reinterpret_cast<cudaStream_t>(stream),
+                kernelEntrySignal, input);
+#else
     launchW4A8(*static_cast<JitPlan*>(plan), input, ids, scores, tokens, output, reinterpret_cast<cudaStream_t>(stream),
                kernelEntrySignal, inputScales);
+#endif
   });
 }
 
@@ -148,22 +160,22 @@ const MegaMoeJitApiV1 JitApi = [] {
   api.configBytes = sizeof(MegaMoeJitConfigV1);
   api.weightsBytes = sizeof(MegaMoeJitWeightsV1);
   api.layoutBytes = sizeof(MegaMoeJitLayoutV1);
-  api.tileM = W4TileM;
-  api.tileN = W4TileN;
-  api.tileK = W4TileK;
-  api.loadStages = W4LoadStages;
-  api.clusterSize = W4ClusterSize;
-  api.accumulatorStages = 2;
+  api.tileM = IsW8Jit ? 256 : W4TileM;
+  api.tileN = IsW8Jit ? W8TileN : W4TileN;
+  api.tileK = IsW8Jit ? 128 : W4TileK;
+  api.loadStages = IsW8Jit ? W8LoadStages : W4LoadStages;
+  api.clusterSize = IsW8Jit ? 2 : W4ClusterSize;
+  api.accumulatorStages = IsW8Jit ? W8AccumStages : 2;
   api.architecture = 1000;
-  api.numWarps = W4NumWarps;
-  api.transferRegisters = W4TransferRegisters;
-  api.loadWarps = W4LoadWarps;
-  api.epilogueTokens = W4EpilogueTokens;
-  api.epilogueWarps = W4EpilogueWarps;
-  api.epilogueRegisters = W4EpilogueRegisters;
-  api.dispatchChunk = W4DispatchChunk;
-  api.dispatchWarps = W4DispatchWarps;
-  api.dispatchStages = W4DispatchStages;
+  api.numWarps = IsW8Jit ? 16 : W4NumWarps;
+  api.transferRegisters = IsW8Jit ? 32 : W4TransferRegisters;
+  api.loadWarps = IsW8Jit ? 2 : W4LoadWarps;
+  api.epilogueTokens = IsW8Jit ? 32 : W4EpilogueTokens;
+  api.epilogueWarps = IsW8Jit ? 4 : W4EpilogueWarps;
+  api.epilogueRegisters = IsW8Jit ? 224 : W4EpilogueRegisters;
+  api.dispatchChunk = IsW8Jit ? W8DispatchChunk : W4DispatchChunk;
+  api.dispatchWarps = IsW8Jit ? 4 : W4DispatchWarps;
+  api.dispatchStages = IsW8Jit ? W8DispatchStages : W4DispatchStages;
   std::memcpy(api.kernelId, JitId, sizeof(JitId));
   api.preflight = jitPreflight;
   api.packWeights = jitPack;
@@ -180,10 +192,17 @@ extern "C" __attribute__((visibility("default"))) const MegaMoeJitApiV1* mscclpp
 }
 
 extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_fixed_token_count_v1() {
-  return int(mscclpp::megamoe::W4FixedTokenCount);
+  return int(IsW8Jit ? mscclpp::megamoe::W8FixedTokenCount : mscclpp::megamoe::W4FixedTokenCount);
 }
 
 extern "C" __attribute__((visibility("default"))) uint32_t mscclpp_megamoe_jit_optimization_flags_v1() {
+  if constexpr (IsW8Jit) {
+    return (mscclpp::megamoe::W8ExpertMajorTasks ? MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS : 0u) |
+           (mscclpp::megamoe::W8CacheWeights ? MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS : 0u) |
+           (mscclpp::megamoe::W8AdaptiveCacheWeights ? MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS : 0u) |
+           (mscclpp::megamoe::W8BalancedTokenTiles ? MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_TILES : 0u) |
+           (mscclpp::megamoe::W8SpreadClusterScheduling ? MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING : 0u);
+  }
   return (mscclpp::megamoe::W4ExpertMajorTasks ? MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS : 0u) |
          (mscclpp::megamoe::W4CacheWeights ? MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS : 0u) |
          (mscclpp::megamoe::W4AdaptiveCacheWeights ? MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS : 0u) |
@@ -192,6 +211,12 @@ extern "C" __attribute__((visibility("default"))) uint32_t mscclpp_megamoe_jit_o
          (mscclpp::megamoe::W4SpreadClusterScheduling ? MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING : 0u) |
          (mscclpp::megamoe::W4BulkReduceCombine ? MSCCLPP_MEGAMOE_JIT_BULK_REDUCE_COMBINE : 0u);
 }
+
+#if defined(MSCCLPP_MEGAMOE_JIT_W8) && MSCCLPP_MEGAMOE_JIT_W8
+extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_w8_transform_stages_v1() {
+  return mscclpp::megamoe::W8TransformStages;
+}
+#endif
 
 extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_launch_direct_v1(
     void* plan, const void* input, const uint8_t* inputScales, const int32_t* topkIds, const float* topkWeights,

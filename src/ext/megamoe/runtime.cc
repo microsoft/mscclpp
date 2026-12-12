@@ -116,10 +116,24 @@ bool validW4Metadata(const MegaMoeJitApiV1& api) {
          registerUse <= threads * 128;
 }
 
+bool validW8Metadata(const MegaMoeJitApiV1& api, int transformStages) {
+  const bool tileN = api.tileN == 128 || api.tileN == 160 || api.tileN == 192;
+  const bool dispatchChunk = api.dispatchChunk == 512 || api.dispatchChunk == 1024 || api.dispatchChunk == 2048 ||
+                             api.dispatchChunk == 2560 || api.dispatchChunk == 3072 || api.dispatchChunk == 4096;
+  return api.clusterSize == 2 && api.tileM == 256 && tileN && api.tileK == 128 && api.loadStages >= 2 &&
+         api.loadStages <= 6 && transformStages >= 2 && transformStages <= 4 && api.accumulatorStages >= 2 &&
+         api.accumulatorStages <= 3 && api.accumulatorStages * api.tileN + transformStages * 64 <= 512 &&
+         api.numWarps == 16 && api.transferRegisters == 32 && api.loadWarps == 2 && api.epilogueTokens == 32 &&
+         api.epilogueWarps == 4 && api.epilogueRegisters == 224 && dispatchChunk && api.dispatchWarps == 4 &&
+         (api.dispatchStages == 1 || api.dispatchStages == 2);
+}
+
 struct JitModule {
   void* handle = nullptr;
   const MegaMoeJitApiV1* api = nullptr;
   MegaMoeJitLaunchDirectV1 launchDirect = nullptr;
+  WeightDtype weightDtype = WeightDtype::Mxfp4;
+  int transformStages = 0;
   bool fixedTokenCount = false;
   uint32_t optimizationFlags = 0;
 
@@ -140,41 +154,48 @@ struct JitModule {
     const auto* api = entry();
     if (!api || api->abiVersion != MSCCLPP_MEGAMOE_JIT_ABI_VERSION || api->structBytes != sizeof(MegaMoeJitApiV1))
       throw std::invalid_argument("MegaMoE JIT module ABI version or function-table size mismatch");
+    (void)dlerror();
+    auto w8Transform = reinterpret_cast<int (*)()>(dlsym(handle, MSCCLPP_MEGAMOE_JIT_W8_TRANSFORM_STAGES_ENTRYPOINT));
+    const bool isW8 = (dlerror() == nullptr) && (w8Transform != nullptr);
+    weightDtype = isW8 ? WeightDtype::Mxfp8 : WeightDtype::Mxfp4;
+    transformStages = isW8 ? w8Transform() : 0;
     if (api->configBytes != sizeof(MegaMoeJitConfigV1) || api->weightsBytes != sizeof(MegaMoeJitWeightsV1) ||
-        api->layoutBytes != sizeof(MegaMoeJitLayoutV1) || api->accumulatorStages != 2 || api->architecture != 1000)
+        api->layoutBytes != sizeof(MegaMoeJitLayoutV1) || (!isW8 && api->accumulatorStages != 2) ||
+        api->architecture != 1000)
       throw std::invalid_argument("MegaMoE JIT module metadata does not match the native ABI");
     const size_t idLen = strnlen(api->kernelId, MSCCLPP_MEGAMOE_JIT_ID_CAPACITY);
     if (idLen != MSCCLPP_MEGAMOE_JIT_ID_CAPACITY - 1 || !validKernelId(std::string(api->kernelId, idLen)))
       throw std::invalid_argument("MegaMoE JIT module declares an invalid kernel_id");
-    if (!validW4Metadata(*api))
+    if (isW8 ? !validW8Metadata(*api, transformStages) : !validW4Metadata(*api))
       throw std::invalid_argument("MegaMoE JIT module declares an unsupported specialization policy");
     (void)dlerror();
     auto routing = reinterpret_cast<int (*)()>(dlsym(handle, MSCCLPP_MEGAMOE_JIT_FIXED_TOKEN_COUNT_ENTRYPOINT));
     const char* routingError = dlerror();
     if (routingError || !routing)
-      throw std::invalid_argument("MegaMoE W4A8 JIT module is missing routing policy metadata; recompile it");
+      throw std::invalid_argument("MegaMoE JIT module is missing routing policy metadata; recompile it");
     int fixed = routing();
     if (fixed != 0 && fixed != 1)
-      throw std::invalid_argument("MegaMoE W4A8 JIT module declares an invalid fixed-token policy");
+      throw std::invalid_argument("MegaMoE JIT module declares an invalid fixed-token policy");
     fixedTokenCount = bool(fixed);
     (void)dlerror();
     auto optimizations =
         reinterpret_cast<uint32_t (*)()>(dlsym(handle, MSCCLPP_MEGAMOE_JIT_OPTIMIZATION_FLAGS_ENTRYPOINT));
     const char* optimizationError = dlerror();
     if (optimizationError || !optimizations)
-      throw std::invalid_argument("MegaMoE W4A8 JIT module is missing optimization policy metadata; recompile it");
+      throw std::invalid_argument("MegaMoE JIT module is missing optimization policy metadata; recompile it");
     optimizationFlags = optimizations();
-    constexpr uint32_t SupportedOptimizationFlags =
+    constexpr uint32_t W8OptimizationFlags =
         MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS | MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS |
         MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS | MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_TILES |
-        MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE | MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING |
-        MSCCLPP_MEGAMOE_JIT_BULK_REDUCE_COMBINE;
-    if (optimizationFlags & ~SupportedOptimizationFlags)
-      throw std::invalid_argument("MegaMoE W4A8 JIT module declares unsupported optimization flags");
+        MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING;
+    constexpr uint32_t W4OptimizationFlags =
+        W8OptimizationFlags | MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE | MSCCLPP_MEGAMOE_JIT_BULK_REDUCE_COMBINE;
+    if (optimizationFlags & ~(isW8 ? W8OptimizationFlags : W4OptimizationFlags))
+      throw std::invalid_argument("MegaMoE JIT module declares unsupported optimization flags");
     if ((optimizationFlags & MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS) &&
         (optimizationFlags & MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS))
-      throw std::invalid_argument("MegaMoE W4A8 static and adaptive weight caching are mutually exclusive");
-    if ((optimizationFlags & MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE) &&
+      throw std::invalid_argument("MegaMoE static and adaptive weight caching are mutually exclusive");
+    if (!isW8 && (optimizationFlags & MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE) &&
         !(api->dispatchWarps >= 4 && api->epilogueTokens == 32 && api->epilogueWarps == 4 &&
           api->numWarps - (api->epilogueWarps + 4 + api->dispatchWarps) >= 4))
       throw std::invalid_argument(
@@ -185,7 +206,7 @@ struct JitModule {
         reinterpret_cast<MegaMoeJitLaunchDirectV1>(dlsym(handle, MSCCLPP_MEGAMOE_JIT_LAUNCH_DIRECT_ENTRYPOINT));
     const char* launchError = dlerror();
     if (launchError || !launchDirect)
-      throw std::invalid_argument("MegaMoE W4A8 JIT module is missing the direct launch entrypoint; recompile it");
+      throw std::invalid_argument("MegaMoE JIT module is missing the direct launch entrypoint; recompile it");
     if (!api->preflight || !api->packWeights || !api->createPlan || !api->destroyPlan || !api->launch)
       throw std::invalid_argument("MegaMoE JIT module has an incomplete function table");
     this->api = api;
@@ -382,12 +403,14 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
       p.workspaceBytes = getPrivateWorkspaceBytes(c);
       p.resources = preflightKernel(c);
     } else {
-      if (c.weightDtype != WeightDtype::Mxfp4)
-        throw std::invalid_argument("MegaMoE W4A8 JIT module requires weightDtype=Mxfp4");
       // Even rejected modules must stay mapped until Impl synchronizes: CUDA
       // may still have deferred registration work referencing their host stubs.
       p.module = std::make_shared<JitModule>();
       p.module->load(kernelPath);
+      if (p.module->weightDtype != c.weightDtype)
+        throw std::invalid_argument(p.module->weightDtype == WeightDtype::Mxfp8
+                                        ? "MegaMoE W8A16 JIT module requires weightDtype=Mxfp8"
+                                        : "MegaMoE W4A8 JIT module requires weightDtype=Mxfp4");
       p.kernelId = p.module->api->kernelId;
       const auto config = jitConfig(c);
       MegaMoeJitLayoutV1 layout{};
@@ -540,17 +563,18 @@ int MegaMoeContext::kernelClusterSize() const {
 }
 int MegaMoeContext::kernelTileN() const {
   if (impl_->module) return impl_->module->api->tileN;
-  return W4TileN;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4TileN : W8TileN;
 }
 int MegaMoeContext::kernelTileK() const {
   if (impl_->module) return impl_->module->api->tileK;
-  return W4TileK;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4TileK : 128;
 }
 int MegaMoeContext::kernelLoadStages() const {
   if (impl_->module) return impl_->module->api->loadStages;
   return config().weightDtype == WeightDtype::Mxfp4 ? W4LoadStages : W8LoadStages;
 }
 int MegaMoeContext::kernelTransformStages() const {
+  if (impl_->module) return impl_->module->transformStages;
   return config().weightDtype == WeightDtype::Mxfp4 ? 0 : W8TransformStages;
 }
 int MegaMoeContext::kernelNumWarps() const {
@@ -579,7 +603,7 @@ int MegaMoeContext::kernelEpilogueRegisters() const {
 }
 int MegaMoeContext::kernelDispatchChunk() const {
   if (impl_->module) return impl_->module->api->dispatchChunk;
-  return W4DispatchChunk;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4DispatchChunk : W8DispatchChunk;
 }
 int MegaMoeContext::kernelDispatchWarps() const {
   if (impl_->module) return impl_->module->api->dispatchWarps;
@@ -591,23 +615,23 @@ int MegaMoeContext::kernelDispatchStages() const {
 }
 bool MegaMoeContext::kernelFixedTokenCount() const {
   if (impl_->module) return impl_->module->fixedTokenCount;
-  return config().weightDtype == WeightDtype::Mxfp4 ? W4FixedTokenCount : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4FixedTokenCount : W8FixedTokenCount;
 }
 bool MegaMoeContext::kernelExpertMajorTasks() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS) != 0;
-  return config().weightDtype == WeightDtype::Mxfp4 ? W4ExpertMajorTasks : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4ExpertMajorTasks : W8ExpertMajorTasks;
 }
 bool MegaMoeContext::kernelCacheWeights() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS) != 0;
-  return config().weightDtype == WeightDtype::Mxfp4 ? W4CacheWeights : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4CacheWeights : W8CacheWeights;
 }
 bool MegaMoeContext::kernelAdaptiveCacheWeights() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS) != 0;
-  return config().weightDtype == WeightDtype::Mxfp4 ? W4AdaptiveCacheWeights : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4AdaptiveCacheWeights : W8AdaptiveCacheWeights;
 }
 bool MegaMoeContext::kernelBalancedTokenTiles() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_TILES) != 0;
-  return config().weightDtype == WeightDtype::Mxfp4 ? W4BalancedTokenTiles : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4BalancedTokenTiles : W8BalancedTokenTiles;
 }
 bool MegaMoeContext::kernelOffloadOutputStore() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE) != 0;
@@ -615,7 +639,7 @@ bool MegaMoeContext::kernelOffloadOutputStore() const {
 }
 bool MegaMoeContext::kernelSpreadClusterScheduling() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING) != 0;
-  return config().weightDtype == WeightDtype::Mxfp4 ? W4SpreadClusterScheduling : false;
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4SpreadClusterScheduling : W8SpreadClusterScheduling;
 }
 bool MegaMoeContext::kernelBulkReduceCombine() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_BULK_REDUCE_COMBINE) != 0;

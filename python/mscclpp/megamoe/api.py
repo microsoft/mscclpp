@@ -179,7 +179,7 @@ class MegaMoE:
             )
         import torch
         from mscclpp import _mscclpp
-        from .jit import CompiledKernel, W4A8KernelConfig, compile_kernel, load_cached_kernel
+        from .jit import CompiledKernel, W4A8KernelConfig, W8A16KernelConfig, compile_kernel, load_cached_kernel
 
         if not torch.cuda.is_available() or torch.version.hip:
             raise RuntimeError("Native MegaMoE requires NVIDIA CUDA and an SM100-family GPU; ROCm is unsupported")
@@ -193,16 +193,32 @@ class MegaMoE:
                 raise RuntimeError("Construct MegaMoE before CUDA Graph capture")
         self._validate_weights(fc1, fc1_scale, fc2, fc2_scale)
         if kernel is None:
-            kernel = load_cached_kernel("builtin")
-        if not isinstance(kernel, (W4A8KernelConfig, CompiledKernel)):
-            raise TypeError("kernel must be W4A8KernelConfig, CompiledKernel, or None")
-        if config.is_w8a16 and (isinstance(kernel, W4A8KernelConfig) or kernel.key != "builtin"):
+            kernel = load_cached_kernel("builtin", weight_dtype=config.weight_dtype)
+        if not isinstance(kernel, (W4A8KernelConfig, W8A16KernelConfig, CompiledKernel)):
+            raise TypeError("kernel must be W4A8KernelConfig, W8A16KernelConfig, CompiledKernel, or None")
+        selected = kernel if isinstance(kernel, (W4A8KernelConfig, W8A16KernelConfig)) else kernel.config
+        if config.is_w8a16 and (
+            isinstance(kernel, W4A8KernelConfig)
+            or (
+                isinstance(kernel, CompiledKernel)
+                and isinstance(kernel.config, W4A8KernelConfig)
+                and kernel.key != "builtin"
+            )
+        ):
             raise ValueError("W4A8KernelConfig requires weight_dtype='mxfp4'")
-        selected = kernel if isinstance(kernel, W4A8KernelConfig) else kernel.config
+        if not config.is_w8a16 and (
+            isinstance(kernel, W8A16KernelConfig)
+            or (
+                isinstance(kernel, CompiledKernel)
+                and isinstance(kernel.config, W8A16KernelConfig)
+                and kernel.key != "builtin"
+            )
+        ):
+            raise ValueError("W8A16KernelConfig requires weight_dtype='mxfp8'")
         cluster_size = 2 if config.is_w8a16 else selected.cluster_size
         if config.sm_margin > torch.cuda.get_device_properties(self.device).multi_processor_count - cluster_size:
             raise ValueError(f"sm_margin must leave at least {cluster_size} SMs for the selected cluster")
-        if isinstance(kernel, W4A8KernelConfig):
+        if isinstance(kernel, (W4A8KernelConfig, W8A16KernelConfig)):
             kernel = compile_kernel(kernel)
         self._kernel = kernel
         native_config = _mscclpp.CppMegaMoeConfig()

@@ -571,6 +571,77 @@ def test_native_w4a8_tile_n256_and_bulk_reduce_combine_option(tmp_path, bulk_red
     del context
 
 
+@pytest.mark.parametrize("tile_n,transform_stages", [(160, 3), (192, 2)])
+def test_native_w8a16_jit_wide_tile_n_and_topk7(tmp_path, tile_n, transform_stages):
+    from mscclpp import Communicator, TcpBootstrap
+    from mscclpp.megamoe import MegaMoE, is_available
+    from mscclpp.megamoe.jit import W8A16KernelConfig, compile_kernel
+
+    torch = pytest.importorskip("torch")
+    if (
+        not is_available()
+        or not torch.cuda.is_available()
+        or torch.version.hip
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))
+    ):
+        pytest.skip("requires native MegaMoE on an SM100-family GPU")
+    policy = W8A16KernelConfig(
+        tile_n=tile_n,
+        load_stages=5,
+        transform_stages=transform_stages,
+        accum_stages=2,
+        dispatch_chunk=2048,
+        dispatch_stages=1,
+        balanced_token_tiles=True,
+        spread_cluster_scheduling=True,
+        adaptive_cache_weights=True,
+        expert_major_tasks=True,
+    )
+    try:
+        kernel = compile_kernel(policy, cache_dir=tmp_path)
+    except FileNotFoundError as exc:
+        pytest.skip(f"requires JIT toolchain: {exc}")
+    device = torch.device("cuda", torch.cuda.current_device())
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    config = _config(
+        world_size=1,
+        max_tokens=220,
+        hidden=4096,
+        intermediate=4608,
+        num_experts=8,
+        top_k=7,
+        sm_margin=sm_count - 16,
+        weight_dtype="mxfp8",
+    )
+    bootstrap = TcpBootstrap.create(0, 1)
+    bootstrap.initialize(TcpBootstrap.create_unique_id())
+    torch.manual_seed(9207)
+    weights = _weights(config, device)
+    context = MegaMoE(config, Communicator(bootstrap), *weights, kernel=kernel)
+    eff = context.effective_kernel_config
+    assert (eff["tile_n"], eff["transform_stages"], eff["load_stages"], eff["dispatch_chunk"]) == (
+        tile_n,
+        transform_stages,
+        5,
+        2048,
+    )
+    assert eff["balanced_token_tiles"] is True and eff["spread_cluster_scheduling"] is True
+    assert eff["adaptive_cache_weights"] is True and eff["expert_major_tasks"] is True
+    inputs = torch.randn((220, 4096), device=device, dtype=torch.bfloat16).mul_(0.125)
+    base_ids = torch.arange(220, device=device, dtype=torch.int32).unsqueeze(1)
+    ids = (base_ids + torch.arange(7, device=device, dtype=torch.int32).unsqueeze(0)).remainder(8).contiguous()
+    scores = torch.rand((220, 7), device=device, dtype=torch.float32)
+    scores /= scores.sum(dim=-1, keepdim=True)
+    output = torch.empty_like(inputs)
+    for tokens in (220, 193, 160, 97, 33, 1, 0):
+        context(inputs[:tokens], ids[:tokens], scores[:tokens], output=output[:tokens])
+        torch.cuda.synchronize()
+        if tokens > 0:
+            expected = _reference(config, inputs[:tokens], ids[:tokens], scores[:tokens], weights)
+            torch.testing.assert_close(output[:tokens], expected, rtol=0.05, atol=0.02)
+    del context
+
+
 @pytest.mark.parametrize("weight_dtype", ["mxfp4", "mxfp8"])
 def test_native_update_weights_preserves_cuda_graph(weight_dtype):
     from mscclpp import Communicator, TcpBootstrap

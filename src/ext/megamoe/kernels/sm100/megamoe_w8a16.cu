@@ -9,7 +9,7 @@
 
 namespace mscclpp::megamoe {
 
-#if (!defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE) && MSCCLPP_MEGAMOE_TRACE
+#if MSCCLPP_MEGAMOE_TRACE
 extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_w8_trace_reset() {
   return int(resetKernelTrace());
 }
@@ -21,7 +21,7 @@ extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_w8_trace_c
 }
 #endif
 
-template <int Hidden, int Intermediate, int LocalMode = 0,
+template <int Hidden, int Intermediate, int LocalMode = 0, bool FixedTokenCount = false,
           class Parameters = std::conditional_t<LocalMode != 0, W8A16LocalParameters, W8A16Parameters>>
 __global__ __launch_bounds__((KernelLaunchConfig<WeightDtype::Mxfp8, LocalMode != 0>::NumThreads),
                              1) void megaMoeW8A16(__grid_constant__ const Parameters parameters, int nTokens,
@@ -43,7 +43,7 @@ __global__ __launch_bounds__((KernelLaunchConfig<WeightDtype::Mxfp8, LocalMode !
   auto pipelines = initW8A16PipelinesAndStorage<Local>(sharedStorage, threadLoc);
 
   // 2. Exchange routes (or synchronize local-expert tiles).
-  const int nTokenTiles = runW8A16RoutingStage<Local>(params, nTokens, ids, scores);
+  const int nTokenTiles = runW8A16RoutingStage<Local, FixedTokenCount>(params, nTokens, ids, scores);
   auto computeCtx = makeW8A16ComputeContext(params, sharedStorage, threadLoc.ctaIdx, nTokenTiles);
 
   // 3. Execute warp-specialized roles.
@@ -75,39 +75,54 @@ __global__ __launch_bounds__((KernelLaunchConfig<WeightDtype::Mxfp8, LocalMode !
 struct W8A16KernelRegistration {
   bool (*matches)(const Config&);
   W8A16KernelEntry<0> routedEntry;
+  W8A16KernelEntry<0> capturedRoutedEntry;
+#if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
   W8A16KernelEntry<1> localEntry;
   W8A16KernelEntry<2> sharedEntry;
+#endif
 };
 
 template <int Hidden, int Intermediate>
 constexpr W8A16KernelRegistration registerW8A16Kernel() {
   static_assert(Hidden >= 4096);
-  return {[](const Config& config) { return config.hidden == Hidden && config.intermediate == Intermediate; },
-          megaMoeW8A16<Hidden, Intermediate, 0>, megaMoeW8A16<Hidden, Intermediate, 1>,
-          megaMoeW8A16<Hidden, Intermediate, 2>};
+  return {
+      [](const Config& config) { return config.hidden == Hidden && config.intermediate == Intermediate; },
+      megaMoeW8A16<Hidden, Intermediate, 0, false>,
+      megaMoeW8A16<Hidden, Intermediate, 0, W8FixedTokenCount>,
+#if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
+      megaMoeW8A16<Hidden, Intermediate, 1, false>,
+      megaMoeW8A16<Hidden, Intermediate, 2, false>,
+#endif
+  };
 }
 
 template <int LocalMode>
-W8A16KernelEntry<LocalMode> w8a16KernelEntry(const Config& config) {
+W8A16KernelEntry<LocalMode> w8a16KernelEntry(const Config& config, bool capturing) {
   static constexpr std::array kernels{registerW8A16Kernel<4096, 4352>(), registerW8A16Kernel<4096, 4608>(),
                                       registerW8A16Kernel<4096, 5120>(), registerW8A16Kernel<4096, 6656>(),
                                       registerW8A16Kernel<5120, 2688>(), registerW8A16Kernel<8192, 4096>(),
                                       registerW8A16Kernel<9216, 4096>(), registerW8A16Kernel<9216, 4608>()};
   for (const auto& kernel : kernels) {
     if (kernel.matches(config)) {
-      if constexpr (LocalMode == 0)
-        return kernel.routedEntry;
-      else if constexpr (LocalMode == 1)
+      if constexpr (LocalMode == 0) {
+        return capturing ? kernel.capturedRoutedEntry : kernel.routedEntry;
+      }
+#if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
+      else if constexpr (LocalMode == 1) {
         return kernel.localEntry;
-      else
+      } else {
         return kernel.sharedEntry;
+      }
+#endif
     }
   }
   throw std::invalid_argument("MegaMoE W8A16 H/I has no compiled specialization");
 }
 
-template W8A16KernelEntry<0> w8a16KernelEntry<0>(const Config&);
-template W8A16KernelEntry<1> w8a16KernelEntry<1>(const Config&);
-template W8A16KernelEntry<2> w8a16KernelEntry<2>(const Config&);
+template W8A16KernelEntry<0> w8a16KernelEntry<0>(const Config&, bool);
+#if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
+template W8A16KernelEntry<1> w8a16KernelEntry<1>(const Config&, bool);
+template W8A16KernelEntry<2> w8a16KernelEntry<2>(const Config&, bool);
+#endif
 
 }  // namespace mscclpp::megamoe

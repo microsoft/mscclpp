@@ -357,8 +357,6 @@ class MoEBenchConfig:
                     f"Unsupported megamoe dtype pair ({self.weight_dtype!r}, {self.activation_dtype!r}); "
                     f"supported: {valid_pairs}"
                 )
-            if self.weight_dtype == "mxfp8" and self.autotune:
-                raise ValueError("--autotune is not supported for MegaMoE W8A16 (weight_dtype='mxfp8')")
             if self.activation_scale is not None:
                 if self.activation_dtype != "fp8_static":
                     raise ValueError("activation_scale is valid only when activation_dtype='fp8_static'")
@@ -443,7 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--autotune",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Enable FlashInfer warmup autotuning, or MegaMoE W4A8 profile lookup with staged online search on miss",
+        help="Enable FlashInfer warmup autotuning, or MegaMoE W4A8/W8A16 online policy search",
     )
     p.add_argument("--graph", choices=("none", "mlp", "layer"), default="layer")
     p.add_argument("--graph-batch", type=int, default=10)

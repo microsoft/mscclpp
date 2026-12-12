@@ -46,6 +46,10 @@ namespace mscclpp::megamoe {
 
 template <bool Local = false>
 struct W8A16CollectiveTypesT {
+  static constexpr int TileN = Local ? 128 : W8TileN;
+  static constexpr int LoadStages = Local ? 5 : W8LoadStages;
+  static constexpr int TransformStages = Local ? 4 : W8TransformStages;
+  static constexpr int AccumStages = Local ? 2 : W8AccumStages;
   static constexpr int NumWarps = Local ? 12 : 16;
   static constexpr int EpilogueWarps = 4;
   static constexpr int EpilogueRegisters = Local ? 232 : 224;
@@ -54,21 +58,21 @@ struct W8A16CollectiveTypesT {
   static constexpr int TransferRegisters = 32;
   static constexpr int LoadWarps = 2;
   static constexpr int EpilogueTokens = 32;
-  static constexpr int DispatchChunk = W4DispatchChunk;
+  static constexpr int DispatchChunk = Local ? 4096 : W8DispatchChunk;
   static constexpr int DispatchWarps = 4;
-  static constexpr int DispatchStages = W8DispatchStages;
-  static constexpr bool ExpertMajorTasks = false;
-  static constexpr bool BalancedTokenTiles = false;
+  static constexpr int DispatchStages = Local ? 2 : W8DispatchStages;
+  static constexpr bool ExpertMajorTasks = Local ? false : W8ExpertMajorTasks;
+  static constexpr bool BalancedTokenTiles = Local ? false : W8BalancedTokenTiles;
   static constexpr bool OffloadOutputStore = false;
-  static constexpr bool SpreadClusterScheduling = false;
+  static constexpr bool SpreadClusterScheduling = Local ? false : W8SpreadClusterScheduling;
   static constexpr bool BulkReduceCombine = false;
   static constexpr bool WeightMxfp4 = false;
   static constexpr bool LocalExpert = Local;
-  static constexpr int EffectiveTileN = 128;
+  static constexpr int EffectiveTileN = TileN;
   static constexpr int BalancedTokenAlignment = 32;
   using WarpSchedule = W8A16WarpSchedule<Local>;
-  using Tiles = TileConfig<128, 128>;
-  using Mainloop = W8A16Mainloop;
+  using Tiles = TileConfig<TileN, 128>;
+  using Mainloop = W8A16MainloopT<TileN, LoadStages, TransformStages, AccumStages, BalancedTokenTiles>;
   using LoadA = typename Mainloop::Load2TransformPipeline;
   using LoadB = typename Mainloop::Load2MmaPipeline;
   using Transform = typename Mainloop::Transform2MmaPipeline;
@@ -138,7 +142,7 @@ using W8A16KernelEntry = void (*)(std::conditional_t<LocalMode != 0, W8A16LocalP
                                   __bfloat16*, uint32_t*, const void*, const int32_t*, const float*);
 
 template <int LocalMode = 0>
-W8A16KernelEntry<LocalMode> w8a16KernelEntry(const Config& config);
+W8A16KernelEntry<LocalMode> w8a16KernelEntry(const Config& config, bool capturing = false);
 
 }  // namespace mscclpp::megamoe
 

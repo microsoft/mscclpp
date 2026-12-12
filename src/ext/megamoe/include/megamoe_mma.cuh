@@ -67,8 +67,9 @@ MSCCLPP_DEVICE_INLINE W8MmaStates<Local> mmaW8A16Tiles(
   auto loadReady = loadPipeline.consumerTryWait(nextLoad, skip);
   ++nextTransform;
   ++nextLoad;
+  using Types = W8A16CollectiveTypesT<Local>;
   accumulatePipeline.producerAcquire(accumulateState);
-  const uint32_t destination = hal::accumulatorStage<128>(accumulators, accumulateState.index());
+  const uint32_t destination = hal::accumulatorStage<Types::EffectiveTileN>(accumulators, accumulateState.index());
   auto currentAccumulate = accumulateState;
   ++accumulateState;
   uint32_t accumulate = 0;
@@ -84,8 +85,8 @@ MSCCLPP_DEVICE_INLINE W8MmaStates<Local> mmaW8A16Tiles(
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
         hal::issueMmaF16(destination, w8WeightAddress(weightBase, currentTransform.index(), k),
-                         w8ActivationDescriptor(activationBase, currentLoad.index(), k), instruction,
-                         k == 0 ? accumulate : 1u);
+                         w8ActivationDescriptor<Types::Mainloop::CtaTileN>(activationBase, currentLoad.index(), k),
+                         instruction, k == 0 ? accumulate : 1u);
       }
     }
     accumulate = 1;
@@ -171,7 +172,7 @@ MSCCLPP_DEVICE_INLINE void runW8A16MmaRole(const KernelParams& params, int nToke
     typename LoadB::PipelineState bState;
     typename Transform::PipelineState tState;
     auto cState = hal::producerStartState<Accumulate>();
-    const uint32_t weightBase = W8A16Mainloop::weightTmemBase(accumulators);
+    const uint32_t weightBase = W8A16CollectiveTypesT<Local>::Mainloop::weightTmemBase(accumulators);
     const uint32_t activationBase = static_cast<uint32_t>(__cvta_generic_to_shared(sharedStorage.tensors.smem_B));
     const auto scheduler = makeTaskScheduler<KernelParams>(nTokenTiles, nLocalExperts, hidden, intermediate);
     const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;

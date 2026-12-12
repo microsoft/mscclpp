@@ -569,7 +569,8 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
   constexpr bool OffloadOutput = UseOutputOffload<Schedule, LocalMode, KernelParams>;
   int warpIdx = threadIdx.x / WARP_SIZE;
   int laneIdx = threadIdx.x % WARP_SIZE;
-  static_assert(CtaTileM == 128 && (KernelTileN == 128 || KernelTileN == 192 || KernelTileN == 256));
+  static_assert(CtaTileM == 128 &&
+                (KernelTileN == 128 || KernelTileN == 160 || KernelTileN == 192 || KernelTileN == 256));
   const uint32_t matrix = hal::accumulatorStage<KernelParams::Collective::EffectiveTileN>(accumulators, state.index());
   traceKernel(KernelTracePhase::EpilogueReady, true, int(task.isFc1));
   pipeline.consumerWait(state);
