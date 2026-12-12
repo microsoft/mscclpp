@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -8,13 +9,16 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mscclpp/errors.hpp>
 #include <mscclpp/utils.hpp>
 #include <thread>
+#include <vector>
 
 #include "../framework.hpp"
 #include "socket.h"
+#include "unix_socket.hpp"
 #include "utils_internal.hpp"
 
 namespace {
@@ -195,4 +199,55 @@ TEST(Socket, BlockedReceiverShutdownJoinCloseIsBounded) {
     ASSERT_TRUE(localShutdownResult);
     ASSERT_LT(shutdownLatency.count(), MaxShutdownLatency.count());
   }
+}
+
+TEST(UnixSocket, ConcurrentFdRequests) {
+  auto& server = mscclpp::UnixSocketServer::instance();
+  auto& client = mscclpp::UnixSocketClient::instance();
+  int ends[2] = {-1, -1};
+  ASSERT_EQ(pipe(ends), 0);
+
+  struct CleanupGuard {
+    mscclpp::UnixSocketServer& server;
+    mscclpp::UnixSocketClient& client;
+    int (&ends)[2];
+    bool started = false;
+    bool registered = false;
+    ~CleanupGuard() {
+      client.reset();
+      for (int fd : ends) {
+        if (fd != -1) {
+          if (registered) server.unregisterFd(fd);
+          ::close(fd);
+        }
+      }
+      if (started) server.stop();
+    }
+  } guard{server, client, ends};
+
+  server.start();
+  guard.started = true;
+  for (int fd : ends) server.registerFd(fd);
+  guard.registered = true;
+
+  const auto path = server.getSocketPath();
+  ASSERT_FALSE(path.empty());
+
+  std::atomic<int> mismatches{0};
+  std::vector<std::future<void>> requests;
+  for (int i = 0; i < 4; ++i) {
+    requests.emplace_back(std::async(std::launch::async, [&, end = i % 2] {
+      const int expectedMode = end == 0 ? O_RDONLY : O_WRONLY;
+      for (int round = 0; round < 32; ++round) {
+        int fd = client.requestFd(path, ends[end]);
+        int flags = ::fcntl(fd, F_GETFL);
+        ::close(fd);
+        if (flags < 0 || (flags & O_ACCMODE) != expectedMode) {
+          mismatches.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }));
+  }
+  for (auto& request : requests) request.get();
+  EXPECT_EQ(mismatches.load(), 0);
 }

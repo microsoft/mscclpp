@@ -10,11 +10,12 @@
 
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <mscclpp/errors.hpp>
 #include <vector>
 
-#include "debug.h"
+#include "logger.hpp"
 
 namespace mscclpp {
 
@@ -26,10 +27,10 @@ void sendAll(int fd, const void* buffer, size_t size) {
   const char* data = static_cast<const char*>(buffer);
   size_t written = 0;
   while (written < size) {
-    ssize_t sent = send(fd, data + written, size - written, 0);
+    ssize_t sent = send(fd, data + written, size - written, MSG_NOSIGNAL);
     if (sent < 0) {
       if (errno == EINTR) continue;
-      throw SysError("send() on unix socket failed", errno);
+      THROW(NET, SysError, errno, "send() on unix socket failed");
     }
     written += static_cast<size_t>(sent);
   }
@@ -40,9 +41,12 @@ void recvAll(int fd, void* buffer, size_t size) {
   size_t received = 0;
   while (received < size) {
     ssize_t n = ::recv(fd, data + received, size - received, 0);
-    if (n <= 0) {
+    if (n < 0) {
       if (errno == EINTR) continue;
-      throw SysError("recv() on unix socket failed", errno);
+      THROW(NET, SysError, errno, "recv() on unix socket failed");
+    }
+    if (n == 0) {
+      THROW(NET, Error, ErrorCode::RemoteError, "Unix socket peer closed before sending complete data");
     }
     received += static_cast<size_t>(n);
   }
@@ -73,7 +77,7 @@ void sendStatusAndFd(int sockFd, int status, int fdToSend) {
 
   ssize_t bytes = ::sendmsg(sockFd, &msg, 0);
   if (bytes < 0) {
-    throw SysError("sendmsg() on unix socket failed", errno);
+    THROW(NET, SysError, errno, "sendmsg() on unix socket failed");
   }
 }
 
@@ -87,7 +91,7 @@ UnixSocketServer& UnixSocketServer::instance() {
 std::string UnixSocketServer::generateSocketPath(int socketId) {
   std::string path = "/tmp/mscclpp_bootstrap_" + std::to_string(socketId) + ".sock";
   if (path.size() > kUnixPathMax) {
-    throw Error("Generated unix socket path is too long: " + path, ErrorCode::InternalError);
+    THROW(NET, Error, ErrorCode::InternalError, "Generated unix socket path is too long: ", path);
   }
   return path;
 }
@@ -101,7 +105,7 @@ void UnixSocketServer::start() {
 
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) {
-    throw SysError("socket() failed for unix domain socket", errno);
+    THROW(NET, SysError, errno, "socket() failed for unix domain socket");
   }
 
   std::string socketPath = generateSocketPath(getpid());
@@ -114,14 +118,14 @@ void UnixSocketServer::start() {
   if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
     int err = errno;
     ::close(fd);
-    throw SysError("bind() failed for unix socket, sock path: " + socketPath, err);
+    THROW(NET, SysError, err, "bind() failed for unix socket, sock path: ", socketPath);
   }
 
   if (listen(fd, SOMAXCONN) < 0) {
     int err = errno;
     ::close(fd);
     unlink(socketPath.c_str());
-    throw SysError("listen() failed for unix socket, sock path: " + socketPath, err);
+    THROW(NET, SysError, err, "listen() failed for unix socket, sock path: ", socketPath);
   }
 
   listenUnixSockFd_ = fd;
@@ -133,7 +137,7 @@ void UnixSocketServer::start() {
       if (abortFlag_ && *abortFlag_) {
         return;
       }
-      WARN("Unix socket server main loop exited with exception: %s", e.what());
+      WARN(NET, "Unix socket server main loop exited with exception: ", e.what());
       throw e;
     }
   });
@@ -142,7 +146,7 @@ void UnixSocketServer::start() {
 void UnixSocketServer::stop() {
   *abortFlag_ = 1;
   if (mainThread_.joinable()) {
-    INFO(MSCCLPP_INIT, "Stopping unix socket server");
+    INFO(NET, "Stopping unix socket server");
     mainThread_.join();
   }
   ::close(listenUnixSockFd_);
@@ -153,17 +157,17 @@ void UnixSocketServer::stop() {
 }
 
 int UnixSocketServer::registerFd(int fd) {
-  INFO(MSCCLPP_P2P, "Registered fd %d", fd);
+  INFO(NET, "Registered fd ", fd);
   std::lock_guard<std::mutex> lock(mutex_);
   if (fdSet_.count(fd) != 0) {
-    throw Error("Fd is already registered: " + std::to_string(fd), ErrorCode::InvalidUsage);
+    THROW(NET, Error, ErrorCode::InvalidUsage, "Fd is already registered: ", fd);
   }
   fdSet_.insert(fd);
   return fd;
 }
 
 void UnixSocketServer::unregisterFd(int fd) {
-  INFO(MSCCLPP_P2P, "Unregistered fd %d", fd);
+  INFO(NET, "Unregistered fd ", fd);
   std::lock_guard<std::mutex> lock(mutex_);
   fdSet_.erase(fd);
 }
@@ -191,8 +195,9 @@ void UnixSocketServer::mainLoop(int listenUnixSockFd) {
       if (abortFlag_ && *abortFlag_) {
         break;
       }
-      WARN("poll() failed on unix socket server: %s", std::strerror(errno));
-      throw SysError("poll() failed on unix socket server", errno);
+      const int err = errno;
+      WARN(NET, "poll() failed on unix socket server: ", std::strerror(err));
+      THROW(NET, SysError, err, "poll() failed on unix socket server");
     }
     if (rc == 0) {
       continue;
@@ -203,9 +208,8 @@ void UnixSocketServer::mainLoop(int listenUnixSockFd) {
       if (abortFlag_ && *abortFlag_) {
         break;
       }
-      throw Error(
-          std::string("Unexpected event on unix socket listen fd: revents=0x") + std::to_string(listenPfd.revents),
-          ErrorCode::InternalError);
+      THROW(NET, Error, ErrorCode::InternalError, "Unexpected event on unix socket listen fd: revents=0x",
+            listenPfd.revents);
     }
 
     if (listenPfd.revents & POLLIN) {
@@ -216,8 +220,9 @@ void UnixSocketServer::mainLoop(int listenUnixSockFd) {
         if (abortFlag_ && *abortFlag_) {
           break;
         }
-        WARN("accept() failed for unix socket: %s", std::strerror(errno));
-        throw SysError("accept() failed for unix socket", errno);
+        const int err = errno;
+        WARN(NET, "accept() failed for unix socket: ", std::strerror(err));
+        THROW(NET, SysError, err, "accept() failed for unix socket");
       }
     }
 
@@ -234,8 +239,8 @@ void UnixSocketServer::mainLoop(int listenUnixSockFd) {
           std::lock_guard<std::mutex> lock(mutex_);
           auto it = fdSet_.find(fd);
           if (it == fdSet_.end()) {
-            WARN("Requested fd %d not found, size of fdSet_ is %zu", fd, fdSet_.size());
-            throw Error("Requested fd not found: " + std::to_string(fd), ErrorCode::InvalidUsage);
+            WARN(NET, "Requested fd ", fd, " not found, size of fdSet_ is ", fdSet_.size());
+            THROW(NET, Error, ErrorCode::InvalidUsage, "Requested fd not found: ", fd);
           }
           fdToSend = *it;
         }
@@ -254,6 +259,26 @@ UnixSocketServer::UnixSocketServer() : abortFlagStorage_(new uint32_t(0)), abort
 
 std::string UnixSocketServer::getSocketPath() const { return listenUnixSockPath_; }
 
+struct UnixSocketClient::Connection {
+  struct Response {
+    int status;
+    int fd;
+  };
+
+  std::mutex mutex;
+  int fd = -1;
+
+  ~Connection() { close(); }
+  void close() {
+    if (fd != -1) {
+      ::close(fd);
+      fd = -1;
+    }
+  }
+  void open(const std::string& socketPath);
+  Response request(uint32_t fdId);
+};
+
 UnixSocketClient& UnixSocketClient::instance() {
   static UnixSocketClient client;
   return client;
@@ -261,56 +286,60 @@ UnixSocketClient& UnixSocketClient::instance() {
 
 void UnixSocketClient::reset() {
   std::lock_guard<std::mutex> lock(mutex_);
-  for (const auto& pair : cachedFds_) {
-    ::close(pair.second);
-  }
-  cachedFds_.clear();
+  connections_.clear();
 }
 
-UnixSocketClient::~UnixSocketClient() { reset(); }
-
 int UnixSocketClient::requestFd(const std::string& socketPath, uint32_t fdId) {
-  INFO(MSCCLPP_P2P, "Requesting fdId %u from unix socket server at %s", fdId, socketPath.c_str());
+  INFO(NET, "Requesting fdId ", fdId, " from unix socket server at ", socketPath);
 
-  int connectedFd = -1;
+  std::shared_ptr<Connection> connection;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = cachedFds_.find(socketPath);
-    if (it != cachedFds_.end()) {
-      connectedFd = it->second;
-    }
-  }
-  if (connectedFd != -1) {
-    return requestFdInternal(connectedFd, fdId);
+    auto it = connections_.find(socketPath);
+    if (it == connections_.end()) it = connections_.emplace(socketPath, std::make_shared<Connection>()).first;
+    connection = it->second;
   }
 
-  connectedFd = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (connectedFd < 0) {
-    throw SysError("socket() failed for unix domain socket", errno);
+  // The reply carries an fd, not a request ID. Keep one request in flight per stream.
+  std::lock_guard<std::mutex> lock(connection->mutex);
+  Connection::Response response{-1, -1};
+  try {
+    if (connection->fd == -1) connection->open(socketPath);
+    response = connection->request(fdId);
+  } catch (...) {
+    connection->close();
+    std::lock_guard<std::mutex> cacheLock(mutex_);
+    auto it = connections_.find(socketPath);
+    if (it != connections_.end() && it->second == connection) connections_.erase(it);
+    throw;
   }
+  if (response.status < 0) THROW(NET, SysError, -response.status, "Failed to request fd from unix socket server");
+  return response.fd;
+}
+
+void UnixSocketClient::Connection::open(const std::string& socketPath) {
+  if (socketPath.size() > kUnixPathMax) {
+    THROW(NET, Error, ErrorCode::InvalidUsage, "Unix socket path is too long: ", socketPath);
+  }
+  int sockFd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (sockFd < 0) THROW(NET, SysError, errno, "socket() failed for unix domain socket");
+
   sockaddr_un addr;
   std::memset(&addr, 0, sizeof(addr));
   addr.sun_family = AF_UNIX;
   std::strncpy(addr.sun_path, socketPath.c_str(), sizeof(addr.sun_path) - 1);
 
-  INFO(MSCCLPP_P2P, "Connecting to unix socket server at %s", socketPath.c_str());
-  if (connect(connectedFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-    ::close(connectedFd);
-    throw SysError("connect() failed for unix socket to " + socketPath, errno);
+  INFO(NET, "Connecting to unix socket server at ", socketPath);
+  if (connect(sockFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    const int err = errno;
+    ::close(sockFd);
+    THROW(NET, SysError, err, "connect() failed for unix socket to ", socketPath);
   }
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto [it, inserted] = cachedFds_.emplace(socketPath, connectedFd);
-    if (!inserted) {
-      ::close(it->second);
-      it->second = connectedFd;
-    }
-  }
-  return requestFdInternal(connectedFd, fdId);
+  fd = sockFd;
 }
 
-int UnixSocketClient::requestFdInternal(int connFd, uint32_t fdId) {
-  sendAll(connFd, &fdId, sizeof(fdId));
+UnixSocketClient::Connection::Response UnixSocketClient::Connection::request(uint32_t fdId) {
+  sendAll(fd, &fdId, sizeof(fdId));
 
   struct msghdr msg;
   std::memset(&msg, 0, sizeof(msg));
@@ -322,26 +351,33 @@ int UnixSocketClient::requestFdInternal(int connFd, uint32_t fdId) {
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
 
-  char control[CMSG_SPACE(sizeof(int))];
-  std::memset(control, 0, sizeof(control));
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
   msg.msg_control = control;
   msg.msg_controllen = sizeof(control);
 
-  ssize_t bytes = ::recvmsg(connFd, &msg, 0);
-  if (bytes <= 0) {
-    throw SysError("recvmsg() on unix socket failed", errno);
-  }
+  ssize_t bytes;
+  do {
+    bytes = ::recvmsg(fd, &msg, MSG_WAITALL);
+  } while (bytes < 0 && errno == EINTR);
+  if (bytes < 0) THROW(NET, SysError, errno, "recvmsg() on unix socket failed");
+  if (bytes == 0) THROW(NET, Error, ErrorCode::RemoteError, "Unix socket server closed before replying");
 
-  int receivedFd = -1;
-  if (response != 0) {
-    throw SysError("Failed to request fd from unix socket server", -response);
-  }
   struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-  if (cmsg == nullptr || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
-    throw Error("Did not receive file descriptor over unix socket", ErrorCode::InternalError);
+  int receivedFd = -1;
+  if (cmsg && cmsg->cmsg_len == CMSG_LEN(sizeof(int)) && cmsg->cmsg_level == SOL_SOCKET &&
+      cmsg->cmsg_type == SCM_RIGHTS) {
+    std::memcpy(&receivedFd, CMSG_DATA(cmsg), sizeof(receivedFd));
   }
-  std::memcpy(&receivedFd, CMSG_DATA(cmsg), sizeof(receivedFd));
-  return receivedFd;
+  if (bytes != sizeof(response) || (msg.msg_flags & MSG_CTRUNC) || response == INT_MIN ||
+      (response != 0 && receivedFd != -1)) {
+    if (receivedFd != -1) ::close(receivedFd);
+    THROW(NET, Error, ErrorCode::RemoteError, "Invalid file descriptor response from unix socket server");
+  }
+  if (response < 0) return {response, -1};
+  if (response != 0 || receivedFd == -1) {
+    THROW(NET, Error, ErrorCode::RemoteError, "Did not receive file descriptor over unix socket");
+  }
+  return {0, receivedFd};
 }
 
 }  // namespace mscclpp
