@@ -31,10 +31,10 @@ _JIT_ONLY = pytest.mark.skipif(
 
 def _routing_reference(config, sample, weights):
     """Match the configured quantization and FP32 slot sum, entirely on CPU."""
-    from mscclpp_benchmark.megamoe.benchmark import _reference
+    from .megamoe_helpers import reference_output
 
     assert all(tensor.device.type == "cpu" for tensor in (*sample, *weights))
-    return _reference(config, *sample, weights)
+    return reference_output(config, *sample, weights)
 
 
 def _sample(config, tokens, pattern, *, valid_tokens=None):
@@ -79,11 +79,11 @@ def _sample(config, tokens, pattern, *, valid_tokens=None):
 
 def _host_weights(config):
     import torch
-    from mscclpp_benchmark.megamoe.benchmark import _weights
+    from .megamoe_helpers import make_weights
 
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(3701 + config.rank)
-        return _weights(config, torch.device("cpu"))
+        return make_weights(config, torch.device("cpu"))
 
 
 class _Runtime:

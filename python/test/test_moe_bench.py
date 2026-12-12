@@ -86,7 +86,8 @@ def test_registry_cli_defaults_and_comm_blocks():
     mm = config_from_args(
         p.parse_args(
             "--backend megamoe --weight-dtype mxfp4 --activation-dtype mxfp8 --input-mode direct "
-            "--sm-margin 0 --w4-profile --autotune --bootstrap-retries 2".split()
+            "--sm-margin 0 --w4-profile --w4-profile-out out/w4.json --trace-out out/trace.json.gz "
+            "--autotune --bootstrap-retries 2".split()
         ),
         world_size=8,
         gpus_per_node=8,
@@ -99,7 +100,12 @@ def test_registry_cli_defaults_and_comm_blocks():
         0,
         "",
     )
-    assert mm.autotune is True and mm.bootstrap_retries == 2
+    assert (
+        mm.autotune is True
+        and mm.bootstrap_retries == 2
+        and mm.w4_profile_out == "out/w4.json"
+        and mm.trace_out == "out/trace.json.gz"
+    )
 
 
 def test_config_validation_errors():
@@ -178,6 +184,17 @@ def test_config_validation_errors():
             "finite positive",
         ),
         ({"backend": "megamoe", "bootstrap_retries": 0}, "bootstrap_retries"),
+        ({"backend": "unfused", "trace_out": "trace.json.gz"}, "--backend megamoe"),
+        ({"backend": "unfused", "autotune": True, "w4_profile_out": "out.json"}, "--backend megamoe"),
+        ({"backend": "megamoe", "autotune": False, "w4_profile_out": "out.json"}, "requires --autotune"),
+        (
+            {"backend": "megamoe", "weight_dtype": "mxfp8", "activation_dtype": "bf16", "w4_profile_out": "out.json"},
+            "W8A16",
+        ),
+        (
+            {"backend": "megamoe", "autotune": True, "gate_up_clamp": 7.0, "w4_profile_out": "out.json"},
+            "unclamped",
+        ),
         ({"rtol": -1e-4}, "rtol"),
         ({"atol": float("-inf")}, "atol"),
     ]
@@ -351,3 +368,171 @@ def test_results_kernel_profile_json_and_env(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="MASTER_ADDR"):
         resolve_rendezvous(16, 8, {})
     assert resolve_rendezvous(1, 1, {}) == ("127.0.0.1", "29500")
+
+
+def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
+    from dataclasses import asdict, dataclass
+    from mscclpp_benchmark.moe_bench.backends.megamoe import MegaMoELayer
+    from mscclpp_benchmark.moe_bench.backends.megamoe_autotune import (
+        DEFAULT_SM100_OPTIN_SHARED_BYTES,
+        estimate_w4a8_shared_bytes,
+        format_kernel_label,
+        run_staged_search,
+        stage1_skeleton_candidates,
+        stage2_scheduler_candidates,
+        stage3_cache_candidates,
+    )
+
+    @dataclass(frozen=True)
+    class _StubW4Config:
+        tile_n: int = 128
+        tile_k: int = 128
+        load_stages: int = 8
+        num_warps: int = 16
+        transfer_registers: int = 128
+        load_warps: int = 2
+        epilogue_tokens: int = 32
+        epilogue_warps: int = 4
+        epilogue_registers: int = 224
+        dispatch_chunk: int = 4096
+        dispatch_warps: int = 4
+        dispatch_stages: int = 1
+        fixed_token_count: bool = False
+        expert_major_tasks: bool = False
+        cache_weights: bool = False
+        cluster_size: int = 2
+        adaptive_cache_weights: bool = False
+        balanced_token_tiles: bool = False
+        offload_output_store: bool = False
+        spread_cluster_scheduling: bool = False
+        bulk_reduce_combine: bool = False
+
+    assert estimate_w4a8_shared_bytes(_StubW4Config(tile_n=192, load_stages=6, dispatch_chunk=4096)) == 207872
+    assert estimate_w4a8_shared_bytes(_StubW4Config(tile_n=192, load_stages=7, dispatch_chunk=2560)) == 232448
+    assert (
+        estimate_w4a8_shared_bytes(_StubW4Config(tile_n=256, load_stages=6, dispatch_chunk=2048, dispatch_stages=2))
+        == 227328
+    )
+
+    for hidden in (4096, 5120, 8192, 9216):
+        s1 = stage1_skeleton_candidates(_StubW4Config, hidden, fixed_token_count=True)
+        assert {c.tile_n for c in s1} == {128, 192, 256}
+        assert all(estimate_w4a8_shared_bytes(c) <= DEFAULT_SM100_OPTIN_SHARED_BYTES for c in s1)
+        assert any(c.tile_n == 192 and c.load_stages == 7 for c in s1)
+        assert any(c.tile_n == 256 and c.load_stages == 6 and c.dispatch_stages == 2 for c in s1)
+    assert any(
+        c.tile_n == 192 and c.load_stages == 7 and c.dispatch_chunk == 2560
+        for c in stage1_skeleton_candidates(_StubW4Config, 5120, fixed_token_count=True)
+    )
+
+    s2_dw4 = stage2_scheduler_candidates(_StubW4Config(tile_n=192, load_stages=7, dispatch_chunk=2560))
+    assert len(s2_dw4) == 7
+    s2_dw2 = stage2_scheduler_candidates(_StubW4Config(tile_n=128, load_stages=8, dispatch_warps=2, dispatch_stages=2))
+    assert len(s2_dw2) == 3 and all(not c.offload_output_store for c in s2_dw2)
+    s3 = stage3_cache_candidates(_StubW4Config(tile_n=256, load_stages=6, dispatch_chunk=2048, dispatch_stages=2))
+    assert len(s3) == 5 and all(not c.bulk_reduce_combine for c in s3)
+    assert all(not (c.cache_weights and c.adaptive_cache_weights) for c in s3)
+
+    # Simulate N192 winning stage 1 narrowly, then runner-up N256 + (bal, off, spr) winning stage 2,
+    # and Adaptive Retention winning stage 3 (while one candidate hits a runtime error).
+    def _eval_batch(stage, batch):
+        out = []
+        for cfg in batch:
+            if cfg.tile_n == 128 and cfg.tile_k == 256:
+                out.append(
+                    {
+                        "_config": cfg,
+                        "stage": stage,
+                        "label": format_kernel_label(cfg),
+                        "config": asdict(cfg),
+                        "status": "runtime_error",
+                        "median_us": None,
+                        "p95_us": None,
+                        "cta_count": None,
+                        "shared_bytes": estimate_w4a8_shared_bytes(cfg),
+                        "error": "simulated failure",
+                    }
+                )
+                continue
+            lat = 100.0 if cfg.tile_n == 192 else (103.0 if cfg.tile_n == 256 else 115.0)
+            if (
+                cfg.tile_n == 256
+                and cfg.balanced_token_tiles
+                and cfg.offload_output_store
+                and cfg.spread_cluster_scheduling
+            ):
+                lat = 88.0
+            elif cfg.balanced_token_tiles:
+                lat -= 2.0
+            if cfg.adaptive_cache_weights and not cfg.expert_major_tasks:
+                lat -= 3.0
+            out.append(
+                {
+                    "_config": cfg,
+                    "stage": stage,
+                    "label": format_kernel_label(cfg),
+                    "config": asdict(cfg),
+                    "status": "ok",
+                    "median_us": lat,
+                    "p95_us": lat + 1.0,
+                    "cta_count": 152,
+                    "shared_bytes": estimate_w4a8_shared_bytes(cfg),
+                    "error": None,
+                }
+            )
+        return out
+
+    best, records = run_staged_search(
+        config_cls=_StubW4Config, hidden=5120, fixed_token_count=True, evaluate_batch=_eval_batch
+    )
+    assert (best.tile_n, best.balanced_token_tiles, best.offload_output_store, best.spread_cluster_scheduling) == (
+        256,
+        True,
+        True,
+        True,
+    )
+    assert (
+        best.adaptive_cache_weights is True and best.expert_major_tasks is False and best.bulk_reduce_combine is False
+    )
+    assert records[0]["median_us"] == pytest.approx(85.0)
+    assert any(r["status"] == "runtime_error" for r in records)
+
+    # Verify MegaMoELayer._resolve_w4a8_kernel triggers online autotune on miss when autotune=True.
+    class _Mismatch(Exception):
+        pass
+
+    def _always_miss(*args, **kwargs):
+        raise _Mismatch("no exact entry")
+
+    mm_stub = SimpleNamespace(
+        resolve_w4a8_kernel_config=_always_miss,
+        compile_kernel=lambda kcfg, cache_dir=None: SimpleNamespace(config=kcfg),
+        W4A8KernelProfileMismatchError=_Mismatch,
+    )
+    cfg_auto = _cfg(backend="megamoe", autotune=True, w4_profile="nonexistent.json")
+    layer = MegaMoELayer(cfg_auto, 0, None)
+    layer.mm_config = SimpleNamespace(is_w8a16=False)
+    assert layer._resolve_w4a8_kernel(mm_stub, "NVIDIA GB200") == (None, "needs_autotune")
+
+    layer_strict = MegaMoELayer(_cfg(backend="megamoe", autotune=False, w4_profile="missing.json"), 0, None)
+    layer_strict.mm_config = SimpleNamespace(is_w8a16=False)
+    with pytest.raises(RuntimeError, match="Explicit --w4-profile"):
+        layer_strict._resolve_w4a8_kernel(mm_stub, "NVIDIA GB200")
+
+    # Verify terminal formatting renders autotune top-5 summary and saved path.
+    summary = summarize_run(
+        config_dict=_cfg(backend="megamoe", world_size=2, gpus_per_node=2, autotune=True).to_dict(),
+        per_rank_totals_us=[[85.0, 86.0, 84.0, 85.0], [87.0, 86.0, 88.0, 87.0]],
+        per_rank_phases_us=[None, None],
+        active_tokens_per_rank=[4, 4],
+        traffic=traffic_summary([[4, 4], [4, 4]], [[2, 2], [2, 2]], 2),
+        expert_load=load_summary([4, 4, 4, 4], 2),
+        metadata={
+            "layer_backend": "megamoe",
+            "kernel_selection": "autotuned",
+            "autotune_results": records,
+            "w4_profile_out": str(tmp_path / "profiles.json"),
+        },
+    )
+    text = format_summary(summary)
+    assert "MegaMoE autotune (" in text and "Saved W4A8 profile:" in text

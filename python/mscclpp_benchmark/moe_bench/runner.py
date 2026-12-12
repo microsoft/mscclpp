@@ -418,6 +418,9 @@ def run_benchmark(
                 all_kp, profile_iterations=profile_iters, flush_l2=config.flush_l2
             )
 
+        if config.trace_out and hasattr(backend, "export_trace"):
+            backend.export_trace(config.trace_out, has_layer_graph=has_layer_graph, dist_ops=dist_ops)
+
         reports = dist_ops.all_gather_object({"totals_us": totals_us, "phases_us": phases_us})
         meta = {
             "hostname": platform.node(),

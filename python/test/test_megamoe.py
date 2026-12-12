@@ -16,6 +16,8 @@ from mscclpp.megamoe._quantization import (
 )
 from mscclpp.megamoe.jit import W4A8KernelConfig
 
+from .megamoe_helpers import make_weights as _weights, reference_output as _reference
+
 
 def _config(**overrides):
     fields = dict(rank=0, world_size=4, max_tokens=32, hidden=4096, intermediate=4352, num_experts=64, top_k=7)
@@ -151,25 +153,6 @@ def test_mxfp4_canonical_rounding_and_layout():
         dequantize_mxfp4(values, scales.expand(1, 2))
     with pytest.raises(ValueError, match="divisible by 32"):
         quantize_mxfp4(torch.ones(2, 31))
-
-
-@pytest.mark.parametrize("pattern", ["balanced", "zipf", "zipf_skewed", "hot_experts", "lognormal"])
-def test_benchmark_unbalanced_routing_generation(pattern):
-    torch = pytest.importorskip("torch")
-    from mscclpp_benchmark.megamoe.benchmark import _build_global_expert_counts, _generate_routing
-
-    config = MegaMoEConfig(
-        rank=0, world_size=4, max_tokens=64, hidden=4096, intermediate=6656, num_experts=128, top_k=8
-    )
-    ids, scores = _generate_routing(config, pattern, 1.2, 1234, torch.device("cpu"))
-    assert ids.shape == (64, 8) and ids.dtype == torch.int32
-    assert scores.shape == (64, 8) and scores.dtype == torch.float32
-    assert bool(((ids >= 0) & (ids < 128)).all())
-    assert torch.allclose(scores.sum(dim=-1), torch.ones(64))
-    if pattern != "balanced":
-        counts = _build_global_expert_counts(config, pattern, 1.2, 1234)
-        assert len(counts) == 128 and sum(counts) == 4 * 64 * 8
-        assert max(counts) > min(counts)
 
 
 def test_native_w8a16_local_and_shared_expert_graph():
@@ -348,7 +331,6 @@ def test_native_w4a8_combine_route_weights(
 ):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
-    from mscclpp_benchmark.megamoe.benchmark import _reference, _weights
 
     torch = pytest.importorskip("torch")
     if (
@@ -395,7 +377,6 @@ def test_native_compute_only_graph(weight_dtype):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
     from mscclpp.megamoe._quantization import quantize_mxfp8
-    from mscclpp_benchmark.megamoe.benchmark import _reference, _weights
 
     torch = pytest.importorskip("torch")
     if (
@@ -456,7 +437,6 @@ def test_native_w4a8_jit_tile_n192(tmp_path):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
-    from mscclpp_benchmark.megamoe.benchmark import _reference, _weights
 
     torch = pytest.importorskip("torch")
     if (
@@ -534,7 +514,6 @@ def test_native_w4a8_tile_n256_and_bulk_reduce_combine_option(tmp_path, bulk_red
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
-    from mscclpp_benchmark.megamoe.benchmark import _reference, _weights
 
     torch = pytest.importorskip("torch")
     if (
@@ -596,7 +575,6 @@ def test_native_w4a8_tile_n256_and_bulk_reduce_combine_option(tmp_path, bulk_red
 def test_native_update_weights_preserves_cuda_graph(weight_dtype):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
-    from mscclpp_benchmark.megamoe.benchmark import _reference, _weights
 
     torch = pytest.importorskip("torch")
     if (
@@ -658,7 +636,6 @@ def test_native_update_weights_preserves_cuda_graph(weight_dtype):
 def test_native_weight_views_in_place_migration_and_cuda_graph(weight_dtype):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
-    from mscclpp_benchmark.megamoe.benchmark import _reference, _weights
 
     torch = pytest.importorskip("torch")
     if (
@@ -748,7 +725,7 @@ def test_perfetto_trace_export_and_phase_enum_parity(tmp_path):
     import re
     import numpy as np
 
-    from mscclpp_benchmark.megamoe.trace import (
+    from mscclpp.megamoe.trace import (
         COUNT_FLAG,
         EVENT_DTYPE,
         TOTAL_FLAG,
@@ -802,8 +779,7 @@ def test_native_w4a8_jit_perfetto_trace(tmp_path, monkeypatch):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
-    from mscclpp_benchmark.megamoe.benchmark import _weights
-    from mscclpp_benchmark.megamoe.trace import TraceRecorder, to_perfetto_trace, write_perfetto_trace
+    from mscclpp.megamoe.trace import TraceRecorder, to_perfetto_trace, write_perfetto_trace
 
     torch = pytest.importorskip("torch")
     if (

@@ -149,25 +149,25 @@ the selectable JIT policies.
 
 ## Benchmark
 
-Launch the routed benchmark with `torchrun`:
+Launch the unified MoE benchmark (`mscclpp_benchmark.moe_bench`) with `torchrun`:
 
 ```bash
-torchrun --nproc-per-node=4 -m mscclpp_benchmark.megamoe.benchmark \
-  --tokens 128 --hidden 4096 --intermediate 6656 --experts 128 --top-k 8 \
-  --check
+torchrun --standalone --nproc-per-node=4 -m mscclpp_benchmark.moe_bench \
+  --backend megamoe --weight-dtype mxfp4 --activation-dtype mxfp8 \
+  --tokens 128 --hidden 4096 --intermediate 6656 --experts-per-rank 32 --top-k 8 \
+  --sm-margin 0 --check
 ```
 
-Use `--w4-profile` to select an exact packaged or external W4A8 policy, or
-override configurable `W4A8KernelConfig` fields (such as
-`--load-stages 7 --epilogue-warps 8 --epilogue-registers 208
---transfer-registers 64 --dispatch-chunk 4096 --adaptive-cache-weights`). Use
-`--routing-pattern` (`balanced`, `zipf`, `zipf_skewed`, `hot_experts`, or
-`lognormal` with `--lognormal-sigma`) to benchmark unbalanced expert routing
-distributions. Use `--activation-dtype fp8_static` with optional
-`--activation-scale` to run with per-tensor static-scaled FP8 E4M3 activations
-and FP8 combine, `--weight-dtype mxfp8 --activation-dtype bf16` to run W8A16,
-or `--combine-route-weights` (`MegaMoEConfig(combine_route_weights=True)`) to
-apply routing weights during the combine step rather than in FC1/FC2. To export
-a per-warp Perfetto flame graph (`.json` or `.json.gz` for `ui.perfetto.dev`),
-compile with `NVCC_APPEND_FLAGS=-DMSCCLPP_MEGAMOE_TRACE=1` (with any JIT
-policy) and pass `--trace-out trace.json.gz`.
+Use `--w4-profile` to select an exact packaged or external W4A8 policy, or pass
+`--autotune` (optionally with `--w4-profile-out <path>`) to search W4A8 policies
+online whenever no JSON profile entry matches. Use `--routing` (`balanced`,
+`zipf`, `zipf_skewed`, `hot_experts`, or `lognormal` with `--lognormal-sigma`
+and `--expert-placement balanced`) to benchmark skewed routing distributions.
+Use `--activation-dtype fp8_static` with optional `--activation-scale` for
+static-scaled FP8 E4M3 activations and FP8 combine, `--weight-dtype mxfp8
+--activation-dtype bf16` for W8A16, or `--combine-route-weights` to apply
+routing weights during combine rather than in FC1/FC2. To export a per-warp
+Perfetto flame graph (`.json` or `.json.gz` for `ui.perfetto.dev`), compile with
+`NVCC_APPEND_FLAGS=-DMSCCLPP_MEGAMOE_TRACE=1` (with any JIT policy) and pass
+`--trace-out trace.json.gz`. See `python/mscclpp_benchmark/moe_bench/README.md`
+for the full option list.

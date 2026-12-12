@@ -236,6 +236,19 @@ def format_summary(summary: dict) -> str:
         lines.append(
             f"Correctness [{c['status']}]: max_abs_error={c['max_abs_error']:.4g}, max_tol_frac={c['max_tolerance_fraction']}"
         )
+    meta = summary.get("metadata") or {}
+    if meta.get("autotune_results"):
+        results = meta["autotune_results"]
+        ok = [r for r in results if r.get("status") == "ok"]
+        lines.append(
+            f"MegaMoE autotune ({len(results)} candidates, {len(ok)} ok, selection={meta.get('kernel_selection')}):"
+        )
+        for rank_idx, rec in enumerate(ok[:5], 1):
+            lines.append(f"  #{rank_idx}  {rec['median_us']:7.2f} us  [stage {rec['stage']}]  {rec['label']}")
+        if meta.get("w4_profile_out"):
+            lines.append(f"  Saved W4A8 profile: {meta['w4_profile_out']}")
+    if meta.get("trace_out"):
+        lines.append(f"Perfetto trace: {meta['trace_out']}")
     if summary.get("kernel_profile") is not None:
         kp = summary["kernel_profile"]
         lines.append(f"Kernel profile (Kineto, {kp['profile_iterations']} iters, flush_l2={kp['flush_l2']}):")

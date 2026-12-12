@@ -13,6 +13,7 @@ from typing import Any
 
 from ..config import MoEBenchConfig
 from .base import MoELayerBackend
+from .megamoe_autotune import _dist_all_gather, autotune_w4a8_kernel, save_w4a8_profile_entry
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,7 @@ class _MegaMoEAPI:
     TcpBootstrap: Any
     MegaMoE: Any
     MegaMoEConfig: Any
+    W4A8KernelConfig: Any
     quantize_mxfp4: Any
     quantize_mxfp8: Any
     compile_kernel: Any
@@ -45,7 +47,7 @@ class MegaMoELayer(MoELayerBackend):
     def __init__(self, config: MoEBenchConfig, rank: int, device: Any) -> None:
         super().__init__(config, rank, device)
         self.context = self.bootstrap = self.communicator = self.mm_config = self.layer_graph = None
-        self.inputs = self.ids = self.scores = self.output = self._weights = None
+        self.inputs = self.ids = self.scores = self.output = self._weights = self._kernel = None
         self._active_tokens = config.tokens_per_rank
         self._meta: dict[str, Any] = {}
 
@@ -54,7 +56,7 @@ class MegaMoELayer(MoELayerBackend):
             from mscclpp import Communicator, TcpBootstrap
             from mscclpp.megamoe import MegaMoE, MegaMoEConfig, is_available
             from mscclpp.megamoe._quantization import quantize_mxfp4, quantize_mxfp8
-            from mscclpp.megamoe.jit import compile_kernel
+            from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
             from mscclpp.megamoe.w4a8 import W4A8KernelProfileMismatchError, resolve_w4a8_kernel_config
         except ImportError as exc:
             raise RuntimeError("Backend 'megamoe' requires mscclpp built with MSCCLPP_BUILD_EXT_MEGAMOE=ON.") from exc
@@ -65,6 +67,7 @@ class MegaMoELayer(MoELayerBackend):
             TcpBootstrap=TcpBootstrap,
             MegaMoE=MegaMoE,
             MegaMoEConfig=MegaMoEConfig,
+            W4A8KernelConfig=W4A8KernelConfig,
             quantize_mxfp4=quantize_mxfp4,
             quantize_mxfp8=quantize_mxfp8,
             compile_kernel=compile_kernel,
@@ -72,16 +75,11 @@ class MegaMoELayer(MoELayerBackend):
             W4A8KernelProfileMismatchError=W4A8KernelProfileMismatchError,
         )
 
-    def _resolve_w4a8_kernel(self, mm: _MegaMoEAPI, torch_mod: Any) -> tuple[Any, str]:
+    def _resolve_w4a8_kernel(self, mm: _MegaMoEAPI, device_name: str | None) -> tuple[Any, str]:
         cfg = self.config
         if self.mm_config.is_w8a16 or (cfg.w4_profile is None and not cfg.autotune):
             return None, "builtin_aot"
         explicit_path = bool(cfg.w4_profile)
-        device_name = (
-            torch_mod.cuda.get_device_name(self.device)
-            if hasattr(torch_mod, "cuda") and torch_mod.cuda.is_available()
-            else None
-        )
         try:
             kcfg = mm.resolve_w4a8_kernel_config(
                 self.mm_config,
@@ -90,16 +88,16 @@ class MegaMoELayer(MoELayerBackend):
             )
             kernel = mm.compile_kernel(kcfg, cache_dir=cfg.cache_dir)
             return kernel, ("w4_profile" if explicit_path else "packaged_profile")
-        except mm.W4A8KernelProfileMismatchError as exc:
-            if explicit_path:
-                raise RuntimeError(
-                    f"Explicit --w4-profile {cfg.w4_profile!r} does not match this GPU/workload: {exc}"
-                ) from exc
+        except (mm.W4A8KernelProfileMismatchError, FileNotFoundError) as exc:
             if not cfg.autotune:
+                if explicit_path:
+                    raise RuntimeError(
+                        f"Explicit --w4-profile {cfg.w4_profile!r} does not match this GPU/workload: {exc}"
+                    ) from exc
                 raise RuntimeError(
-                    f"{exc}. Re-run with --autotune to fall back to builtin AOT kernels, or omit --w4-profile."
+                    f"{exc}. Re-run with --autotune to explore W4A8 policies online, or omit --w4-profile."
                 ) from exc
-            return None, "builtin_aot_fallback"
+            return None, "needs_autotune"
 
     def setup(self, inputs, topk_ids, topk_weights, *, active_tokens=None, local_counts=None) -> None:
         mm = self._import_megamoe()
@@ -122,7 +120,10 @@ class MegaMoELayer(MoELayerBackend):
             activation_scale=cfg.activation_scale,
             combine_route_weights=cfg.combine_route_weights,
         )
-        kernel, kernel_selection = self._resolve_w4a8_kernel(mm, torch)
+        device_name = (
+            torch.cuda.get_device_name(self.device) if hasattr(torch, "cuda") and torch.cuda.is_available() else None
+        )
+        kernel, kernel_selection = self._resolve_w4a8_kernel(mm, device_name)
 
         addr, port = os.environ.get("MASTER_ADDR", "127.0.0.1"), cfg.bootstrap_port or (
             int(os.environ.get("MASTER_PORT", "29500")) + 1
@@ -162,6 +163,50 @@ class MegaMoELayer(MoELayerBackend):
                 sfs[e].copy_(sf)
             weights.extend((vals, sfs))
 
+        self.ids = topk_ids[: self._active_tokens].to(torch.int32).contiguous()
+        self.scores = topk_weights[: self._active_tokens].contiguous()
+        self.output = torch.empty_like(inputs[: self._active_tokens])
+
+        autotune_results: list[dict[str, Any]] | None = None
+        if kernel_selection == "needs_autotune":
+            kernel, autotune_results = autotune_w4a8_kernel(
+                mm=mm,
+                mm_config=self.mm_config,
+                bench_config=cfg,
+                communicator=self.communicator,
+                bootstrap=self.bootstrap,
+                weights=weights,
+                raw_inputs=inputs,
+                ids=self.ids,
+                scores=self.scores,
+                output=self.output,
+                active_tokens=self._active_tokens,
+                device=self.device,
+                rank=self.rank,
+            )
+            kernel_selection = "autotuned"
+
+        saved_profile_path: str | None = None
+        if cfg.w4_profile_out is not None and kernel is not None:
+            save_err: str | None = None
+            if self.rank == 0:
+                try:
+                    saved = save_w4a8_profile_entry(
+                        cfg.w4_profile_out,
+                        mm_config=self.mm_config,
+                        kernel_config=kernel.config,
+                        device_name=device_name or "SM100",
+                        routing=cfg.routing,
+                        expert_placement=cfg.expert_placement,
+                    )
+                    saved_profile_path = str(saved)
+                except Exception as exc:
+                    save_err = f"{type(exc).__name__}: {exc}"
+            save_errors = [err for err in _dist_all_gather(cfg.world_size, save_err) if err is not None]
+            if save_errors:
+                raise RuntimeError(f"Rank 0 failed to write --w4-profile-out: {save_errors[0]}")
+
+        self._kernel = kernel
         self.context = mm.MegaMoE(self.mm_config, self.communicator, *weights, kernel=kernel)
         self._weights = weights if cfg.check else None
         self.inputs = inputs[: self._active_tokens]
@@ -169,9 +214,6 @@ class MegaMoELayer(MoELayerBackend):
             direct = self.context.input_view(self._active_tokens)
             direct.copy_(self.inputs)
             self.inputs = direct
-        self.ids = topk_ids[: self._active_tokens].to(torch.int32).contiguous()
-        self.scores = topk_weights[: self._active_tokens].contiguous()
-        self.output = torch.empty_like(self.inputs)
         self._meta = {
             "layer_backend": "megamoe",
             "implementation": "mscclpp-native-cuda-megamoe",
@@ -184,6 +226,8 @@ class MegaMoELayer(MoELayerBackend):
             "workspace_bytes": getattr(self.context, "workspace_bytes", None),
             "kernel_id": getattr(self.context, "kernel_id", None),
             "kernel_config": getattr(self.context, "effective_kernel_config", None),
+            "autotune_results": autotune_results,
+            "w4_profile_out": saved_profile_path,
         }
 
     def refresh_input(self, inputs: Any) -> None:
@@ -222,6 +266,44 @@ class MegaMoELayer(MoELayerBackend):
     def replay_graph(self) -> Any:
         self.layer_graph.replay()
         return self.output
+
+    def export_trace(self, output_path: str, *, has_layer_graph: bool, dist_ops: Any) -> None:
+        import torch
+        from mscclpp.megamoe.trace import TraceRecorder, merge_perfetto_traces, to_perfetto_events, write_perfetto_trace
+
+        kernel_kind = "w8" if self.mm_config.is_w8a16 else "w4"
+        lib_path = None if self._kernel is None or not getattr(self._kernel, "path", "") else self._kernel.path
+        recorder = TraceRecorder(lib_path=lib_path, kernel_kind=kernel_kind)
+        eff = self.context.effective_kernel_config
+        recorder.reset()
+        dist_ops.barrier()
+        if has_layer_graph:
+            self.replay_graph()
+        else:
+            self.run_layer(self.inputs, self.ids, self.scores)
+        torch.cuda.synchronize(self.device)
+        events, counts = recorder.read()
+        local_trace = to_perfetto_events(
+            events,
+            counts,
+            rank=self.rank,
+            kernel_kind=kernel_kind,
+            epilogue_warps=eff["epilogue_warps"],
+            load_warps=eff["load_warps"],
+            dispatch_warps=eff["dispatch_warps"],
+            num_warps=eff["num_warps"],
+        )
+        all_traces = dist_ops.all_gather_object(local_trace)
+        write_err: str | None = None
+        if self.rank == 0:
+            try:
+                saved = write_perfetto_trace(merge_perfetto_traces(all_traces), output_path)
+                self._meta["trace_out"] = str(saved)
+            except Exception as exc:
+                write_err = f"{type(exc).__name__}: {exc}"
+        write_errors = [err for err in dist_ops.all_gather_object(write_err) if err is not None]
+        if write_errors:
+            raise RuntimeError(f"Rank 0 failed to write --trace-out: {write_errors[0]}")
 
     def reference_output(self, inputs, topk_ids, topk_weights):
         import torch

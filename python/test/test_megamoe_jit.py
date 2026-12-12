@@ -5,8 +5,6 @@
 
 import json
 from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
@@ -81,17 +79,6 @@ def test_default_and_tuned_policies_validate():
     wide = jit.W4A8KernelConfig(tile_n=256, load_stages=5, bulk_reduce_combine=True)
     assert wide.tile_n == 256 and wide.load_stages == 5 and wide.bulk_reduce_combine is True
     assert jit.W4A8KernelConfig().bulk_reduce_combine is False
-
-
-def test_benchmark_accepts_tile_n_and_rejects_invalid():
-    result = subprocess.run(
-        [sys.executable, "-m", "mscclpp_benchmark.megamoe.benchmark", "--tile-n", "64"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 2
-    assert "invalid choice: 64" in result.stderr
 
 
 def test_builtin_requires_neither_compiler_nor_gpu(monkeypatch):

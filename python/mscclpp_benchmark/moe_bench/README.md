@@ -50,6 +50,13 @@ torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
   --backend unfused --comm mscclpp-ep --routing lognormal --lognormal-sigma 1.2 \
   --expert-placement balanced --placement-noise 0.15 --tokens 128 --json-output out/eplb.json
 
+# Fused MegaMoE with EPLB-on skewed lognormal routing + online W4A8 autotune (saves winning profile JSON)
+torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
+  --backend megamoe --weight-dtype mxfp4 --activation-dtype mxfp8 \
+  --tokens 512 --hidden 5120 --intermediate 2688 --experts-per-rank 32 --top-k 14 \
+  --routing lognormal --lognormal-sigma 0.85 --expert-placement balanced --placement-noise 0.15 \
+  --sm-margin 0 --autotune --w4-profile-out out/w4a8_profiles.json --json-output out/megamoe_tuned.json
+
 # Multi-node launch via srun or mpirun (export MASTER_ADDR reachable by all nodes)
 MASTER_ADDR=<head-node-ip> MASTER_PORT=29500 \
   srun --nodes=4 --ntasks-per-node=8 python -m mscclpp_benchmark.moe_bench \
@@ -90,8 +97,8 @@ Same-GPU: 26.0% | Same-node: 100.0% | Idle receivers: 0 | Busiest: rank 1 (1.07x
 | `--comm`, `--comm-mode`, `--layout`, `--combine-mode` | `mscclpp-ep`, `latency`, auto, `rank_local_reduce` | `--comm` in `{mscclpp-ep, nccl-ep, deepep}`; `direct_send` requires `mscclpp-ep` + `latency` + `expert_major` or `deepep`; `nccl-ep` throughput requires even `capacity_tokens` and `--graph mlp\|none`; `deepep` supports `rank_major` (default) and `expert_major` |
 | `--dispatch-dtype`, `--combine-dtype`, `--fp8-scale`, `--fp8-input-mode`, `--comm-blocks` | `bf16`, `bf16`, `1.0`, `quantize`, `None` | EP wire-format and grid knobs (non-`bf16` requires `--compute none\|identity`). `fp8_e4m3_static`/`mxfp8_e4m3` require `mscclpp-ep` latency `rank_major` or `deepep` `rank_major`; `--combine-dtype fp8_e4m3_static` requires `mscclpp-ep` latency `rank_major` with static FP8 dispatch; `--fp8-input-mode prequantized` requires `mscclpp-ep` latency `rank_major` static FP8 or `deepep` non-`bf16`; `nccl-ep` `fp8_e4m3` requires latency `expert_major`; `--comm-blocks` accepts `N` or `D,C` for `mscclpp-ep` and scalar `N` (`num_sms`) for `deepep` |
 | `--compute`, `--weight-dtype`, `--activation-dtype` | `flashinfer`, `mxfp4`, `mxfp8` | `--compute` in `{flashinfer, identity, none}`; `megamoe` supports `(mxfp4, mxfp8\|fp8_static)` and `(mxfp8, bf16)` (`--activation-scale` finite `> 0`, `fp8_static` only) |
-| `--input-mode`, `--combine-route-weights` / `--no-combine-route-weights`, `--sm-margin`, `--gate-up-clamp`, `--w4-profile`, `--cache-dir`, `--bootstrap-port`, `--bootstrap-retries` | `staged`, `false`, `32`, `-1.0`, `None`, `None`, `None`, `3` | MegaMoE options; omit `--w4-profile` for builtin AOT kernels; `--bootstrap-retries` sets bounded `TcpBootstrap.initialize` attempts (`>= 1`) |
-| `--autotune` / `--no-autotune` | `false` | Runs FlashInfer warmup autotuning for `--compute flashinfer`, or selects a packaged W4A8 profile for `--backend megamoe` with builtin AOT fallback (rejected for `--compute identity`, `--compute none`, and MegaMoE W8A16) |
+| `--input-mode`, `--combine-route-weights` / `--no-combine-route-weights`, `--sm-margin`, `--gate-up-clamp`, `--w4-profile`, `--w4-profile-out`, `--trace-out`, `--cache-dir`, `--bootstrap-port`, `--bootstrap-retries` | `staged`, `false`, `32`, `-1.0`, `None`, `None`, `None`, `None`, `None`, `3` | MegaMoE options; omit `--w4-profile` for builtin AOT kernels; `--w4-profile-out` writes/merges the winning W4A8 policy in `w4a8` profile JSON format (requires `--backend megamoe --autotune` and unclamped W4A8); `--trace-out` exports a per-warp Perfetto flame graph (`.json`/`.json.gz`, requires `-DMSCCLPP_MEGAMOE_TRACE=1/2` build); `--bootstrap-retries` sets bounded `TcpBootstrap.initialize` attempts (`>= 1`) |
+| `--autotune` / `--no-autotune` | `false` | Runs FlashInfer warmup autotuning for `--compute flashinfer`, or for `--backend megamoe` checks the profile JSON (`--w4-profile` or packaged) and on miss runs a 3-stage FP32-safe online search across SMEM-pruned N128/N192/N256 skeletons, all `(balanced_token_tiles, offload_output_store, spread_cluster_scheduling)` combinations, and all `(L2 weight cache) x (Tile-Major/Expert-Major)` combinations (rejected for `--compute identity`, `--compute none`, and MegaMoE W8A16) |
 | `--graph`, `--graph-batch`, `--graph-timing` | `layer`, `10`, `isolated` | `graph` in `{none, mlp, layer}` (`mlp` is rejected for `megamoe`, `deepep`, and `mscclpp-ep` latency `expert_major` FP8); `steady-state` requires `--graph layer` |
 | `--warmup`, `--iterations`, `--seed` | `10`, `50`, `42` | `warmup >= 0`, `iterations >= 1` |
 | `--profile-kernels` / `--no-profile-kernels` | `false` | Runs a separate bounded post-timing Kineto CUDA kernel pass (`min(iterations, 20)` iterations), printing dispatch/combine aggregates and top-10 kernels and writing `kernel_profile` to JSON |

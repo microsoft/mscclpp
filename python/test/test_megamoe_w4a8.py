@@ -279,6 +279,59 @@ def test_w4a8_profiles_default_optional_optimization_flags_off(tmp_path):
     )
 
 
+def test_autotune_save_w4a8_profile_entry_creates_merges_and_upserts(tmp_path):
+    from mscclpp_benchmark.moe_bench.backends.megamoe_autotune import save_w4a8_profile_entry
+
+    path = tmp_path / "tuned_w4a8.json"
+    cfg_128 = _config(tokens=128, world_size=4, hidden=5120, intermediate=2688, num_experts=32, top_k=14)
+    cfg_512 = _config(tokens=512, world_size=4, hidden=5120, intermediate=2688, num_experts=32, top_k=14)
+    kcfg_a = W4A8KernelConfig(tile_n=192, load_stages=7, dispatch_chunk=2560, fixed_token_count=True)
+    kcfg_b = W4A8KernelConfig(
+        tile_n=256,
+        load_stages=6,
+        dispatch_chunk=2048,
+        dispatch_stages=2,
+        fixed_token_count=True,
+        balanced_token_tiles=True,
+        offload_output_store=True,
+        spread_cluster_scheduling=True,
+    )
+    kcfg_a2 = W4A8KernelConfig(
+        tile_n=192, load_stages=7, dispatch_chunk=2560, fixed_token_count=True, adaptive_cache_weights=True
+    )
+
+    save_w4a8_profile_entry(
+        path,
+        mm_config=cfg_128,
+        kernel_config=kcfg_a,
+        device_name="NVIDIA GB200",
+        routing="lognormal",
+        expert_placement="balanced",
+    )
+    save_w4a8_profile_entry(
+        path,
+        mm_config=cfg_512,
+        kernel_config=kcfg_b,
+        device_name="NVIDIA GB200",
+        routing="lognormal",
+        expert_placement="balanced",
+    )
+    # Upsert same match replaces existing entry without duplicating.
+    save_w4a8_profile_entry(
+        path,
+        mm_config=cfg_128,
+        kernel_config=kcfg_a2,
+        device_name="NVIDIA GB200",
+        routing="lognormal",
+        expert_placement="balanced",
+    )
+
+    loaded = load_w4a8_kernel_profiles(path)
+    assert len(loaded["GB200"]["entries"]) == 2
+    assert resolve_w4a8_kernel_config(cfg_128, profile_path=path, device_name="GB200") == kcfg_a2
+    assert resolve_w4a8_kernel_config(cfg_512, profile_path=path, device_name="GB200") == kcfg_b
+
+
 @pytest.mark.parametrize("expert_major_tasks,cache_weights", [(True, False), (False, True), (True, True)])
 @pytest.mark.parametrize("cluster_size", [1, 2])
 def test_w4a8_profiles_select_optimization_flags_per_token_bucket(

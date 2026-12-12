@@ -99,6 +99,8 @@ class MoEBenchConfig:
     activation_scale: float | None = None
     cache_dir: str | None = None
     w4_profile: str | None = None
+    w4_profile_out: str | None = None
+    trace_out: str | None = None
     bootstrap_port: int | None = None
     bootstrap_retries: int = 3
     autotune: bool = False
@@ -240,6 +242,18 @@ class MoEBenchConfig:
             raise ValueError("idle_half leaves fewer receiving experts than top_k")
         if self.routing in ("intra_node_heavy", "cross_node_heavy") and self.world_size <= self.gpus_per_node:
             raise ValueError(f"routing={self.routing!r} requires multiple nodes (world_size > gpus_per_node)")
+
+        if self.trace_out is not None and self.backend != "megamoe":
+            raise ValueError("--trace-out is supported only for --backend megamoe")
+        if self.w4_profile_out is not None:
+            if self.backend != "megamoe":
+                raise ValueError("--w4-profile-out is supported only for --backend megamoe")
+            if self.weight_dtype == "mxfp8":
+                raise ValueError("--w4-profile-out is not supported for MegaMoE W8A16 (weight_dtype='mxfp8')")
+            if not self.autotune:
+                raise ValueError("--w4-profile-out requires --autotune")
+            if self.gate_up_clamp >= 0:
+                raise ValueError("--w4-profile-out requires an unclamped activation (--gate-up-clamp < 0)")
 
         if self.backend == "unfused":
             if self.comm not in SUPPORTED_UNFUSED_LAYOUTS or self.comm_mode not in ("latency", "throughput"):
@@ -412,13 +426,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--activation-scale", type=float, default=None)
     p.add_argument("--cache-dir", default=None)
     p.add_argument("--w4-profile", nargs="?", const="", default=None)
+    p.add_argument(
+        "--w4-profile-out",
+        default=None,
+        help="Optional output path to write/merge the winning MegaMoE W4A8 policy in w4a8 profile JSON format",
+    )
+    p.add_argument(
+        "--trace-out",
+        default=None,
+        help="Optional Perfetto flame-graph output path (.json or .json.gz) for --backend megamoe "
+        "(requires -DMSCCLPP_MEGAMOE_TRACE=1/2 build)",
+    )
     p.add_argument("--bootstrap-port", type=int, default=None)
     p.add_argument("--bootstrap-retries", type=int, default=3)
     p.add_argument(
         "--autotune",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Enable FlashInfer warmup autotuning or packaged MegaMoE W4A8 profile selection with AOT fallback",
+        help="Enable FlashInfer warmup autotuning, or MegaMoE W4A8 profile lookup with staged online search on miss",
     )
     p.add_argument("--graph", choices=("none", "mlp", "layer"), default="layer")
     p.add_argument("--graph-batch", type=int, default=10)
