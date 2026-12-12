@@ -36,28 +36,25 @@ static bool isNvlsSupportedForDataType(const AlgorithmSelectorConfig& config, Da
 #endif
 }
 
-static bool isAligned(const void* ptr, size_t alignment) { return reinterpret_cast<uintptr_t>(ptr) % alignment == 0; }
-
 // The allpair packet allreduce kernel moves whole 4-byte words, the NVLS packet kernel gives every rank the same whole
 // number of 4-byte words, and the packet kernel gives every rank the same whole number of 8-byte packets. For any other
-// size or buffer alignment they do not reduce exactly: a tail of the message is skipped, or read and written past the
-// end of the buffers. Such requests are not sent to these kernels.
+// size they do not reduce exactly: a tail of the message is skipped, or read and written past the end of the buffers.
+// Such requests are not sent to these kernels. The checks use only the message size and the number of ranks, which are
+// the same on every rank, so every rank gets the same answer. The buffer addresses can differ between ranks, so they
+// are not used.
 static bool isAllpairPacketAllreduceLayout(const CollectiveRequest& request) {
   constexpr size_t wordBytes = sizeof(uint32_t);
-  return request.messageSize % wordBytes == 0 && isAligned(request.inputBuffer, wordBytes) &&
-         isAligned(request.outputBuffer, wordBytes);
+  return request.messageSize % wordBytes == 0;
 }
 
 static bool isNvlsPacketAllreduceLayout(const CollectiveRequest& request) {
   constexpr size_t wordBytes = sizeof(uint32_t);
-  return request.messageSize % (wordBytes * static_cast<size_t>(request.worldSize)) == 0 &&
-         isAligned(request.inputBuffer, wordBytes) && isAligned(request.outputBuffer, wordBytes);
+  return request.messageSize % (wordBytes * static_cast<size_t>(request.worldSize)) == 0;
 }
 
 static bool isPacketAllreduceLayout(const CollectiveRequest& request) {
   constexpr size_t packetBytes = sizeof(uint64_t);
-  return request.messageSize % (packetBytes * static_cast<size_t>(request.worldSize)) == 0 &&
-         isAligned(request.inputBuffer, packetBytes) && isAligned(request.outputBuffer, packetBytes);
+  return request.messageSize % (packetBytes * static_cast<size_t>(request.worldSize)) == 0;
 }
 
 bool matchExecutionPlan(std::shared_ptr<DslAlgorithm> algo, const CollectiveRequest& request) {
