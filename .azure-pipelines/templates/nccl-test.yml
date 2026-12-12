@@ -94,6 +94,22 @@ steps:
 
 - template: run-remote-task.yml
   parameters:
+    name: RunNcclUnalignedSizeFallbackTest
+    displayName: Run NCCL AllReduce Tests with sizes the native packet kernels cannot reduce exactly
+    remoteScript: |
+      # The packet allreduce kernels move whole 4-byte words (allpair), 4-byte words split evenly across the ranks
+      # (NVLS packet) or 8-byte packets split evenly across the ranks (packet). These sizes do not fit, so they must go
+      # to the NCCL fallback instead of leaving the tail of the message unreduced. nccl-tests checks every element and
+      # exits non-zero on a wrong value.
+      MPIRUN="mpirun -np 8 --bind-to numa --allow-run-as-root -x LD_PRELOAD=/root/mscclpp/build/lib/libmscclpp_nccl.so -x NCCL_DEBUG=WARN -x MSCCLPP_NCCL_LIB_PATH=/root/nccl/build/lib/libnccl.so"
+      $MPIRUN /root/nccl-tests/build/all_reduce_perf -b 24004 -e 24004 -d float -w 2 -n 5
+      $MPIRUN /root/nccl-tests/build/all_reduce_perf -b 40004 -e 40004 -d float -w 2 -n 5
+      $MPIRUN /root/nccl-tests/build/all_reduce_perf -b 40002 -e 40002 -d half -w 2 -n 5
+      $MPIRUN /root/nccl-tests/build/all_reduce_perf -b 40001 -e 40001 -d uint8 -w 2 -n 5
+      $MPIRUN /root/nccl-tests/build/all_reduce_perf -b 4097 -e 4097 -d uint8 -w 2 -n 5
+
+- template: run-remote-task.yml
+  parameters:
     name: PyBench
     displayName: Run Collective Benchmarks
     remoteScript: |
