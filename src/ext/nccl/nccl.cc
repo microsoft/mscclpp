@@ -444,15 +444,15 @@ NCCL_API const char* ncclGetErrorString(ncclResult_t result) {
     case ncclSuccess:
       return "no error";
     case ncclUnhandledCudaError:
-      return "unhandled cuda error (run with MSCCLPP_DEBUG=INFO for details)";
+      return "unhandled cuda error (run with MSCCLPP_LOG_LEVEL=INFO for details)";
     case ncclSystemError:
-      return "unhandled system error (run with MSCCLPP_DEBUG=INFO for details)";
+      return "unhandled system error (run with MSCCLPP_LOG_LEVEL=INFO for details)";
     case ncclInternalError:
-      return "internal error (run with MSCCLPP_DEBUG=WARN for details)";
+      return "internal error (run with MSCCLPP_LOG_LEVEL=WARN for details)";
     case ncclInvalidArgument:
-      return "invalid argument (run with MSCCLPP_DEBUG=WARN for details)";
+      return "invalid argument (run with MSCCLPP_LOG_LEVEL=WARN for details)";
     case ncclInvalidUsage:
-      return "invalid usage (run with MSCCLPP_DEBUG=WARN for details)";
+      return "invalid usage (run with MSCCLPP_LOG_LEVEL=WARN for details)";
     case ncclRemoteError:
       return "remote process exited or there was a network error";
     case ncclInProgress:

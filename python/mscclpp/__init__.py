@@ -3,9 +3,7 @@
 
 """MSCCL++ Python API."""
 
-from functools import wraps
 import os
-import warnings
 
 
 from ._version import __version__, __commit_id__
@@ -114,21 +112,6 @@ def get_include() -> str:
 def get_lib() -> str:
     """Return the directory that contains the MSCCL++ libraries."""
     return os.path.join(os.path.dirname(__file__), "lib")
-
-
-def deprecated(new_cls):
-    def decorator(old_cls):
-        @wraps(old_cls)
-        def wrapper(*args, **kwargs):
-            warnings.warn(
-                f"{old_cls.__name__} is deprecated, use {new_cls.__name__} instead.",
-                DeprecationWarning,
-            )
-            return new_cls(*args, **kwargs)
-
-        return wrapper
-
-    return decorator
 
 
 compile: DslCompiler = DslCompiler()

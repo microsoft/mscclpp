@@ -255,8 +255,7 @@ Copies share semaphore/counter ownership and retain memory bindings. Same-backen
 requires compatible proxy/connection/regions; prefer whole-owner assignment to rebind.
 ``channel.deviceHandle<B>()`` and ``mscclpp::deviceHandle<B>(channel)`` require an explicit
 ``PortChannelBackend`` template argument. In device-pointer positions, use ``PortChannelDeviceHandle<>*``
-(or ``BasePortChannelDeviceHandle<>*``). ``SmChannelDeviceHandle`` is a deprecated alias for
-``MemoryChannelDeviceHandle``.
+(or ``BasePortChannelDeviceHandle<>*``).
 
 .. doxygenstruct:: mscclpp::BaseMemoryChannelDeviceHandle
    :members:

@@ -214,17 +214,8 @@ struct MemoryChannelDeviceHandle : public BaseMemoryChannelDeviceHandle {
     unpackPackets<PacketType>(offset, offset, originBytes, threadId, numThreads, flag, maxSpinCount);
   }
 
-  template <typename PacketType = LL16Packet>
-  [[deprecated("Use unpackPackets() instead.")]] MSCCLPP_DEVICE_INLINE void getPackets(
-      uint64_t targetOffset, uint64_t originOffset, uint64_t originBytes, uint32_t threadId, uint32_t numThreads,
-      uint32_t flag) {
-    unpackPackets<PacketType>(targetOffset, originOffset, originBytes, threadId, numThreads, flag, 100000000);
-  }
 #endif  // defined(MSCCLPP_DEVICE_COMPILE)
 };
-
-/// @deprecated Use MemoryChannelDeviceHandle instead.
-[[deprecated("Use MemoryChannelDeviceHandle instead.")]] typedef MemoryChannelDeviceHandle SmChannelDeviceHandle;
 
 }  // namespace mscclpp
 

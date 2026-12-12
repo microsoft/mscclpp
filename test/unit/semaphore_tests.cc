@@ -53,16 +53,6 @@ static_assert(std::is_trivially_copyable_v<mscclpp::BaseMemoryChannelDeviceHandl
               std::is_trivially_copyable_v<mscclpp::MemoryChannelDeviceHandle> &&
               std::is_trivially_copyable_v<mscclpp::SwitchChannelDeviceHandle>);
 
-// The pre-existing Sm alias remains deprecated.
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-static_assert(std::is_same_v<mscclpp::SmChannelDeviceHandle, mscclpp::MemoryChannelDeviceHandle>);
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
-
 template <class Func>
 bool rejectsInvalidUsage(Func&& func) {
   try {

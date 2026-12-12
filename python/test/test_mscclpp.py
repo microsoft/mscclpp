@@ -255,10 +255,10 @@ def test_flag_buffer_wraps_native_storage(mpi_group: MpiGroup):
 @parametrize_mpi_groups(1)
 def test_env(mpi_group: MpiGroup):
     e = env()
-    assert isinstance(e.debug, str)
+    assert isinstance(e.log_level, str)
     with pytest.raises(AttributeError):
         # all attributes should be read-only
-        e.debug = "INFO"
+        e.log_level = "INFO"
 
     # should be the same object
     e2 = env()
