@@ -63,19 +63,46 @@ LatencyRuntimeContext::LatencyRuntimeContext(mscclpp::Communicator& communicator
                                     numRanksPerIpcDomain_ <= MaxSingleDomainRanks));
 }
 
-LatencyRuntimeContext::~LatencyRuntimeContext() noexcept(false) {
+LatencyRuntimeContext::~LatencyRuntimeContext() noexcept(false) { close(); }
+
+void LatencyRuntimeContext::close() {
+  if (closed_) return;
+  closed_ = true;
   CudaDeviceGuard deviceGuard(deviceId_);
+  if (available_ && mrc_ && symmetricBuffer_ != nullptr) {
+    // Ensure every rank has completed all in-flight deferred-flush RDMA exchanges before tearing
+    // down QPs and freeing symmetricBuffer_.
+    (void)cudaDeviceSynchronize();
+    communicator_.bootstrap()->barrier();
+  }
+  DeviceContext* devicePtr = deviceContext_.devicePtr_;
+  deviceContext_ = {};
   portChannelCtx_.reset();
   portChannelHandles_.reset();
   mrcChannelHandles_.reset();
   portChannels_.clear();
+  baseMemoryChannelHandles_.reset();
   baseMemoryChannels_.clear();
   rdmaLocalMemory_ = {};
   peerBufferMemories_.clear();
-  if (deviceContext_.devicePtr_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(deviceContext_.devicePtr_));
-  if (peerMappedBufferBasesGpu_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(peerMappedBufferBasesGpu_));
-  if (workspace_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(workspace_));
+  peerMappedBufferBases_.clear();
+  mrcCompleted_.reset();
+  hierarchicalDispatchScratch_.reset();
+  hierarchicalCombineMetadata_.reset();
+  hierarchicalCombineRoutes_.reset();
+  hierarchicalCombineLocal_.reset();
+  hierarchicalCombineChunkReady_.reset();
+  if (devicePtr != nullptr) mscclpp::detail::gpuFree(devicePtr);
+  if (peerMappedBufferBasesGpu_ != nullptr) {
+    mscclpp::detail::gpuFree(peerMappedBufferBasesGpu_);
+    peerMappedBufferBasesGpu_ = nullptr;
+  }
+  if (workspace_ != nullptr) {
+    mscclpp::detail::gpuFree(workspace_);
+    workspace_ = nullptr;
+  }
   symmetricBuffer_.reset();
+  available_ = false;
 }
 
 LatencyStorageLayout LatencyRuntimeContext::storageLayout() const {

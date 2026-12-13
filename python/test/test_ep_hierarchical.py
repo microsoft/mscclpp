@@ -64,6 +64,7 @@ def initialized_runtime(group, **kwargs):
     finally:
         torch.cuda.synchronize()
         group.barrier()
+        runtime.close()
 
 
 def token_routes(rank, world_size, token, num_tokens, topk=NUM_TOPK):

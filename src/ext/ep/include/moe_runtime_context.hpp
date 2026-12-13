@@ -98,12 +98,14 @@ struct LatencyRuntimeContext {
   friend class MoERuntime;
 
   void initialize();
+  void close();
   LatencyStorageLayout storageLayout() const;
 
   int rank_;
   int numRanks_;
   int numRanksPerIpcDomain_;
   bool available_ = false;
+  bool closed_ = false;
   int deviceId_;
   int maxTokensPerRank_;
   int hidden_;
@@ -155,6 +157,7 @@ struct ThroughputRuntimeContext {
   friend class MoERuntime;
 
   void initialize();
+  void close();
   bool fitsReceiveBuffer(int maxTokensPerRank) const;
   ThroughputStorageLayout storageLayout() const;
   void validatePrepareRequest(const PrepareRequest& request) const;
@@ -164,6 +167,7 @@ struct ThroughputRuntimeContext {
   int numRanks_;
   int numRanksPerIpcDomain_;
   bool available_ = false;
+  bool closed_ = false;
   int deviceId_ = -1;
   int maxTokensPerRank_;
   int hidden_;

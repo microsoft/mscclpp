@@ -12,6 +12,7 @@
 #include <string_view>
 #include <unordered_map>
 
+#include "gpu_utils_internal.hpp"
 #include "logger.hpp"
 #include "unix_socket.hpp"
 
@@ -519,12 +520,11 @@ GpuIpcMem::GpuIpcMem(const GpuIpcMemHandle& handle)
 
 GpuIpcMem::~GpuIpcMem() {
   if (type_ == GpuIpcMemHandle::Type::PosixFd || type_ == GpuIpcMemHandle::Type::Fabric) {
-    CUresult res;
-    const char* errStr;
-    res = cuMemRelease(allocHandle_);
-    if (res != CUDA_SUCCESS) {
+    CUresult res = cuMemRelease(allocHandle_);
+    if (res != CUDA_SUCCESS && !isCuTeardownError(res)) {
+      const char* errStr = nullptr;
       (void)cuGetErrorString(res, &errStr);
-      WARN(GPU, "Failed to release CUDA memory allocation handle: ", errStr);
+      WARN(GPU, "Failed to release CUDA memory allocation handle: ", errStr ? errStr : "unknown");
     }
   }
 }

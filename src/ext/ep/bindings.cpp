@@ -71,6 +71,7 @@ NB_MODULE(mscclpp_ep_cpp, m) {
       .def_prop_ro("num_ranks_per_ipc_domain", &MoERuntime::numRanksPerIpcDomain)
       .def("is_available", &MoERuntime::isAvailable)
       .def("initialize", &MoERuntime::initialize, nb::call_guard<nb::gil_scoped_release>())
+      .def("close", &MoERuntime::close, nb::call_guard<nb::gil_scoped_release>())
       .def("dispatch_output_buffer_ptr",
            [](const MoERuntime& self) { return reinterpret_cast<uintptr_t>(self.dispatchOutputBuffer()); })
       .def("combine_input_buffer_ptr",

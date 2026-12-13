@@ -47,7 +47,13 @@ MoERuntime::MoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int ma
   }
 }
 
-MoERuntime::~MoERuntime() noexcept(false) = default;
+MoERuntime::~MoERuntime() noexcept(false) { close(); }
+
+void MoERuntime::close() {
+  if (latencyContext_) latencyContext_->close();
+  if (throughputContext_) throughputContext_->close();
+  available_ = false;
+}
 
 void MoERuntime::requireMode(MoEMode expected) const {
   if (mode_ != expected) {

@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import atexit
 from typing import Optional, Tuple, Union
+import weakref
 
 import torch
 
@@ -32,6 +34,24 @@ from .utils import (
     tensor_from_pointer,
     verify_active_capacity,
 )
+
+
+_LIVE_COMMUNICATORS: list[weakref.ReferenceType[MoECommunicator]] = []
+
+
+def _close_live_communicators() -> None:
+    """Release native GPU/IPC/MRC resources before Python/CUDA/MPI teardown."""
+    while _LIVE_COMMUNICATORS:
+        ref = _LIVE_COMMUNICATORS.pop()
+        comm = ref()
+        if comm is not None:
+            try:
+                comm.close()
+            except Exception:
+                pass
+
+
+atexit.register(_close_live_communicators)
 
 
 class MoECommunicator:
@@ -66,6 +86,19 @@ class MoECommunicator:
                 combine_inter_domain_dtype=torch_dtype_to_mscclpp_dtype(self._config.combine_inter_domain_dtype),
             )
         self._request_builder = RequestBuilder(self._config, self._runtime)
+        _LIVE_COMMUNICATORS.append(weakref.ref(self))
+
+    def __enter__(self) -> MoECommunicator:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Deterministically release native GPU, IPC, RDMA, and MRC resources."""
+        if self._runtime is not None:
+            self._runtime.close()
+        self._initialized = False
 
     @property
     def comm(self) -> CommGroup:

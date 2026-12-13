@@ -72,6 +72,13 @@ class MoERuntime {
   /// Python API makes repeated initialize() calls idempotent.
   void initialize();
 
+  /// Deterministically release owned GPU, IPC, RDMA, and MRC resources.
+  ///
+  /// Idempotent; safe to call explicitly before MPI_Finalize or Python exit so
+  /// CUDA/IPC/MRC allocations are released while CUDA contexts are still active.
+  /// All local and peer GPU work using this runtime must complete beforehand.
+  void close();
+
   /// Return the local rank.
   int rank() const { return rank_; }
   /// Return the global rank count.
