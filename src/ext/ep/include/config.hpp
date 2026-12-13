@@ -127,9 +127,11 @@ struct HierarchicalDispatchScratch {
   uint32_t combineCodecSendBytes[MaxQpsPerPeer * 2];
   int nCompletedRemotePack;
   int nCompletedDispatchStream;
-  int dispatchSendReady;
-  int dispatchRemoteReady;
-  int chunkReadySignals[1];
+  // Isolate cross-kernel spin flags onto dedicated 128-byte cache lines so 128 D#0 CTAs
+  // atomically incrementing nCompletedRemotePack never false-share the L2 sector polled by D#1.
+  alignas(BufferAlignmentBytes) int dispatchSendReady;
+  alignas(BufferAlignmentBytes) int dispatchRemoteReady;
+  alignas(BufferAlignmentBytes) int chunkReadySignals[1];
 
   MSCCLPP_HOST_DEVICE_INLINE static constexpr size_t numInts(int maxTokensPerRank, int nTokensPerChunk) {
     return offsetof(HierarchicalDispatchScratch, chunkReadySignals) / sizeof(int) +

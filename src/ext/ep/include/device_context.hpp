@@ -114,6 +114,7 @@ struct HierarchicalDeviceContext {
   int mrcNumQpsPerPeer_ = 1;
   CombinePhaseProfileRing* combineProfileRing_ = nullptr;
   bool mrcDispatchCodec_ = false;
+  uint32_t mrcDispatchMinBytesPerQp_ = 65536u;
   uint32_t dispatchCodecFrameCap_ = 0;
   bool mrcCombineCodec_ = false;
   uint32_t combineCodecFrameCap_ = 0;

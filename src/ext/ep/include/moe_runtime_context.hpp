@@ -129,6 +129,7 @@ struct LatencyRuntimeContext {
   int mrcCombineSubWaves_ = 0;
   bool mrcCombineProfile_ = false;
   bool mrcDispatchCodec_ = false;
+  uint32_t mrcDispatchMinBytesPerQp_ = 65536u;
   bool mrcCombineCodec_ = false;
   mscclpp::ReceiveVisibility mrcReceiveVisibility_ = mscclpp::ReceiveVisibility::Explicit;
   int mrcWindowDepth_ = 1;

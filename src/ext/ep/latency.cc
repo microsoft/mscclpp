@@ -451,6 +451,7 @@ void LatencyRuntimeContext::initialize() {
         .mrcNumQpsPerPeer_ = qpsPerPeer_,
         .combineProfileRing_ = hierarchicalCombineProfile_.get(),
         .mrcDispatchCodec_ = mrcDispatchCodec_,
+        .mrcDispatchMinBytesPerQp_ = mrcDispatchMinBytesPerQp_,
         .dispatchCodecFrameCap_ = static_cast<uint32_t>(storage.hierarchicalDispatchBufferBytes_),
         .mrcCombineCodec_ = mrcCombineCodec_,
         .combineCodecFrameCap_ =

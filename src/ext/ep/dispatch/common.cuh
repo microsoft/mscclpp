@@ -134,8 +134,11 @@ inline void dispatchHiddenMode(void* output, void* outputScales, int* outputSrcI
       const bool quantizeInput =
           DataType == DispatchDataType::MXFP8_E4M3 ||
           (DataType == DispatchDataType::FP8_E4M3_STATIC && workload.inputMode_ == QuantConfig::InputMode::QUANTIZE);
-      // Co-resident 1-kernel streaming Dispatch (CTA 0 = RDMA exchange, CTAs 1..nWorkers =
-      // early remote encode -> overlapped intra-domain NVLink TMA + local metadata -> post-RDMA decode/forward).
+      // Co-resident 1-kernel streaming Dispatch (opt-in via MSCCLPP_EP_MRC_DISPATCH_STREAM=1):
+      // CTA 0 = 4-warp parallel RDMA exchange, CTAs 1..nWorkers = Phase 1A remote encode ->
+      // overlapped Phase 1B NVLink TMA + intra-domain RecvSource -> post-RDMA decode/forward.
+      // Default PDL=1 (STREAM=0) uses the 3-kernel D#0 -> D#1 -> D#2 PDL pipeline below.
+#if defined(MSCCLPP_GPUNETIO_SDK)
       if constexpr (DataType != DispatchDataType::MXFP8_E4M3) {
         if (!quantizeInput && context.hierarchicalCtx_.mrcDispatchStream_) {
           auto streamKernel = KernelSelector::template getStream<Hidden, DataType, ScaleBlockSize>();
@@ -159,6 +162,7 @@ inline void dispatchHiddenMode(void* output, void* outputScales, int* outputSrcI
           }
         }
       }
+#endif
       // Stage A: fused pack + control. Non-quantizing payloads use the 1-warp-per-token TMA-enqueued MRC kernel.
       if (!quantizeInput) {
         constexpr int MaxMrcPackWarps = DispatchMrcNWarps < hierarchicalForwardWarps<Hidden, DataType>()

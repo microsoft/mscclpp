@@ -7,7 +7,8 @@
 namespace mscclpp::ep {
 namespace {
 template <bool Direct, bool Codec, bool Pdl = false>
-__global__ __launch_bounds__(32, 1) void dispatchGatewayExchangeKernel(const DeviceContext* context) {
+__global__ __launch_bounds__((Direct && Codec) ? 128 : 32,
+                             1) void dispatchGatewayExchangeKernel(const DeviceContext* context) {
 #if defined(MSCCLPP_GPUNETIO_SDK) && defined(USE_IBVERBS)
   if constexpr (Direct && Codec) {
     exchangeMrcGatewayDirectDispatchCodec<Pdl>(context);
@@ -27,21 +28,22 @@ __global__ __launch_bounds__(32, 1) void dispatchGatewayExchangeKernel(const Dev
 }
 
 template <typename KernelFn>
-void launchDispatchExchangeWithPdl(KernelFn kernel, const DeviceContext* devicePtr, cudaStream_t stream) {
+void launchDispatchExchangeWithPdl(KernelFn kernel, const DeviceContext* devicePtr, cudaStream_t stream,
+                                   unsigned int blockThreads = 32) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
   cudaLaunchAttribute attr{};
   attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
   attr.val.programmaticStreamSerializationAllowed = 1;
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(1);
-  config.blockDim = dim3(32);
+  config.blockDim = dim3(blockThreads);
   config.dynamicSmemBytes = 0;
   config.stream = stream;
   config.attrs = &attr;
   config.numAttrs = 1;
   MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&config, kernel, devicePtr));
 #else
-  kernel<<<1, 32, 0, stream>>>(devicePtr);
+  kernel<<<1, blockThreads, 0, stream>>>(devicePtr);
   MSCCLPP_CUDATHROW(cudaGetLastError());
 #endif
 }
@@ -74,14 +76,15 @@ void launchMrcGatewayExchange(const DeviceContext& context, bool dispatch, cudaS
     if (context.hierarchicalCtx_.mrcDirectExchange_) {
       if (context.hierarchicalCtx_.mrcDispatchPdl_) {
         if (context.hierarchicalCtx_.mrcDispatchCodec_) {
-          launchDispatchExchangeWithPdl(dispatchGatewayExchangeKernel<true, true, true>, context.devicePtr_, stream);
+          launchDispatchExchangeWithPdl(dispatchGatewayExchangeKernel<true, true, true>, context.devicePtr_, stream,
+                                        128);
         } else {
           launchDispatchExchangeWithPdl(dispatchGatewayExchangeKernel<true, false, true>, context.devicePtr_, stream);
         }
         return;
       }
       if (context.hierarchicalCtx_.mrcDispatchCodec_) {
-        dispatchGatewayExchangeKernel<true, true><<<1, 32, 0, stream>>>(context.devicePtr_);
+        dispatchGatewayExchangeKernel<true, true><<<1, 128, 0, stream>>>(context.devicePtr_);
       } else {
         dispatchGatewayExchangeKernel<true, false><<<1, 32, 0, stream>>>(context.devicePtr_);
       }

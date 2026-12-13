@@ -68,6 +68,14 @@ MSCCLPP_DEVICE_INLINE void waitAtLeast(const T* ptr, int minValue) {
   }
 }
 
+template <auto Scope, auto Order = mscclpp::memoryOrderAcquire, typename T>
+MSCCLPP_DEVICE_INLINE T waitAtLeastValue(const T* ptr, int minValue) {
+  while (true) {
+    const T v = mscclpp::atomicLoad<T, Scope>(const_cast<T*>(ptr), Order);
+    if (v >= static_cast<T>(minValue)) return v;
+  }
+}
+
 // Non-blocking poll and spin-wait for persistent cross-round epoch flags (*ptr == expected).
 template <auto Scope, auto Order = mscclpp::memoryOrderAcquire, typename T>
 MSCCLPP_DEVICE_INLINE bool pollEqual(const T* ptr, uint32_t expected) {

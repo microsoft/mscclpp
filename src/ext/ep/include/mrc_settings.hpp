@@ -65,6 +65,21 @@ inline int parseMrcCombineWorkers(const char* setting) { return parseMrcWorkerBl
 
 inline int parseMrcDispatchCodec(const char* setting) { return parseMrcBinaryFlag(setting); }
 
+// Minimum frame bytes per active QP for adaptive Dispatch MRC exchange (default 65536).
+// 0 disables adaptation and always uses all configured QPs; [1, 1<<30] sets the per-QP byte threshold.
+inline int parseMrcDispatchMinBytesPerQp(const char* setting) {
+  if (setting == nullptr) return static_cast<int>(MrcDirectTinyFrameBytes);
+  if (*setting == '\0') return -1;
+  constexpr int64_t kMaxThreshold = 1LL << 30;
+  int64_t value = 0;
+  for (const char* p = setting; *p; ++p) {
+    if (*p < '0' || *p > '9') return -1;
+    value = value * 10 + (*p - '0');
+    if (value > kMaxThreshold) return -1;
+  }
+  return static_cast<int>(value);
+}
+
 // 0 = off (exact FP32 unless BF16 requested), 1 = exact FP32 EPC-C-EX16 codec ("1"/"ex16"),
 // 2 = opt-in BF16 inter-domain partial-sum transport ("bf16").
 inline int parseMrcCombineCodec(const char* setting) {

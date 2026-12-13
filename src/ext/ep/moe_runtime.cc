@@ -76,6 +76,7 @@ void MoERuntime::initialize() {
     int dispatchPdl;
     int combineWorkers;
     int dispatchCodec;
+    int dispatchMinBytesPerQp;
     int combineCodec;
     int combineBf16;
     int combineSubWaves;
@@ -94,6 +95,7 @@ void MoERuntime::initialize() {
                   parseMrcDispatchPdl(std::getenv("MSCCLPP_EP_MRC_DISPATCH_PDL")),
                   parseMrcCombineWorkers(std::getenv("MSCCLPP_EP_MRC_COMBINE_WORKERS")),
                   parseMrcDispatchCodec(std::getenv("MSCCLPP_EP_MRC_DISPATCH_CODEC")),
+                  parseMrcDispatchMinBytesPerQp(std::getenv("MSCCLPP_EP_MRC_DISPATCH_MIN_BYTES_PER_QP")),
                   parseMrcCombineCodec(std::getenv("MSCCLPP_EP_MRC_COMBINE_CODEC")),
                   parseMrcCombineBf16(std::getenv("MSCCLPP_EP_MRC_COMBINE_BF16")),
                   parseMrcCombineSubWaves(std::getenv("MSCCLPP_EP_MRC_COMBINE_SUBWAVES")),
@@ -161,6 +163,9 @@ void MoERuntime::initialize() {
       EP_THROW(
           "MSCCLPP_EP_MRC_DISPATCH_CODEC must be 0 or 1 and agree on every rank; "
           "requires MSCCLPP_EP_MRC=1, direct/direct-fused exchange, and MSCCLPP_EP_MRC_FUSED=1");
+    }
+    if (selection.dispatchMinBytesPerQp < 0 || selection.dispatchMinBytesPerQp != local.dispatchMinBytesPerQp) {
+      EP_THROW("MSCCLPP_EP_MRC_DISPATCH_MIN_BYTES_PER_QP must be an integer in [0, 1<<30] and agree on every rank");
     }
     if (selection.combineCodec < 0 || selection.combineCodec != local.combineCodec ||
         (selection.combineCodec == 1 &&
@@ -304,6 +309,7 @@ void MoERuntime::initialize() {
     latencyContext_->mrcCombineProfile_ = latencyContext_->mrcCombineStream_ && local.combineProfile == 1;
     latencyContext_->mrcDispatchCodec_ =
         latencyContext_->mrcDirectExchange_ && latencyContext_->mrcFused_ && local.dispatchCodec == 1;
+    latencyContext_->mrcDispatchMinBytesPerQp_ = static_cast<uint32_t>(local.dispatchMinBytesPerQp);
     latencyContext_->mrcCombineCodec_ = latencyContext_->mrcCombineStream_ && local.combineCodec == 1;
     latencyContext_->mrcReceiveVisibility_ =
         local.visibility == 1 ? ReceiveVisibility::Implicit : ReceiveVisibility::Explicit;

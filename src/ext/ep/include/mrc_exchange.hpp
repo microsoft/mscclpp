@@ -40,6 +40,20 @@ MSCCLPP_HOST_DEVICE_INLINE constexpr int effectiveMrcDirectQps(size_t totalBytes
   return totalBytes <= tinyThreshold ? 1 : numChannels;
 }
 
+// Adaptive QP selection for self-describing frames (e.g. EPC-D):
+// - minBytesPerQp == 0 disables adaptation and uses all numChannels QPs.
+// - Otherwise uses clamp(ceil(totalBytes / minBytesPerQp), 1, numChannels),
+//   so small payloads (including 0-byte frames) use 1 QP, medium payloads use 2-3 QPs,
+//   and large payloads saturate all numChannels QPs.
+MSCCLPP_HOST_DEVICE_INLINE constexpr int adaptiveMrcDirectQps(size_t totalBytes, int numChannels,
+                                                              size_t minBytesPerQp = MrcDirectTinyFrameBytes) {
+  if (numChannels <= 1) return 1;
+  if (minBytesPerQp == 0) return numChannels;
+  if (totalBytes <= minBytesPerQp) return 1;
+  const size_t needed = (totalBytes - 1) / minBytesPerQp + 1;
+  return needed >= static_cast<size_t>(numChannels) ? numChannels : static_cast<int>(needed);
+}
+
 // Partition totalTokens evenly across numChannels QPs so every token belongs
 // exclusively to a single QP (never straddling two QPs). Enables lock-free
 // per-QP signal publication and pipelined streaming without cross-QP barriers.
@@ -516,11 +530,12 @@ inline
   return false;
 }
 
-// Self-describing frame direct exchange (e.g. EPC-D / EPC-C-RLE) with single-QP tiny-frame fast path.
-// Sender uses effectiveMrcDirectQps(sendBytes, width): when sendBytes <= tinyThreshold, only QP 0 posts 1 WQE.
+// Self-describing frame direct exchange (e.g. EPC-D / EPC-C-RLE) with adaptive QP selection.
+// Sender uses adaptiveMrcDirectQps(sendBytes, width, minBytesPerQp): small payloads use 1 QP,
+// medium payloads scale smoothly (2..width-1 QPs), and large payloads use all width QPs.
 // Receiver always waits on QP 0 first (which carries the frame header at offset 0), reads the incoming
 // frame size via readRecvBytesOnQp0(), broadcasts recvQps to lanes 0..width-1 via broadcastRecvQpsFn,
-// and only lanes 1..recvQps-1 call adapter.wait(q). Handles arbitrary asymmetric peer frame sizes.
+// and only lanes 1..recvQps-1 call adapter.wait(q). Handles arbitrary asymmetric and 0-byte peer frames.
 template <typename Adapter, typename ReadRecvBytesFn, typename BroadcastRecvQpsFn>
 #if defined(MSCCLPP_DEVICE_COMPILE)
 MSCCLPP_DEVICE_INLINE
@@ -531,9 +546,9 @@ inline
     exchangeMrcDirectSelfDescribingLane(Adapter& adapter, int q, size_t destination, size_t source, size_t sendBytes,
                                         ReadRecvBytesFn&& readRecvBytesOnQp0, BroadcastRecvQpsFn&& broadcastRecvQpsFn,
                                         size_t maxWqeBytes = MrcDirectMaxWqeBytes, bool deferFlush = true,
-                                        size_t tinyThreshold = MrcDirectTinyFrameBytes) {
+                                        size_t minBytesPerQp = MrcDirectTinyFrameBytes) {
   const int numChannels = adapter.width();
-  const int sendQps = effectiveMrcDirectQps(sendBytes, numChannels, tinyThreshold);
+  const int sendQps = adaptiveMrcDirectQps(sendBytes, numChannels, minBytesPerQp);
   if (q < sendQps) {
     const MrcSlice slice = computeMrcSlice(sendBytes, q, sendQps);
     postMrcDirectSlice(adapter, q, 0, 0, 0, destination, source, slice, maxWqeBytes);
@@ -543,7 +558,7 @@ inline
     adapter.wait(0);
     if (!deferFlush) adapter.flush(0);
     const size_t recvBytes = readRecvBytesOnQp0();
-    recvQps = effectiveMrcDirectQps(recvBytes, numChannels, tinyThreshold);
+    recvQps = adaptiveMrcDirectQps(recvBytes, numChannels, minBytesPerQp);
   }
   recvQps = broadcastRecvQpsFn(q, recvQps);
   if (q > 0 && q < recvQps) {

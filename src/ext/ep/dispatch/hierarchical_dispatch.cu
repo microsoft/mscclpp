@@ -828,9 +828,10 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
           state->sendHeader.nTokensPerRank[peerIdx].write(nTokens, flag);
         }
       }
+      uint32_t outBytes = 0u;
       if (useCodec) {
         const uint32_t nRemote = static_cast<uint32_t>(hierarchicalCtx.dispatchScratch_->nRemoteTokens);
-        codec::epcdFusedFinalizeFrame(
+        outBytes = codec::epcdFusedFinalizeFrame(
             static_cast<uint8_t*>(hierarchicalCtx.dispatchSendBuffer_),
             &hierarchicalCtx.dispatchScratch_->codecPayloadCursor, &hierarchicalCtx.dispatchScratch_->codecSendBytes,
             nRemote, static_cast<uint32_t>(workload.numTokens_), CodecHiddenU16, static_cast<uint32_t>(nTopk),
@@ -842,7 +843,10 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
       }
       __syncwarp();
       if (laneIdx == 0) {
-        mscclpp::atomicStore<int, mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->dispatchSendReady, 1,
+        // Piggyback outBytes (>= EpcdHeaderBytes > 0) in dispatchSendReady for codec mode so D#1
+        // avoids a second global load on the critical path; reset payloadCursor after signalling D#1.
+        const int readyVal = useCodec ? static_cast<int>(outBytes) : 1;
+        mscclpp::atomicStore<int, mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->dispatchSendReady, readyVal,
                                                         mscclpp::memoryOrderRelease);
         if (useCodec) {
           hierarchicalCtx.dispatchScratch_->codecPayloadCursor = 0u;
@@ -1518,8 +1522,11 @@ __global__ __launch_bounds__(DispatchMrcNThreads, 1) void hierarchicalDispatchKe
             if (hierarchicalCtx.mrcDispatchPdl_) {
               __syncthreads();
               if (threadIdx.x == 0) {
-                mscclpp::atomicStore<int, mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->dispatchSendReady, 1,
-                                                                mscclpp::memoryOrderRelease);
+                const int readyVal = hierarchicalCtx.mrcDispatchCodec_
+                                         ? static_cast<int>(hierarchicalCtx.dispatchScratch_->codecSendBytes)
+                                         : 1;
+                mscclpp::atomicStore<int, mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->dispatchSendReady,
+                                                                readyVal, mscclpp::memoryOrderRelease);
               }
             }
           }
@@ -1619,6 +1626,123 @@ __global__ __launch_bounds__(DispatchMrcNThreads, 1) void hierarchicalDispatchKe
 #endif
 }
 
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && MSCCLPP_BULK_AVAILABLE && defined(MSCCLPP_GPUNETIO_SDK)
+// 4-warp parallel MRC direct gateway exchange for co-resident single-kernel Dispatch (CTA 0, warps 0..3):
+// - Preloads MrcDirectGatewayAdapter and symmetric offsets at t = 0 while worker CTAs run Phase 1A.
+// - Each QP q in [0, sendQps) is owned exclusively by warp q, lane 0 (BlueFlame SMEM slot 0 for q=0,
+//   31 + q for q > 0), eliminating SIMT serialization across 4 QPs on dense (> 64 KiB) frames.
+// - Releases dispatchRemoteReady = 1 once all incoming QPs complete (workers overlap Phase 1B NVLink
+//   TMA + intra-domain RecvSource concurrently with RDMA posting and RTT without blocking).
+static __device__ __noinline__ void exchangeMrcDispatchDirectStream4WarpNoInline(const DeviceContext* context,
+                                                                                 uint32_t flag) {
+  constexpr int kExchangeWarps = 4;
+  constexpr int kExchangeThreads = kExchangeWarps * WARP_SIZE;
+  const auto& gateway = context->hierarchicalCtx_;
+  const TransportView transport(context);
+  const int numChannels = gateway.portChannelCtx_->numQpsPerPeer;
+  EP_DEVICE_ASSERT(numChannels > 0 && numChannels <= kExchangeWarps);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int q = tid / WARP_SIZE;
+  const int laneIdx = getLaneId();
+  const bool useCodec = gateway.mrcDispatchCodec_;
+  const size_t minBytesPerQp = static_cast<size_t>(gateway.mrcDispatchMinBytesPerQp_);
+
+  __shared__ size_t sFrameBytes;
+  __shared__ int sSendQps;
+  __shared__ int sRecvQps;
+
+  uint64_t* prof = nullptr;
+  if (q == 0 && laneIdx == 0 && gateway.dispatchProfileBuffer_ != nullptr) {
+    mscclpp::atomicStore<uint64_t, mscclpp::scopeDevice>(&gateway.dispatchProfileBuffer_[0],
+                                                         static_cast<uint64_t>(flag), mscclpp::memoryOrderRelease);
+    prof = dispatchProfileSlot(gateway.dispatchProfileBuffer_, static_cast<uint64_t>(flag));
+    if (prof != nullptr) {
+      prof[kProfEpoch] = static_cast<uint64_t>(flag);
+      prof[kProfD1Entry] = readGlobalTimerNs();
+    }
+  }
+
+  MrcDirectGatewayAdapter adapter{gateway.portChannelCtx_->mrcChannels + gateway.gatewayRank_ * numChannels,
+                                  numChannels};
+  const size_t dst = transport.symmetricOffset(gateway.dispatchRecvBuffer_);
+  const size_t src = transport.symmetricOffset(gateway.dispatchSendBuffer_);
+
+  if (q == 0 && laneIdx == 0) {
+    waitAtLeast<mscclpp::scopeDevice>(&gateway.dispatchScratch_->dispatchSendReady, 1);
+    gateway.dispatchScratch_->dispatchSendReady = 0;
+    if (prof != nullptr) prof[kProfD1SpinDone] = readGlobalTimerNs();
+    if (useCodec) {
+      const size_t frameBytes = static_cast<size_t>(gateway.dispatchScratch_->codecSendBytes);
+      sFrameBytes = frameBytes;
+      sSendQps = adaptiveMrcDirectQps(frameBytes, numChannels, minBytesPerQp);
+    } else {
+      const size_t tokenBytes = InterDomainDispatchPayload::stride(gateway.hidden_, gateway.topk_);
+      const int rawTokens = gateway.dispatchScratch_->nRemoteTokens;
+      const int activeTokens =
+          rawTokens < 0 ? 0 : (rawTokens > gateway.maxTokensPerRank_ ? gateway.maxTokensPerRank_ : rawTokens);
+      sFrameBytes = static_cast<size_t>(activeTokens) * tokenBytes;
+      sSendQps = numChannels;
+    }
+  }
+  syncNamedBarrier(1, kExchangeThreads);
+
+  const size_t frameBytes = sFrameBytes;
+  const int sendQps = sSendQps;
+  bool bfPending = false;
+  if (laneIdx == 0 && q < sendQps) {
+    if (useCodec) {
+      const MrcSlice slice = computeMrcSlice(frameBytes, q, sendQps);
+      bfPending = postMrcDirectSliceDeferredBf(adapter, q, dst, src, slice, MrcDirectMaxWqeBytes);
+    } else {
+      const size_t headerDst = transport.symmetricOffset(&gateway.dispatchControl_->recvHeader);
+      const size_t headerSrc = transport.symmetricOffset(&gateway.dispatchControl_->sendHeader);
+      const MrcSlice slice = computeMrcSlice(frameBytes, q, numChannels);
+      postMrcDirectSlice(adapter, q, headerDst, headerSrc, sizeof(InterDomainDispatchHeader), dst, src, slice,
+                         MrcDirectMaxWqeBytes);
+    }
+  }
+  syncNamedBarrier(1, kExchangeThreads);
+
+  if (q == 0 && laneIdx == 0) {
+    if (prof != nullptr) prof[kProfD1PostAndPdlTrig] = readGlobalTimerNs();
+  }
+
+  if (useCodec) {
+    if (q == 0 && laneIdx == 0) {
+      adapter.wait(0);
+      const auto* hdr = reinterpret_cast<const codec::EpcdFusedHeader*>(gateway.dispatchRecvBuffer_);
+      const size_t recvBytes = static_cast<size_t>(mscclpp::atomicLoad<uint32_t, mscclpp::scopeSystem>(
+          const_cast<uint32_t*>(&hdr->frameBytes), mscclpp::memoryOrderAcquire));
+      sRecvQps = adaptiveMrcDirectQps(recvBytes, numChannels, minBytesPerQp);
+    }
+    syncNamedBarrier(1, kExchangeThreads);
+    const int recvQps = sRecvQps;
+    if (laneIdx == 0) {
+      if (q > 0 && q < recvQps) {
+        adapter.wait(q);
+      }
+      MrcDirectGatewayAdapter::waitBlueFlameSource(bfPending);
+    }
+    syncNamedBarrier(1, kExchangeThreads);
+  } else {
+    if (laneIdx == 0 && q < numChannels) {
+      adapter.wait(q);
+      const int chunks = configCellDiv(gateway.maxTokensPerRank_, gateway.nTokensPerChunk_);
+      mscclpp::atomicStore<uint64_t, mscclpp::scopeSystem>(gateway.dispatchControl_->qpSignals + q,
+                                                           configCellDiv(chunks > q ? chunks - q : 0, numChannels),
+                                                           mscclpp::memoryOrderRelease);
+    }
+    syncNamedBarrier(1, kExchangeThreads);
+  }
+
+  if (q == 0 && laneIdx == 0) {
+    if (prof != nullptr) prof[kProfD1WaitDone] = readGlobalTimerNs();
+    mscclpp::atomicStore<int, mscclpp::scopeDevice>(&gateway.dispatchScratch_->dispatchRemoteReady, 1,
+                                                    mscclpp::memoryOrderRelease);
+  }
+}
+#endif
+
 template <int Hidden, DispatchDataType DataType, int ScaleBlockSize>
 __global__ __launch_bounds__(DispatchStreamNThreads, 1) void hierarchicalDispatchKernelStream(
     void* output, void* outputScales, int* outputSrcInfo, int* outputIds, float* outputWeights, int64_t* outputLayout,
@@ -1644,21 +1768,20 @@ __global__ __launch_bounds__(DispatchStreamNThreads, 1) void hierarchicalDispatc
                   &hierarchicalCtx.dispatchScratch_->forwardComplete);
 
   if (blockIdx.x == 0) {
-    // Warp-specialized CTA 0:
-    // - Warp 0 (tid < 32, preserving slot < 32 for BlueFlame TMA WQE staging) immediately waits
-    //   for dispatchSendReady, executes the 1-RTT RDMA exchange (single-QP <= 64 KiB fast path),
-    //   and publishes dispatchRemoteReady.
-    // - Warps 1..7 (tid >= 32) concurrently reset combineGateway signals while Warp 0 waits.
-    if (threadIdx.x < WARP_SIZE) {
-      exchangeMrcDispatchDirectStreamNoInline(context);
+    // Warp-specialized CTA 0 (co-resident at t = 0 with all nWorkers worker CTAs):
+    // - Warps 0..3 (tid < 128): 4-warp parallel BlueFlame WQE posting + completion wait.
+    // - Warps 4..7 (tid >= 128): concurrently reset combineGateway signals while warps 0..3 wait.
+    constexpr int kExchangeThreads = 4 * WARP_SIZE;
+    if (static_cast<int>(threadIdx.x) < kExchangeThreads) {
+      exchangeMrcDispatchDirectStream4WarpNoInline(context, flag);
     } else {
       const Gateway combineGateway(transport, hierarchicalCtx.gatewayRank_, hierarchicalCtx.nTokensPerChunk_, 0,
                                    hierarchicalCtx.combineSendBuffer_, hierarchicalCtx.combineRecvBuffer_,
                                    hierarchicalCtx.combineControl_->qpSignals, hierarchicalCtx.combineChunkReady_,
                                    nullptr, hierarchicalCtx.combineChunkLoadReady_);
       combineGateway.reset<Gateway::Scope::ThreadGroup>(hierarchicalCtx.maxTokensPerRank_,
-                                                        static_cast<int>(threadIdx.x) - WARP_SIZE,
-                                                        static_cast<int>(blockDim.x) - WARP_SIZE);
+                                                        static_cast<int>(threadIdx.x) - kExchangeThreads,
+                                                        static_cast<int>(blockDim.x) - kExchangeThreads);
     }
     return;
   }
@@ -1677,6 +1800,21 @@ __global__ __launch_bounds__(DispatchStreamNThreads, 1) void hierarchicalDispatc
       reinterpret_cast<WarpForwardWorkspace<HiddenBytes, 0>*>(sharedMemory + dispatchSharedControlBytes(nRanks, true));
   auto& ws = workspaces[0];
 
+  const int profCtaN = nWorkers > 8 ? 8 : (nWorkers - 1);
+  const bool isProfCta0 = (workerIdx == 0);
+  const bool isProfCtaN = (workerIdx == profCtaN);
+  uint64_t* prof = (tid == 0 && hierarchicalCtx.dispatchProfileBuffer_ != nullptr)
+                       ? dispatchProfileSlot(hierarchicalCtx.dispatchProfileBuffer_, static_cast<uint64_t>(flag))
+                       : nullptr;
+  uint64_t tEntry = 0u;
+  uint64_t tLoad = 0u;
+  uint64_t tEnc = 0u;
+  uint64_t tAtom = 0u;
+  if (prof != nullptr) {
+    tEntry = readGlobalTimerNs();
+    if (isProfCta0) prof[kProfD0Cta0Entry] = tEntry;
+  }
+
   __shared__ int sHasRemote;
   __shared__ int sRemoteTokenIdx;
   __shared__ bool sIsLastRemotePack;
@@ -1685,10 +1823,11 @@ __global__ __launch_bounds__(DispatchStreamNThreads, 1) void hierarchicalDispatc
 
   if (workload.numTokens_ <= nWorkers) {
     // Fast path (1 token per 256-thread worker CTA):
-    // 1. TMA bulkLoad token into ws.staged while Warp 0 computes routes.
-    // 2. Immediately fire async NVLink TMA bulkStore (non-blocking) AND run 256-thread
-    //    epcdFusedEncodeTokenBlock concurrently on read-only ws.staged -> wake CTA 0 RDMA early!
-    // 3. Finish NVLink metadata + bulkStoreWait() + peer signals 100% overlapped with CTA 0's RDMA.
+    // 1. Phase 1A: TMA bulkLoad token into ws.staged + route prep + 256-thread EPC-D encode (no
+    //    NVLink TMA traffic yet). Last CTA finalizes frame on warp 0 and wakes CTA 0 immediately.
+    // 2. Phase 1B + intra-domain RecvSource: fire NVLink TMA bulkStores, local metadata, peer
+    //    signals, and intra-domain RecvSource immediately in parallel with CTA 0's RDMA post + RTT.
+    // 3. Phase 2: wait for dispatchRemoteReady == 1, then 256-thread decode + forward.
     const bool hasToken = workerIdx < workload.numTokens_;
     RankMajorRoute route{-1, -1, false, -1};
     float weight = 0.0f;
@@ -1735,19 +1874,11 @@ __global__ __launch_bounds__(DispatchStreamNThreads, 1) void hierarchicalDispatc
 
       if (tid == 0) ws.barrier.wait(phase);
       __syncthreads();
-      if (warpIdx == 0) mscclpp::bulkFence();
-
-      // Issue async intra-domain NVLink TMA bulkStore immediately while ws.staged is read-only.
-      if (warpIdx == 0 && isLocalLeader) {
-        EP_DEVICE_ASSERT(route.destinationSlot >= 0 && route.destinationSlot < workload.maxTokensPerRank_);
-        auto* dstBuffer = static_cast<uint8_t*>(transport.mappedBuffer(output, route.dstRank));
-        const size_t dstTokenIdx =
-            static_cast<size_t>(transport.rank_) * workload.maxTokensPerRank_ + route.destinationSlot;
-        mscclpp::bulkStore(dstBuffer + dstTokenIdx * HiddenBytes, ws.staged, HiddenBytes);
-        mscclpp::bulkStoreCommit();
+      if (prof != nullptr) {
+        tLoad = readGlobalTimerNs();
+        if (isProfCta0) prof[kProfD0Cta0LoadDone] = tLoad;
       }
 
-      // Concurrently run 256-thread EPC-D encode (or dense bulkStore) into dispatchSendBuffer_.
       if (sHasRemote) {
         if (useCodec) {
           codec::epcdFusedEncodeTokenBlock<CodecHiddenU16, DispatchStreamNThreads>(
@@ -1756,6 +1887,7 @@ __global__ __launch_bounds__(DispatchStreamNThreads, 1) void hierarchicalDispatc
               static_cast<uint32_t>(workload.numTokens_), static_cast<uint32_t>(nTopk), static_cast<uint32_t>(nRanks),
               route.expertIdx, weight, route.destinationSlot, static_cast<uint32_t>(tid));
         } else {
+          if (warpIdx == 0) mscclpp::bulkFence();
           if (tid == 0) {
             mscclpp::bulkStore(sendToken, ws.staged, PayloadBytes);
             mscclpp::bulkStoreCommit();
@@ -1764,18 +1896,27 @@ __global__ __launch_bounds__(DispatchStreamNThreads, 1) void hierarchicalDispatc
         }
       }
       __syncthreads();
+      if (prof != nullptr) {
+        tEnc = readGlobalTimerNs();
+        if (isProfCta0) prof[kProfD0Cta0EncodeDone] = tEnc;
+      }
     }
 
-    // Last Phase-1A worker finalizes the remote frame (256 threads) & wakes CTA 0 immediately.
+    // Last Phase-1A worker finalizes the remote frame on warp 0 & wakes CTA 0 immediately.
+    // No __threadfence_system() here: CTA 0's submit_bf<SYNC_SCOPE_SYS> flushes to the NIC.
     if (tid == 0) {
       sIsLastRemotePack =
           mscclpp::atomicFetchAdd<int, mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->nCompletedRemotePack, 1,
                                                              mscclpp::memoryOrderAcqRel) == nWorkers - 1;
+      if (prof != nullptr) {
+        tAtom = readGlobalTimerNs();
+        if (isProfCta0) prof[kProfD0Cta0AtomicDone] = tAtom;
+      }
     }
     __syncthreads();
-    if (sIsLastRemotePack) {
-      if (tid == 0) hierarchicalCtx.dispatchScratch_->nCompletedRemotePack = 0;
-      for (int peerIdx = tid; peerIdx < nRanks; peerIdx += DispatchStreamNThreads) {
+    if (sIsLastRemotePack && warpIdx == 0) {
+      if (laneIdx == 0) hierarchicalCtx.dispatchScratch_->nCompletedRemotePack = 0;
+      for (int peerIdx = laneIdx; peerIdx < nRanks; peerIdx += WARP_SIZE) {
         const int nTokens = workspace.dispatchRankPayloadSlots_[peerIdx];
         if (useCodec) {
           auto* rankCounts = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(hierarchicalCtx.dispatchSendBuffer_) +
@@ -1793,22 +1934,40 @@ __global__ __launch_bounds__(DispatchStreamNThreads, 1) void hierarchicalDispatc
             nRemote, static_cast<uint32_t>(workload.numTokens_), static_cast<uint32_t>(CodecHiddenU16),
             static_cast<uint32_t>(nTopk), static_cast<uint32_t>(nRanks), static_cast<uint64_t>(flag),
             static_cast<uint32_t>(transport.rank_), static_cast<uint32_t>(hierarchicalCtx.gatewayRank_),
-            hierarchicalCtx.dispatchCodecFrameCap_, static_cast<uint32_t>(tid),
-            static_cast<uint32_t>(DispatchStreamNThreads));
-      } else if (tid == 0) {
+            hierarchicalCtx.dispatchCodecFrameCap_, static_cast<uint32_t>(laneIdx), static_cast<uint32_t>(WARP_SIZE));
+      } else if (laneIdx == 0) {
         state->sendHeader.nRemoteTokens.write(hierarchicalCtx.dispatchScratch_->nRemoteTokens, flag);
       }
-      __syncthreads();
-      if (tid == 0) {
-        __threadfence_system();
+      __syncwarp();
+      if (laneIdx == 0) {
+        const uint64_t tFin = prof != nullptr ? readGlobalTimerNs() : 0u;
         mscclpp::atomicStore<int, mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->dispatchSendReady, 1,
                                                         mscclpp::memoryOrderRelease);
+        if (prof != nullptr) {
+          prof[kProfD0LastEntry] = tEntry;
+          prof[kProfD0LastLoadDone] = tLoad;
+          prof[kProfD0LastEncodeDone] = tEnc;
+          prof[kProfD0LastAtomicDone] = tAtom;
+          prof[kProfD0LastFenceDone] = tFin;
+          prof[kProfD0LastPdlTrig] = readGlobalTimerNs();
+        }
       }
     }
+    if (prof != nullptr && isProfCta0) prof[kProfD0Cta0PdlTrig] = readGlobalTimerNs();
 
-    // Phase 1B: Finish intra-domain NVLink metadata + bulkStoreWait (100% overlapped with CTA 0's RDMA).
+    // Phase 1B: Fire intra-domain NVLink TMA bulkStore + metadata + peer signals immediately in
+    // parallel with CTA 0's RDMA post and RTT (never stall Phase 1B behind RDMA doorbell posting).
     if (hasToken && warpIdx == 0) {
+      mscclpp::bulkFence();
       const unsigned int leaderMask = __ballot_sync(0xffffffff, isLocalLeader);
+      if (isLocalLeader) {
+        EP_DEVICE_ASSERT(route.destinationSlot >= 0 && route.destinationSlot < workload.maxTokensPerRank_);
+        auto* dstBuffer = static_cast<uint8_t*>(transport.mappedBuffer(output, route.dstRank));
+        const size_t dstTokenIdx =
+            static_cast<size_t>(transport.rank_) * workload.maxTokensPerRank_ + route.destinationSlot;
+        mscclpp::bulkStore(dstBuffer + dstTokenIdx * HiddenBytes, ws.staged, HiddenBytes);
+        mscclpp::bulkStoreCommit();
+      }
       const int outputExpertIdx =
           workload.emitLocalExpertIds_ && route.expertIdx >= 0 ? route.expertIdx % nLocalExperts : route.expertIdx;
       sendTokenMetaIntraDomain(transport, outputIds, outputWeights, transport.rank_, route.dstRank,
@@ -1847,6 +2006,11 @@ __global__ __launch_bounds__(DispatchStreamNThreads, 1) void hierarchicalDispatc
         }
       }
     }
+    if (prof != nullptr) {
+      const uint64_t tP1b = readGlobalTimerNs();
+      if (isProfCta0) prof[kProfD0Cta0Phase1bDone] = tP1b;
+      if (sIsLastRemotePack) prof[kProfD0LastPhase1bDone] = tP1b;
+    }
   } else {
     // General fallback when numTokens > nWorkers (e.g., 256+ tokens or small worker limit).
     dispatchProduceWarp<Hidden, DataType>(output, outputIds, outputWeights, input, routes, weights, workload, context,
@@ -1868,116 +2032,77 @@ __global__ __launch_bounds__(DispatchStreamNThreads, 1) void hierarchicalDispatc
                                                         mscclpp::memoryOrderRelease);
       }
     }
-  }
-
-  // Phase 2: Wait for CTA 0's RDMA arrival immediately (no blocking intra-domain wait before
-  // remote forwarding, avoiding cross-peer cascade stalls), then 256-thread decode + forward.
-  if (tid == 0) {
-    while (mscclpp::atomicLoad<int, mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->dispatchRemoteReady,
-                                                          mscclpp::memoryOrderAcquire) < 1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-      __nanosleep(32);
-#endif
-    }
-  }
-  __syncthreads();
-
-  if (useCodec) {
-    const auto* recvFrame = static_cast<const uint8_t*>(hierarchicalCtx.dispatchRecvBuffer_);
-    const auto* hdr = reinterpret_cast<const codec::EpcdFusedHeader*>(recvFrame);
-    __shared__ int codecIncomingTokens;
-    __shared__ uint32_t metaOffset;
-    __shared__ uint32_t dirOffset;
-    __shared__ uint32_t payloadOffset;
-    __shared__ uint32_t payloadBytes;
-    if (tid == 0) {
-      const codec::EpcdStatus st = codec::validateEpcdFusedHeader(
-          *hdr, static_cast<uint64_t>(flag), static_cast<uint32_t>(gateway.peerRank()),
-          static_cast<uint32_t>(transport.rank_), static_cast<uint32_t>(CodecHiddenU16), static_cast<uint32_t>(nTopk),
-          static_cast<uint32_t>(nRanks), static_cast<uint32_t>(workload.maxTokensPerRank_),
-          hierarchicalCtx.dispatchCodecFrameCap_);
-      EP_DEVICE_ASSERT(st == codec::EpcdStatus::Ok);
-      codecIncomingTokens = static_cast<int>(hdr->nRemoteTokens);
-      metaOffset = hdr->metaOffset;
-      dirOffset = hdr->dirOffset;
-      payloadOffset = hdr->payloadOffset;
-      payloadBytes = hdr->payloadBytes;
-      if (workerIdx == 0) *hierarchicalCtx.nIncomingTokens_ = codecIncomingTokens;
-      ws.barrier.init();
-    }
-    if (workerIdx == 0) {
-      const auto* rankCounts = reinterpret_cast<const int32_t*>(recvFrame + codec::EpcdHeaderBytes);
-      for (int peerIdx = tid; peerIdx < nRanks; peerIdx += DispatchStreamNThreads) {
-        if (transport.isIntraDomainPeer(peerIdx)) {
-          auto* counts = static_cast<mscclpp::LL8Packet*>(transport.mappedBuffer(recvBuffer, peerIdx));
-          counts[gateway.peerRank()].write(rankCounts[peerIdx], flag);
-        }
-      }
-    }
     __syncthreads();
-
-    const uint32_t metaPerTok = codec::epcdMetaBytesPerToken(static_cast<uint32_t>(nTopk));
-    const auto* dirBase = reinterpret_cast<const codec::EpcdFusedDirEntry*>(recvFrame + dirOffset);
-    uint32_t phase = 0;
-    for (int tokenIdx = workerIdx; tokenIdx < codecIncomingTokens; tokenIdx += nWorkers) {
-      int expertIdx = -1;
-      float weight = 0.0f;
-      int slotIdx = -1;
-      int dstRank = -1;
-      bool isLocalLeader = false;
-      if (warpIdx == 0) {
-        const uint8_t* m = recvFrame + metaOffset + static_cast<size_t>(tokenIdx) * metaPerTok;
-        const auto* expPtr = reinterpret_cast<const int32_t*>(m);
-        const auto* wgtPtr = reinterpret_cast<const float*>(expPtr + nTopk);
-        const auto* slotPtr = reinterpret_cast<const int32_t*>(wgtPtr + nTopk);
-        expertIdx = laneIdx < nTopk ? expPtr[laneIdx] : -1;
-        weight = laneIdx < nTopk ? wgtPtr[laneIdx] : 0.0f;
-        slotIdx = laneIdx < nTopk ? slotPtr[laneIdx] : -1;
-        if (laneIdx < nTopk) {
-          hierarchicalCtx.combineRoutes_[static_cast<size_t>(tokenIdx) * nTopk + laneIdx] = {expertIdx, slotIdx,
-                                                                                             weight};
-        }
-        dstRank = expertIdx >= 0 ? expertIdx / nLocalExperts : -1;
-        EP_DEVICE_ASSERT(dstRank < 0 || !transport.isIntraDomainPeer(dstRank) ||
-                         (slotIdx >= 0 && slotIdx < workload.maxTokensPerRank_));
-        const unsigned int sameRankMask = __match_any_sync(0xffffffff, dstRank);
-        isLocalLeader = dstRank >= 0 && transport.isIntraDomainPeer(dstRank) && (__ffs(sameRankMask) - 1 == laneIdx);
-      }
-      const bool ok = codec::epcdFusedDecodeTokenBlock<CodecHiddenU16, DispatchStreamNThreads>(
-          recvFrame, dirBase[tokenIdx], payloadOffset, payloadBytes, reinterpret_cast<uint16_t*>(ws.staged), ws.barrier,
-          phase, static_cast<uint32_t>(tid));
-      EP_DEVICE_ASSERT(ok);
-      if (warpIdx == 0) {
-        sendTokenIntraDomain<Hidden, DataType>(output, outputScales, outputIds, outputWeights, ws.staged,
-                                               gateway.peerRank(), dstRank, slotIdx, expertIdx, weight, isLocalLeader,
-                                               workload, transport);
-      }
-      __syncthreads();
-    }
-    if (tid == 0) {
-      ws.barrier.invalidate();
-      __threadfence_system();
-    }
-    if (warpIdx == 0) {
-      gateway.signalIntraDomain<Gateway::Scope::Warp>(&hierarchicalCtx.dispatchScratch_->nCompletedForwarders, nWorkers,
-                                                      state->payloadReady, flag);
-    }
-  } else {
-    dispatchForward<Hidden, DataType>(output, outputScales, outputIds, outputWeights, workload, recvBuffer, context,
-                                      transport, gateway, flag, sharedMemory, workerIdx, nWorkers,
-                                      /*requestedForwardWarps=*/1);
   }
 
-  // Phase 3: Parallel 256-thread RecvSource metadata completion for all intra- & inter-domain ranks.
+  // Overlapped intra-domain RecvSource (runs behind CTA 0's RDMA wait!).
+  if (prof != nullptr) {
+    const uint64_t t = readGlobalTimerNs();
+    if (isProfCta0) prof[kProfD2Cta0Entry] = t;
+    if (isProfCtaN) prof[kProfD2CtaNEntry] = t;
+  }
   for (int source = workerIdx; source < nRanks; source += nWorkers) {
+    if (!transport.isIntraDomainPeer(source)) continue;
     __syncthreads();
     dispatchRankMajorRecvSource(outputIds, outputWeights, outputCount, transport, workspace, source, nTopk,
                                 workload.maxTokensPerRank_, workload.invalidTokenExpertId_, recvBuffer, flag,
                                 reinterpret_cast<int*>(sharedMemory), hierarchicalCtx.dispatchControl_->payloadReady);
   }
+  if (prof != nullptr) {
+    const uint64_t t = readGlobalTimerNs();
+    if (isProfCta0) prof[kProfD2Cta0IntraRecvDone] = t;
+    if (isProfCtaN) prof[kProfD2CtaNIntraRecvDone] = t;
+  }
+
+  // Phase 2: Wait for CTA 0's RDMA arrival, then 256-thread decode + forward.
+  if (tid == 0) {
+    waitAtLeast<mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->dispatchRemoteReady, 1);
+  }
+  __syncthreads();
+  if (prof != nullptr) {
+    const uint64_t t = readGlobalTimerNs();
+    if (isProfCta0) prof[kProfD2Cta0PdlSyncDone] = t;
+    if (isProfCtaN) prof[kProfD2CtaNPdlSyncDone] = t;
+  }
+
+  if (useCodec) {
+    dispatchForwardCodecBlock<Hidden, DataType, DispatchStreamNThreads>(
+        output, outputScales, outputIds, outputWeights, outputCount, workload, recvBuffer, context, transport, gateway,
+        flag, sharedMemory, workerIdx, nWorkers);
+  } else {
+    dispatchForward<Hidden, DataType>(output, outputScales, outputIds, outputWeights, workload, recvBuffer, context,
+                                      transport, gateway, flag, sharedMemory, workerIdx, nWorkers,
+                                      /*requestedForwardWarps=*/1);
+  }
+  if (prof != nullptr) {
+    const uint64_t t = readGlobalTimerNs();
+    if (isProfCta0) prof[kProfD2Cta0ForwardDone] = t;
+    if (isProfCtaN) prof[kProfD2CtaNForwardDone] = t;
+  }
+
+  // Phase 3: Inter-domain RecvSource completion (codec mode already read counts & padded tails on
+  // warp 1 inside dispatchForwardCodecBlock, so only the payloadReady wait remains).
+  for (int source = workerIdx; source < nRanks; source += nWorkers) {
+    if (transport.isIntraDomainPeer(source)) continue;
+    if (useCodec) {
+      if (tid == 0) {
+        Gateway::waitIntraDomain(hierarchicalCtx.dispatchControl_->payloadReady, source, flag);
+      }
+      continue;
+    }
+    __syncthreads();
+    dispatchRankMajorRecvSource(outputIds, outputWeights, outputCount, transport, workspace, source, nTopk,
+                                workload.maxTokensPerRank_, workload.invalidTokenExpertId_, recvBuffer, flag,
+                                reinterpret_cast<int*>(sharedMemory), hierarchicalCtx.dispatchControl_->payloadReady);
+  }
+  if (prof != nullptr) {
+    const uint64_t t = readGlobalTimerNs();
+    if (isProfCta0) prof[kProfD2Cta0InterRecvDone] = t;
+    if (isProfCtaN) prof[kProfD2CtaNInterRecvDone] = t;
+  }
 
   // Clean per-epoch reset on the last exiting worker CTA (guarantees no worker is still polling
-  // dispatchRemoteReady before it is cleared and updates dispatchFlag_ once all work completes).
+  // dispatchRemoteReady or running warp-1 padding before flags are cleared/updated).
   __syncthreads();
   if (tid == 0) {
     sIsLastStreamWorker =

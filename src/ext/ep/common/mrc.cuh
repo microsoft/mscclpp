@@ -165,24 +165,45 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirectDispatchCodec(const DeviceCon
   const auto& gateway = context->hierarchicalCtx_;
   const TransportView transport(context);
   const int numChannels = gateway.portChannelCtx_->numQpsPerPeer;
-  const int lane = static_cast<int>(threadIdx.x);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int nWarps = static_cast<int>(blockDim.x >> 5);
+  const size_t minBytesPerQp = static_cast<size_t>(gateway.mrcDispatchMinBytesPerQp_);
   MrcDirectGatewayAdapter adapter{gateway.portChannelCtx_->mrcChannels + gateway.gatewayRank_ * numChannels,
                                   numChannels};
   const size_t dst = transport.symmetricOffset(gateway.dispatchRecvBuffer_);
   const size_t src = transport.symmetricOffset(gateway.dispatchSendBuffer_);
+  __shared__ uint32_t sFrameBytes;
+  __shared__ int sRecvQps;
+
   uint64_t tProfEntry = 0u;
-  if (lane == 0 && gateway.dispatchProfileBuffer_ != nullptr) {
+  if (threadIdx.x == 0 && gateway.dispatchProfileBuffer_ != nullptr) {
     tProfEntry = readGlobalTimerNs();
   }
+  // Pre-warm QP channel metadata in L1 while waiting for D#0 to finish packing.
+  if (lane == 0 && warp < numChannels) {
+    const auto* chanPtr = reinterpret_cast<const uint64_t*>(adapter.channels + warp);
+    asm volatile("prefetch.global.L1 [%0];" : : "l"(chanPtr));
+    asm volatile("prefetch.global.L1 [%0];" : : "l"(chanPtr + 16));
+  }
+  uint32_t rawBytes = 0u;
   if constexpr (Pdl) {
-    if (lane == 0) {
-      waitAtLeast<scopeDevice>(&gateway.dispatchScratch_->dispatchSendReady, 1);
-      gateway.dispatchScratch_->dispatchSendReady = 0;
+    if (threadIdx.x == 0) {
+      // D#0_last piggybacks outBytes (>= EpcdHeaderBytes > 0) directly in dispatchSendReady,
+      // eliminating a separate global read of codecSendBytes on the critical path.
+      rawBytes = static_cast<uint32_t>(waitAtLeastValue<scopeDevice>(&gateway.dispatchScratch_->dispatchSendReady, 1));
+      sFrameBytes = rawBytes <= gateway.dispatchCodecFrameCap_ ? rawBytes : gateway.dispatchCodecFrameCap_;
     }
-    __syncwarp();
+    __syncthreads();
+  } else {
+    if (threadIdx.x == 0) {
+      rawBytes = gateway.dispatchScratch_->codecSendBytes;
+      sFrameBytes = rawBytes <= gateway.dispatchCodecFrameCap_ ? rawBytes : gateway.dispatchCodecFrameCap_;
+    }
+    __syncthreads();
   }
   uint64_t* prof = nullptr;
-  if (lane == 0 && gateway.dispatchProfileBuffer_ != nullptr) {
+  if (threadIdx.x == 0 && gateway.dispatchProfileBuffer_ != nullptr) {
     const uint64_t epoch = atomicLoad<uint64_t, scopeDevice>(&gateway.dispatchProfileBuffer_[0], memoryOrderAcquire);
     prof = dispatchProfileSlot(gateway.dispatchProfileBuffer_, epoch);
     if (prof != nullptr) {
@@ -190,57 +211,59 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirectDispatchCodec(const DeviceCon
       prof[kProfD1SpinDone] = readGlobalTimerNs();
     }
   }
-  const uint32_t rawBytes = gateway.dispatchScratch_->codecSendBytes;
-  const size_t frameBytes = rawBytes <= gateway.dispatchCodecFrameCap_
-                                ? static_cast<size_t>(rawBytes)
-                                : static_cast<size_t>(gateway.dispatchCodecFrameCap_);
+  const size_t frameBytes = static_cast<size_t>(sFrameBytes);
   // Self-describing EPC-D frame in dispatchSendBuffer_ carries header + rankCounts + payload in 1 RTT.
-  // Single-QP tiny-frame fast path: frames <= 64 KiB post 1 WQE on QP 0 and skip QPs 1..N-1.
-  // D#2 (dispatchForwardBlock) reads dispatchRecvBuffer_ directly and never polls dispatchControl_->qpSignals.
+  // Adaptive QP count (MSCCLPP_EP_MRC_DISPATCH_MIN_BYTES_PER_QP, default 64 KiB): small frames post
+  // 1 WQE on QP 0 (avoiding 3 extra BlueFlame MMIO submits), while larger frames post in parallel
+  // across 1 warp per QP using disjoint BlueFlame SMEM slots and deferred TMA source waits.
   if constexpr (Pdl) {
-    // Trigger D#2 launch before posting RDMA WQE(s) so D#2's hardware launch + intra-domain
-    // RecvSource overlap with both WQE posting and the RDMA RTT before pdlGridDependencySynchronize().
+    // Trigger D#2 launch BEFORE posting RDMA WQE(s) so D#2's hardware launch + intra-domain
+    // RecvSource overlap with both WQE posting (~7.4 us system fence) and the RDMA RTT before
+    // pdlGridDependencySynchronize().
     pdlTriggerLaunchCompletion();
-    const int sendQps = effectiveMrcDirectQps(frameBytes, numChannels, MrcDirectTinyFrameBytes);
-    if (lane < sendQps) {
-      const MrcSlice slice = computeMrcSlice(frameBytes, lane, sendQps);
-      postMrcDirectSlice(adapter, lane, 0, 0, 0, dst, src, slice, MrcDirectMaxWqeBytes);
+    if (threadIdx.x == 0) {
+      gateway.dispatchScratch_->dispatchSendReady = 0;
     }
-    __syncwarp();
-    if (lane == 0 && prof != nullptr) prof[kProfD1PostAndPdlTrig] = readGlobalTimerNs();
-    if (lane < numChannels) {
-      const unsigned activeMask = (1u << numChannels) - 1u;
-      int recvQps = 1;
-      if (lane == 0) {
-        adapter.wait(0);
-        const auto* hdr = reinterpret_cast<const codec::EpcdFusedHeader*>(gateway.dispatchRecvBuffer_);
-        const size_t recvBytes = static_cast<size_t>(
-            atomicLoad<uint32_t, scopeSystem>(const_cast<uint32_t*>(&hdr->frameBytes), memoryOrderAcquire));
-        recvQps = effectiveMrcDirectQps(recvBytes, numChannels, MrcDirectTinyFrameBytes);
-      }
-      recvQps = __shfl_sync(activeMask, recvQps, 0);
-      if (lane > 0 && lane < recvQps) {
-        adapter.wait(lane);
-      }
-    }
-    if (lane == 0 && prof != nullptr) prof[kProfD1WaitDone] = readGlobalTimerNs();
-    // No trailing pdlGridDependencySynchronize() here: D#0 Phase 1B writes only to local-rank
-    // slices (disjoint from D#2's gateway.peerRank() slices), D#2's intra-domain RecvSource
-    // synchronizes explicitly via LL8Packet + baseMemoryChannels_, and Combine (non-PDL) waits
-    // on stream completion of D#0/D#1/D#2.
-  } else if (lane < numChannels) {
-    const unsigned activeMask = (1u << numChannels) - 1u;
-    exchangeMrcDirectSelfDescribingLane(
-        adapter, lane, dst, src, frameBytes,
-        [&]() -> size_t {
-          const auto* hdr = reinterpret_cast<const codec::EpcdFusedHeader*>(gateway.dispatchRecvBuffer_);
-          return static_cast<size_t>(
-              atomicLoad<uint32_t, scopeSystem>(const_cast<uint32_t*>(&hdr->frameBytes), memoryOrderAcquire));
-        },
-        [&](int, int recvQps) -> int { return __shfl_sync(activeMask, recvQps, 0); }, MrcDirectMaxWqeBytes,
-        /*deferFlush=*/true);
-    if (lane == 0 && prof != nullptr) prof[kProfD1WaitDone] = readGlobalTimerNs();
   }
+  const int sendQps = adaptiveMrcDirectQps(frameBytes, numChannels, minBytesPerQp);
+  bool bfPending = false;
+  if (lane == 0) {
+    for (int q = warp; q < sendQps; q += nWarps) {
+      if (bfPending) {
+        MrcDirectGatewayAdapter::waitBlueFlameSource(true);
+        bfPending = false;
+      }
+      const MrcSlice slice = computeMrcSlice(frameBytes, q, sendQps);
+      bfPending = postMrcDirectSliceDeferredBf(adapter, q, dst, src, slice, MrcDirectMaxWqeBytes);
+    }
+  }
+  if (sendQps > 1) {
+    __syncthreads();
+  }
+  if constexpr (Pdl) {
+    if (threadIdx.x == 0 && prof != nullptr) {
+      prof[kProfD1PostAndPdlTrig] = readGlobalTimerNs();
+    }
+  }
+  if (threadIdx.x == 0) {
+    adapter.wait(0);
+    const auto* hdr = reinterpret_cast<const codec::EpcdFusedHeader*>(gateway.dispatchRecvBuffer_);
+    const size_t recvBytes = static_cast<size_t>(
+        atomicLoad<uint32_t, scopeSystem>(const_cast<uint32_t*>(&hdr->frameBytes), memoryOrderAcquire));
+    sRecvQps = adaptiveMrcDirectQps(recvBytes, numChannels, minBytesPerQp);
+  }
+  __syncthreads();
+  const int recvQps = sRecvQps;
+  if (lane == 0) {
+    for (int q = warp; q < recvQps; q += nWarps) {
+      if (q > 0) {
+        adapter.wait(q);
+      }
+    }
+    MrcDirectGatewayAdapter::waitBlueFlameSource(bfPending);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0 && prof != nullptr) prof[kProfD1WaitDone] = readGlobalTimerNs();
 }
 
 MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirectDispatchPdl(const DeviceContext* context) {
