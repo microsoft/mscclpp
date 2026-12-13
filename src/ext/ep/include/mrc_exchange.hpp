@@ -399,6 +399,35 @@ inline
       static_cast<OnSubWaveCompleteFn&&>(onSubWaveCompleteFn), maxWqeBytes, deferFlush);
 }
 
+// Same as postMrcDirectSlice without header, but defers BlueFlame TMA source wait on the final
+// putWithSignal. Returns true if the caller must invoke adapter.waitBlueFlameSource(true).
+template <typename Adapter>
+#if defined(MSCCLPP_DEVICE_COMPILE)
+MSCCLPP_DEVICE_INLINE
+#else
+inline
+#endif
+    bool
+    postMrcDirectSliceDeferredBf(Adapter& adapter, int q, size_t destination, size_t source, MrcSlice slice,
+                                 size_t maxWqeBytes = MrcDirectMaxWqeBytes) {
+  if (slice.bytes == 0) {
+    adapter.signal(q);
+    return false;
+  }
+  size_t offset = 0;
+  while (offset < slice.bytes) {
+    const size_t chunk = (slice.bytes - offset > maxWqeBytes) ? maxWqeBytes : (slice.bytes - offset);
+    const bool last = (offset + chunk == slice.bytes);
+    if (last) {
+      return adapter.putWithSignalDeferredBf(q, destination + slice.offset + offset, source + slice.offset + offset,
+                                             chunk);
+    }
+    adapter.put(q, destination + slice.offset + offset, source + slice.offset + offset, chunk);
+    offset += chunk;
+  }
+  return false;
+}
+
 // Self-describing frame direct exchange (e.g. EPC-D / EPC-C-RLE) with single-QP tiny-frame fast path.
 // Sender uses effectiveMrcDirectQps(sendBytes, width): when sendBytes <= tinyThreshold, only QP 0 posts 1 WQE.
 // Receiver always waits on QP 0 first (which carries the frame header at offset 0), reads the incoming

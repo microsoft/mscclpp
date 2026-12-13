@@ -89,17 +89,44 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGateway(const DeviceContext* context, bool
 struct MrcDirectGatewayAdapter {
   MrcChannelDeviceHandle* channels;
   int numChannels;
+  bool deferBf = false;
+  bool bfPending = false;
 
   MSCCLPP_DEVICE_INLINE int width() const { return numChannels; }
+  MSCCLPP_DEVICE_INLINE void waitBlueFlame() {
+    if (bfPending) {
+      MrcChannelDeviceHandle::waitBlueFlameSource(true);
+      bfPending = false;
+    }
+  }
   MSCCLPP_DEVICE_INLINE void put(int q, size_t destination, size_t source, size_t bytes) {
+    waitBlueFlame();
     channels[q].put(destination, source, bytes);
   }
   MSCCLPP_DEVICE_INLINE void putWithSignal(int q, size_t destination, size_t source, size_t bytes) {
-    channels[q].putWithSignal(destination, source, bytes);
+    waitBlueFlame();
+    if (deferBf) {
+      bfPending = channels[q].putWithSignalDeferredBf(destination, source, bytes);
+    } else {
+      channels[q].putWithSignal(destination, source, bytes);
+    }
   }
-  MSCCLPP_DEVICE_INLINE void signal(int q) { channels[q].signal(); }
+  MSCCLPP_DEVICE_INLINE void signal(int q) {
+    waitBlueFlame();
+    channels[q].signal();
+  }
+  MSCCLPP_DEVICE_INLINE bool putWithSignalDeferredBf(int q, size_t destination, size_t source, size_t bytes) {
+    waitBlueFlame();
+    return channels[q].putWithSignalDeferredBf(destination, source, bytes);
+  }
+  MSCCLPP_DEVICE_INLINE static void waitBlueFlameSource(bool pending) {
+    MrcChannelDeviceHandle::waitBlueFlameSource(pending);
+  }
   MSCCLPP_DEVICE_INLINE void wait(int q) { channels[q].wait(); }
-  MSCCLPP_DEVICE_INLINE void flush(int q) { channels[q].flush(); }
+  MSCCLPP_DEVICE_INLINE void flush(int q) {
+    waitBlueFlame();
+    channels[q].flush();
+  }
 };
 
 // Each active lane q in [0, numChannels) exclusively owns channels[q].

@@ -693,6 +693,22 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
     validate(dstOffset, srcOffset, size);
     immediate_.write<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, true);
   }
+  /// Put bytes and send an ordered peer notification without waiting for BlueFlame SMEM source release.
+  /// Caller must invoke waitBlueFlameSource() before reusing the BlueFlame slot or exiting the CTA.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE bool putWithSignalDeferredBf(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {
+    validate(dstOffset, srcOffset, size);
+    return immediate_.write<Mode, /*WaitBlueFlameSource=*/false>(dstMemory_, dstOffset, srcMemory_, srcOffset, size,
+                                                                 true);
+  }
+  /// Complete any deferred BlueFlame TMA source wait on this thread.
+  MSCCLPP_DEVICE_INLINE static void waitBlueFlameSource(bool pending) {
+#if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
+    if (pending) bulkStoreWaitSource();
+#else
+    (void)pending;
+#endif
+  }
   /// Put and signal using the same offset in each region.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void putWithSignal(uint64_t offset, uint64_t size) {

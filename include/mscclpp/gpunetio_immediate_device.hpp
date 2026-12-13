@@ -32,6 +32,21 @@ MSCCLPP_DEVICE_INLINE void immediateRequire(bool condition, const char* message)
 }
 #endif
 
+// BlueFlame TMA WQE staging slots per CTA:
+// - Warp 0 lanes 0..31 map to slots 0..31 (preserving single-warp multi-lane callers).
+// - Warps 1..16 lane 0 map to slots 32..47 (enabling multi-warp parallel QP posting without SIMT serialization).
+// - All other threads return kGpuNetIoBlueFlameSlotCount and fall back to submit_db.
+inline constexpr uint32_t kGpuNetIoBlueFlameSlotCount = 48u;
+
+MSCCLPP_HOST_DEVICE_INLINE constexpr uint32_t gpuNetIoBlueFlameSlot(uint32_t linearTid) {
+  if (linearTid < 32u) return linearTid;
+  if ((linearTid & 31u) == 0u) {
+    const uint32_t warpIdx = linearTid >> 5u;
+    if (warpIdx <= 16u) return 31u + warpIdx;
+  }
+  return kGpuNetIoBlueFlameSlotCount;
+}
+
 struct alignas(64) ImmediateCommand {
   uint64_t sequence;
   uint64_t target;
@@ -426,10 +441,11 @@ struct GpuNetIoImmediateDeviceHandle {
     const bool isInline = bytes > 0 && bytes <= 16 && bytes % 4 == 0 && (src.addr + srcOffset) % 4 == 0;
     const int mirrorEnd = isInline ? 8 : (bytes == 0 ? 4 : 6);
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
-    const uint32_t slot = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
-    if (slot < 32) {
+    const uint32_t linearTid = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+    const uint32_t slot = detail::gpuNetIoBlueFlameSlot(linearTid);
+    if (slot < detail::kGpuNetIoBlueFlameSlotCount) {
       static_assert(sizeof(GpuNetIoWqeSlot) == sizeof(doca_gpu_dev_verbs_wqe));
-      __shared__ GpuNetIoWqeSlot slots[32];
+      __shared__ GpuNetIoWqeSlot slots[detail::kGpuNetIoBlueFlameSlotCount];
       auto* staged = reinterpret_cast<doca_gpu_dev_verbs_wqe*>(slots[slot].storage);
       prepare(q, staged, index, dst.addr + dstOffset, dst.key, src.addr + srcOffset, src.key, bytes, notify, sequence);
       auto* d = reinterpret_cast<uint64_t*>(globalWqe);
