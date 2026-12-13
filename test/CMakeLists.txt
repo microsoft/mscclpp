@@ -30,7 +30,7 @@ function(add_test_executable name sources)
     add_test(NAME ${name} COMMAND ${CMAKE_CURRENT_BINARY_DIR}/run_mpi_test.sh ${name} 2 ${ARGN})
 endfunction()
 
-add_test_executable(allgather_test_cpp allgather_test_cpp.cu -ip_port 127.0.0.1:50505 -datasize 1048576)
+add_test_executable(allgather_test_cpp allgather_test_cpp.cu -datasize 1048576)
 add_test_executable(allgather_test_host_offloading allgather_test_host_offloading.cu)
 add_test_executable(nvls_test nvls_test.cu)
 add_test_executable(executor_test executor_test.cc 1M ${CMAKE_CURRENT_SOURCE_DIR}/executor-tests/execution-plans/reduce.json 10 2)
