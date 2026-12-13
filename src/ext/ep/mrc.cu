@@ -6,18 +6,53 @@
 
 namespace mscclpp::ep {
 namespace {
-__global__ void dispatchGatewayExchangeKernel(const DeviceContext* context) {
+template <bool Direct, bool Codec, bool Pdl = false>
+__global__ __launch_bounds__(32, 1) void dispatchGatewayExchangeKernel(const DeviceContext* context) {
 #if defined(MSCCLPP_GPUNETIO_SDK) && defined(USE_IBVERBS)
-  if (threadIdx.x == 0) exchangeMrcGateway(context, true);
+  if constexpr (Direct && Codec) {
+    exchangeMrcGatewayDirectDispatchCodec<Pdl>(context);
+  } else if constexpr (Direct && Pdl) {
+    exchangeMrcGatewayDirectDispatchPdl(context);
+  } else if constexpr (Direct) {
+    exchangeMrcGatewayDirect(context, true);
+  } else {
+    if (threadIdx.x == 0) {
+      exchangeMrcGateway(context, true);
+    }
+  }
 #else
   (void)context;
   MSCCLPP_ASSERT_DEVICE(false, "MRC EP requires the SDK provider");
 #endif
 }
 
+template <typename KernelFn>
+void launchDispatchExchangeWithPdl(KernelFn kernel, const DeviceContext* devicePtr, cudaStream_t stream) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(1);
+  config.blockDim = dim3(32);
+  config.dynamicSmemBytes = 0;
+  config.stream = stream;
+  config.attrs = &attr;
+  config.numAttrs = 1;
+  MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&config, kernel, devicePtr));
+#else
+  kernel<<<1, 32, 0, stream>>>(devicePtr);
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+#endif
+}
+
 __global__ void combineGatewayExchangeKernel(const DeviceContext* context) {
 #if defined(MSCCLPP_GPUNETIO_SDK) && defined(USE_IBVERBS)
-  if (threadIdx.x == 0) exchangeMrcGateway(context, false);
+  if (context->hierarchicalCtx_.mrcDirectExchange_) {
+    exchangeMrcGatewayDirect(context, false);
+  } else if (threadIdx.x == 0) {
+    exchangeMrcGateway(context, false);
+  }
 #else
   (void)context;
   MSCCLPP_ASSERT_DEVICE(false, "MRC EP requires the SDK provider");
@@ -36,7 +71,23 @@ __global__ void combineGatewayFinishKernel(const DeviceContext* context) {
 
 void launchMrcGatewayExchange(const DeviceContext& context, bool dispatch, cudaStream_t stream) {
   if (dispatch) {
-    dispatchGatewayExchangeKernel<<<1, 32, 0, stream>>>(context.devicePtr_);
+    if (context.hierarchicalCtx_.mrcDirectExchange_) {
+      if (context.hierarchicalCtx_.mrcDispatchPdl_) {
+        if (context.hierarchicalCtx_.mrcDispatchCodec_) {
+          launchDispatchExchangeWithPdl(dispatchGatewayExchangeKernel<true, true, true>, context.devicePtr_, stream);
+        } else {
+          launchDispatchExchangeWithPdl(dispatchGatewayExchangeKernel<true, false, true>, context.devicePtr_, stream);
+        }
+        return;
+      }
+      if (context.hierarchicalCtx_.mrcDispatchCodec_) {
+        dispatchGatewayExchangeKernel<true, true><<<1, 32, 0, stream>>>(context.devicePtr_);
+      } else {
+        dispatchGatewayExchangeKernel<true, false><<<1, 32, 0, stream>>>(context.devicePtr_);
+      }
+    } else {
+      dispatchGatewayExchangeKernel<false, false><<<1, 32, 0, stream>>>(context.devicePtr_);
+    }
   } else {
     combineGatewayExchangeKernel<<<1, 32, 0, stream>>>(context.devicePtr_);
   }
