@@ -35,11 +35,12 @@ own wrappers, avoiding ownership cycles. User backing buffers are not owned.
 `RDMA0`-`RDMA7` name the eight RDMA device slots, covered by
 `AllRDMATransports`. The `IB0`-`IB7` names remain compatibility aliases in C++
 and Python; C++ use is deprecated in favor of `RDMA0`-`RDMA7`.
-Transport count, flag layout, and wire tags remain unchanged.
-Diagnostics print `RDMA0`-`RDMA7`. The slots identify
-devices independently of the provider (IB or native MRC); they do not select
-a backend. Provider selection and compatible peer metadata are defined
-separately, without adding another eight transport values per provider.
+Historical RDMA/IB and Ethernet wire tags remain unchanged. This branch also
+retains `MRC0`-`MRC7` and `AllMRCTransports` for explicit native MRC selection,
+with their existing tags appended after Ethernet. The 19 transport flags fit
+in the same storage size as the original 11 flags. `getRdmaTransports()` covers
+both families; they cannot connect to each other. Diagnostics print the canonical
+`RDMA0`-`RDMA7` or `MRC0`-`MRC7` names.
 
 Registered-memory records contain a transport tag, IPC metadata and an owning
 `RdmaMemory` pointer, with no IB fields or header dependency. Generic serialization
