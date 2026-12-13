@@ -424,6 +424,17 @@ inline EpcdStatus decodeEpcdFusedHost(const uint8_t* src, uint32_t actualReceive
   return EpcdStatus::Ok;
 }
 
+// Fast predicate for a valid 1-run (4B) RLE directory entry that can be decoded by worker warps
+// while warp 0 concurrently preloads cold RDMA routing metadata and destination pointers.
+MSCCLPP_HOST_DEVICE_INLINE constexpr bool epcdIsSingleRunDirEntry(const EpcdFusedDirEntry& entry,
+                                                                  uint32_t payloadBytes) {
+  const bool isDense = (entry.desc & EpcdTokenFlagDense) != 0u;
+  const uint32_t lenBytes = entry.desc & EpcdTokenBytesMask;
+  const uint32_t tokOff = entry.offset;
+  return !isDense && lenBytes == 4u && (tokOff & (EpcdAlignBytes - 1u)) == 0u && tokOff <= payloadBytes &&
+         4u <= payloadBytes - tokOff;
+}
+
 // ============================================================================
 // Fused In-Kernel Device Warp-Cooperative Codec (D#0 Encode + D#2 Decode)
 // Zero extra kernel launches, zero extra SMEM, zero HBM scratch roundtrips.
@@ -475,6 +486,7 @@ static __device__ __forceinline__ void epcdFillBf16Block(uint16_t* dstTok, uint3
     const uint4 v8{v2, v2, v2, v2};
     auto* dst4 = reinterpret_cast<uint4*>(dstTok + vecStart);
     const uint32_t nVec = (vecEnd - vecStart) >> 3u;
+#pragma unroll 4
     for (uint32_t i = tid; i < nVec; i += nThreads) dst4[i] = v8;
   }
   for (uint32_t p = vecEnd + tid; p < end; p += nThreads) dstTok[p] = val;
@@ -482,6 +494,20 @@ static __device__ __forceinline__ void epcdFillBf16Block(uint16_t* dstTok, uint3
 
 static __device__ __forceinline__ void epcdZeroRange(uint8_t* dst, uint32_t begin, uint32_t end, uint32_t tid,
                                                      uint32_t nThreads) {
+  if (begin >= end) return;
+  if (((begin & 3u) == 0u) && ((end & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0u)) {
+    auto* dst32 = reinterpret_cast<uint32_t*>(dst + begin);
+    const uint32_t nWords = (end - begin) >> 2u;
+    const uint32_t zero = 0u;
+    for (uint32_t i = tid; i < nWords; i += nThreads) {
+#if defined(MSCCLPP_DEVICE_CUDA)
+      asm volatile("st.global.cg.u32 [%0], %1;" : : "l"(dst32 + i), "r"(zero) : "memory");
+#else
+      dst32[i] = zero;
+#endif
+    }
+    return;
+  }
   for (uint32_t i = begin + tid; i < end; i += nThreads) dst[i] = 0u;
 }
 
@@ -622,10 +648,13 @@ static __device__ __forceinline__ void epcdFusedEncodeTokenWarp(const uint16_t* 
 }
 
 // Fused D#0 last-CTA header finalizer (runs inside dispatchControlFromScratch).
-static __device__ __forceinline__ void epcdFusedFinalizeFrame(
+// Returns outBytes on tid == 0 (0 on other threads). When deferCursorReset is true,
+// the caller is responsible for resetting *payloadCursor = 0 after signalling D#1.
+static __device__ __forceinline__ uint32_t epcdFusedFinalizeFrame(
     uint8_t* __restrict__ frameBase, uint32_t* __restrict__ payloadCursor, uint32_t* __restrict__ sendBytesOut,
     uint32_t nRemoteTokens, uint32_t workloadNumTokens, uint32_t hidden, uint32_t topk, uint32_t numRanks,
-    uint64_t epoch, uint32_t senderRank, uint32_t receiverRank, uint32_t frameCap, uint32_t tid, uint32_t nThreads) {
+    uint64_t epoch, uint32_t senderRank, uint32_t receiverRank, uint32_t frameCap, uint32_t tid, uint32_t nThreads,
+    bool deferCursorReset = false) {
   const uint32_t rankCountsEnd = EpcdHeaderBytes + numRanks * 4u;
   const uint32_t metaOff = epcdFusedMetaOffset(numRanks);
   detail::epcdZeroRange(frameBase, rankCountsEnd, metaOff, tid, nThreads);
@@ -639,9 +668,12 @@ static __device__ __forceinline__ void epcdFusedFinalizeFrame(
                           payOff, tid, nThreads);
   }
 
+  uint32_t outBytes = 0u;
   if (tid == 0u) {
     const uint32_t payloadBytes = (nRemoteTokens == 0u) ? 0u : *payloadCursor;
-    *payloadCursor = 0u;
+    if (!deferCursorReset) {
+      *payloadCursor = 0u;
+    }
     const uint32_t finalFrameBytes =
         (nRemoteTokens == 0u) ? metaOff : epcdAlignUp(payOff + payloadBytes, EpcdAlignBytes);
 
@@ -662,9 +694,26 @@ static __device__ __forceinline__ void epcdFusedFinalizeFrame(
     hdr.payloadBytes = payloadBytes;
     hdr.senderRank = senderRank;
     hdr.receiverRank = receiverRank;
-    *reinterpret_cast<EpcdFusedHeader*>(frameBase) = hdr;
-    *sendBytesOut = (finalFrameBytes <= frameCap) ? finalFrameBytes : frameCap;
+    uint4 words[4];
+    static_assert(sizeof(words) == sizeof(EpcdFusedHeader));
+    __builtin_memcpy(words, &hdr, sizeof(hdr));
+    auto* dst4 = reinterpret_cast<uint4*>(frameBase);
+    outBytes = (finalFrameBytes <= frameCap) ? finalFrameBytes : frameCap;
+#if defined(MSCCLPP_DEVICE_CUDA)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      asm volatile("st.global.cg.v4.u32 [%0], {%1, %2, %3, %4};"
+                   :
+                   : "l"(dst4 + i), "r"(words[i].x), "r"(words[i].y), "r"(words[i].z), "r"(words[i].w)
+                   : "memory");
+    }
+    asm volatile("st.global.cg.u32 [%0], %1;" : : "l"(sendBytesOut), "r"(outBytes) : "memory");
+#else
+    for (int i = 0; i < 4; ++i) dst4[i] = words[i];
+    *sendBytesOut = outBytes;
+#endif
   }
+  return outBytes;
 }
 
 #if MSCCLPP_BULK_AVAILABLE
@@ -785,17 +834,24 @@ static __device__ __forceinline__ void epcdFusedEncodeTokenBlock(const uint16_t*
   const uint32_t payOff = epcdFusedPayloadOffset(dirCapacity, topk, numRanks);
 
   // Write per-token routing metadata directly into the wire frame (Warp 0 carries route).
+  // Use L1-bypassing cache-global stores on CUDA because dispatchSendBuffer_ is only read by NIC DMA.
   if (tid < topk) {
     uint8_t* m = frameBase + metaOff + static_cast<size_t>(remoteTokenIdx) * epcdMetaBytesPerToken(topk);
     auto* expPtr = reinterpret_cast<int32_t*>(m);
     auto* wgtPtr = reinterpret_cast<float*>(expPtr + topk);
     auto* slotPtr = reinterpret_cast<int32_t*>(wgtPtr + topk);
+#if defined(MSCCLPP_DEVICE_CUDA)
+    asm volatile("st.global.cg.s32 [%0], %1;" : : "l"(expPtr + tid), "r"(expertIdx) : "memory");
+    asm volatile("st.global.cg.f32 [%0], %1;" : : "l"(wgtPtr + tid), "f"(weight) : "memory");
+    asm volatile("st.global.cg.s32 [%0], %1;" : : "l"(slotPtr + tid), "r"(dstSlot) : "memory");
+#else
     expPtr[tid] = expertIdx;
     wgtPtr[tid] = weight;
     slotPtr[tid] = dstSlot;
+#endif
   }
 
-  // Pass 1 (in SMEM): count run starts per thread across all NThreads.
+  // Pass 1 (in SMEM): count run starts per thread across all NThreads (4x u16 vectorized when aligned).
   constexpr uint32_t kChunk = (kHidden + kNThreads - 1u) / kNThreads;
   const uint32_t start = tid * kChunk;
   const uint32_t end = (start + kChunk < kHidden) ? (start + kChunk) : kHidden;
@@ -804,7 +860,38 @@ static __device__ __forceinline__ void epcdFusedEncodeTokenBlock(const uint16_t*
   uint32_t firstRunStart = 0u;
   if (start < end) {
     uint16_t prev = (start == 0u) ? static_cast<uint16_t>(~stagedTok[0]) : stagedTok[start - 1u];
-    for (uint32_t i = start; i < end; ++i) {
+    uint32_t i = start;
+    if (((start & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(stagedTok) & 7u) == 0u)) {
+      const uint32_t vecEnd = end & ~3u;
+      for (; i < vecEnd; i += 4u) {
+        const uint64_t w = *reinterpret_cast<const uint64_t*>(stagedTok + i);
+        const uint64_t rep = static_cast<uint64_t>(prev) * 0x0001000100010001ULL;
+        if (w != rep || i == 0u) {
+          const uint16_t v0 = static_cast<uint16_t>(w);
+          const uint16_t v1 = static_cast<uint16_t>(w >> 16u);
+          const uint16_t v2 = static_cast<uint16_t>(w >> 32u);
+          const uint16_t v3 = static_cast<uint16_t>(w >> 48u);
+          if (i == 0u || v0 != prev) {
+            if (localRuns == 0u) firstRunStart = i;
+            ++localRuns;
+          }
+          if (v1 != v0) {
+            if (localRuns == 0u) firstRunStart = i + 1u;
+            ++localRuns;
+          }
+          if (v2 != v1) {
+            if (localRuns == 0u) firstRunStart = i + 2u;
+            ++localRuns;
+          }
+          if (v3 != v2) {
+            if (localRuns == 0u) firstRunStart = i + 3u;
+            ++localRuns;
+          }
+          prev = v3;
+        }
+      }
+    }
+    for (; i < end; ++i) {
       const uint16_t cur = stagedTok[i];
       if (i == 0u || cur != prev) {
         if (localRuns == 0u) firstRunStart = i;
@@ -845,13 +932,25 @@ static __device__ __forceinline__ void epcdFusedEncodeTokenBlock(const uint16_t*
   uint8_t* payBase = frameBase + payOff;
 
   // Fast path: single constant run across the entire token (4B RLE record -> 16B aligned).
+  // All tid < topk metadata writes were already ordered before tid == 0 by the Pass-1 __syncthreads(),
+  // so no trailing __syncthreads() is required before tid == 0 publishes CTA completion.
   if (totalRuns == 1u && 4u < kTokenRawBytes) {
     if (tid == 0u) {
       const uint32_t tokOff = atomicAdd(payloadCursor, EpcdAlignBytes);
-      dir[remoteTokenIdx] = {tokOff, 4u};
       uint8_t* dst = payBase + tokOff;
       const uint32_t rec = ((kHidden - 1u) << 16u) | static_cast<uint32_t>(stagedTok[0]);
+#if defined(MSCCLPP_DEVICE_CUDA)
+      const uint32_t zero = 0u;
+      const uint32_t len4 = 4u;
+      asm volatile("st.global.cg.v2.u32 [%0], {%1, %2};"
+                   :
+                   : "l"(dir + remoteTokenIdx), "r"(tokOff), "r"(len4)
+                   : "memory");
+      asm volatile("st.global.cg.v4.u32 [%0], {%1, %2, %2, %2};" : : "l"(dst), "r"(rec), "r"(zero) : "memory");
+#else
+      dir[remoteTokenIdx] = {tokOff, 4u};
       *reinterpret_cast<uint4*>(dst) = make_uint4(rec, 0u, 0u, 0u);
+#endif
     }
     return;
   }
@@ -876,6 +975,7 @@ static __device__ __forceinline__ void epcdFusedEncodeTokenBlock(const uint16_t*
       for (uint32_t i = tailStart + tid; i < kTokenRawBytes; i += kNThreads) dst[i] = srcBytes[i];
       for (uint32_t i = kTokenRawBytes + tid; i < kAllocBytes; i += kNThreads) dst[i] = 0u;
     }
+    __syncthreads();
     return;
   }
 
@@ -921,6 +1021,21 @@ static __device__ __forceinline__ void epcdFusedEncodeTokenBlock(const uint16_t*
   if (rleBytes + tid < allocBytes) {
     recOut[rleBytes + tid] = 0u;
   }
+  __syncthreads();
+}
+
+// Worker-subset decoder for a validated 1-run RLE entry (caller must synchronize + bulkFence()).
+template <int Hidden, int NWorkerThreads>
+static __device__ __forceinline__ bool epcdFusedDecodeSingleRun(const uint8_t* __restrict__ frameBase,
+                                                                const EpcdFusedDirEntry& entry, uint32_t payloadOffset,
+                                                                uint16_t* __restrict__ dstStaged, uint32_t workerTid) {
+  constexpr uint32_t kHidden = static_cast<uint32_t>(Hidden);
+  const uint32_t rec = epcdLoadU32Safe(frameBase + payloadOffset + entry.offset);
+  const uint32_t runLen = (rec >> 16u) + 1u;
+  if (runLen != kHidden) return false;
+  const uint16_t val = static_cast<uint16_t>(rec & 0xFFFFu);
+  detail::epcdFillBf16Block(dstStaged, 0u, kHidden, val, workerTid, static_cast<uint32_t>(NWorkerThreads));
+  return true;
 }
 
 // Block-cooperative (NThreads = 256) fused decoder for hierarchicalDispatchKernelStream:
