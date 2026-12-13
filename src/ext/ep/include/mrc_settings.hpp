@@ -94,6 +94,9 @@ inline int resolveMrcCombineSubWaves(int requested, bool isBf16) {
   return isBf16 ? 1 : 4;
 }
 
+// Opt-in zero-overhead %globaltimer Combine phase profiler (0 = off, 1 = on).
+inline int parseMrcCombineProfile(const char* setting) { return parseMrcBinaryFlag(setting); }
+
 }  // namespace mscclpp::ep
 
 #endif  // MSCCLPP_EP_MRC_SETTINGS_HPP_

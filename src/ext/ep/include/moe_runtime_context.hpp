@@ -127,6 +127,7 @@ struct LatencyRuntimeContext {
   bool mrcDispatchPdl_ = false;
   int mrcCombineWorkers_ = 0;
   int mrcCombineSubWaves_ = 0;
+  bool mrcCombineProfile_ = false;
   bool mrcDispatchCodec_ = false;
   bool mrcCombineCodec_ = false;
   mscclpp::ReceiveVisibility mrcReceiveVisibility_ = mscclpp::ReceiveVisibility::Explicit;
@@ -153,10 +154,12 @@ struct LatencyRuntimeContext {
   std::shared_ptr<uint64_t> mrcCompleted_;
   std::shared_ptr<ChannelCtx> portChannelCtx_;
   std::shared_ptr<int> hierarchicalDispatchScratch_;
+  std::shared_ptr<uint64_t> hierarchicalDispatchProfile_;
   std::shared_ptr<int> hierarchicalCombineMetadata_;
   std::shared_ptr<HierarchicalCombineRoute> hierarchicalCombineRoutes_;
   std::shared_ptr<float> hierarchicalCombineLocal_;
   std::shared_ptr<int> hierarchicalCombineChunkReady_;
+  std::shared_ptr<CombinePhaseProfileRing> hierarchicalCombineProfile_;
 };
 
 struct ThroughputRuntimeContext {

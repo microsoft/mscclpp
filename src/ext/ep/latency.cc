@@ -6,10 +6,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <mscclpp/concurrency_device.hpp>
 #include <mscclpp/ext/ep/moe_runtime.hpp>
 #include <string>
+#include <vector>
 
 #include "exception.hpp"
 #include "kernels.hpp"
@@ -69,6 +72,126 @@ void LatencyRuntimeContext::close() {
   if (closed_) return;
   closed_ = true;
   CudaDeviceGuard deviceGuard(deviceId_);
+  if (hierarchicalDispatchProfile_ != nullptr) {
+    (void)cudaDeviceSynchronize();
+    constexpr size_t kTotalU64 = 1u + static_cast<size_t>(DispatchProfileCapacity) * kProfNumFields;
+    std::vector<uint64_t> hostBuf(kTotalU64, 0u);
+    if (cudaMemcpy(hostBuf.data(), hierarchicalDispatchProfile_.get(), kTotalU64 * sizeof(uint64_t),
+                   cudaMemcpyDeviceToHost) == cudaSuccess) {
+      // Collect valid slots sorted by epoch and summarize the steady-state second half (skipping warmup).
+      std::vector<std::pair<uint64_t, const uint64_t*>> samples;
+      samples.reserve(DispatchProfileCapacity);
+      for (uint32_t s = 0; s < DispatchProfileCapacity; ++s) {
+        const uint64_t* row = hostBuf.data() + 1u + static_cast<size_t>(s) * kProfNumFields;
+        if (row[kProfEpoch] > 0u && row[kProfD0Cta0Entry] > 0u &&
+            row[kProfD2Cta0InterRecvDone] >= row[kProfD0Cta0Entry]) {
+          samples.emplace_back(row[kProfEpoch], row);
+        }
+      }
+      std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+      const size_t startIdx = samples.size() > 8u ? samples.size() / 4u : 0u;
+      const size_t count = samples.size() - startIdx;
+      if (count > 0u) {
+        std::array<double, kProfNumFields> meanUs{};
+        for (size_t i = startIdx; i < samples.size(); ++i) {
+          const uint64_t* row = samples[i].second;
+          const uint64_t t0 = row[kProfD0Cta0Entry];
+          for (uint32_t f = 1; f < kProfNumFields; ++f) {
+            if (row[f] > 0u) {
+              meanUs[f] += static_cast<double>(static_cast<int64_t>(row[f] - t0)) * 1e-3;
+            }
+          }
+        }
+        for (uint32_t f = 1; f < kProfNumFields; ++f) {
+          meanUs[f] /= static_cast<double>(count);
+        }
+        std::fprintf(stderr,
+                     "[MSCCLPP_DISPATCH_PROFILE] rank=%d n=%zu | "
+                     "D0_cta0(load=%.2f enc=%.2f atom=%.2f trig=%.2f p1b=%.2f) | "
+                     "D0_last(ent=%.2f load=%.2f enc=%.2f atom=%.2f fence=%.2f trig=%.2f p1b=%.2f) | "
+                     "D1(ent=%.2f spin=%.2f post_trig=%.2f wait=%.2f) | "
+                     "D2_cta0(ent=%.2f intra=%.2f pdl=%.2f fwd=%.2f end=%.2f) | "
+                     "D2_ctaN(ent=%.2f intra=%.2f pdl=%.2f fwd=%.2f end=%.2f)\n",
+                     rank_, count, meanUs[kProfD0Cta0LoadDone], meanUs[kProfD0Cta0EncodeDone],
+                     meanUs[kProfD0Cta0AtomicDone], meanUs[kProfD0Cta0PdlTrig], meanUs[kProfD0Cta0Phase1bDone],
+                     meanUs[kProfD0LastEntry], meanUs[kProfD0LastLoadDone], meanUs[kProfD0LastEncodeDone],
+                     meanUs[kProfD0LastAtomicDone], meanUs[kProfD0LastFenceDone], meanUs[kProfD0LastPdlTrig],
+                     meanUs[kProfD0LastPhase1bDone], meanUs[kProfD1Entry], meanUs[kProfD1SpinDone],
+                     meanUs[kProfD1PostAndPdlTrig], meanUs[kProfD1WaitDone], meanUs[kProfD2Cta0Entry],
+                     meanUs[kProfD2Cta0IntraRecvDone], meanUs[kProfD2Cta0PdlSyncDone], meanUs[kProfD2Cta0ForwardDone],
+                     meanUs[kProfD2Cta0InterRecvDone], meanUs[kProfD2CtaNEntry], meanUs[kProfD2CtaNIntraRecvDone],
+                     meanUs[kProfD2CtaNPdlSyncDone], meanUs[kProfD2CtaNForwardDone], meanUs[kProfD2CtaNInterRecvDone]);
+        std::fflush(stderr);
+      }
+    }
+    hierarchicalDispatchProfile_.reset();
+  }
+  if (hierarchicalCombineProfile_ != nullptr) {
+    cudaDeviceSynchronize();
+    CombinePhaseProfileRing hostRing{};
+    if (cudaMemcpy(&hostRing, hierarchicalCombineProfile_.get(), sizeof(hostRing), cudaMemcpyDeviceToHost) ==
+            cudaSuccess &&
+        hostRing.writeCount > 0) {
+      const uint32_t totalIters = hostRing.writeCount;
+      const uint32_t nSample = std::min<uint32_t>(totalIters, 8u);
+      auto deltaUs = [](uint64_t t, uint64_t t0) -> double {
+        return (t > t0) ? static_cast<double>(t - t0) * 1e-3 : 0.0;
+      };
+      double gwStartBar = 0.0, gwReset = 0.0, gwDone = 0.0;
+      double sw0Rdy = 0.0, sw0Post = 0.0, sw0Rx = 0.0;
+      double swLRdy = 0.0, swLPost = 0.0, swLRx = 0.0;
+      double wP1[3]{}, wP2[3]{}, wRel[3]{}, wRdma[3]{}, wFin[3]{};
+      double endEntry = 0.0, endIpc = 0.0, endFlush = 0.0, endDone = 0.0;
+      int32_t lastSw = 0, lastSend = 0, lastRecv = 0, lastLoc = 0;
+      for (uint32_t i = 0; i < nSample; ++i) {
+        const uint32_t slot = (totalIters - 1u - i) % CombineProfileRingSize;
+        const auto& r = hostRing.records[slot];
+        uint64_t t0 = r.gwEntry;
+        if (r.wEntry[0] > 0 && (t0 == 0 || r.wEntry[0] < t0)) t0 = r.wEntry[0];
+        if (t0 == 0) continue;
+        lastSw = r.subWaves;
+        lastSend = r.activeSendTokens;
+        lastRecv = r.activeRecvTokens;
+        lastLoc = r.numLocalTokens;
+        const int lastWaveIdx = std::max(0, std::min(r.subWaves - 1, CombineProfileMaxWaves - 1));
+        gwStartBar += deltaUs(r.gwStartBarrierDone, t0);
+        gwReset += deltaUs(r.gwResetDone, t0);
+        gwDone += deltaUs(r.gwDone, t0);
+        sw0Rdy += deltaUs(r.gwSwWaitReady[0], t0);
+        sw0Post += deltaUs(r.gwSwPosted[0], t0);
+        sw0Rx += deltaUs(r.gwSwRecvDone[0], t0);
+        swLRdy += deltaUs(r.gwSwWaitReady[lastWaveIdx], t0);
+        swLPost += deltaUs(r.gwSwPosted[lastWaveIdx], t0);
+        swLRx += deltaUs(r.gwSwRecvDone[lastWaveIdx], t0);
+        for (int w = 0; w < CombineProfileSampledWorkers; ++w) {
+          wP1[w] += deltaUs(r.wPhase1Done[w], t0);
+          wP2[w] += deltaUs(r.wPhase2Done[w], t0);
+          wRel[w] += deltaUs(r.wEarlyRelDone[w], t0);
+          wRdma[w] += deltaUs(r.wRdmaWaitDone[w], t0);
+          wFin[w] += deltaUs(r.wFinalizeDone[w], t0);
+        }
+        endEntry += deltaUs(r.endLastEntry, t0);
+        endIpc += deltaUs(r.endIpcWaitDone, t0);
+        endFlush += deltaUs(r.endFlushDone, t0);
+        endDone += deltaUs(r.endDone, t0);
+      }
+      const double inv = 1.0 / static_cast<double>(nSample);
+      std::fprintf(stderr,
+                   "[COMBINE_PROFILE rank=%d iters=%u avg=%u sw=%d send=%d recv=%d loc=%d] "
+                   "gw(startBar=%.1f reset=%.1f sw0=%.1f/%.1f/%.1f swL=%.1f/%.1f/%.1f done=%.1f) | "
+                   "w0(p1=%.1f p2=%.1f rel=%.1f rdma=%.1f fin=%.1f) "
+                   "wMid(p1=%.1f p2=%.1f rel=%.1f rdma=%.1f fin=%.1f) "
+                   "wLast(p1=%.1f p2=%.1f rel=%.1f rdma=%.1f fin=%.1f) | "
+                   "end(entry=%.1f ipcW=%.1f flush=%.1f total=%.1f) us\n",
+                   rank_, totalIters, nSample, lastSw, lastSend, lastRecv, lastLoc, gwStartBar * inv, gwReset * inv,
+                   sw0Rdy * inv, sw0Post * inv, sw0Rx * inv, swLRdy * inv, swLPost * inv, swLRx * inv, gwDone * inv,
+                   wP1[0] * inv, wP2[0] * inv, wRel[0] * inv, wRdma[0] * inv, wFin[0] * inv, wP1[1] * inv, wP2[1] * inv,
+                   wRel[1] * inv, wRdma[1] * inv, wFin[1] * inv, wP1[2] * inv, wP2[2] * inv, wRel[2] * inv,
+                   wRdma[2] * inv, wFin[2] * inv, endEntry * inv, endIpc * inv, endFlush * inv, endDone * inv);
+      std::fflush(stderr);
+    }
+    hierarchicalCombineProfile_.reset();
+  }
   if (available_ && mrc_ && symmetricBuffer_ != nullptr) {
     // Ensure every rank has completed all in-flight deferred-flush RDMA exchanges before tearing
     // down QPs and freeing symmetricBuffer_.
@@ -280,6 +403,11 @@ void LatencyRuntimeContext::initialize() {
     mscclpp::gpuMemcpy<ChannelCtx>(portChannelCtx_.get(), &portChannelCtx, 1, cudaMemcpyHostToDevice);
     hierarchicalDispatchScratch_ = mscclpp::detail::gpuCallocShared<int>(
         HierarchicalDispatchScratch::numInts(maxTokensPerRank_, nTokensPerChunk_));
+    if (const char* profEnv = std::getenv("MSCCLPP_EP_MRC_DISPATCH_PROFILE");
+        profEnv != nullptr && std::string(profEnv) == "1") {
+      hierarchicalDispatchProfile_ = mscclpp::detail::gpuCallocShared<uint64_t>(
+          1u + static_cast<size_t>(DispatchProfileCapacity) * kProfNumFields);
+    }
     const auto storage = storageLayout();
     const int maxCombineChunks = configCellDiv(maxTokensPerRank_, nTokensPerChunk_);
     hierarchicalCombineMetadata_ = mscclpp::detail::gpuCallocShared<int>(1 + static_cast<size_t>(maxTokensPerRank_));
@@ -288,6 +416,9 @@ void LatencyRuntimeContext::initialize() {
     hierarchicalCombineLocal_ =
         mscclpp::detail::gpuCallocShared<float>(static_cast<size_t>(maxTokensPerRank_) * hidden_);
     hierarchicalCombineChunkReady_ = mscclpp::detail::gpuCallocShared<int>(2 * static_cast<size_t>(maxCombineChunks));
+    if (mrcCombineProfile_) {
+      hierarchicalCombineProfile_ = mscclpp::detail::gpuCallocShared<CombinePhaseProfileRing>(1);
+    }
     deviceContext_.hierarchicalCtx_ = {
         .portChannelCtx_ = portChannelCtx_.get(),
         .nTokensPerChunk_ = nTokensPerChunk_,
@@ -318,6 +449,7 @@ void LatencyRuntimeContext::initialize() {
         .mrcCombineWorkers_ = mrcCombineWorkers_,
         .mrcCombineSubWaves_ = mrcCombineSubWaves_,
         .mrcNumQpsPerPeer_ = qpsPerPeer_,
+        .combineProfileRing_ = hierarchicalCombineProfile_.get(),
         .mrcDispatchCodec_ = mrcDispatchCodec_,
         .dispatchCodecFrameCap_ = static_cast<uint32_t>(storage.hierarchicalDispatchBufferBytes_),
         .mrcCombineCodec_ = mrcCombineCodec_,
@@ -329,7 +461,8 @@ void LatencyRuntimeContext::initialize() {
         .mrcCompleted_ = mrcCompleted_.get(),
         .mrcWindowDepth_ = mrcWindowDepth_,
         .hidden_ = hidden_,
-        .topk_ = numTopk_};
+        .topk_ = numTopk_,
+        .dispatchProfileBuffer_ = hierarchicalDispatchProfile_.get()};
   }
   deviceContext_.devicePtr_ = static_cast<DeviceContext*>(mscclpp::detail::gpuCalloc(sizeof(DeviceContext)));
   mscclpp::gpuMemcpy<DeviceContext>(deviceContext_.devicePtr_, &deviceContext_, 1, cudaMemcpyHostToDevice);

@@ -1038,6 +1038,9 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
     const int nWorkersTotal = static_cast<int>(gridDim.x) - nGatewayBlocks;
     const int rawSubWaves =
         hierarchicalCtx.mrcCombineSubWaves_ > 0 ? hierarchicalCtx.mrcCombineSubWaves_ : MrcCombineRawStreamSubWaves;
+    CombinePhaseProfileRing* const profRing = hierarchicalCtx.combineProfileRing_;
+    CombinePhaseProfileRecord* const profRec =
+        profRing != nullptr ? (profRing->records + (profRing->writeCount % CombineProfileRingSize)) : nullptr;
 
     if (static_cast<int>(blockIdx.x) < nGatewayBlocks) {
       // Multi-CTA warp-specialized RDMA gateway:
@@ -1050,10 +1053,17 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
       static_assert(CombineSingleGroupNThreads >= WARP_SIZE + MaxNumRanks + WARP_SIZE);
       const int tid = static_cast<int>(threadIdx.x);
       if (tid < WARP_SIZE) {
+        if (blockIdx.x == 0 && profRec != nullptr && tid == 0) {
+          profRec->gwEntry = readCombineGlobalTimerNs();
+          profRec->numLocalTokens = workload.numTokens_;
+        }
         if (hierarchicalCtx.mrcCombineCodec_) {
           exchangeMrcCombineCodecDirectNoInline(context, flag);
+          if (profRec != nullptr && tid == 0) {
+            profRec->gwDone = readCombineGlobalTimerNs();
+          }
         } else {
-          exchangeMrcCombineDirectStreamNoInline(context, flag);
+          exchangeMrcCombineDirectStreamNoInline(context, flag, profRec);
         }
       } else if (blockIdx.x == 0 && tid < WARP_SIZE + MaxNumRanks) {
         const int peerIdx = tid - WARP_SIZE;
@@ -1069,6 +1079,7 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
         if (peerIdx == 0) {
           mscclpp::atomicStore<uint32_t, mscclpp::scopeDevice>(
               &hierarchicalCtx.dispatchScratch_->combineAllPeersReadyFlag, flag, mscclpp::memoryOrderRelease);
+          if (profRec != nullptr) profRec->gwStartBarrierDone = readCombineGlobalTimerNs();
         }
         // Wait until warp 0 finishes posting all RDMA WQEs before starting the end-of-Combine
         // intra-domain release wait (ipcW) so warps 1..4 do not contend with warp 0's
@@ -1119,6 +1130,7 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
         syncNamedBarrier(2, resetThreads);
         __shared__ bool resetIsLastExpertReader;
         if (resetTid == 0) {
+          if (profRec != nullptr) profRec->gwResetDone = readCombineGlobalTimerNs();
           resetIsLastExpertReader = mscclpp::atomicFetchAdd<int, mscclpp::scopeDevice>(
                                         &hierarchicalCtx.dispatchScratch_->nCompletedCombineExpertReads, 1,
                                         mscclpp::memoryOrderAcqRel) == nWorkersTotal;
@@ -1158,6 +1170,17 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
 
       const int workerIdx = static_cast<int>(blockIdx.x) - nGatewayBlocks;
       const int nWorkers = nWorkersTotal;
+      const int profWorkerSlot = (profRec == nullptr)          ? -1
+                                 : (workerIdx == 0)            ? 0
+                                 : (workerIdx == nWorkers / 2) ? 1
+                                 : (workerIdx == nWorkers - 1) ? 2
+                                                               : -1;
+      if (profWorkerSlot >= 0 && group.threadIdx == 0) {
+        profRec->wEntry[profWorkerSlot] = readCombineGlobalTimerNs();
+        profRec->wPhase2Done[profWorkerSlot] = 0;
+        profRec->wEarlyRelDone[profWorkerSlot] = 0;
+        profRec->wRdmaWaitDone[profWorkerSlot] = 0;
+      }
       const int rawIncoming = *hierarchicalCtx.nIncomingTokens_;
       const int activeSendTokens =
           rawIncoming < 0
@@ -1213,6 +1236,9 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
             atomicAddReleaseDevice(readyCounter, 1);
           }
         }
+      }
+      if (profWorkerSlot >= 0 && group.threadIdx == 0) {
+        profRec->wPhase1Done[profWorkerSlot] = readCombineGlobalTimerNs();
       }
 
       // Phase 1 + RDMA-post NVLink priority barrier: hold Phase 2 local NVLink gathers until CTA 0
@@ -1294,6 +1320,9 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
             }
           }
         }
+        if (profWorkerSlot >= 0 && group.threadIdx == 0) {
+          profRec->wEarlyRelDone[profWorkerSlot] = readCombineGlobalTimerNs();
+        }
       };
 
       const int laneIdx = getLaneId();
@@ -1318,6 +1347,9 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
             },
             allPeersReady);
         if (!hasNextToken) {
+          if (profWorkerSlot >= 0 && group.threadIdx == 0) {
+            profRec->wPhase2Done[profWorkerSlot] = readCombineGlobalTimerNs();
+          }
           notifyExpertReadsDone();
         }
 
@@ -1348,6 +1380,7 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
           if (!hasNextToken) {
             if (group.threadIdx == 0) {
               waitCombineRemoteToken(context, gateway, remoteTokenIdx, nExpectedRecvTokens);
+              if (profWorkerSlot >= 0) profRec->wRdmaWaitDone[profWorkerSlot] = readCombineGlobalTimerNs();
             }
             group.sync();
           }
@@ -1369,6 +1402,15 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
       }
       notifyExpertReadsDone();
       flushPending();
+      if (profWorkerSlot >= 0) {
+        group.sync();
+        if (group.threadIdx == 0) {
+          const uint64_t tFin = readCombineGlobalTimerNs();
+          profRec->wFinalizeDone[profWorkerSlot] = tFin;
+          if (profRec->wPhase2Done[profWorkerSlot] == 0) profRec->wPhase2Done[profWorkerSlot] = tFin;
+          if (profRec->wRdmaWaitDone[profWorkerSlot] == 0) profRec->wRdmaWaitDone[profWorkerSlot] = tFin;
+        }
+      }
     }
 
     __syncthreads();
@@ -1387,6 +1429,11 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
       if (isLastFinalizer) {
         hierarchicalCtx.dispatchScratch_->nCompletedCombineFinalizers = 0;
         hierarchicalCtx.dispatchScratch_->nRemoteTokens = 0;
+        if (profRec != nullptr) {
+          const uint64_t tLast = readCombineGlobalTimerNs();
+          profRec->endLastEntry = tLast;
+          profRec->endIpcWaitDone = tLast;
+        }
       }
     }
     __syncthreads();
@@ -1408,6 +1455,9 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
           }
         }
         __syncwarp();
+        if (profRec != nullptr && tid == 0 && hierarchicalCtx.mrcCombineCodec_) {
+          profRec->endFlushDone = readCombineGlobalTimerNs();
+        }
       }
       if (hierarchicalCtx.mrcFinishRdmaBarrier_) {
         __syncthreads();
@@ -1416,6 +1466,13 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
           channel.signal();
           channel.wait();
           channel.flush();
+        }
+      }
+      if (profRing != nullptr) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+          profRec->endDone = readCombineGlobalTimerNs();
+          profRing->writeCount += 1u;
         }
       }
     }

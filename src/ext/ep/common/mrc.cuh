@@ -143,12 +143,25 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirectDispatchCodec(const DeviceCon
                                   numChannels};
   const size_t dst = transport.symmetricOffset(gateway.dispatchRecvBuffer_);
   const size_t src = transport.symmetricOffset(gateway.dispatchSendBuffer_);
+  uint64_t tProfEntry = 0u;
+  if (lane == 0 && gateway.dispatchProfileBuffer_ != nullptr) {
+    tProfEntry = readGlobalTimerNs();
+  }
   if constexpr (Pdl) {
     if (lane == 0) {
       waitAtLeast<scopeDevice>(&gateway.dispatchScratch_->dispatchSendReady, 1);
       gateway.dispatchScratch_->dispatchSendReady = 0;
     }
     __syncwarp();
+  }
+  uint64_t* prof = nullptr;
+  if (lane == 0 && gateway.dispatchProfileBuffer_ != nullptr) {
+    const uint64_t epoch = atomicLoad<uint64_t, scopeDevice>(&gateway.dispatchProfileBuffer_[0], memoryOrderAcquire);
+    prof = dispatchProfileSlot(gateway.dispatchProfileBuffer_, epoch);
+    if (prof != nullptr) {
+      prof[kProfD1Entry] = tProfEntry;
+      prof[kProfD1SpinDone] = readGlobalTimerNs();
+    }
   }
   const uint32_t rawBytes = gateway.dispatchScratch_->codecSendBytes;
   const size_t frameBytes = rawBytes <= gateway.dispatchCodecFrameCap_
@@ -167,6 +180,7 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirectDispatchCodec(const DeviceCon
       postMrcDirectSlice(adapter, lane, 0, 0, 0, dst, src, slice, MrcDirectMaxWqeBytes);
     }
     __syncwarp();
+    if (lane == 0 && prof != nullptr) prof[kProfD1PostAndPdlTrig] = readGlobalTimerNs();
     if (lane < numChannels) {
       const unsigned activeMask = (1u << numChannels) - 1u;
       int recvQps = 1;
@@ -182,6 +196,7 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirectDispatchCodec(const DeviceCon
         adapter.wait(lane);
       }
     }
+    if (lane == 0 && prof != nullptr) prof[kProfD1WaitDone] = readGlobalTimerNs();
     // No trailing pdlGridDependencySynchronize() here: D#0 Phase 1B writes only to local-rank
     // slices (disjoint from D#2's gateway.peerRank() slices), D#2's intra-domain RecvSource
     // synchronizes explicitly via LL8Packet + baseMemoryChannels_, and Combine (non-PDL) waits
@@ -197,6 +212,7 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirectDispatchCodec(const DeviceCon
         },
         [&](int, int recvQps) -> int { return __shfl_sync(activeMask, recvQps, 0); }, MrcDirectMaxWqeBytes,
         /*deferFlush=*/true);
+    if (lane == 0 && prof != nullptr) prof[kProfD1WaitDone] = readGlobalTimerNs();
   }
 }
 
@@ -212,11 +228,24 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirectDispatchPdl(const DeviceConte
   const size_t headerBytes = sizeof(InterDomainDispatchHeader);
   const size_t dst = transport.symmetricOffset(gateway.dispatchRecvBuffer_);
   const size_t src = transport.symmetricOffset(gateway.dispatchSendBuffer_);
+  uint64_t tProfEntry = 0u;
+  if (lane == 0 && gateway.dispatchProfileBuffer_ != nullptr) {
+    tProfEntry = readGlobalTimerNs();
+  }
   if (lane == 0) {
     waitAtLeast<scopeDevice>(&gateway.dispatchScratch_->dispatchSendReady, 1);
     gateway.dispatchScratch_->dispatchSendReady = 0;
   }
   __syncwarp();
+  uint64_t* prof = nullptr;
+  if (lane == 0 && gateway.dispatchProfileBuffer_ != nullptr) {
+    const uint64_t epoch = atomicLoad<uint64_t, scopeDevice>(&gateway.dispatchProfileBuffer_[0], memoryOrderAcquire);
+    prof = dispatchProfileSlot(gateway.dispatchProfileBuffer_, epoch);
+    if (prof != nullptr) {
+      prof[kProfD1Entry] = tProfEntry;
+      prof[kProfD1SpinDone] = readGlobalTimerNs();
+    }
+  }
   const size_t tokenBytes = InterDomainDispatchPayload::stride(gateway.hidden_, gateway.topk_);
   const int rawTokens = gateway.dispatchScratch_->nRemoteTokens;
   const int activeTokens =
@@ -228,6 +257,7 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirectDispatchPdl(const DeviceConte
     postMrcDirectSlice(adapter, lane, headerDst, headerSrc, headerBytes, dst, src, slice, MrcDirectMaxWqeBytes);
   }
   __syncwarp();
+  if (lane == 0 && prof != nullptr) prof[kProfD1PostAndPdlTrig] = readGlobalTimerNs();
   if (lane < numChannels) {
     adapter.wait(lane);
     __syncwarp((1u << numChannels) - 1u);
@@ -236,6 +266,7 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirectDispatchPdl(const DeviceConte
                                        configCellDiv(chunks > lane ? chunks - lane : 0, numChannels),
                                        memoryOrderRelease);
   }
+  if (lane == 0 && prof != nullptr) prof[kProfD1WaitDone] = readGlobalTimerNs();
 }
 
 MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirect(const DeviceContext* context, bool dispatch) {
@@ -283,6 +314,16 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirect(const DeviceContext* context
   }
 }
 
+MSCCLPP_DEVICE_INLINE uint64_t readCombineGlobalTimerNs() {
+#if defined(__CUDA_ARCH__)
+  uint64_t t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+#else
+  return 0;
+#endif
+}
+
 // Pipelined streaming Combine direct exchange: splits each active QP lane q into
 // subWaves (1, 2, or 4) contiguous sub-waves, posting RDMA WRITE_WITH_IMM as soon
 // as each sub-wave's tokens are packed and release-publishing qpSignals[q] = 1..subWaves
@@ -290,7 +331,8 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirect(const DeviceContext* context
 // Drains deferred SQ CQEs at Combine entry (hidden inside the ~19 us startBar + Phase 1
 // NVLink pack window) and removes flush from the Combine exit critical path.
 // Tiny payloads (<= 64 KiB) use QP 0 only.
-MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* context, uint32_t flag) {
+MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* context, uint32_t flag,
+                                                          CombinePhaseProfileRecord* profRec = nullptr) {
   const auto& gateway = context->hierarchicalCtx_;
   const TransportView transport(context);
   const int numChannels = gateway.portChannelCtx_->numQpsPerPeer;
@@ -307,6 +349,9 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* c
     if (lane == 0) {
       atomicStore<uint32_t, scopeDevice>(&gateway.dispatchScratch_->combineSendBufFlushedFlag, flag,
                                          memoryOrderRelease);
+      if (profRec != nullptr) {
+        profRec->endFlushDone = readCombineGlobalTimerNs();
+      }
     }
     const size_t tokenBytes =
         mrcCombineWireTokenBytes(gateway.hidden_, gateway.combineInterDomainDtype_ == DataType::BFLOAT16);
@@ -325,6 +370,16 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* c
     const int nSendWaves = mrcSubWaveSignalCount(sendSlice, subWaves > 1 ? subWaves : 1);
     const size_t dst = transport.symmetricOffset(gateway.combineRecvBuffer_);
     const size_t src = transport.symmetricOffset(gateway.combineSendBuffer_);
+    if (profRec != nullptr && lane == 0) {
+      profRec->subWaves = subWaves;
+      profRec->activeSendTokens = activeTokens;
+      profRec->activeRecvTokens = activeRecvTokens;
+      for (int sw = 0; sw < CombineProfileMaxWaves; ++sw) {
+        profRec->gwSwWaitReady[sw] = 0;
+        profRec->gwSwPosted[sw] = 0;
+        profRec->gwSwRecvDone[sw] = 0;
+      }
+    }
     exchangeMrcDirectMultiSubWaveStreamLaneAsymRuntime(
         adapter, lane, sendQps, recvQps, subWaves, dst, src, sendSlice, recvSlice, tokenBytes,
         [&](int sw, int count) {
@@ -335,8 +390,14 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* c
             // warp-converged fence.sc.sys + BlueFlame submit instead of serializing 4x.
             __syncwarp((1u << activeSendLanes) - 1u);
           }
+          if (profRec != nullptr && lane == 0 && sw < CombineProfileMaxWaves) {
+            profRec->gwSwWaitReady[sw] = readCombineGlobalTimerNs();
+          }
         },
         [&](int q, int sw) {
+          if (profRec != nullptr && q == 0 && sw < CombineProfileMaxWaves) {
+            profRec->gwSwPosted[sw] = readCombineGlobalTimerNs();
+          }
           if (sw + 1 == nSendWaves) {
             // Release Phase 2 workers and CTA 0 ipcW only AFTER all active QPs finish BlueFlame
             // posting so neither NVLink TMA thundering-herd traffic nor CTA 0 sys-scope IPC polls
@@ -351,8 +412,14 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* c
         [&](int q, int waveDone) {
           atomicStore<uint64_t, scopeDevice>(gateway.combineControl_->qpSignals + q, static_cast<uint64_t>(waveDone),
                                              memoryOrderRelease);
+          if (profRec != nullptr && q == 0 && waveDone > 0 && waveDone <= CombineProfileMaxWaves) {
+            profRec->gwSwRecvDone[waveDone - 1] = readCombineGlobalTimerNs();
+          }
         },
         MrcDirectMaxWqeBytes, /*deferFlush=*/true);
+    if (profRec != nullptr && lane == 0) {
+      profRec->gwDone = readCombineGlobalTimerNs();
+    }
   }
 }
 
@@ -459,9 +526,9 @@ static __device__ __noinline__ void exchangeMrcGatewayDirectNoInline(const Devic
   exchangeMrcGatewayDirect(context, dispatch);
 }
 
-static __device__ __noinline__ void exchangeMrcCombineDirectStreamNoInline(const DeviceContext* context,
-                                                                           uint32_t flag) {
-  exchangeMrcCombineDirectStream(context, flag);
+static __device__ __noinline__ void exchangeMrcCombineDirectStreamNoInline(
+    const DeviceContext* context, uint32_t flag, CombinePhaseProfileRecord* profRec = nullptr) {
+  exchangeMrcCombineDirectStream(context, flag, profRec);
 }
 
 static __device__ __noinline__ void exchangeMrcCombineCodecDirectNoInline(const DeviceContext* context, uint32_t flag) {

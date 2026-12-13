@@ -37,6 +37,16 @@ MSCCLPP_DEVICE_INLINE void pdlGridDependencySynchronize() {
 #endif
 }
 
+MSCCLPP_DEVICE_INLINE uint64_t readGlobalTimerNs() {
+#if defined(MSCCLPP_DEVICE_CUDA)
+  uint64_t t = 0;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+#else
+  return 0;
+#endif
+}
+
 MSCCLPP_DEVICE_INLINE void atomicAddReleaseDevice(int* ptr, int value) {
 #if defined(MSCCLPP_DEVICE_CUDA)
   asm volatile("red.release.gpu.global.add.s32 [%0], %1;" ::"l"(ptr), "r"(value) : "memory");

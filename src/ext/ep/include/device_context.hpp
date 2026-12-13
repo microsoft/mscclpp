@@ -31,6 +31,50 @@ struct ChannelCtx {
 struct HierarchicalDispatchControl;
 struct HierarchicalCombineControl;
 struct HierarchicalDispatchScratch;
+struct CombinePhaseProfileRing;
+
+inline constexpr uint32_t DispatchProfileCapacity = 64u;
+enum DispatchProfileField : uint32_t {
+  kProfEpoch = 0,
+  // D#0 CTA 0
+  kProfD0Cta0Entry,
+  kProfD0Cta0LoadDone,
+  kProfD0Cta0EncodeDone,
+  kProfD0Cta0AtomicDone,
+  kProfD0Cta0PdlTrig,
+  kProfD0Cta0Phase1bDone,
+  // D#0 critical-path last remote-pack CTA (finalizes EPC-D & wakes D#1)
+  kProfD0LastEntry,
+  kProfD0LastLoadDone,
+  kProfD0LastEncodeDone,
+  kProfD0LastAtomicDone,
+  kProfD0LastFenceDone,
+  kProfD0LastPdlTrig,
+  kProfD0LastPhase1bDone,
+  // D#1 (lane 0)
+  kProfD1Entry,
+  kProfD1SpinDone,
+  kProfD1PostAndPdlTrig,
+  kProfD1WaitDone,
+  // D#2 CTA 0
+  kProfD2Cta0Entry,
+  kProfD2Cta0IntraRecvDone,
+  kProfD2Cta0PdlSyncDone,
+  kProfD2Cta0ForwardDone,
+  kProfD2Cta0InterRecvDone,
+  // D#2 last CTA (blockIdx.x == gridDim.x - 1)
+  kProfD2CtaNEntry,
+  kProfD2CtaNIntraRecvDone,
+  kProfD2CtaNPdlSyncDone,
+  kProfD2CtaNForwardDone,
+  kProfD2CtaNInterRecvDone,
+  kProfNumFields
+};
+
+MSCCLPP_HOST_DEVICE_INLINE uint64_t* dispatchProfileSlot(uint64_t* profileBuf, uint64_t epoch) {
+  if (profileBuf == nullptr || epoch == 0u) return nullptr;
+  return profileBuf + 1u + ((epoch - 1u) % DispatchProfileCapacity) * static_cast<uint64_t>(kProfNumFields);
+}
 
 struct HierarchicalDeviceContext {
   /// Cross-domain PortChannel context for peers outside this rank's NVLink/IPC domain,
@@ -68,6 +112,7 @@ struct HierarchicalDeviceContext {
   int mrcCombineWorkers_ = 0;
   int mrcCombineSubWaves_ = 0;
   int mrcNumQpsPerPeer_ = 1;
+  CombinePhaseProfileRing* combineProfileRing_ = nullptr;
   bool mrcDispatchCodec_ = false;
   uint32_t dispatchCodecFrameCap_ = 0;
   bool mrcCombineCodec_ = false;
@@ -76,6 +121,8 @@ struct HierarchicalDeviceContext {
   int mrcWindowDepth_ = 1;
   int hidden_ = 0;
   int topk_ = 0;
+  /// Opt-in device %globaltimer ring buffer (nullptr when MSCCLPP_EP_MRC_DISPATCH_PROFILE != 1).
+  uint64_t* dispatchProfileBuffer_ = nullptr;
 };
 
 /// Persistent device resources shared by every dispatch and combine algorithm.

@@ -79,6 +79,7 @@ void MoERuntime::initialize() {
     int combineCodec;
     int combineBf16;
     int combineSubWaves;
+    int combineProfile;
   };
   const char* setting = std::getenv("MSCCLPP_EP_MRC");
   Selection local{setting != nullptr && std::strcmp(setting, "0") != 0,
@@ -95,7 +96,8 @@ void MoERuntime::initialize() {
                   parseMrcDispatchCodec(std::getenv("MSCCLPP_EP_MRC_DISPATCH_CODEC")),
                   parseMrcCombineCodec(std::getenv("MSCCLPP_EP_MRC_COMBINE_CODEC")),
                   parseMrcCombineBf16(std::getenv("MSCCLPP_EP_MRC_COMBINE_BF16")),
-                  parseMrcCombineSubWaves(std::getenv("MSCCLPP_EP_MRC_COMBINE_SUBWAVES"))};
+                  parseMrcCombineSubWaves(std::getenv("MSCCLPP_EP_MRC_COMBINE_SUBWAVES")),
+                  parseMrcCombineProfile(std::getenv("MSCCLPP_EP_MRC_COMBINE_PROFILE"))};
   std::vector<Selection> selections(numRanks_);
   selections[rank_] = local;
   communicator_.bootstrap()->allGather(selections.data(), sizeof(local));
@@ -181,6 +183,10 @@ void MoERuntime::initialize() {
       EP_THROW(
           "MSCCLPP_EP_MRC_COMBINE_SUBWAVES must be 0/auto, 1, 2, or 4 and agree on every rank; "
           "requires MSCCLPP_EP_MRC=1");
+    }
+    if (selection.combineProfile < 0 || selection.combineProfile != local.combineProfile ||
+        (!selection.enabled && selection.combineProfile != 0)) {
+      EP_THROW("MSCCLPP_EP_MRC_COMBINE_PROFILE must be 0 or 1 and agree on every rank; requires MSCCLPP_EP_MRC=1");
     }
   }
   if (local.enabled) {
@@ -295,6 +301,7 @@ void MoERuntime::initialize() {
     latencyContext_->mrcCombineWorkers_ = local.combineWorkers;
     latencyContext_->mrcCombineSubWaves_ = resolveMrcCombineSubWaves(
         local.combineSubWaves, latencyContext_->combineInterDomainDtype_ == mscclpp::DataType::BFLOAT16);
+    latencyContext_->mrcCombineProfile_ = latencyContext_->mrcCombineStream_ && local.combineProfile == 1;
     latencyContext_->mrcDispatchCodec_ =
         latencyContext_->mrcDirectExchange_ && latencyContext_->mrcFused_ && local.dispatchCodec == 1;
     latencyContext_->mrcCombineCodec_ = latencyContext_->mrcCombineStream_ && local.combineCodec == 1;

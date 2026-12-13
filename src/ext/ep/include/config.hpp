@@ -152,6 +152,42 @@ struct alignas(BufferAlignmentBytes) HierarchicalCombineControl {
   uint64_t qpSignals[MaxQpsPerPeer];
 };
 
+inline constexpr int CombineProfileRingSize = 16;
+inline constexpr int CombineProfileMaxWaves = 4;
+inline constexpr int CombineProfileSampledWorkers = 3;
+
+struct CombinePhaseProfileRecord {
+  // CTA 0 (gateway warp 0 + start barrier warps 1..4 + scratch reset warps 5..15)
+  uint64_t gwEntry;
+  uint64_t gwStartBarrierDone;
+  uint64_t gwResetDone;
+  uint64_t gwSwWaitReady[CombineProfileMaxWaves];
+  uint64_t gwSwPosted[CombineProfileMaxWaves];
+  uint64_t gwSwRecvDone[CombineProfileMaxWaves];
+  uint64_t gwDone;
+  // Sampled worker CTAs: 0 = worker 0 (CTA 1), 1 = mid worker, 2 = last worker
+  uint64_t wEntry[CombineProfileSampledWorkers];
+  uint64_t wPhase1Done[CombineProfileSampledWorkers];
+  uint64_t wPhase2Done[CombineProfileSampledWorkers];
+  uint64_t wEarlyRelDone[CombineProfileSampledWorkers];
+  uint64_t wRdmaWaitDone[CombineProfileSampledWorkers];
+  uint64_t wFinalizeDone[CombineProfileSampledWorkers];
+  // Last finalizer CTA (end-of-Combine IPC wait + flush)
+  uint64_t endLastEntry;
+  uint64_t endIpcWaitDone;
+  uint64_t endFlushDone;
+  uint64_t endDone;
+  int32_t subWaves;
+  int32_t activeSendTokens;
+  int32_t activeRecvTokens;
+  int32_t numLocalTokens;
+};
+
+struct CombinePhaseProfileRing {
+  uint32_t writeCount;
+  CombinePhaseProfileRecord records[CombineProfileRingSize];
+};
+
 using Bf16 = typename mscclpp::bf16x2::ElementType;
 using Fp8E4M3 = typename mscclpp::f8_e4m3x2::ElementType;
 

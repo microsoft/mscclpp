@@ -681,6 +681,22 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
   WorkspaceView workspace(context->workspace_, context->numRanks_, workload.numExperts_);
   const bool useCodec = hierarchicalCtx.mrcDispatchCodec_;
   const bool hasToken = producerIdx < workload.numTokens_;
+  uint64_t* prof = (tid == 0 && hierarchicalCtx.dispatchProfileBuffer_ != nullptr)
+                       ? dispatchProfileSlot(hierarchicalCtx.dispatchProfileBuffer_, static_cast<uint64_t>(flag))
+                       : nullptr;
+  uint64_t tEntry = 0u;
+  uint64_t tLoadDone = 0u;
+  uint64_t tEncodeDone = 0u;
+  uint64_t tAtomicDone = 0u;
+  if (prof != nullptr) {
+    tEntry = readGlobalTimerNs();
+    if (producerIdx == 0) {
+      mscclpp::atomicStore<uint64_t, mscclpp::scopeDevice>(&hierarchicalCtx.dispatchProfileBuffer_[0],
+                                                           static_cast<uint64_t>(flag), mscclpp::memoryOrderRelease);
+      prof[kProfEpoch] = static_cast<uint64_t>(flag);
+      prof[kProfD0Cta0Entry] = tEntry;
+    }
+  }
 
   __shared__ bool sHasRemote;
   __shared__ int sRemoteTokenIdx;
@@ -734,6 +750,10 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
 
     __syncthreads();
     mscclpp::bulkFence();
+    if (prof != nullptr) {
+      tLoadDone = readGlobalTimerNs();
+      if (producerIdx == 0) prof[kProfD0Cta0LoadDone] = tLoadDone;
+    }
 
     isLocalLeader = (warpIdx == 0) && route.dstRank >= 0 && route.isLeader && !isRemote;
     if (warpIdx == 0 && !useCodec && laneIdx == 0 && hasRemote) {
@@ -754,6 +774,10 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
           static_cast<uint32_t>(tid));
     }
     __syncthreads();
+    if (prof != nullptr) {
+      tEncodeDone = readGlobalTimerNs();
+      if (producerIdx == 0) prof[kProfD0Cta0EncodeDone] = tEncodeDone;
+    }
   }
 
   // Phase 1A completion: trigger D#1 launch immediately once all CTAs have encoded remote tokens
@@ -765,9 +789,24 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
     sIsLastRemotePack =
         mscclpp::atomicFetchAdd<int, mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->nCompletedRemotePack, 1,
                                                            mscclpp::memoryOrderAcqRel) == nProducers - 1;
+    if (prof != nullptr) {
+      tAtomicDone = readGlobalTimerNs();
+      if (producerIdx == 0) prof[kProfD0Cta0AtomicDone] = tAtomicDone;
+      if (sIsLastRemotePack) {
+        prof[kProfD0LastEntry] = tEntry;
+        prof[kProfD0LastLoadDone] = tLoadDone;
+        prof[kProfD0LastEncodeDone] = tEncodeDone;
+        prof[kProfD0LastAtomicDone] = tAtomicDone;
+      }
+    }
   }
   __syncthreads();
   pdlTriggerLaunchCompletion();
+  if (prof != nullptr) {
+    const uint64_t tTrig = readGlobalTimerNs();
+    if (producerIdx == 0) prof[kProfD0Cta0PdlTrig] = tTrig;
+    if (sIsLastRemotePack) prof[kProfD0LastPdlTrig] = tTrig;
+  }
   if (sIsLastRemotePack && warpIdx == 0) {
     if (laneIdx == 0) hierarchicalCtx.dispatchScratch_->nCompletedRemotePack = 0;
     const int nRanks = context->numRanks_;
@@ -798,6 +837,7 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
     if (laneIdx == 0) {
       mscclpp::atomicStore<int, mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->dispatchSendReady, 1,
                                                       mscclpp::memoryOrderRelease);
+      if (prof != nullptr) prof[kProfD0LastFenceDone] = readGlobalTimerNs();
     }
   }
 
@@ -868,6 +908,11 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
         }
       }
     }
+  }
+  if (prof != nullptr) {
+    const uint64_t tP1b = readGlobalTimerNs();
+    if (producerIdx == 0) prof[kProfD0Cta0Phase1bDone] = tP1b;
+    if (sIsLastRemotePack) prof[kProfD0LastPhase1bDone] = tP1b;
   }
 }
 
@@ -1402,6 +1447,18 @@ __global__ __launch_bounds__(DispatchMrcNThreads, 1) void hierarchicalDispatchKe
     }
     case GatewayStageDispatchForwardMetadata: {
       const bool usePdl = hierarchicalCtx.mrcDispatchPdl_;
+      const bool isProfCta0 = blockIdx.x == 0;
+      const int profCtaN = gridDim.x > 8 ? 8 : static_cast<int>(gridDim.x) - 1;
+      const bool isProfCtaN = static_cast<int>(blockIdx.x) == profCtaN;
+      uint64_t* prof =
+          (threadIdx.x == 0 && (isProfCta0 || isProfCtaN) && hierarchicalCtx.dispatchProfileBuffer_ != nullptr)
+              ? dispatchProfileSlot(hierarchicalCtx.dispatchProfileBuffer_, static_cast<uint64_t>(flag))
+              : nullptr;
+      if (prof != nullptr) {
+        const uint64_t t = readGlobalTimerNs();
+        if (isProfCta0) prof[kProfD2Cta0Entry] = t;
+        if (isProfCtaN) prof[kProfD2CtaNEntry] = t;
+      }
       if (usePdl) {
         // Overlap intra-domain RecvSource (counts + padding + local NVLink waits) with D#1 RDMA
         // before synchronizing on D#1 completion via PDL.
@@ -1415,7 +1472,17 @@ __global__ __launch_bounds__(DispatchMrcNThreads, 1) void hierarchicalDispatchKe
             __syncthreads();
           }
         }
+        if (prof != nullptr) {
+          const uint64_t t = readGlobalTimerNs();
+          if (isProfCta0) prof[kProfD2Cta0IntraRecvDone] = t;
+          if (isProfCtaN) prof[kProfD2CtaNIntraRecvDone] = t;
+        }
         pdlGridDependencySynchronize();
+        if (prof != nullptr) {
+          const uint64_t t = readGlobalTimerNs();
+          if (isProfCta0) prof[kProfD2Cta0PdlSyncDone] = t;
+          if (isProfCtaN) prof[kProfD2CtaNPdlSyncDone] = t;
+        }
       }
       bool interDomainPadded = false;
       if constexpr (DataType != DispatchDataType::MXFP8_E4M3) {
@@ -1434,6 +1501,11 @@ __global__ __launch_bounds__(DispatchMrcNThreads, 1) void hierarchicalDispatchKe
                                           transport, gateway, flag, sharedMemory, static_cast<int>(blockIdx.x),
                                           static_cast<int>(gridDim.x), workload.gatewayForwardWarps_);
       }
+      if (prof != nullptr) {
+        const uint64_t t = readGlobalTimerNs();
+        if (isProfCta0) prof[kProfD2Cta0ForwardDone] = t;
+        if (isProfCtaN) prof[kProfD2CtaNForwardDone] = t;
+      }
       for (int source = static_cast<int>(blockIdx.x); source < context->numRanks_;
            source += static_cast<int>(gridDim.x)) {
         if (usePdl && transport.isIntraDomainPeer(source)) continue;
@@ -1448,6 +1520,11 @@ __global__ __launch_bounds__(DispatchMrcNThreads, 1) void hierarchicalDispatchKe
                                     workload.numTopk_, workload.maxTokensPerRank_, workload.invalidTokenExpertId_,
                                     recvBuffer, flag, reinterpret_cast<int*>(sharedMemory),
                                     hierarchicalCtx.dispatchControl_->payloadReady);
+      }
+      if (prof != nullptr) {
+        const uint64_t t = readGlobalTimerNs();
+        if (isProfCta0) prof[kProfD2Cta0InterRecvDone] = t;
+        if (isProfCtaN) prof[kProfD2CtaNInterRecvDone] = t;
       }
       updateDispatchFlag(workspace, flag);
       break;
