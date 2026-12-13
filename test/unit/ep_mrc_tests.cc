@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <mscclpp/gpunetio_immediate_device.hpp>
 #include <numeric>
 #include <ostream>
 #include <thread>
@@ -1524,6 +1525,343 @@ TEST(EpMrcExchangeTest, DispatchStreamMultiEpochCodecAndRawHandoff) {
   }
 }
 
+TEST(EpMrcExchangeTest, GpuNetIoBlueFlameSlotMapping) {
+  using mscclpp::detail::gpuNetIoBlueFlameSlot;
+  using mscclpp::detail::kGpuNetIoBlueFlameSlotCount;
+  EXPECT_EQ(kGpuNetIoBlueFlameSlotCount, 48u);
+
+  // Warp 0 lanes 0..31 map 1:1 to slots 0..31 (preserving single-warp multi-lane callers).
+  std::vector<bool> seen(kGpuNetIoBlueFlameSlotCount, false);
+  for (uint32_t lane = 0u; lane < 32u; ++lane) {
+    const uint32_t slot = gpuNetIoBlueFlameSlot(lane);
+    EXPECT_EQ(slot, lane);
+    EXPECT_TRUE(!seen[slot]);
+    seen[slot] = true;
+  }
+
+  // Warps 1..16 lane 0 map to disjoint slots 32..47 (enabling 4-warp parallel QP posting).
+  for (uint32_t warp = 1u; warp <= 16u; ++warp) {
+    const uint32_t slot = gpuNetIoBlueFlameSlot(warp * 32u);
+    EXPECT_EQ(slot, 31u + warp);
+    EXPECT_TRUE(slot < kGpuNetIoBlueFlameSlotCount);
+    EXPECT_TRUE(!seen[slot]);
+    seen[slot] = true;
+    // Non-zero lanes in warps 1..16 fall back cleanly to submit_db.
+    for (uint32_t lane = 1u; lane < 32u; ++lane) {
+      EXPECT_EQ(gpuNetIoBlueFlameSlot(warp * 32u + lane), kGpuNetIoBlueFlameSlotCount);
+    }
+  }
+
+  // Every valid slot [0, 48) is covered uniquely, and warp 17+ falls back cleanly.
+  for (uint32_t s = 0u; s < kGpuNetIoBlueFlameSlotCount; ++s) EXPECT_TRUE(seen[s]);
+  EXPECT_EQ(gpuNetIoBlueFlameSlot(17u * 32u), kGpuNetIoBlueFlameSlotCount);
+  EXPECT_EQ(gpuNetIoBlueFlameSlot(1024u), kGpuNetIoBlueFlameSlotCount);
+}
+
+TEST(EpMrcExchangeTest, DispatchStream4WarpOverlappedPhase1bHandoff) {
+  using namespace mscclpp::ep;
+  using namespace mscclpp::ep::codec;
+
+  // Use H=512, N=70 so dense frames exceed MrcDirectTinyFrameBytes (64 KiB -> 4 QPs) while
+  // 0-token and RLE frames stay <= 64 KiB (1 QP), exercising asymmetric 1-QP vs 4-QP handoff
+  // with Phase 1B running concurrently with CTA 0's RDMA posting (single-stage dispatchRemoteReady=1).
+  constexpr uint32_t H = 512;
+  constexpr uint32_t K = 4;
+  constexpr uint32_t R = 16;
+  constexpr uint32_t N = 70;
+  constexpr int nWorkers = 8;
+  constexpr int nQps = 4;
+  const uint32_t frameCap = epcdFusedMaxFrameBytes(N, H, K, R);
+
+  struct RankState {
+    std::vector<uint8_t> sendBuf;
+    std::vector<uint8_t> recvBuf;
+    std::atomic<int> nCompletedRemotePack{0};
+    std::atomic<int> nCompletedProducers{0};
+    std::atomic<int> nCompletedDispatchStream{0};
+    std::atomic<int> dispatchSendReady{0};
+    std::atomic<int> dispatchRemoteReady{0};
+    std::atomic<uint32_t> codecSendBytes{0};
+    std::atomic<bool> holdRdmaPost{false};
+    std::atomic<int> qpRecvArrived[nQps];
+    explicit RankState(size_t cap) : sendBuf(cap, 0), recvBuf(cap, 0) {
+      for (int q = 0; q < nQps; ++q) {
+        qpRecvArrived[q].store(0, std::memory_order_relaxed);
+      }
+    }
+  };
+
+  RankState ranks[2]{RankState(frameCap), RankState(frameCap)};
+  int expectedRecvSeq[2][nQps] = {};
+
+  struct EpochSpec {
+    uint64_t epoch;
+    uint32_t remoteTokens[2];
+    bool densePayload[2];
+    int expectedSendQps[2];
+  };
+  const std::vector<EpochSpec> epochs = {
+      {1, {0, 0}, {false, false}, {1, 1}},  // 0 tokens on both ranks -> 128 B Empty -> 1 QP
+      {2, {0, N}, {false, true}, {1, 4}},   // Asymmetric: 0-token (1 QP) vs >64 KiB dense (4 QPs)
+      {3, {N, N}, {true, false}, {4, 1}},   // Asymmetric: >64 KiB dense (4 QPs) vs RLE <=64 KiB (1 QP)
+      {4, {N, N}, {true, true}, {4, 4}},    // Symmetric >64 KiB dense (4 QPs on both sides)
+  };
+
+  for (const auto& spec : epochs) {
+    struct SideInput {
+      uint32_t srcRank = 0;
+      uint32_t dstRank = 0;
+      std::vector<uint16_t> tokens;
+      std::vector<int32_t> expertIds;
+      std::vector<float> weights;
+      std::vector<int32_t> dstSlots;
+      std::vector<int32_t> rankCounts;
+    } sideIn[2];
+
+    for (int side = 0; side < 2; ++side) {
+      sideIn[side].srcRank = side == 0 ? 0u : 8u;
+      sideIn[side].dstRank = side == 0 ? 8u : 0u;
+      const uint32_t nRem = spec.remoteTokens[side];
+      sideIn[side].rankCounts.assign(R, 0);
+      sideIn[side].rankCounts[sideIn[side].dstRank] = static_cast<int32_t>(nRem);
+      sideIn[side].expertIds.resize(nRem * K);
+      sideIn[side].weights.resize(nRem * K);
+      sideIn[side].dstSlots.resize(nRem * K);
+      sideIn[side].tokens.resize(nRem * H);
+      for (uint32_t t = 0; t < nRem; ++t) {
+        for (uint32_t k = 0; k < K; ++k) {
+          sideIn[side].expertIds[t * K + k] = static_cast<int32_t>(sideIn[side].dstRank * 4u + k);
+          sideIn[side].weights[t * K + k] = 0.25f * static_cast<float>(k + 1u);
+          sideIn[side].dstSlots[t * K + k] = static_cast<int32_t>(t);
+        }
+        for (uint32_t h = 0; h < H; ++h) {
+          sideIn[side].tokens[t * H + h] =
+              spec.densePayload[side] ? static_cast<uint16_t>((t * 257u + h * 977u + spec.epoch * 31u) & 0xFFFFu)
+                                      : static_cast<uint16_t>(0x3C00u + (t % 2u));
+        }
+      }
+      const int peer = 1 - side;
+      for (int q = 0; q < spec.expectedSendQps[side]; ++q) expectedRecvSeq[peer][q]++;
+      // Hold RDMA posting on epoch 1 until Phase 1B finishes, proving Phase 1B never stalls on RDMA post.
+      ranks[side].holdRdmaPost.store(spec.epoch == 1, std::memory_order_release);
+    }
+
+    std::vector<std::thread> threads;
+    for (int side = 0; side < 2; ++side) {
+      const int peer = 1 - side;
+      // CTA 0: 4-warp parallel QP posting + single-stage dispatchRemoteReady = 1 on recv completion.
+      threads.emplace_back([&, side, peer]() {
+        while (ranks[side].dispatchSendReady.load(std::memory_order_acquire) < 1) std::this_thread::yield();
+        ranks[side].dispatchSendReady.store(0, std::memory_order_relaxed);
+        while (ranks[side].holdRdmaPost.load(std::memory_order_acquire)) std::this_thread::yield();
+        const size_t sendBytes = static_cast<size_t>(ranks[side].codecSendBytes.load(std::memory_order_relaxed));
+        const int sendQps = effectiveMrcDirectQps(sendBytes, nQps, MrcDirectTinyFrameBytes);
+        EXPECT_EQ(sendQps, spec.expectedSendQps[side]);
+
+        // 4-warp parallel posting (disjoint BlueFlame slots 0, 32, 33, 34).
+        std::vector<std::thread> qpWarps;
+        for (int q = 0; q < sendQps; ++q) {
+          qpWarps.emplace_back([&, q]() {
+            const MrcSlice slice = computeMrcSlice(sendBytes, q, sendQps);
+            if (slice.bytes > 0) {
+              std::memcpy(ranks[peer].recvBuf.data() + slice.offset, ranks[side].sendBuf.data() + slice.offset,
+                          slice.bytes);
+            }
+            ranks[peer].qpRecvArrived[q].fetch_add(1, std::memory_order_release);
+          });
+        }
+        for (auto& qw : qpWarps) qw.join();
+
+        // Wait QP 0, inspect hdr->frameBytes, then wait QPs 1..recvQps-1 in parallel.
+        while (ranks[side].qpRecvArrived[0].load(std::memory_order_acquire) < expectedRecvSeq[side][0]) {
+          std::this_thread::yield();
+        }
+        const auto* hdr = reinterpret_cast<const EpcdFusedHeader*>(ranks[side].recvBuf.data());
+        const int recvQps = effectiveMrcDirectQps(hdr->frameBytes, nQps, MrcDirectTinyFrameBytes);
+        EXPECT_EQ(recvQps, spec.expectedSendQps[peer]);
+        for (int q = 1; q < recvQps; ++q) {
+          while (ranks[side].qpRecvArrived[q].load(std::memory_order_acquire) < expectedRecvSeq[side][q]) {
+            std::this_thread::yield();
+          }
+        }
+        ranks[side].dispatchRemoteReady.store(1, std::memory_order_release);
+      });
+
+      // Worker CTAs: Phase 1A -> overlapped Phase 1B (no RDMA stall) -> RDMA gate (>=1) -> Phase 2 -> reset.
+      for (int w = 0; w < nWorkers; ++w) {
+        threads.emplace_back([&, side, peer, w]() {
+          if (ranks[side].nCompletedRemotePack.fetch_add(1, std::memory_order_acq_rel) == nWorkers - 1) {
+            ranks[side].nCompletedRemotePack.store(0, std::memory_order_relaxed);
+            const uint32_t nRem = spec.remoteTokens[side];
+            EpcdFusedHostInput in{sideIn[side].tokens.empty() ? nullptr : sideIn[side].tokens.data(),
+                                  sideIn[side].expertIds.empty() ? nullptr : sideIn[side].expertIds.data(),
+                                  sideIn[side].weights.empty() ? nullptr : sideIn[side].weights.data(),
+                                  sideIn[side].dstSlots.empty() ? nullptr : sideIn[side].dstSlots.data(),
+                                  sideIn[side].rankCounts.data(),
+                                  nRem,
+                                  N,
+                                  H,
+                                  K,
+                                  R,
+                                  spec.epoch,
+                                  sideIn[side].srcRank,
+                                  sideIn[side].dstRank};
+            uint32_t frameBytes = 0;
+            EXPECT_EQ(encodeEpcdFusedHost(in, ranks[side].sendBuf.data(), frameCap, &frameBytes), EpcdStatus::Ok);
+            ranks[side].codecSendBytes.store(frameBytes, std::memory_order_relaxed);
+            ranks[side].dispatchSendReady.store(1, std::memory_order_release);
+          }
+
+          // Phase 1B completes WITHOUT waiting on CTA 0's RDMA posting; on epoch 1 this unblocks CTA 0.
+          if (ranks[side].nCompletedProducers.fetch_add(1, std::memory_order_acq_rel) == nWorkers - 1) {
+            ranks[side].holdRdmaPost.store(false, std::memory_order_release);
+          }
+
+          // Phase 2 gate: wait for all recvQps to arrive before decoding.
+          while (ranks[side].dispatchRemoteReady.load(std::memory_order_acquire) < 1) std::this_thread::yield();
+          if (w == 0) {
+            const uint32_t nPeerRem = spec.remoteTokens[peer];
+            const auto* hdr = reinterpret_cast<const EpcdFusedHeader*>(ranks[side].recvBuf.data());
+            std::vector<uint16_t> decTok(nPeerRem * H, 0xBEEFu);
+            std::vector<int32_t> decExp(nPeerRem * K, -99);
+            std::vector<float> decWgt(nPeerRem * K, -1.0f);
+            std::vector<int32_t> decSlot(nPeerRem * K, -99);
+            std::vector<int32_t> decCounts(R, -1);
+            EpcdFusedHostOutput out{decTok.empty() ? nullptr : decTok.data(),
+                                    decExp.empty() ? nullptr : decExp.data(),
+                                    decWgt.empty() ? nullptr : decWgt.data(),
+                                    decSlot.empty() ? nullptr : decSlot.data(),
+                                    decCounts.data(),
+                                    0,
+                                    EpcdMode::Empty};
+            EXPECT_EQ(decodeEpcdFusedHost(ranks[side].recvBuf.data(), hdr->frameBytes, spec.epoch, sideIn[peer].srcRank,
+                                          sideIn[peer].dstRank, H, K, R, N, &out),
+                      EpcdStatus::Ok);
+            EXPECT_EQ(out.nRemoteTokensOut, nPeerRem);
+            EXPECT_TRUE(decTok == sideIn[peer].tokens);
+            EXPECT_TRUE(decExp == sideIn[peer].expertIds);
+            EXPECT_TRUE(decWgt == sideIn[peer].weights);
+            EXPECT_TRUE(decSlot == sideIn[peer].dstSlots);
+            EXPECT_TRUE(decCounts == sideIn[peer].rankCounts);
+          }
+
+          if (ranks[side].nCompletedDispatchStream.fetch_add(1, std::memory_order_acq_rel) == nWorkers - 1) {
+            ranks[side].nCompletedDispatchStream.store(0, std::memory_order_relaxed);
+            ranks[side].nCompletedProducers.store(0, std::memory_order_relaxed);
+            ranks[side].dispatchSendReady.store(0, std::memory_order_relaxed);
+            ranks[side].dispatchRemoteReady.store(0, std::memory_order_relaxed);
+          }
+        });
+      }
+    }
+    for (auto& t : threads) t.join();
+    for (int side = 0; side < 2; ++side) {
+      EXPECT_EQ(ranks[side].nCompletedRemotePack.load(), 0);
+      EXPECT_EQ(ranks[side].nCompletedProducers.load(), 0);
+      EXPECT_EQ(ranks[side].nCompletedDispatchStream.load(), 0);
+      EXPECT_EQ(ranks[side].dispatchSendReady.load(), 0);
+      EXPECT_EQ(ranks[side].dispatchRemoteReady.load(), 0);
+    }
+  }
+}
+
+TEST(EpMrcExchangeTest, EpcdVectorizedPass1RunScanParity) {
+  // Mirrors epcdFusedEncodeTokenBlock Pass 1 vectorized uint64_t scan against scalar reference
+  // across aligned (H=7168, NThreads=256 -> kChunk=28) and unaligned/odd chunk layouts.
+  auto checkLayout = [](uint32_t hidden, uint32_t nThreads, const std::vector<uint16_t>& tok) {
+    const uint32_t kChunk = (hidden + nThreads - 1u) / nThreads;
+    const uint16_t* stagedTok = tok.data();
+    for (uint32_t tid = 0; tid < nThreads; ++tid) {
+      const uint32_t start = tid * kChunk;
+      const uint32_t end = (start + kChunk < hidden) ? (start + kChunk) : hidden;
+
+      uint32_t refRuns = 0u;
+      uint32_t refFirst = 0u;
+      if (start < end) {
+        uint16_t prev = (start == 0u) ? static_cast<uint16_t>(~stagedTok[0]) : stagedTok[start - 1u];
+        for (uint32_t i = start; i < end; ++i) {
+          const uint16_t cur = stagedTok[i];
+          if (i == 0u || cur != prev) {
+            if (refRuns == 0u) refFirst = i;
+            ++refRuns;
+          }
+          prev = cur;
+        }
+      }
+
+      uint32_t vecRuns = 0u;
+      uint32_t vecFirst = 0u;
+      if (start < end) {
+        uint16_t prev = (start == 0u) ? static_cast<uint16_t>(~stagedTok[0]) : stagedTok[start - 1u];
+        uint32_t i = start;
+        if (((start & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(stagedTok) & 7u) == 0u)) {
+          const uint32_t vecEnd = end & ~3u;
+          for (; i < vecEnd; i += 4u) {
+            uint64_t w = 0;
+            std::memcpy(&w, stagedTok + i, sizeof(w));
+            const uint64_t rep = static_cast<uint64_t>(prev) * 0x0001000100010001ULL;
+            if (w != rep || i == 0u) {
+              const uint16_t v0 = static_cast<uint16_t>(w);
+              const uint16_t v1 = static_cast<uint16_t>(w >> 16u);
+              const uint16_t v2 = static_cast<uint16_t>(w >> 32u);
+              const uint16_t v3 = static_cast<uint16_t>(w >> 48u);
+              if (i == 0u || v0 != prev) {
+                if (vecRuns == 0u) vecFirst = i;
+                ++vecRuns;
+              }
+              if (v1 != v0) {
+                if (vecRuns == 0u) vecFirst = i + 1u;
+                ++vecRuns;
+              }
+              if (v2 != v1) {
+                if (vecRuns == 0u) vecFirst = i + 2u;
+                ++vecRuns;
+              }
+              if (v3 != v2) {
+                if (vecRuns == 0u) vecFirst = i + 3u;
+                ++vecRuns;
+              }
+              prev = v3;
+            }
+          }
+        }
+        for (; i < end; ++i) {
+          const uint16_t cur = stagedTok[i];
+          if (i == 0u || cur != prev) {
+            if (vecRuns == 0u) vecFirst = i;
+            ++vecRuns;
+          }
+          prev = cur;
+        }
+      }
+
+      EXPECT_EQ(vecRuns, refRuns);
+      EXPECT_EQ(vecFirst, refFirst);
+    }
+  };
+
+  // 1. Constant 7168-element BF16 token (1-run RLE benchmark fixture).
+  std::vector<uint16_t> constantTok(7168, 0x3C00u);
+  checkLayout(7168, 256, constantTok);
+
+  // 2. Transitions at every mod-4 offset inside 28-element chunks + chunk boundaries.
+  std::vector<uint16_t> boundaryTok(7168, 0x3C00u);
+  for (uint32_t pos : {0u, 1u, 2u, 3u, 4u, 27u, 28u, 29u, 30u, 31u, 32u, 55u, 56u, 7167u}) {
+    boundaryTok[pos] = static_cast<uint16_t>(0x4000u + pos);
+  }
+  checkLayout(7168, 256, boundaryTok);
+
+  // 3. Dense alternating token (every element changes).
+  std::vector<uint16_t> denseTok(7168);
+  for (uint32_t i = 0; i < 7168; ++i) denseTok[i] = static_cast<uint16_t>(i);
+  checkLayout(7168, 256, denseTok);
+
+  // 4. Odd/unaligned hidden & chunk size fallback.
+  std::vector<uint16_t> oddTok(771);
+  for (uint32_t i = 0; i < 771; ++i) oddTok[i] = static_cast<uint16_t>((i / 5u) * 17u);
+  checkLayout(771, 256, oddTok);
+}
+
 TEST(EpMrcExchangeTest, TinyFrameSingleQpBoundariesAndAsymmetricSelfDescribing) {
   using namespace mscclpp::ep;
   constexpr int Qps = 4;
@@ -1656,7 +1994,7 @@ TEST(EpMrcExchangeTest, TinyFrameSingleQpBoundariesAndAsymmetricSelfDescribing) 
               return peerA.bcastValue.load(std::memory_order_relaxed);
             },
             MrcDirectMaxWqeBytes, /*deferFlush=*/true);
-        EXPECT_EQ(rQps, effectiveMrcDirectQps(c.bytesBtoA, Qps));
+        EXPECT_EQ(rQps, adaptiveMrcDirectQps(c.bytesBtoA, Qps));
       });
       threads.emplace_back([&, q] {
         const int rQps = exchangeMrcDirectSelfDescribingLane(
@@ -1676,13 +2014,13 @@ TEST(EpMrcExchangeTest, TinyFrameSingleQpBoundariesAndAsymmetricSelfDescribing) 
               return peerB.bcastValue.load(std::memory_order_relaxed);
             },
             MrcDirectMaxWqeBytes, /*deferFlush=*/true);
-        EXPECT_EQ(rQps, effectiveMrcDirectQps(c.bytesAtoB, Qps));
+        EXPECT_EQ(rQps, adaptiveMrcDirectQps(c.bytesAtoB, Qps));
       });
     }
     for (auto& t : threads) t.join();
 
-    const int expectedSendA = effectiveMrcDirectQps(c.bytesAtoB, Qps);
-    const int expectedSendB = effectiveMrcDirectQps(c.bytesBtoA, Qps);
+    const int expectedSendA = adaptiveMrcDirectQps(c.bytesAtoB, Qps);
+    const int expectedSendB = adaptiveMrcDirectQps(c.bytesBtoA, Qps);
     for (int q = 0; q < Qps; ++q) {
       EXPECT_EQ(peerA.wqeCounts[q] - prevWqeA[q], q < expectedSendA ? 1 : 0);
       EXPECT_EQ(peerB.wqeCounts[q] - prevWqeB[q], q < expectedSendB ? 1 : 0);
@@ -1954,13 +2292,17 @@ TEST(EpccFusedCodecTest, AsymmetricSingleQpVsMultiQpSelfDescribingExchange) {
   tA.join();
   tB.join();
 
-  // Verify asymmetric QP counts: A sent 1 WQE (QP 0 only) & waited 4 QPs; B sent 4 WQEs & waited 1 QP (QP 0 only).
-  EXPECT_EQ(peerA.wqeCounts[0], 1);
-  EXPECT_EQ(peerA.wqeCounts[1] + peerA.wqeCounts[2] + peerA.wqeCounts[3], 0);
-  for (int q = 0; q < Qps; ++q) EXPECT_EQ(peerA.waitCounts[q], 1);
-  for (int q = 0; q < Qps; ++q) EXPECT_EQ(peerB.wqeCounts[q], 1);
-  EXPECT_EQ(peerB.waitCounts[0], 1);
-  EXPECT_EQ(peerB.waitCounts[1] + peerB.waitCounts[2] + peerB.waitCounts[3], 0);
+  // Verify asymmetric adaptive QP counts: A sent 1 WQE (QP 0 only) & waited qpsB QPs; B sent qpsB WQEs & waited 1 QP.
+  const int expectedQpsA = adaptiveMrcDirectQps(frameBytesA, Qps);
+  const int expectedQpsB = adaptiveMrcDirectQps(frameBytesB, Qps);
+  EXPECT_EQ(expectedQpsA, 1);
+  EXPECT_GT(expectedQpsB, 1);
+  for (int q = 0; q < Qps; ++q) {
+    EXPECT_EQ(peerA.wqeCounts[q], q < expectedQpsA ? 1 : 0);
+    EXPECT_EQ(peerA.waitCounts[q], q < expectedQpsB ? 1 : 0);
+    EXPECT_EQ(peerB.wqeCounts[q], q < expectedQpsB ? 1 : 0);
+    EXPECT_EQ(peerB.waitCounts[q], q < expectedQpsA ? 1 : 0);
+  }
 
   // Verify exact bit-for-bit FP32 roundtrip including -0.0f, subnormals, NaN payload, -inf.
   std::vector<uint32_t> decA(N * H, 0), decB(N * H, 0);
@@ -2583,8 +2925,8 @@ TEST(EpMrcThreeKernelDispatchTest, BlockWidenedPackExchangeForwardNoQpSignals) {
     tA.join();
     tB.join();
 
-    const int qpsA = effectiveMrcDirectQps(bytesA, Qps);
-    const int qpsB = effectiveMrcDirectQps(bytesB, Qps);
+    const int qpsA = adaptiveMrcDirectQps(bytesA, Qps);
+    const int qpsB = adaptiveMrcDirectQps(bytesB, Qps);
     for (int q = 0; q < Qps; ++q) {
       EXPECT_EQ(peerA.wqeCounts[q], q < qpsA ? 1 : 0);
       EXPECT_EQ(peerA.waitCounts[q], q < qpsB ? 1 : 0);
@@ -3483,6 +3825,15 @@ TEST(EpMrcCombineSubWavesAndProfileTest, SettingsParsingAndRuntimeSubWaveModes) 
     EXPECT_EQ(resolveMrcCombineSubWaves(sw, false), sw);
   }
 
+  EXPECT_EQ(parseMrcCombineWaveSplits(nullptr), 1);
+  EXPECT_EQ(parseMrcCombineWaveSplits("0"), 0);
+  EXPECT_EQ(parseMrcCombineWaveSplits("1"), 1);
+  EXPECT_EQ(parseMrcCombineWaveSplits("2"), 2);
+  EXPECT_EQ(parseMrcCombineWaveSplits("3"), -1);
+  EXPECT_EQ(parseMrcCombineWaveSplits("4"), -1);
+  EXPECT_EQ(parseMrcCombineWaveSplits(""), -1);
+  EXPECT_EQ(parseMrcCombineWaveSplits("true"), -1);
+
   // Single-CTA converged warp-0 RDMA gateway sizing (avoids cross-SM PCIe BAR contention).
   EXPECT_EQ(fusedCombineStreamGatewayBlocks(/*isCodec=*/false, /*numQpsPerPeer=*/4, 148, 148), 1);
   EXPECT_EQ(fusedCombineStreamGatewayBlocks(/*isCodec=*/true, /*numQpsPerPeer=*/4, 148, 148), 1);
@@ -3579,5 +3930,831 @@ TEST(EpMrcCombineSubWavesAndProfileTest, SettingsParsingAndRuntimeSubWaveModes) 
         EXPECT_EQ(pB.recvBuf[static_cast<size_t>(t) * TokenBytes], static_cast<uint8_t>((11 + t) & 0xffu));
       }
     }
+  }
+}
+
+TEST(EpMrcExchangeTest, CombineFourWarpPostedCounterAndWaveReadyResetEdgeCases) {
+  using namespace mscclpp::ep;
+  constexpr int Qps = 4;
+  constexpr int MaxTokens = 128;
+
+  struct Peer {
+    std::vector<uint8_t> sendBuf;
+    std::vector<uint8_t> recvBuf;
+    std::vector<std::atomic<uint64_t>> rxSignals;
+    std::vector<uint64_t> expectedRx;
+    std::vector<std::atomic<int>> waveReady;
+    std::vector<std::atomic<uint64_t>> qpSignals;
+    std::atomic<int> smemPostedQps{0};
+    std::atomic<int> rdmaPostedReleases{0};
+
+    explicit Peer(size_t bufCap)
+        : sendBuf(bufCap, 0),
+          recvBuf(bufCap, 0),
+          rxSignals(Qps),
+          expectedRx(Qps, 0),
+          waveReady(Qps * MrcCombineRawStreamSubWaves),
+          qpSignals(Qps) {
+      for (int q = 0; q < Qps; ++q) {
+        rxSignals[q].store(0);
+        qpSignals[q].store(0);
+      }
+      for (auto& w : waveReady) w.store(0);
+    }
+  };
+  struct Adapter {
+    Peer* local;
+    Peer* remote;
+    int width() const { return Qps; }
+    void put(int, size_t dst, size_t src, size_t bytes) {
+      std::copy_n(local->sendBuf.data() + src, bytes, remote->recvBuf.data() + dst);
+    }
+    void putWithSignal(int q, size_t dst, size_t src, size_t bytes) {
+      std::copy_n(local->sendBuf.data() + src, bytes, remote->recvBuf.data() + dst);
+      remote->rxSignals[q].fetch_add(1, std::memory_order_release);
+    }
+    void signal(int q) { remote->rxSignals[q].fetch_add(1, std::memory_order_release); }
+    void wait(int q) {
+      const uint64_t target = ++local->expectedRx[q];
+      while (local->rxSignals[q].load(std::memory_order_acquire) < target) std::this_thread::yield();
+    }
+    void flush(int) {}
+  };
+
+  struct EdgePair {
+    int sendA;
+    int sendB;
+  };
+  // Covers Case 3 asymmetric [0, 8, 33], unequal per-QP nSendWaves (3, 5, 7 on 4 QPs),
+  // 0-token, single-QP tiny boundary, and full 128-token steady state.
+  const std::vector<EdgePair> pairs = {
+      {0, 0}, {0, 8}, {8, 33}, {33, 0}, {1, 3}, {3, 5}, {5, 7}, {7, 17}, {128, 128},
+  };
+  const std::vector<size_t> tokenSizes = {
+      mrcCombineWireTokenBytes(7168, /*bf16InterDomain=*/true),   // 14,336 B (BF16)
+      mrcCombineWireTokenBytes(7168, /*bf16InterDomain=*/false),  // 28,672 B (FP32)
+  };
+
+  for (size_t tokenBytes : tokenSizes) {
+    for (int subWaves : {1, 2, 4}) {
+      for (const auto& pair : pairs) {
+        const size_t bufCap = static_cast<size_t>(MaxTokens) * tokenBytes;
+        Peer pA(bufCap), pB(bufCap);
+        Adapter aA{&pA, &pB}, aB{&pB, &pA};
+
+        auto runPeer = [&](Peer& self, Adapter& ad, int activeSend, int activeRecv, int tag) {
+          const int sendQps = effectiveMrcDirectQps(static_cast<size_t>(activeSend) * tokenBytes, Qps);
+          const int recvQps = effectiveMrcDirectQps(static_cast<size_t>(activeRecv) * tokenBytes, Qps);
+          std::vector<std::thread> warps;
+          for (int q = 0; q < Qps; ++q) {
+            warps.emplace_back([&, q] {
+              const MrcTokenSlice sendSlice = computeMrcTokenSlice(activeSend, q, sendQps);
+              const MrcTokenSlice recvSlice = computeMrcTokenSlice(activeRecv, q, recvQps);
+              const int nSendWaves = mrcSubWaveSignalCount(sendSlice, subWaves > 1 ? subWaves : 1);
+              exchangeMrcDirectMultiSubWaveStreamLaneAsymRuntime(
+                  ad, q, sendQps, recvQps, subWaves, 0, 0, sendSlice, recvSlice, tokenBytes,
+                  [&](int sw, int count) {
+                    auto& wr = self.waveReady[q * MrcCombineRawStreamSubWaves + sw];
+                    while (wr.load(std::memory_order_acquire) < count) std::this_thread::yield();
+                    wr.store(0, std::memory_order_relaxed);
+                  },
+                  [&](int, int sw) {
+                    if (sw + 1 == nSendWaves) {
+                      if (self.smemPostedQps.fetch_add(1, std::memory_order_acq_rel) == sendQps - 1) {
+                        self.rdmaPostedReleases.fetch_add(1, std::memory_order_release);
+                      }
+                    }
+                  },
+                  [&](int lane, int waveDone) {
+                    self.qpSignals[lane].store(static_cast<uint64_t>(waveDone), std::memory_order_release);
+                  },
+                  MrcDirectMaxWqeBytes, /*deferFlush=*/true);
+            });
+          }
+          for (int lin = 0; lin < activeSend; ++lin) {
+            const MrcStreamTokenTarget t = mrcCombineStreamTokenTarget(lin, activeSend, sendQps, subWaves);
+            std::fill_n(self.sendBuf.data() + static_cast<size_t>(t.tokenIdx) * tokenBytes, tokenBytes,
+                        static_cast<uint8_t>((tag + t.tokenIdx) & 0xffu));
+            self.waveReady[t.qp * MrcCombineRawStreamSubWaves + t.subWave].fetch_add(1, std::memory_order_release);
+          }
+          for (auto& w : warps) w.join();
+
+          EXPECT_EQ(self.smemPostedQps.load(), sendQps);
+          EXPECT_EQ(self.rdmaPostedReleases.load(), 1);
+          for (const auto& wr : self.waveReady) {
+            EXPECT_EQ(wr.load(), 0);
+          }
+        };
+
+        std::thread tA(runPeer, std::ref(pA), std::ref(aA), pair.sendA, pair.sendB, 19);
+        std::thread tB(runPeer, std::ref(pB), std::ref(aB), pair.sendB, pair.sendA, 73);
+        tA.join();
+        tB.join();
+
+        for (int t = 0; t < pair.sendB; ++t) {
+          EXPECT_EQ(pA.recvBuf[static_cast<size_t>(t) * tokenBytes], static_cast<uint8_t>((73 + t) & 0xffu));
+          EXPECT_EQ(pA.recvBuf[static_cast<size_t>(t + 1) * tokenBytes - 1], static_cast<uint8_t>((73 + t) & 0xffu));
+        }
+        for (int t = 0; t < pair.sendA; ++t) {
+          EXPECT_EQ(pB.recvBuf[static_cast<size_t>(t) * tokenBytes], static_cast<uint8_t>((19 + t) & 0xffu));
+          EXPECT_EQ(pB.recvBuf[static_cast<size_t>(t + 1) * tokenBytes - 1], static_cast<uint8_t>((19 + t) & 0xffu));
+        }
+      }
+    }
+  }
+}
+
+TEST(EpMrcExchangeTest, CombineWave0FirstStaggeringAndEntrySignalResetMultiEpoch) {
+  using namespace mscclpp::ep;
+  constexpr int Qps = 4;
+  constexpr int MaxTokens = 128;
+
+  struct Peer {
+    std::vector<uint8_t> sendBuf;
+    std::vector<uint8_t> recvBuf;
+    std::vector<std::atomic<uint64_t>> rxSignals;
+    std::vector<uint64_t> expectedRx;
+    std::vector<std::atomic<int>> waveReady;
+    std::vector<std::atomic<int>> qpWave0Flag;
+    std::vector<std::atomic<uint64_t>> qpSignals;
+    std::atomic<int> smemPostedQps{0};
+    std::atomic<int> rdmaPostedFlag{0};
+
+    explicit Peer(size_t bufCap)
+        : sendBuf(bufCap, 0),
+          recvBuf(bufCap, 0),
+          rxSignals(Qps),
+          expectedRx(Qps, 0),
+          waveReady(Qps * MrcCombineRawStreamSubWaves),
+          qpWave0Flag(Qps),
+          qpSignals(Qps) {
+      for (int q = 0; q < Qps; ++q) {
+        rxSignals[q].store(0);
+        qpWave0Flag[q].store(0);
+        // Pre-populate stale signals to verify entry reset without exit barrier.
+        qpSignals[q].store(99);
+      }
+      for (auto& w : waveReady) w.store(0);
+    }
+  };
+  struct Adapter {
+    Peer* local;
+    Peer* remote;
+    int width() const { return Qps; }
+    void put(int, size_t dst, size_t src, size_t bytes) {
+      std::copy_n(local->sendBuf.data() + src, bytes, remote->recvBuf.data() + dst);
+    }
+    void putWithSignal(int q, size_t dst, size_t src, size_t bytes) {
+      std::copy_n(local->sendBuf.data() + src, bytes, remote->recvBuf.data() + dst);
+      remote->rxSignals[q].fetch_add(1, std::memory_order_release);
+    }
+    void signal(int q) { remote->rxSignals[q].fetch_add(1, std::memory_order_release); }
+    void wait(int q) {
+      const uint64_t target = ++local->expectedRx[q];
+      while (local->rxSignals[q].load(std::memory_order_acquire) < target) std::this_thread::yield();
+    }
+    void flush(int) {}
+  };
+
+  struct EdgePair {
+    int sendA;
+    int sendB;
+  };
+  // Case 3 [0, 8, 33] asymmetric ranks + unequal per-QP waves + full 128-token steady state.
+  const std::vector<EdgePair> pairs = {{0, 0}, {0, 8}, {8, 33}, {33, 0}, {5, 7}, {128, 128}};
+
+  for (bool isBf16 : {true, false}) {
+    const size_t tokenBytes = mrcCombineWireTokenBytes(7168, isBf16);
+    const size_t bufCap = static_cast<size_t>(MaxTokens) * tokenBytes;
+    Peer pA(bufCap), pB(bufCap);
+    Adapter aA{&pA, &pB}, aB{&pB, &pA};
+    int epoch = 0;
+
+    for (int subWaves : {1, 2, 4}) {
+      for (int nWorkers : {1, 4, 48, 64, 128}) {
+        for (const auto& pair : pairs) {
+          const int flag = ++epoch;
+          pA.smemPostedQps.store(0, std::memory_order_relaxed);
+          pB.smemPostedQps.store(0, std::memory_order_relaxed);
+
+          auto runPeer = [&](Peer& self, Adapter& ad, int activeSend, int activeRecv, int tag) {
+            const int sendQps = effectiveMrcDirectQps(static_cast<size_t>(activeSend) * tokenBytes, Qps);
+            const int recvQps = effectiveMrcDirectQps(static_cast<size_t>(activeRecv) * tokenBytes, Qps);
+
+            // Entry qpSignals reset in CTA 0 warps 0..3 happens-before rdmaPostedFlag == flag.
+            std::atomic<int> entryResetDone{0};
+            std::vector<std::thread> warps;
+            for (int q = 0; q < Qps; ++q) {
+              warps.emplace_back([&, q] {
+                self.qpSignals[q].store(0, std::memory_order_relaxed);
+                entryResetDone.fetch_add(1, std::memory_order_acq_rel);
+                while (entryResetDone.load(std::memory_order_acquire) < Qps) std::this_thread::yield();
+
+                const MrcTokenSlice sendSlice = computeMrcTokenSlice(activeSend, q, sendQps);
+                const MrcTokenSlice recvSlice = computeMrcTokenSlice(activeRecv, q, recvQps);
+                const int nSendWaves = mrcSubWaveSignalCount(sendSlice, subWaves > 1 ? subWaves : 1);
+                exchangeMrcDirectMultiSubWaveStreamLaneAsymRuntime(
+                    ad, q, sendQps, recvQps, subWaves, 0, 0, sendSlice, recvSlice, tokenBytes,
+                    [&](int sw, int count) {
+                      auto& wr = self.waveReady[q * MrcCombineRawStreamSubWaves + sw];
+                      while (wr.load(std::memory_order_acquire) < count) std::this_thread::yield();
+                      wr.store(0, std::memory_order_relaxed);
+                      if (subWaves > 1 && sw == 0) {
+                        self.qpWave0Flag[q].store(flag, std::memory_order_release);
+                      }
+                    },
+                    [&](int, int sw) {
+                      if (sw + 1 == nSendWaves) {
+                        if (self.smemPostedQps.fetch_add(1, std::memory_order_acq_rel) == sendQps - 1) {
+                          self.rdmaPostedFlag.store(flag, std::memory_order_release);
+                        }
+                      }
+                    },
+                    [&](int lane, int waveDone) {
+                      self.qpSignals[lane].store(static_cast<uint64_t>(waveDone), std::memory_order_release);
+                    },
+                    MrcDirectMaxWqeBytes, /*deferFlush=*/true);
+              });
+            }
+
+            // Simulate Phase 1 workers with Wave-0-first staggering across nWorkers threads.
+            const int activeWorkers = std::min(nWorkers, activeSend);
+            std::vector<std::thread> workers;
+            for (int w = 0; w < activeWorkers; ++w) {
+              workers.emplace_back([&, w] {
+                for (int lin = w; lin < activeSend; lin += nWorkers) {
+                  const MrcStreamTokenTarget t = mrcCombineStreamTokenTarget(lin, activeSend, sendQps, subWaves);
+                  if (subWaves > 1 && t.subWave > 0) {
+                    while (self.qpWave0Flag[t.qp].load(std::memory_order_acquire) != flag) std::this_thread::yield();
+                  }
+                  std::fill_n(self.sendBuf.data() + static_cast<size_t>(t.tokenIdx) * tokenBytes, tokenBytes,
+                              static_cast<uint8_t>((tag + flag + t.tokenIdx) & 0xffu));
+                  self.waveReady[t.qp * MrcCombineRawStreamSubWaves + t.subWave].fetch_add(1,
+                                                                                           std::memory_order_release);
+                }
+              });
+            }
+            for (auto& wk : workers) wk.join();
+            while (self.rdmaPostedFlag.load(std::memory_order_acquire) != flag) std::this_thread::yield();
+            for (auto& w : warps) w.join();
+
+            // Verify every received token's requiredSignal is satisfied without exit qpSignals reset.
+            for (int rt = 0; rt < activeRecv; ++rt) {
+              const int rq = mrcTokenQp(rt, activeRecv, recvQps);
+              const MrcTokenSlice rSlice = computeMrcTokenSlice(activeRecv, rq, recvQps);
+              const uint64_t reqSig = static_cast<uint64_t>(mrcTokenSubWave(rt, rSlice, subWaves) + 1);
+              EXPECT_GE(self.qpSignals[rq].load(std::memory_order_acquire), reqSig);
+            }
+          };
+
+          std::thread tA(runPeer, std::ref(pA), std::ref(aA), pair.sendA, pair.sendB, 11);
+          std::thread tB(runPeer, std::ref(pB), std::ref(aB), pair.sendB, pair.sendA, 53);
+          tA.join();
+          tB.join();
+
+          for (int t = 0; t < pair.sendB; ++t) {
+            const uint8_t want = static_cast<uint8_t>((53 + flag + t) & 0xffu);
+            EXPECT_EQ(pA.recvBuf[static_cast<size_t>(t) * tokenBytes], want);
+            EXPECT_EQ(pA.recvBuf[static_cast<size_t>(t + 1) * tokenBytes - 1], want);
+          }
+          for (int t = 0; t < pair.sendA; ++t) {
+            const uint8_t want = static_cast<uint8_t>((11 + flag + t) & 0xffu);
+            EXPECT_EQ(pB.recvBuf[static_cast<size_t>(t) * tokenBytes], want);
+            EXPECT_EQ(pB.recvBuf[static_cast<size_t>(t + 1) * tokenBytes - 1], want);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(EpMrcExchangeTest, CombineWaveP1SliceBijectionAndAlignmentEdgeCases) {
+  using namespace mscclpp::ep;
+
+  // Verify activation gating: only active when waveSplits > 1 && subWaves == 1 && sendQps > 1 && activeTokens > 0.
+  EXPECT_TRUE(useMrcCombineWaveP1(2, 1, 4, 128));
+  EXPECT_TRUE(useMrcCombineWaveP1(2, 1, 2, 1));
+  EXPECT_FALSE(useMrcCombineWaveP1(0, 1, 4, 128));
+  EXPECT_FALSE(useMrcCombineWaveP1(1, 1, 4, 128));
+  EXPECT_FALSE(useMrcCombineWaveP1(2, 2, 4, 128));
+  EXPECT_FALSE(useMrcCombineWaveP1(2, 4, 4, 128));
+  EXPECT_FALSE(useMrcCombineWaveP1(2, 1, 1, 128));
+  EXPECT_FALSE(useMrcCombineWaveP1(2, 1, 4, 0));
+
+  // Verify hidden-vector slicing and 16-byte TMA alignment across BF16 (2B) and FP8 (1B),
+  // including non-divisible and tiny hidden dimensions.
+  struct HiddenCase {
+    int hidden;
+    size_t elemBytes;
+    int expectedBlocks;
+  };
+  const std::vector<HiddenCase> hiddenCases = {
+      {7168, 2, 896},  // BF16 standard: 896 / 4 = 224 vecs = 3584 B per split
+      {7168, 1, 448},  // FP8 standard: 448 pairs / 4 = 112 pairs = 224 vecs = 1792 B per split
+      {256, 2, 32},    // Smallest supported BF16
+      {256, 1, 16},    // Smallest supported FP8
+      {104, 2, 13},    // Non-multiple-of-4 vectors (13 vecs -> 4, 3, 3, 3)
+      {104, 1, 1},     // Odd FP8 vector count (13 % 2 != 0) -> safe fallback to 1 block (splits=1)
+      {24, 1, 1},      // Tiny FP8 -> safe fallback to splits=1
+      {16, 2, 2},      // Tiny BF16 (2 blocks -> max 2 splits)
+  };
+  for (const auto& hc : hiddenCases) {
+    const int blocks = mrcCombineWaveP1AlignedBlocks(hc.hidden, hc.elemBytes);
+    EXPECT_EQ(blocks, hc.expectedBlocks);
+    const int nVecs = hc.hidden / 8;
+    const int vecAlign = mrcCombineWaveP1VecAlign(hc.elemBytes);
+    for (int nWorkers : {1, 32, 64, 128}) {
+      for (int qpCount : {1, 5, 31, 32, 33, 64, 128}) {
+        const int splits = mrcCombineWaveP1Splits(qpCount, nWorkers, blocks);
+        EXPECT_GE(splits, 1);
+        EXPECT_LE(splits, MrcCombineWaveP1MaxSplits);
+        EXPECT_LE(splits, blocks);
+        int cursor = 0;
+        for (int s = 0; s < splits; ++s) {
+          const MrcTokenSlice sl = computeMrcHiddenVecSlice(nVecs, vecAlign, s, splits);
+          EXPECT_EQ(sl.offset, cursor);
+          EXPECT_GT(sl.count, 0);
+          if (splits > 1) {
+            const size_t byteOff = static_cast<size_t>(sl.offset) * 8 * hc.elemBytes;
+            const size_t byteLen = static_cast<size_t>(sl.count) * 8 * hc.elemBytes;
+            EXPECT_EQ(byteOff % 16, size_t{0});
+            EXPECT_EQ(byteLen % 16, size_t{0});
+          }
+          cursor += sl.count;
+        }
+        EXPECT_EQ(cursor, nVecs);
+      }
+    }
+  }
+
+  // Verify exact QP-major bijection of mrcCombineWaveP1TaskTarget across arbitrary numQps, nWorkers, and sendCounts.
+  for (int sendQps : {2, 3, 4}) {
+    for (int nWorkers : {1, 16, 32, 64, 96, 128}) {
+      for (int activeTokens : {0, 1, 3, 5, 17, 20, 65, 127, 128, 129, 256}) {
+        const int totalTasks = mrcCombineWaveP1TotalTasks(activeTokens, sendQps, nWorkers, /*totalAlignedBlocks=*/896);
+        std::vector<int> tokenSplitMask(static_cast<size_t>(activeTokens), 0);
+        int lastQp = -1;
+        for (int lin = 0; lin < totalTasks; ++lin) {
+          const MrcWaveP1TaskTarget t = mrcCombineWaveP1TaskTarget(lin, activeTokens, sendQps, nWorkers, 896);
+          EXPECT_GE(t.tokenIdx, 0);
+          EXPECT_LT(t.tokenIdx, activeTokens);
+          EXPECT_EQ(t.qp, mrcTokenQp(t.tokenIdx, activeTokens, sendQps));
+          EXPECT_GE(t.qp, lastQp);  // Strictly QP-major order
+          lastQp = t.qp;
+          EXPECT_GE(t.splitIdx, 0);
+          EXPECT_LT(t.splitIdx, t.numSplits);
+          const int bit = 1 << t.splitIdx;
+          EXPECT_EQ(tokenSplitMask[static_cast<size_t>(t.tokenIdx)] & bit, 0);
+          tokenSplitMask[static_cast<size_t>(t.tokenIdx)] |= bit;
+        }
+        for (int tok = 0; tok < activeTokens; ++tok) {
+          const int q = mrcTokenQp(tok, activeTokens, sendQps);
+          const int qpCount = computeMrcTokenSlice(activeTokens, q, sendQps).count;
+          const int expectedSplits = mrcCombineWaveP1Splits(qpCount, nWorkers, 896);
+          EXPECT_EQ(tokenSplitMask[static_cast<size_t>(tok)], (1 << expectedSplits) - 1);
+        }
+      }
+    }
+  }
+
+  // Verify 2-way slicing Stage A (QPs 0+1) and Stage B (QPs 2+3) at T=128, nWorkers=128, Qps=4.
+  EXPECT_EQ(mrcCombineWaveP1TotalTasks(128, 4, 128, 896, 2), 256);
+  for (int lin = 0; lin < 128; ++lin) {
+    const MrcWaveP1TaskTarget t = mrcCombineWaveP1TaskTarget(lin, 128, 4, 128, 896, 2);
+    EXPECT_EQ(t.numSplits, 2);
+    EXPECT_EQ(t.qp, lin < 64 ? 0 : 1);
+  }
+  for (int lin = 128; lin < 256; ++lin) {
+    const MrcWaveP1TaskTarget t = mrcCombineWaveP1TaskTarget(lin, 128, 4, 128, 896, 2);
+    EXPECT_EQ(t.numSplits, 2);
+    EXPECT_EQ(t.qp, lin < 192 ? 2 : 3);
+  }
+}
+
+TEST(EpMrcExchangeTest, CombineWaveP1Sw1PipelineAndPerQpReadyFirstFinalize) {
+  using namespace mscclpp::ep;
+  constexpr int Qps = 4;
+  constexpr int MaxTokens = 128;
+
+  struct Peer {
+    std::vector<uint8_t> sendBuf;
+    std::vector<uint8_t> recvBuf;
+    std::vector<std::atomic<uint64_t>> rxSignals;
+    std::vector<uint64_t> expectedRx;
+    std::vector<std::atomic<int>> waveReady;
+    std::vector<std::atomic<uint64_t>> qpSignals;
+    std::atomic<int> smemPostedQps{0};
+    std::atomic<int> rdmaPostedFlag{0};
+    std::atomic<int> totalWqePosts{0};
+
+    explicit Peer(size_t bufCap)
+        : sendBuf(bufCap, 0),
+          recvBuf(bufCap, 0),
+          rxSignals(Qps),
+          expectedRx(Qps, 0),
+          waveReady(Qps * MrcCombineRawStreamSubWaves),
+          qpSignals(Qps) {
+      for (int q = 0; q < Qps; ++q) {
+        rxSignals[q].store(0);
+        qpSignals[q].store(0);
+      }
+      for (auto& w : waveReady) w.store(0);
+    }
+  };
+  struct Adapter {
+    Peer* local;
+    Peer* remote;
+    int width() const { return Qps; }
+    void put(int, size_t dst, size_t src, size_t bytes) {
+      local->totalWqePosts.fetch_add(1, std::memory_order_relaxed);
+      std::copy_n(local->sendBuf.data() + src, bytes, remote->recvBuf.data() + dst);
+    }
+    void putWithSignal(int q, size_t dst, size_t src, size_t bytes) {
+      local->totalWqePosts.fetch_add(1, std::memory_order_relaxed);
+      std::copy_n(local->sendBuf.data() + src, bytes, remote->recvBuf.data() + dst);
+      remote->rxSignals[q].fetch_add(1, std::memory_order_release);
+    }
+    void signal(int q) {
+      local->totalWqePosts.fetch_add(1, std::memory_order_relaxed);
+      remote->rxSignals[q].fetch_add(1, std::memory_order_release);
+    }
+    void wait(int q) {
+      const uint64_t target = ++local->expectedRx[q];
+      while (local->rxSignals[q].load(std::memory_order_acquire) < target) std::this_thread::yield();
+    }
+    void flush(int) {}
+  };
+
+  struct EdgePair {
+    int sendA;
+    int sendB;
+  };
+  // Covers 0-token, Case 3 [0, 8, 33], tiny single-QP, 2-token 4-QP with 0-token QPs (hidden=9216 FP32),
+  // uneven counts, and full 128-token steady state.
+  const std::vector<EdgePair> pairs = {
+      {0, 0}, {0, 8}, {8, 33}, {33, 0}, {1, 3}, {2, 2}, {5, 7}, {127, 128}, {128, 128},
+  };
+  struct ShapeCase {
+    int hidden;
+    bool bf16InterDomain;
+    size_t dispatchElemBytes;
+  };
+  const std::vector<ShapeCase> shapes = {
+      {7168, true, 2},   // BF16 inter-domain, BF16 dispatch (14,336 B/token)
+      {7168, true, 1},   // BF16 inter-domain, FP8 dispatch (14,336 B/token, vecAlign=2)
+      {9216, false, 2},  // FP32 inter-domain (36,864 B/token: 2 tokens > 64 KiB -> 4 QPs)
+  };
+
+  for (const auto& shape : shapes) {
+    const size_t wireElemBytes = mrcCombineWireElementBytes(shape.bf16InterDomain);
+    const size_t tokenBytes = mrcCombineWireTokenBytes(shape.hidden, shape.bf16InterDomain);
+    const int nHiddenVecs = shape.hidden / 8;
+    const int vecAlign = mrcCombineWaveP1VecAlign(shape.dispatchElemBytes);
+    const int totalAlignedBlocks = mrcCombineWaveP1AlignedBlocks(shape.hidden, shape.dispatchElemBytes);
+    const size_t bufCap = static_cast<size_t>(MaxTokens) * tokenBytes;
+    Peer pA(bufCap), pB(bufCap);
+    Adapter aA{&pA, &pB}, aB{&pB, &pA};
+    int epoch = 0;
+
+    for (int waveSplits : {0, 1, 2}) {
+      for (int nWorkers : {1, 4, 32, 40, 64, 128}) {
+        for (const auto& pair : pairs) {
+          const int flag = ++epoch;
+          for (Peer* p : {&pA, &pB}) {
+            p->smemPostedQps.store(0, std::memory_order_relaxed);
+            p->totalWqePosts.store(0, std::memory_order_relaxed);
+          }
+
+          auto runPeer = [&](Peer& self, Adapter& ad, int activeSend, int activeRecv, int tag) {
+            const int sendQps = effectiveMrcDirectQps(static_cast<size_t>(activeSend) * tokenBytes, Qps);
+            const int recvQps = effectiveMrcDirectQps(static_cast<size_t>(activeRecv) * tokenBytes, Qps);
+            const bool useWave = useMrcCombineWaveP1(waveSplits, /*subWaves=*/1, sendQps, activeSend);
+
+            std::atomic<int> entryResetDone{0};
+            std::vector<std::thread> warps;
+            for (int q = 0; q < Qps; ++q) {
+              warps.emplace_back([&, q] {
+                self.qpSignals[q].store(0, std::memory_order_relaxed);
+                entryResetDone.fetch_add(1, std::memory_order_acq_rel);
+                while (entryResetDone.load(std::memory_order_acquire) < Qps) std::this_thread::yield();
+
+                const MrcTokenSlice sendSlice = computeMrcTokenSlice(activeSend, q, sendQps);
+                const MrcTokenSlice recvSlice = computeMrcTokenSlice(activeRecv, q, recvQps);
+                const int nSendWaves = mrcSubWaveSignalCount(sendSlice, 1);
+                exchangeMrcDirectMultiSubWaveStreamLaneAsymRuntime(
+                    ad, q, sendQps, recvQps, /*numSubWaves=*/1, 0, 0, sendSlice, recvSlice, tokenBytes,
+                    [&](int sw, int count) {
+                      auto& wr = self.waveReady[q * MrcCombineRawStreamSubWaves + sw];
+                      const int waitCount =
+                          useWave ? (count * mrcCombineWaveP1Splits(count, nWorkers, totalAlignedBlocks, waveSplits))
+                                  : count;
+                      while (wr.load(std::memory_order_acquire) < waitCount) std::this_thread::yield();
+                      wr.store(0, std::memory_order_relaxed);
+                    },
+                    [&](int, int sw) {
+                      if (sw + 1 == nSendWaves) {
+                        if (self.smemPostedQps.fetch_add(1, std::memory_order_acq_rel) == sendQps - 1) {
+                          self.rdmaPostedFlag.store(flag, std::memory_order_release);
+                        }
+                      }
+                    },
+                    [&](int lane, int waveDone) {
+                      self.qpSignals[lane].store(static_cast<uint64_t>(waveDone), std::memory_order_release);
+                    },
+                    MrcDirectMaxWqeBytes, /*deferFlush=*/true);
+              });
+            }
+
+            if (useWave) {
+              const int totalTasks =
+                  mrcCombineWaveP1TotalTasks(activeSend, sendQps, nWorkers, totalAlignedBlocks, waveSplits);
+              const int activeWorkers = std::min(nWorkers, totalTasks);
+              std::vector<std::thread> workers;
+              for (int w = 0; w < activeWorkers; ++w) {
+                workers.emplace_back([&, w] {
+                  for (int lin = w; lin < totalTasks; lin += nWorkers) {
+                    const MrcWaveP1TaskTarget t =
+                        mrcCombineWaveP1TaskTarget(lin, activeSend, sendQps, nWorkers, totalAlignedBlocks, waveSplits);
+                    const MrcTokenSlice vecSlice =
+                        computeMrcHiddenVecSlice(nHiddenVecs, vecAlign, t.splitIdx, t.numSplits);
+                    const size_t byteOff = static_cast<size_t>(vecSlice.offset) * 8 * wireElemBytes;
+                    const size_t byteLen = static_cast<size_t>(vecSlice.count) * 8 * wireElemBytes;
+                    uint8_t* dst = self.sendBuf.data() + static_cast<size_t>(t.tokenIdx) * tokenBytes + byteOff;
+                    for (size_t b = 0; b < byteLen; ++b) {
+                      dst[b] = static_cast<uint8_t>((tag + flag + t.tokenIdx + ((byteOff + b) & 0x3fu)) & 0xffu);
+                    }
+                    self.waveReady[t.qp * MrcCombineRawStreamSubWaves].fetch_add(1, std::memory_order_release);
+                  }
+                });
+              }
+              for (auto& wk : workers) wk.join();
+            } else {
+              const int activeWorkers = std::min(nWorkers, activeSend);
+              std::vector<std::thread> workers;
+              for (int w = 0; w < activeWorkers; ++w) {
+                workers.emplace_back([&, w] {
+                  for (int lin = w; lin < activeSend; lin += nWorkers) {
+                    const MrcStreamTokenTarget t = mrcCombineStreamTokenTarget(lin, activeSend, sendQps, 1);
+                    uint8_t* dst = self.sendBuf.data() + static_cast<size_t>(t.tokenIdx) * tokenBytes;
+                    for (size_t b = 0; b < tokenBytes; ++b) {
+                      dst[b] = static_cast<uint8_t>((tag + flag + t.tokenIdx + (b & 0x3fu)) & 0xffu);
+                    }
+                    self.waveReady[t.qp * MrcCombineRawStreamSubWaves + t.subWave].fetch_add(1,
+                                                                                             std::memory_order_release);
+                  }
+                });
+              }
+              for (auto& wk : workers) wk.join();
+            }
+            while (self.rdmaPostedFlag.load(std::memory_order_acquire) != flag) std::this_thread::yield();
+            for (auto& w : warps) w.join();
+
+            // Strictly 1 WQE post per active QP (still only 4 WQE posts total at T=128).
+            EXPECT_EQ(self.totalWqePosts.load(), sendQps);
+            for (int rt = 0; rt < activeRecv; ++rt) {
+              const int rq = mrcTokenQp(rt, activeRecv, recvQps);
+              EXPECT_GE(self.qpSignals[rq].load(std::memory_order_acquire), 1u);
+            }
+          };
+
+          std::thread tA(runPeer, std::ref(pA), std::ref(aA), pair.sendA, pair.sendB, 17);
+          std::thread tB(runPeer, std::ref(pB), std::ref(aB), pair.sendB, pair.sendA, 61);
+          tA.join();
+          tB.join();
+
+          for (int t = 0; t < pair.sendB; ++t) {
+            const uint8_t* got = pA.recvBuf.data() + static_cast<size_t>(t) * tokenBytes;
+            for (size_t b : {size_t{0}, tokenBytes / 4, tokenBytes / 2, (3 * tokenBytes) / 4, tokenBytes - 1}) {
+              EXPECT_EQ(got[b], static_cast<uint8_t>((61 + flag + t + (b & 0x3fu)) & 0xffu));
+            }
+          }
+          for (int t = 0; t < pair.sendA; ++t) {
+            const uint8_t* got = pB.recvBuf.data() + static_cast<size_t>(t) * tokenBytes;
+            for (size_t b : {size_t{0}, tokenBytes / 4, tokenBytes / 2, (3 * tokenBytes) / 4, tokenBytes - 1}) {
+              EXPECT_EQ(got[b], static_cast<uint8_t>((17 + flag + t + (b & 0x3fu)) & 0xffu));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Verify ready-first per-QP finalize: when QP 3 arrives before QP 0, a worker holding
+  // pending tokens on [QP 0, QP 3] finalizes the QP 3 token immediately without blocking on QP 0.
+  std::array<std::atomic<uint64_t>, Qps> qpSignals{};
+  for (auto& s : qpSignals) s.store(0);
+  const int nRecv = 128;
+  std::vector<int> pending = {0, 96, 32, 64};  // remoteTokenIdx -> QPs {0, 3, 1, 2}
+  std::vector<int> finalizeOrder;
+  const std::vector<int> arrivalOrder = {3, 1, 2, 0};
+  std::atomic<int> arrivedCount{0};
+
+  std::thread receiver([&] {
+    int remaining = static_cast<int>(pending.size());
+    while (remaining > 0) {
+      int chosen = -1;
+      while (chosen < 0) {
+        for (int idx = 0; idx < remaining; ++idx) {
+          const int q = mrcTokenQp(pending[idx], nRecv, Qps);
+          if (qpSignals[q].load(std::memory_order_acquire) >= 1) {
+            chosen = idx;
+            break;
+          }
+        }
+        if (chosen < 0) std::this_thread::yield();
+      }
+      const int finalizedTok = pending[chosen];
+      finalizeOrder.push_back(mrcTokenQp(finalizedTok, nRecv, Qps));
+      if (chosen != remaining - 1) pending[chosen] = pending[remaining - 1];
+      --remaining;
+      arrivedCount.fetch_add(1, std::memory_order_release);
+    }
+  });
+  for (int step = 0; step < Qps; ++step) {
+    qpSignals[arrivalOrder[step]].store(1, std::memory_order_release);
+    while (arrivedCount.load(std::memory_order_acquire) < step + 1) std::this_thread::yield();
+  }
+  receiver.join();
+  EXPECT_EQ(finalizeOrder.size(), arrivalOrder.size());
+  for (size_t i = 0; i < arrivalOrder.size(); ++i) {
+    EXPECT_EQ(finalizeOrder[i], arrivalOrder[i]);
+  }
+}
+
+TEST(EpcdFusedCodecTest, SingleRunDirEntryPredicateAndZeroRangeAlignment) {
+  using namespace mscclpp::ep::codec;
+
+  // Valid 1-run (4B) RLE entry at aligned offset within payloadBytes.
+  EXPECT_TRUE(epcdIsSingleRunDirEntry(EpcdFusedDirEntry{0u, 4u}, 16u));
+  EXPECT_TRUE(epcdIsSingleRunDirEntry(EpcdFusedDirEntry{16u, 4u}, 20u));
+  EXPECT_TRUE(epcdIsSingleRunDirEntry(EpcdFusedDirEntry{64u, 4u}, 128u));
+
+  // Reject dense flag, multi-run, zero-length, misaligned offset, and out-of-bounds / overflow.
+  EXPECT_FALSE(epcdIsSingleRunDirEntry(EpcdFusedDirEntry{0u, 4u | EpcdTokenFlagDense}, 16u));
+  EXPECT_FALSE(epcdIsSingleRunDirEntry(EpcdFusedDirEntry{0u, 8u}, 16u));
+  EXPECT_FALSE(epcdIsSingleRunDirEntry(EpcdFusedDirEntry{0u, 0u}, 16u));
+  EXPECT_FALSE(epcdIsSingleRunDirEntry(EpcdFusedDirEntry{4u, 4u}, 16u));
+  EXPECT_FALSE(epcdIsSingleRunDirEntry(EpcdFusedDirEntry{16u, 4u}, 19u));
+  EXPECT_FALSE(epcdIsSingleRunDirEntry(EpcdFusedDirEntry{32u, 4u}, 16u));
+  EXPECT_FALSE(epcdIsSingleRunDirEntry(EpcdFusedDirEntry{0xFFFFFFF0u, 4u}, 0xFFFFFFF0u));
+
+  // Verify 16-rank, topk=8 frame sections are 16B-aligned with zero inter-section padding
+  // (so epcdZeroRange early-exits on the hot benchmark configuration).
+  constexpr uint32_t kNumRanks = 16u;
+  constexpr uint32_t kTopk = 8u;
+  constexpr uint32_t kDirCap = 128u;
+  const uint32_t rankCountsEnd = EpcdHeaderBytes + kNumRanks * 4u;
+  const uint32_t metaOff = epcdFusedMetaOffset(kNumRanks);
+  const uint32_t dirOff = epcdFusedDirOffset(kDirCap, kTopk, kNumRanks);
+  const uint32_t payOff = epcdFusedPayloadOffset(kDirCap, kTopk, kNumRanks);
+  EXPECT_EQ(rankCountsEnd, metaOff);
+  EXPECT_EQ(metaOff + kDirCap * epcdMetaBytesPerToken(kTopk), dirOff);
+  EXPECT_EQ(dirOff + kDirCap * static_cast<uint32_t>(sizeof(EpcdFusedDirEntry)), payOff);
+}
+
+TEST(EpMrcExchangeTest, AdaptiveMrcDirectQpsAndMinBytesPerQpSetting) {
+  using namespace mscclpp::ep;
+
+  // Setting parser defaults to 65536, allows 0 (always all QPs) and [1, 1<<30], rejects invalid values.
+  EXPECT_EQ(parseMrcDispatchMinBytesPerQp(nullptr), 65536);
+  EXPECT_EQ(parseMrcDispatchMinBytesPerQp(""), -1);
+  EXPECT_EQ(parseMrcDispatchMinBytesPerQp("0"), 0);
+  EXPECT_EQ(parseMrcDispatchMinBytesPerQp("65536"), 65536);
+  EXPECT_EQ(parseMrcDispatchMinBytesPerQp("131072"), 131072);
+  EXPECT_EQ(parseMrcDispatchMinBytesPerQp("1073741824"), 1 << 30);
+  EXPECT_EQ(parseMrcDispatchMinBytesPerQp("-1"), -1);
+  EXPECT_EQ(parseMrcDispatchMinBytesPerQp("1073741825"), -1);
+  EXPECT_EQ(parseMrcDispatchMinBytesPerQp("64k"), -1);
+  EXPECT_EQ(parseMrcDispatchMinBytesPerQp("abc"), -1);
+
+  // adaptiveMrcDirectQps with 4 QPs and 64 KiB threshold.
+  EXPECT_EQ(adaptiveMrcDirectQps(0, 4, 65536), 1);
+  EXPECT_EQ(adaptiveMrcDirectQps(128, 4, 65536), 1);
+  EXPECT_EQ(adaptiveMrcDirectQps(15488, 4, 65536), 1);
+  EXPECT_EQ(adaptiveMrcDirectQps(65536, 4, 65536), 1);
+  EXPECT_EQ(adaptiveMrcDirectQps(65537, 4, 65536), 2);
+  EXPECT_EQ(adaptiveMrcDirectQps(131072, 4, 65536), 2);
+  EXPECT_EQ(adaptiveMrcDirectQps(131073, 4, 65536), 3);
+  EXPECT_EQ(adaptiveMrcDirectQps(196608, 4, 65536), 3);
+  EXPECT_EQ(adaptiveMrcDirectQps(196609, 4, 65536), 4);
+  EXPECT_EQ(adaptiveMrcDirectQps(2000000, 4, 65536), 4);
+
+  // minBytesPerQp == 0 disables adaptive reduction and always uses numChannels.
+  EXPECT_EQ(adaptiveMrcDirectQps(0, 4, 0), 4);
+  EXPECT_EQ(adaptiveMrcDirectQps(15488, 4, 0), 4);
+  EXPECT_EQ(adaptiveMrcDirectQps(15488, 1, 65536), 1);
+}
+
+TEST(EpMrcExchangeTest, AdaptiveSelfDescribingAsymmetricAndZeroByteExchange) {
+  using namespace mscclpp::ep;
+  using namespace mscclpp::ep::codec;
+  constexpr int Qps = 4;
+  constexpr size_t Cap = 512 * 1024;
+
+  struct Peer {
+    std::vector<uint8_t> sendBuf;
+    std::vector<uint8_t> recvBuf;
+    std::array<std::atomic<int>, Qps> rxSignals{};
+    std::array<int, Qps> expectedRx{};
+    std::array<int, Qps> wqeCounts{};
+    std::array<int, Qps> waitCounts{};
+    explicit Peer(size_t cap) : sendBuf(cap, 0), recvBuf(cap, 0) {
+      for (int q = 0; q < Qps; ++q) rxSignals[q].store(0, std::memory_order_relaxed);
+    }
+    void resetCounts() {
+      wqeCounts.fill(0);
+      waitCounts.fill(0);
+    }
+  };
+  struct Adapter {
+    Peer* self;
+    Peer* remote;
+    int width() const { return Qps; }
+    void put(int q, size_t dst, size_t src, size_t bytes) {
+      if (bytes > 0) std::memcpy(remote->recvBuf.data() + dst, self->sendBuf.data() + src, bytes);
+      ++self->wqeCounts[q];
+    }
+    void putWithSignal(int q, size_t dst, size_t src, size_t bytes) {
+      if (bytes > 0) std::memcpy(remote->recvBuf.data() + dst, self->sendBuf.data() + src, bytes);
+      remote->rxSignals[q].fetch_add(1, std::memory_order_release);
+      ++self->wqeCounts[q];
+    }
+    void signal(int q) {
+      remote->rxSignals[q].fetch_add(1, std::memory_order_release);
+      ++self->wqeCounts[q];
+    }
+    void wait(int q) {
+      const int target = ++self->expectedRx[q];
+      while (self->rxSignals[q].load(std::memory_order_acquire) < target) std::this_thread::yield();
+      ++self->waitCounts[q];
+    }
+    void flush(int) {}
+  };
+
+  Peer peerA(Cap), peerB(Cap);
+  struct Case {
+    uint32_t bytesA;
+    uint32_t bytesB;
+    size_t minBytesPerQp;
+    int expQpsA;
+    int expQpsB;
+  };
+  const std::vector<Case> cases = {
+      {128u, 15488u, 65536u, 1, 1},      // 0-token Empty frame vs 15.5 KiB tiny frame -> 1 QP each
+      {15488u, 100000u, 65536u, 1, 2},   // 1 QP vs 2 QPs asymmetric
+      {150000u, 262144u, 65536u, 3, 4},  // 3 QPs vs 4 QPs asymmetric
+      {128u, 262144u, 65536u, 1, 4},     // 0-token Empty (1 QP) vs 4-QP dense frame
+      {15488u, 15488u, 0u, 4, 4},        // minBytesPerQp == 0 forces all 4 QPs
+  };
+
+  for (size_t idx = 0; idx < cases.size(); ++idx) {
+    const auto& c = cases[idx];
+    peerA.resetCounts();
+    peerB.resetCounts();
+    for (size_t i = 0; i < c.bytesA; ++i) peerA.sendBuf[i] = static_cast<uint8_t>((i * 13u + idx + 1u) & 0xFFu);
+    for (size_t i = 0; i < c.bytesB; ++i) peerB.sendBuf[i] = static_cast<uint8_t>((i * 29u + idx + 7u) & 0xFFu);
+    EpcdFusedHeader hdrA{}, hdrB{};
+    hdrA.frameBytes = c.bytesA;
+    hdrB.frameBytes = c.bytesB;
+    std::memcpy(peerA.sendBuf.data(), &hdrA, sizeof(hdrA));
+    std::memcpy(peerB.sendBuf.data(), &hdrB, sizeof(hdrB));
+
+    auto runPeer = [&](Peer& self, Peer& remote, uint32_t sendBytes) {
+      Adapter adapter{&self, &remote};
+      std::atomic<int> bcastRecvQps{0};
+      std::vector<std::thread> lanes;
+      for (int q = 0; q < Qps; ++q) {
+        lanes.emplace_back([&, q]() {
+          exchangeMrcDirectSelfDescribingLane(
+              adapter, q, 0, 0, sendBytes,
+              [&]() -> size_t {
+                EpcdFusedHeader hdr{};
+                std::memcpy(&hdr, self.recvBuf.data(), sizeof(hdr));
+                return static_cast<size_t>(hdr.frameBytes);
+              },
+              [&](int lane, int recvQps) -> int {
+                if (lane == 0) bcastRecvQps.store(recvQps, std::memory_order_release);
+                while (bcastRecvQps.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+                return bcastRecvQps.load(std::memory_order_acquire);
+              },
+              MrcDirectMaxWqeBytes, /*deferFlush=*/true, c.minBytesPerQp);
+        });
+      }
+      for (auto& t : lanes) t.join();
+    };
+
+    std::thread thA(runPeer, std::ref(peerA), std::ref(peerB), c.bytesA);
+    std::thread thB(runPeer, std::ref(peerB), std::ref(peerA), c.bytesB);
+    thA.join();
+    thB.join();
+
+    for (int q = 0; q < Qps; ++q) {
+      EXPECT_EQ(peerA.wqeCounts[q], q < c.expQpsA ? 1 : 0);
+      EXPECT_EQ(peerA.waitCounts[q], q < c.expQpsB ? 1 : 0);
+      EXPECT_EQ(peerB.wqeCounts[q], q < c.expQpsB ? 1 : 0);
+      EXPECT_EQ(peerB.waitCounts[q], q < c.expQpsA ? 1 : 0);
+    }
+    EXPECT_EQ(std::memcmp(peerB.recvBuf.data(), peerA.sendBuf.data(), c.bytesA), 0);
+    EXPECT_EQ(std::memcmp(peerA.recvBuf.data(), peerB.sendBuf.data(), c.bytesB), 0);
   }
 }
