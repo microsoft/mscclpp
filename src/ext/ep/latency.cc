@@ -54,7 +54,7 @@ LatencyRuntimeContext::LatencyRuntimeContext(mscclpp::Communicator& communicator
   if (!isSupportedHidden(hidden)) {
     EP_THROW("Unsupported latency hidden size: " + std::to_string(hidden));
   }
-  symmetricBufferBytes_ = static_cast<int64_t>(storageLayout().totalBytes_);
+  symmetricBufferBytes_ = static_cast<int64_t>(configAlign<size_t>(storageLayout().totalBytes_, BufferAlignmentBytes));
   workspaceBytes_ = workspaceSize(numRanks_, numExperts, maxTokensPerRank, numTopk);
   EP_HOST_ASSERT(symmetricBufferBytes_ % BufferAlignmentBytes == 0);
   available_ = isSupportedRanks(numRanks_, isHierarchical_) &&
@@ -107,13 +107,16 @@ void LatencyRuntimeContext::close() {
 
 LatencyStorageLayout LatencyRuntimeContext::storageLayout() const {
   return LatencyStorageLayout(symmetricBuffer_.get(), maxTokensPerRank_, hidden_, numRanks_, numRanksPerIpcDomain_,
-                              numExperts_, numTopk_, outputLayout_, combineMode_, combineInterDomainDtype_);
+                              numExperts_, numTopk_, outputLayout_, combineMode_, combineInterDomainDtype_,
+                              mrcDispatchCodec_, mrcCombineCodec_, qpsPerPeer_);
 }
 
 void LatencyRuntimeContext::initialize() {
   EP_HOST_ASSERT(available_);
   EP_HOST_ASSERT(symmetricBuffer_ == nullptr);
   AvoidCudaGraphCaptureGuard captureGuard;
+  symmetricBufferBytes_ = static_cast<int64_t>(configAlign<size_t>(storageLayout().totalBytes_, BufferAlignmentBytes));
+  EP_HOST_ASSERT(symmetricBufferBytes_ % BufferAlignmentBytes == 0);
 
   static constexpr std::array<mscclpp::Transport, 8> RdmaTransports = {
       mscclpp::Transport::RDMA0, mscclpp::Transport::RDMA1, mscclpp::Transport::RDMA2, mscclpp::Transport::RDMA3,
@@ -249,9 +252,11 @@ void LatencyRuntimeContext::initialize() {
 
   int maxSharedMemoryPerBlock;
   int numSms;
+  int computeCapabilityMajor = 0;
   MSCCLPP_CUDATHROW(
       cudaDeviceGetAttribute(&maxSharedMemoryPerBlock, cudaDevAttrMaxSharedMemoryPerBlockOptin, deviceId_));
   MSCCLPP_CUDATHROW(cudaDeviceGetAttribute(&numSms, cudaDevAttrMultiProcessorCount, deviceId_));
+  MSCCLPP_CUDATHROW(cudaDeviceGetAttribute(&computeCapabilityMajor, cudaDevAttrComputeCapabilityMajor, deviceId_));
   deviceContext_ = {.localBufferBase_ = symmetricBuffer_.get(),
                     .peerBufferBases_ = peerMappedBufferBasesGpu_,
                     .channels_ = baseMemoryChannelHandles_.get(),
@@ -303,6 +308,24 @@ void LatencyRuntimeContext::initialize() {
         .combineChunkLoadReady_ = hierarchicalCombineChunkReady_.get() + maxCombineChunks,
         .combineInterDomainDtype_ = combineInterDomainDtype_,
         .mrc_ = mrc_,
+        .mrcDirectExchange_ = mrcDirectExchange_,
+        .mrcDirectFused_ = mrcDirectFused_,
+        .mrcFused_ = mrcFused_,
+        .mrcFinishRdmaBarrier_ = mrcFinishRdmaBarrier_,
+        .mrcCombineStream_ = mrcCombineStream_,
+        .mrcDispatchStream_ = mrcDispatchStream_,
+        .mrcDispatchPdl_ = mrcDispatchPdl_ && (computeCapabilityMajor >= 9),
+        .mrcCombineWorkers_ = mrcCombineWorkers_,
+        .mrcCombineSubWaves_ = mrcCombineSubWaves_,
+        .mrcNumQpsPerPeer_ = qpsPerPeer_,
+        .mrcDispatchCodec_ = mrcDispatchCodec_,
+        .dispatchCodecFrameCap_ = static_cast<uint32_t>(storage.hierarchicalDispatchBufferBytes_),
+        .mrcCombineCodec_ = mrcCombineCodec_,
+        .combineCodecFrameCap_ =
+            mrcCombineCodec_ ? codec::epccFusedSubFrameSlotCapBytes(
+                                   static_cast<uint32_t>(maxTokensPerRank_), static_cast<uint32_t>(hidden_),
+                                   static_cast<uint32_t>(qpsPerPeer_), 2u, static_cast<uint32_t>(BufferAlignmentBytes))
+                             : static_cast<uint32_t>(storage.hierarchicalCombineBufferBytes_),
         .mrcCompleted_ = mrcCompleted_.get(),
         .mrcWindowDepth_ = mrcWindowDepth_,
         .hidden_ = hidden_,

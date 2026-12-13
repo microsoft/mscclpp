@@ -27,6 +27,11 @@ MSCCLPP_HOST_DEVICE_INLINE constexpr int dispatchNWarpsPerGroup(int nTokens, int
 
 constexpr int DispatchMaxNWarpGroups = DispatchNWarps / DispatchMinNWarpsPerGroup;
 constexpr int DispatchNThreads = DispatchNWarps * WARP_SIZE;
+constexpr int DispatchMrcNWarps = 1;
+constexpr int DispatchMrcBlockNWarps = 8;
+constexpr int DispatchMrcNThreads = DispatchMrcBlockNWarps * WARP_SIZE;
+constexpr int DispatchStreamNWarps = 8;
+constexpr int DispatchStreamNThreads = DispatchStreamNWarps * WARP_SIZE;
 constexpr int DispatchMaxNRecvTmaWorkers = DispatchNWarps;
 constexpr int DispatchWarpGroupBarrierBase = 1;
 constexpr int DispatchSchedulerPrefixBarrier = DispatchWarpGroupBarrierBase + DispatchMaxNWarpGroups;
@@ -166,8 +171,12 @@ MSCCLPP_DEVICE_INLINE void updateDispatchFlag(WorkspaceView& workspaceView, uint
   if (thread == 0) {
     workspaceView.dispatchFlags_[block] = flag;
   }
-  if (block == 0 && thread >= static_cast<int>(gridDim.x) && thread < DispatchFlagSlots) {
-    workspaceView.dispatchFlags_[thread] = flag;
+  if (block == 0) {
+    for (int slot = thread; slot < DispatchFlagSlots; slot += static_cast<int>(blockDim.x)) {
+      if (slot >= static_cast<int>(gridDim.x)) {
+        workspaceView.dispatchFlags_[slot] = flag;
+      }
+    }
   }
 }
 #endif  // defined(MSCCLPP_DEVICE_COMPILE)
@@ -233,13 +242,33 @@ MSCCLPP_HOST_DEVICE_INLINE constexpr int hierarchicalMaxProduceGroups() {
   return nGroups;
 }
 
+template <int MaxGroups>
+MSCCLPP_HOST_DEVICE_INLINE constexpr int hierarchicalNumProduceGroups(int nTokens, int nProducers) {
+  static_assert(MaxGroups == 1 || MaxGroups == 2 || MaxGroups == 4);
+  if constexpr (MaxGroups == 1) return 1;
+  if constexpr (MaxGroups == 2) return nTokens <= nProducers ? 1 : 2;
+  return nTokens <= nProducers ? 1 : (nTokens <= 2 * nProducers ? 2 : 4);
+}
+
 template <int Hidden, DispatchDataType DataType>
-MSCCLPP_HOST_DEVICE_INLINE constexpr size_t hierarchicalDispatchTmaBytes() {
+MSCCLPP_HOST_DEVICE_INLINE constexpr size_t hierarchicalDispatchTmaBytesForSlots(int nSlots) {
   static_assert(Hidden % 128 == 0);
   constexpr size_t HiddenBytes = static_cast<size_t>(Hidden) * sizeof(DispatchElementType<DataType>);
   constexpr size_t ScaleBytes = DataType == DispatchDataType::MXFP8_E4M3 ? Hidden / 32 : 0;
-  return static_cast<size_t>(hierarchicalForwardWarps<Hidden, DataType>()) *
-         sizeof(WarpForwardWorkspace<HiddenBytes, ScaleBytes>);
+  return static_cast<size_t>(nSlots) * sizeof(WarpForwardWorkspace<HiddenBytes, ScaleBytes>);
+}
+
+template <int Hidden, DispatchDataType DataType>
+MSCCLPP_HOST_DEVICE_INLINE constexpr size_t hierarchicalDispatchTmaBytes() {
+  return hierarchicalDispatchTmaBytesForSlots<Hidden, DataType>(hierarchicalForwardWarps<Hidden, DataType>());
+}
+
+template <int Hidden, DispatchDataType DataType>
+MSCCLPP_HOST_DEVICE_INLINE size_t hierarchicalDispatchStageSharedBytes(int nRanks, int nExperts, int nWorkspaces) {
+  const size_t tmaBytes =
+      dispatchSharedControlBytes(nRanks, true) + hierarchicalDispatchTmaBytesForSlots<Hidden, DataType>(nWorkspaces);
+  const size_t metadataBytes = static_cast<size_t>(nRanks + nExperts) * sizeof(int);
+  return tmaBytes > metadataBytes ? tmaBytes : metadataBytes;
 }
 
 template <int Hidden, DispatchDataType DataType, int ScaleBlockSize, bool Hierarchical = false>

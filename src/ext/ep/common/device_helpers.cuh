@@ -25,6 +25,18 @@ MSCCLPP_DEVICE_INLINE void syncNamedBarrier(int barrierId, int numThreads) {
   asm volatile("bar.sync %0, %1;" ::"r"(barrierId), "r"(numThreads) : "memory");
 }
 
+MSCCLPP_DEVICE_INLINE void pdlTriggerLaunchCompletion() {
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+MSCCLPP_DEVICE_INLINE void pdlGridDependencySynchronize() {
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
+}
+
 MSCCLPP_DEVICE_INLINE void atomicAddReleaseDevice(int* ptr, int value) {
 #if defined(MSCCLPP_DEVICE_CUDA)
   asm volatile("red.release.gpu.global.add.s32 [%0], %1;" ::"l"(ptr), "r"(value) : "memory");

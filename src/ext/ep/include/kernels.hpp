@@ -60,6 +60,7 @@ struct Workload {
   QuantConfig::InputMode inputMode_ = QuantConfig::InputMode::PREQUANTIZED;
   // Internal stream-ordered native gateway stages; never an application progress service.
   int gatewayStage_ = -1;
+  int gatewayForwardWarps_ = 0;
 };
 
 void launchMrcGatewayExchange(const DeviceContext& context, bool dispatch, cudaStream_t stream);

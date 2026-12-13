@@ -24,6 +24,13 @@ inline int parseMrcWindowDepth(const char* setting) {
   return -1;
 }
 
+inline int parseMrcExchangeMode(const char* setting) {
+  if (setting == nullptr || std::strcmp(setting, "windowed") == 0) return 0;
+  if (std::strcmp(setting, "direct") == 0) return 1;
+  if (std::strcmp(setting, "direct-fused") == 0) return 2;
+  return -1;
+}
+
 // Zero means automatic; a positive limit can retain the original one-CTA data path.
 inline int parseMrcWorkerBlocks(const char* setting) {
   if (setting == nullptr) return 0;
@@ -35,6 +42,56 @@ inline int parseMrcWorkerBlocks(const char* setting) {
     if (blocks > 128) return -1;
   }
   return blocks > 0 ? blocks : -1;
+}
+
+inline int parseMrcBinaryFlag(const char* setting) {
+  if (setting == nullptr || std::strcmp(setting, "0") == 0) return 0;
+  if (std::strcmp(setting, "1") == 0) return 1;
+  return -1;
+}
+
+inline int parseMrcFused(const char* setting) { return parseMrcBinaryFlag(setting); }
+
+inline int parseMrcFinishRdmaBarrier(const char* setting) { return parseMrcBinaryFlag(setting); }
+
+inline int parseMrcCombineStream(const char* setting) { return parseMrcBinaryFlag(setting); }
+
+inline int parseMrcDispatchStream(const char* setting) { return parseMrcBinaryFlag(setting); }
+
+inline int parseMrcDispatchPdl(const char* setting) { return parseMrcBinaryFlag(setting); }
+
+// Zero means automatic (64 workers for co-resident combine); positive integer in [1, 128] overrides.
+inline int parseMrcCombineWorkers(const char* setting) { return parseMrcWorkerBlocks(setting); }
+
+inline int parseMrcDispatchCodec(const char* setting) { return parseMrcBinaryFlag(setting); }
+
+// 0 = off (exact FP32 unless BF16 requested), 1 = exact FP32 EPC-C-EX16 codec ("1"/"ex16"),
+// 2 = opt-in BF16 inter-domain partial-sum transport ("bf16").
+inline int parseMrcCombineCodec(const char* setting) {
+  if (setting == nullptr || std::strcmp(setting, "0") == 0) return 0;
+  if (std::strcmp(setting, "1") == 0 || std::strcmp(setting, "ex16") == 0) return 1;
+  if (std::strcmp(setting, "bf16") == 0) return 2;
+  return -1;
+}
+
+inline int parseMrcCombineBf16(const char* setting) { return parseMrcBinaryFlag(setting); }
+
+inline bool resolveMrcCombineInterDomainBf16(bool ctorBf16, int combineCodec, int combineBf16) {
+  return ctorBf16 || combineCodec == 2 || combineBf16 == 1;
+}
+
+// 0 = auto (2 for BF16, 4 for FP32); explicit 1, 2, or 4 overrides raw streaming Combine sub-waves per QP.
+inline int parseMrcCombineSubWaves(const char* setting) {
+  if (setting == nullptr || std::strcmp(setting, "0") == 0 || std::strcmp(setting, "auto") == 0) return 0;
+  if (std::strcmp(setting, "1") == 0) return 1;
+  if (std::strcmp(setting, "2") == 0) return 2;
+  if (std::strcmp(setting, "4") == 0) return 4;
+  return -1;
+}
+
+inline int resolveMrcCombineSubWaves(int requested, bool isBf16) {
+  if (requested == 1 || requested == 2 || requested == 4) return requested;
+  return isBf16 ? 1 : 4;
 }
 
 }  // namespace mscclpp::ep

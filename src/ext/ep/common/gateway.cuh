@@ -169,7 +169,8 @@ class Gateway {
   template <Scope Mode, size_t PrimaryBytes, size_t AuxBytes = 0, typename ResolveRouteFn, typename OverlapFn>
   MSCCLPP_DEVICE_INLINE void forward(int tokenIdx, int tokenStride, int nTokens,
                                      WarpForwardWorkspace<PrimaryBytes, AuxBytes>& workspace, void* dstBuffer,
-                                     void* dstAuxBuffer, ResolveRouteFn&& resolveRoute, OverlapFn&& overlapFn) const {
+                                     void* dstAuxBuffer, ResolveRouteFn&& resolveRoute, OverlapFn&& overlapFn,
+                                     bool skipWait = false) const {
     static_assert(Mode == Scope::Warp);
     static_assert(PrimaryBytes > 0 && PrimaryBytes % 16 == 0);
     EP_DEVICE_ASSERT(__activemask() == 0xffffffffu);
@@ -182,7 +183,7 @@ class Gateway {
     if (laneIdx == 0) workspace.barrier.init();
     uint32_t phase = 0;
     for (int idx = tokenIdx; idx < nTokens; idx += tokenStride) {
-      if (laneIdx == 0) wait(idx);
+      if (!skipWait && laneIdx == 0) wait(idx);
       __syncwarp();
 
       auto* landing = static_cast<uint8_t*>(recvBuffer_) + static_cast<size_t>(idx) * tokenBytes_;

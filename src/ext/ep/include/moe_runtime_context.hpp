@@ -118,6 +118,17 @@ struct LatencyRuntimeContext {
   mscclpp::DataType combineInterDomainDtype_ = mscclpp::DataType::FLOAT32;
   bool isHierarchical_ = false;
   bool mrc_ = false;
+  bool mrcDirectExchange_ = false;
+  bool mrcDirectFused_ = false;
+  bool mrcFused_ = false;
+  bool mrcFinishRdmaBarrier_ = false;
+  bool mrcCombineStream_ = false;
+  bool mrcDispatchStream_ = false;
+  bool mrcDispatchPdl_ = false;
+  int mrcCombineWorkers_ = 0;
+  int mrcCombineSubWaves_ = 0;
+  bool mrcDispatchCodec_ = false;
+  bool mrcCombineCodec_ = false;
   mscclpp::ReceiveVisibility mrcReceiveVisibility_ = mscclpp::ReceiveVisibility::Explicit;
   int mrcWindowDepth_ = 1;
   cudaStream_t mrcStream_ = nullptr;

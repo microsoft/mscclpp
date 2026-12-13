@@ -13,6 +13,8 @@
 #include <mscclpp/packet_device.hpp>
 #include <type_traits>
 
+#include "codec/epcc_fused_codec.cuh"
+#include "codec/epcd_fused_codec.cuh"
 #include "exception.hpp"
 
 namespace mscclpp {
@@ -107,8 +109,26 @@ static_assert(offsetof(InterDomainDispatchHeader, nTokensPerRank) == sizeof(mscc
 
 struct HierarchicalDispatchScratch {
   int nRemoteTokens;
+  int nExpectedCombineRecvTokens;
+  int nCompletedProducers;
   int nCompletedForwarders;
+  int nCompletedCombineFinalizers;
+  int nCompletedCombineExpertReads;
+  uint32_t combineAllPeersReadyFlag;
+  uint32_t combineSendBufFlushedFlag;
+  uint32_t combineRdmaPostedFlag;
   int forwardComplete;
+  int combineQpReady[MaxQpsPerPeer];
+  int combineQpSubReady[MaxQpsPerPeer];
+  int combineQpWaveReady[MaxQpsPerPeer * 4];
+  uint32_t codecPayloadCursor;
+  uint32_t codecSendBytes;
+  uint32_t combineCodecPayloadCursor[MaxQpsPerPeer * 2];
+  uint32_t combineCodecSendBytes[MaxQpsPerPeer * 2];
+  int nCompletedRemotePack;
+  int nCompletedDispatchStream;
+  int dispatchSendReady;
+  int dispatchRemoteReady;
   int chunkReadySignals[1];
 
   MSCCLPP_HOST_DEVICE_INLINE static constexpr size_t numInts(int maxTokensPerRank, int nTokensPerChunk) {
@@ -285,6 +305,8 @@ MSCCLPP_HOST_DEVICE_INLINE size_t rankMajorTokenOffset(int numRanks, int numExpe
 
 struct LatencyStorageLayout {
   size_t totalBytes_;
+  size_t hierarchicalDispatchBufferBytes_ = 0;
+  size_t hierarchicalCombineBufferBytes_ = 0;
   void* hierarchicalDispatchSendBuffer_ = nullptr;
   void* hierarchicalDispatchRecvBuffer_ = nullptr;
   HierarchicalDispatchControl* hierarchicalDispatchControl_ = nullptr;
@@ -301,7 +323,9 @@ struct LatencyStorageLayout {
 
   LatencyStorageLayout(void* symmetricBuffer, int maxTokensPerRank, int hidden, int numRanks, int numRanksPerIpcDomain,
                        int numExperts, int numTopk, DispatchLayout outputLayout, CombineMode combineMode,
-                       mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32) {
+                       mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32,
+                       bool enableDispatchCodec = false, bool enableCombineCodec = false,
+                       int qpsPerPeer = MaxQpsPerPeer) {
     const bool hierarchical = isHierarchical(numRanks, numRanksPerIpcDomain, outputLayout);
     const bool rankMajor = outputLayout == DispatchLayout::RANK_MAJOR;
     const bool rankMajorDirectSend = rankMajor && combineMode == CombineMode::DIRECT_SEND;
@@ -340,17 +364,35 @@ struct LatencyStorageLayout {
                   (rankMajor ? 0 : configAlign<size_t>(dispatchOutputBytes, BufferAlignmentBytes));
 
     const size_t hierarchicalDispatchOffset = totalBytes_;
-    const size_t hierarchicalDispatchBytes =
+    size_t hierarchicalDispatchBytes =
         hierarchical ? static_cast<size_t>(maxTokensPerRank) * InterDomainDispatchPayload::stride(hidden, numTopk) : 0;
+    if (hierarchical && enableDispatchCodec) {
+      const size_t codecMaxBytes = configAlign<size_t>(
+          codec::epcdFusedMaxFrameBytes(static_cast<uint32_t>(maxTokensPerRank), static_cast<uint32_t>(hidden),
+                                        static_cast<uint32_t>(numTopk), static_cast<uint32_t>(numRanks)),
+          BufferAlignmentBytes);
+      if (codecMaxBytes > hierarchicalDispatchBytes) hierarchicalDispatchBytes = codecMaxBytes;
+    }
+    hierarchicalDispatchBufferBytes_ = hierarchicalDispatchBytes;
     if (hierarchical) totalBytes_ += 2 * hierarchicalDispatchBytes + sizeof(HierarchicalDispatchControl);
     const size_t hierarchicalCombineOffset = totalBytes_;
     const size_t hierarchicalCombineElemBytes =
         combineInterDomainDtype == mscclpp::DataType::BFLOAT16 ? sizeof(Bf16) : sizeof(float);
-    const size_t hierarchicalCombineBytes =
+    size_t hierarchicalCombineBytes =
         hierarchical
             ? configAlign<size_t>(static_cast<size_t>(maxTokensPerRank) * hidden * hierarchicalCombineElemBytes,
                                   BufferAlignmentBytes)
             : 0;
+    if (hierarchical && enableCombineCodec) {
+      const uint32_t codecQps = static_cast<uint32_t>(qpsPerPeer > 0 ? qpsPerPeer : 1);
+      const size_t combineCodecMaxBytes =
+          configAlign<size_t>(codec::epccFusedTotalSubFrameBufferBytes(static_cast<uint32_t>(maxTokensPerRank),
+                                                                       static_cast<uint32_t>(hidden), codecQps, 2u,
+                                                                       static_cast<uint32_t>(BufferAlignmentBytes)),
+                              BufferAlignmentBytes);
+      if (combineCodecMaxBytes > hierarchicalCombineBytes) hierarchicalCombineBytes = combineCodecMaxBytes;
+    }
+    hierarchicalCombineBufferBytes_ = hierarchicalCombineBytes;
     if (hierarchical) totalBytes_ += 2 * hierarchicalCombineBytes + sizeof(HierarchicalCombineControl);
 
     if (symmetricBuffer != nullptr) {
@@ -378,9 +420,12 @@ struct LatencyStorageLayout {
 
 inline size_t latencyStorageSize(int maxTokensPerRank, int hidden, int numRanks, int numRanksPerIpcDomain,
                                  int numExperts, int numTopk, DispatchLayout outputLayout, CombineMode combineMode,
-                                 mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32) {
+                                 mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32,
+                                 bool enableDispatchCodec = false, bool enableCombineCodec = false,
+                                 int qpsPerPeer = MaxQpsPerPeer) {
   const auto numBytes = LatencyStorageLayout(nullptr, maxTokensPerRank, hidden, numRanks, numRanksPerIpcDomain,
-                                             numExperts, numTopk, outputLayout, combineMode, combineInterDomainDtype)
+                                             numExperts, numTopk, outputLayout, combineMode, combineInterDomainDtype,
+                                             enableDispatchCodec, enableCombineCodec, qpsPerPeer)
                             .totalBytes_;
   return configAlign<size_t>(numBytes, BufferAlignmentBytes);
 }
