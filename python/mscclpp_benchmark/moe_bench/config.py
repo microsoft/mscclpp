@@ -287,10 +287,14 @@ class MoEBenchConfig:
             if self.compute in ("identity", "none") and self.autotune:
                 raise ValueError(f"--autotune is not supported with --compute {self.compute}")
             if (self.dispatch_dtype != "bf16" or self.combine_dtype != "bf16") and self.compute == "flashinfer":
-                raise ValueError(
-                    "Non-bf16 --dispatch-dtype or --combine-dtype requires --compute none or --compute identity "
-                    "(not --compute flashinfer)"
-                )
+                # MXFP8 dispatch is the exception: FlashInfer consumes the dispatched MXFP8 rows directly.
+                if not (
+                    self.comm == "mscclpp-ep" and self.dispatch_dtype == "mxfp8_e4m3" and self.combine_dtype == "bf16"
+                ):
+                    raise ValueError(
+                        "Non-bf16 --dispatch-dtype or --combine-dtype requires --compute none or --compute identity "
+                        "(not --compute flashinfer), except mscclpp-ep --dispatch-dtype mxfp8_e4m3 with bf16 combine"
+                    )
             if self.comm_blocks is not None:
                 if self.comm not in ("mscclpp-ep", "deepep"):
                     raise ValueError("--comm-blocks is supported only for mscclpp-ep and deepep")

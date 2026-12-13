@@ -79,6 +79,7 @@ class FlashInferCompute:
         self.rows = 0
         self._expert_stride: int = 0
         self._autotune: bool = False
+        self._dispatch_mxfp8: bool = False
 
     @contextlib.contextmanager
     def autotune_context(self):
@@ -107,6 +108,7 @@ class FlashInferCompute:
 
         self._versions = preflight_flashinfer(config, device)
         self._autotune = bool(config.autotune)
+        self._dispatch_mxfp8 = config.dispatch_dtype == "mxfp8_e4m3"
         self.counts, self.hidden, self.inter = list(counts), config.hidden, config.intermediate
         self.rows = sum(self.counts)
         self._expert_stride = config.world_size * config.capacity_tokens
@@ -176,21 +178,33 @@ class FlashInferCompute:
         out.view(-1, self.hidden).index_copy_(0, self.indices, self.result)
         return out
 
-    def compute_routed(self, tokens: Any, routes: Any, weights: Any, out: Any) -> Any:
+    def compute_routed(self, tokens: Any, routes: Any, weights: Any, out: Any, scales: Any = None) -> Any:
+        """Run routed FC1/FC2 on native-layout rows; ``scales`` marks ``tokens`` as already MXFP8.
+
+        With ``scales`` (E8M0, one per 32 hidden elements, row-major per token), ``tokens`` are the MXFP8 rows
+        dispatch delivered: FC1 gathers each route's row from them by route index, without requantizing.
+        """
         import torch
 
         if not self.rows:
             return out
         out.zero_()
-        torch.index_select(tokens, 0, routes // weights.shape[1], out=self.packed)
         self.routed_slots.index_copy_(0, self.slot_positions, routes.to(torch.int32))
+        if scales is not None:
+            self._run_gemms(self.routed_slots, weights, out, mxfp8=(tokens, scales.reshape(-1)), topk=weights.shape[1])
+            return out
+        torch.index_select(tokens, 0, routes // weights.shape[1], out=self.packed)
         self._run_gemms(self.routed_slots, weights, out)
         return out
 
-    def _run_gemms(self, fc2_slots: Any, final_scales: Any, out: Any) -> None:
+    def _run_gemms(self, fc2_slots: Any, final_scales: Any, out: Any, mxfp8: Any = None, topk: int = 1) -> None:
         slots, experts, limits, tiles = self.schedule
-        # Pass quantizer outputs directly to FC1 (no redundant D2D copies into shadow buffers).
-        qx, sx = quantize_activations(self.packed)
+        if mxfp8 is None:
+            # Pass quantizer outputs directly to FC1 (no redundant D2D copies into shadow buffers).
+            qx, sx = quantize_activations(self.packed)
+        else:
+            # FC1 gathers MXFP8 rows by route index (token * topk + slot), the same mapping FC2 finalizes with.
+            (qx, sx), slots = mxfp8, fc2_slots
         self.fc1(
             qx,
             self.weights[0],
@@ -203,7 +217,7 @@ class FlashInferCompute:
             tiles,
             out=self.activation,
             out_scale=self.activation_scales,
-            topk=1,
+            topk=topk,
             c_dtype="float8_e4m3fn",
             quantize_output=True,
             **self.fc1_act,
@@ -236,6 +250,7 @@ class FlashInferCompute:
             ),
             "weight_quantization_timed": False,
             "initial_activation_quantization_timed": True,
+            "activation_source": "dispatch_mxfp8" if self._dispatch_mxfp8 else "bf16_quantized_in_compute",
         }
 
     def close(self) -> None:

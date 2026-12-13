@@ -135,6 +135,7 @@ def test_config_validation_errors():
         ({"compute": "identity", "autotune": True}, "--compute identity"),
         ({"compute": "none", "autotune": True}, "--compute none"),
         ({"compute": "flashinfer", "dispatch_dtype": "fp8_e4m3"}, "flashinfer"),
+        ({"compute": "flashinfer", "comm": "deepep", "dispatch_dtype": "mxfp8_e4m3"}, "flashinfer"),
         ({"compute": "none", "comm": "nccl-ep", "comm_blocks": 32}, "--comm-blocks"),
         ({"compute": "none", "comm": "deepep", "comm_blocks": (32, 30)}, "single integer"),
         ({"compute": "none", "comm": "deepep", "layout": "token_major"}, "does not support layout"),
@@ -200,6 +201,7 @@ def test_config_validation_errors():
         with pytest.raises(ValueError, match=match):
             MoEBenchConfig(**kwargs).validate()
     MoEBenchConfig(rtol=0.0, atol=0.0).validate()
+    MoEBenchConfig(compute="flashinfer", comm="mscclpp-ep", layout="rank_major", dispatch_dtype="mxfp8_e4m3").validate()
     MoEBenchConfig(
         backend="megamoe", weight_dtype="mxfp4", activation_dtype="fp8_static", activation_scale=0.5
     ).validate()

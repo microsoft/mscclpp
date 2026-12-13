@@ -178,6 +178,10 @@ class UnfusedMoELayer(MoELayerBackend):
             self.config, self.rank, inputs, topk_ids, topk_weights, comm_recv, self.expert_output, self.output
         )
         self.uses_routed = bool(not self.comm_only and self.comm.adapt_layout and has_routed)
+        if self._mxfp8_handoff and not self.uses_routed:
+            raise ValueError(
+                "--dispatch-dtype mxfp8_e4m3 with --compute flashinfer requires the routed rank_major path"
+            )
 
         tokens, counts_t = self.comm.dispatch()
         self.native_recv = tokens
@@ -298,8 +302,13 @@ class UnfusedMoELayer(MoELayerBackend):
             self._stage_comm_only_output(tokens)
             self.comm.combine()
 
+    @property
+    def _mxfp8_handoff(self) -> bool:
+        """MXFP8 dispatch feeds FlashInfer directly instead of being dequantized to BF16 first."""
+        return self.config.compute == "flashinfer" and self.config.dispatch_dtype == "mxfp8_e4m3"
+
     def _run_compute(self, tokens: Any) -> Any:
-        if self.config.dispatch_dtype != "bf16":
+        if self.config.dispatch_dtype != "bf16" and not self._mxfp8_handoff:
             tokens = simulated_gemm_output(
                 tokens,
                 dispatch_dtype=self.config.dispatch_dtype,
@@ -334,8 +343,13 @@ class UnfusedMoELayer(MoELayerBackend):
             )
             routes = torch.argsort(keys, stable=True)[: self.total_routes]
             if self.uses_routed:
+                extra = {"scales": self.comm.last_quant.block_scales} if self._mxfp8_handoff else {}
                 return self.compute.compute_routed(
-                    native, routes, self.comm.route_weights.reshape(-1, topk), self.comm.combine_buffer.view(-1, hidden)
+                    native,
+                    routes,
+                    self.comm.route_weights.reshape(-1, topk),
+                    self.comm.combine_buffer.view(-1, hidden),
+                    **extra,
                 )
             rows = routes // topk
             self.recv.view(-1, hidden).index_copy_(0, self._slots, native.index_select(0, rows))
