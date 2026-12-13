@@ -251,7 +251,10 @@ void gatewayReference(Communicator& communicator, int capacity, int hidden, int 
     }
     communicator.bootstrap()->barrier();
   }
+  MSCCLPP_CUDATHROW(cudaStreamSynchronize(stream));
+  runtime.close();
   MSCCLPP_CUDATHROW(cudaStreamDestroy(stream));
+  communicator.bootstrap()->barrier();
 }
 }  // namespace
 
@@ -273,6 +276,11 @@ class EpMrcGatewayTest : public CommunicatorTestBase {
       std::cout << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(byte);
     }
     std::cout << std::dec << '\n';
+  }
+
+  void TearDown() override {
+    cudaDeviceSynchronize();
+    CommunicatorTestBase::TearDown();
   }
 };
 
@@ -357,6 +365,38 @@ TEST(EpMrcGatewayTest, CollectiveVisibilityRejections) {
   }));
 }
 
+TEST(EpMrcGatewayTest, DirectExchangeExplicitAndImplicitReuse) {
+  for (const char* exchangeMode : {"direct", "direct-fused"}) {
+    MrcSetting mode(exchangeMode, "MSCCLPP_EP_MRC_EXCHANGE_MODE");
+    for (const char* vis : {"explicit", "implicit"}) {
+      MrcSetting visibility(vis, "MSCCLPP_EP_MRC_RECEIVE_VISIBILITY");
+      gatewayReference(*communicator, 128, 7168, 14, CombineMode::RANK_LOCAL_REDUCE, DataType::FLOAT32, true, 4);
+      gatewayReference(*communicator, 129, 1024, 70, CombineMode::DIRECT_SEND, DataType::BFLOAT16, true, 3);
+      gatewayReference(*communicator, 33, 7168, 14, CombineMode::RANK_LOCAL_REDUCE, DataType::BFLOAT16, true, 2);
+      gatewayReference(*communicator, 1, 256, 7, CombineMode::DIRECT_SEND, DataType::FLOAT32, true, 1);
+    }
+  }
+}
+
+TEST(EpMrcGatewayTest, DirectExchangeCollectiveRejections) {
+  MrcSetting mrc("1");
+  for (const char* value : {"", "Direct", "direct ", "direct", "direct-fused"}) {
+    MrcSetting mode(gEnv->rank == 0 ? value : "windowed", "MSCCLPP_EP_MRC_EXCHANGE_MODE");
+    EXPECT_TRUE(rejected([&] {
+      MoERuntime runtime(*communicator, MoEMode::LATENCY, 33, 256, gEnv->worldSize * ExpertsPerRank, Topk,
+                         DispatchLayout::RANK_MAJOR, CombineMode::RANK_LOCAL_REDUCE, 1);
+      runtime.initialize();
+    }));
+  }
+  MrcSetting disabled("0");
+  MrcSetting mode("direct", "MSCCLPP_EP_MRC_EXCHANGE_MODE");
+  EXPECT_TRUE(rejected([&] {
+    MoERuntime runtime(*communicator, MoEMode::LATENCY, 33, 256, gEnv->worldSize * ExpertsPerRank, Topk,
+                       DispatchLayout::RANK_MAJOR, CombineMode::RANK_LOCAL_REDUCE, 1);
+    runtime.initialize();
+  }));
+}
+
 TEST(EpMrcGatewayTest, CollectiveConfigurationRejections) {
   MrcSetting setting("1");
   for (int variant = 0; variant < 4; ++variant) {
@@ -416,6 +456,7 @@ TEST(EpMrcGatewayTest, RequestScopeRejections) {
   MSCCLPP_CUDATHROW(cudaStreamEndCapture(other, &graph));
   MSCCLPP_CUDATHROW(cudaGraphDestroy(graph));
   MSCCLPP_CUDATHROW(cudaStreamDestroy(other));
+  runtime.close();
   communicator->bootstrap()->barrier();
 }
 #endif
