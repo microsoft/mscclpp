@@ -76,6 +76,24 @@ steps:
 
 - template: run-remote-task.yml
   parameters:
+    name: RunNcclUnsupportedTypeAndOpFallbackTest
+    displayName: Run NCCL Tests with data types and reduction ops that need the NCCL fallback
+    remoteScript: |
+      # These data types and reduction ops have no native implementation; they must go to the NCCL fallback instead of
+      # aborting or returning wrong values. nccl-tests exits non-zero on either.
+      MPIRUN="mpirun -np 8 --bind-to numa --allow-run-as-root -x LD_PRELOAD=/root/mscclpp/build/lib/libmscclpp_nccl.so -x NCCL_DEBUG=WARN -x MSCCLPP_NCCL_LIB_PATH=/root/nccl/build/lib/libnccl.so"
+      for coll in all_gather all_reduce broadcast reduce_scatter; do
+        for dtype in int8 int64 uint64 double; do
+          $MPIRUN /root/nccl-tests/build/${coll}_perf -b 1K -e 16M -f 4 -d $dtype -w 2 -n 5
+        done
+      done
+      for redop in max prod; do
+        $MPIRUN /root/nccl-tests/build/all_reduce_perf -b 1K -e 16M -f 4 -d float -o $redop -w 2 -n 5
+      done
+      $MPIRUN /root/nccl-tests/build/all_reduce_perf -b 1K -e 16M -f 4 -d uint32 -o min -w 2 -n 5
+
+- template: run-remote-task.yml
+  parameters:
     name: PyBench
     displayName: Run Collective Benchmarks
     remoteScript: |

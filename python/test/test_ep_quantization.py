@@ -9,7 +9,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from mscclpp_benchmark.ep.quantization import dequantize_mxfp8, quantize_mxfp8
+from mscclpp_benchmark.moe_bench.quantization import dequantize_mxfp8, quantize_mxfp8
 
 
 @pytest.mark.parametrize(

@@ -188,6 +188,8 @@ bool CommunicatorTest::testWriteCorrectness(bool skipLocal) {
 TEST(CommunicatorTest, BasicWrite) {
   if (gEnv->rank >= numRanksToUse) return;
 
+  // Registering mixed IPC/IB buffers in SetUp must not leave a failed IPC probe in the CUDA runtime.
+  MSCCLPP_CUDATHROW(cudaGetLastError());
   deviceBufferInit();
   communicator->bootstrap()->barrier();
 

@@ -11,39 +11,57 @@
 
 #include "logger.hpp"
 
-// Convert ncclDataType_t to mscclpp::DataType
-inline mscclpp::DataType ncclDataTypeToMscclpp(ncclDataType_t dtype) {
+// Convert ncclDataType_t to mscclpp::DataType. Returns false, leaving `out` unchanged, if MSCCL++ has no native
+// equivalent (for example ncclInt8, ncclInt64 or ncclFloat64).
+inline bool tryNcclDataTypeToMscclpp(ncclDataType_t dtype, mscclpp::DataType& out) {
   switch (dtype) {
     case ncclInt32:
-      return mscclpp::DataType::INT32;
+      out = mscclpp::DataType::INT32;
+      return true;
     case ncclUint32:
-      return mscclpp::DataType::UINT32;
+      out = mscclpp::DataType::UINT32;
+      return true;
     case ncclUint8:
-      return mscclpp::DataType::UINT8;
+      out = mscclpp::DataType::UINT8;
+      return true;
     case ncclFloat16:
-      return mscclpp::DataType::FLOAT16;
+      out = mscclpp::DataType::FLOAT16;
+      return true;
     case ncclFloat32:
-      return mscclpp::DataType::FLOAT32;
+      out = mscclpp::DataType::FLOAT32;
+      return true;
     case ncclBfloat16:
-      return mscclpp::DataType::BFLOAT16;
+      out = mscclpp::DataType::BFLOAT16;
+      return true;
 #ifdef __FP8_TYPES_EXIST__
     case ncclFloat8e4m3:
 #if defined(__FP8_E4M3_IS_FNUZ__)
-      return mscclpp::DataType::FLOAT8_E4M3FNUZ;
+      out = mscclpp::DataType::FLOAT8_E4M3FNUZ;
 #else
-      return mscclpp::DataType::FLOAT8_E4M3FN;
+      out = mscclpp::DataType::FLOAT8_E4M3FN;
 #endif
+      return true;
     case ncclFloat8e5m2:
 #if defined(__FP8_E5M2_IS_FNUZ__)
-      return mscclpp::DataType::FLOAT8_E5M2FNUZ;
+      out = mscclpp::DataType::FLOAT8_E5M2FNUZ;
 #else
-      return mscclpp::DataType::FLOAT8_E5M2;
+      out = mscclpp::DataType::FLOAT8_E5M2;
 #endif
+      return true;
 #endif
     default:
-      THROW(mscclpp::LogSubsys::NCCL, mscclpp::Error, mscclpp::ErrorCode::InvalidUsage,
-            "Unsupported ncclDataType_t: " + std::to_string(dtype));
+      return false;
   }
+}
+
+// Convert ncclDataType_t to mscclpp::DataType, throwing if MSCCL++ has no native equivalent.
+inline mscclpp::DataType ncclDataTypeToMscclpp(ncclDataType_t dtype) {
+  mscclpp::DataType out;
+  if (!tryNcclDataTypeToMscclpp(dtype, out)) {
+    THROW(mscclpp::LogSubsys::NCCL, mscclpp::Error, mscclpp::ErrorCode::InvalidUsage,
+          "Unsupported ncclDataType_t: " + std::to_string(dtype));
+  }
+  return out;
 }
 
 // Get the size in bytes of a data type
