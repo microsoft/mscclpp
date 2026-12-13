@@ -52,8 +52,10 @@ MSCCLPP_DEVICE_INLINE bool pollCombineRemoteToken(const DeviceContext* context, 
     if (hierarchicalCtx.mrcCombineStream_) {
       const int subWaves =
           hierarchicalCtx.mrcCombineSubWaves_ > 0 ? hierarchicalCtx.mrcCombineSubWaves_ : MrcCombineRawStreamSubWaves;
-      const MrcTokenSlice recvSlice = computeMrcTokenSlice(nExpectedRecvTokens, q, recvQps);
-      requiredSignal = mrcTokenSubWave(remoteTokenIdx, recvSlice, subWaves) + 1;
+      if (subWaves > 1) {
+        const MrcTokenSlice recvSlice = computeMrcTokenSlice(nExpectedRecvTokens, q, recvQps);
+        requiredSignal = mrcTokenSubWave(remoteTokenIdx, recvSlice, subWaves) + 1;
+      }
     }
     return pollAtLeast<mscclpp::scopeDevice>(hierarchicalCtx.combineControl_->qpSignals + q, requiredSignal);
   }
@@ -81,8 +83,10 @@ MSCCLPP_DEVICE_INLINE void waitCombineRemoteToken(const DeviceContext* context, 
     if (hierarchicalCtx.mrcCombineStream_) {
       const int subWaves =
           hierarchicalCtx.mrcCombineSubWaves_ > 0 ? hierarchicalCtx.mrcCombineSubWaves_ : MrcCombineRawStreamSubWaves;
-      const MrcTokenSlice recvSlice = computeMrcTokenSlice(nExpectedRecvTokens, q, recvQps);
-      requiredSignal = mrcTokenSubWave(remoteTokenIdx, recvSlice, subWaves) + 1;
+      if (subWaves > 1) {
+        const MrcTokenSlice recvSlice = computeMrcTokenSlice(nExpectedRecvTokens, q, recvQps);
+        requiredSignal = mrcTokenSubWave(remoteTokenIdx, recvSlice, subWaves) + 1;
+      }
     }
     waitAtLeast<mscclpp::scopeDevice>(hierarchicalCtx.combineControl_->qpSignals + q, requiredSignal);
     return;
@@ -348,7 +352,7 @@ MSCCLPP_DEVICE_INLINE void combineGatewayToken(void* dst, const void* expertOutp
                                                const TransportView& transport, const Gateway& gateway,
                                                const WorkspaceView& workspace, uint32_t flag, float dequantScale,
                                                const HierarchicalCombineGroup<StageSlots>& group,
-                                               LoadReadyFn&& loadReady) {
+                                               LoadReadyFn&& loadReady, bool skipReadyPoll = false) {
   constexpr int NHiddenVectors = Hidden / mscclpp::f32x8::Size;
   constexpr int MaxVectorsPerThread = configCellDiv(NHiddenVectors, HierarchicalCombineGroupThreads);
   const IntraDomainRoute laneRoute =
@@ -356,7 +360,7 @@ MSCCLPP_DEVICE_INLINE void combineGatewayToken(void* dst, const void* expertOutp
   mscclpp::f32x8 tokenSum[MaxVectorsPerThread];
   reduceIntraDomainToken<Mode, Hidden, DispatchType, MaxNTopk>(tokenSum, gateway.peerRank(), laneRoute, expertOutput,
                                                                workload, transport, workspace, flag, dequantScale,
-                                                               group, loadReady);
+                                                               group, loadReady, skipReadyPoll);
 
   const bool bf16InterDomain = useBf16InterDomainCombine(context->hierarchicalCtx_);
 #pragma unroll
@@ -1043,37 +1047,53 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
         profRing != nullptr ? (profRing->records + (profRing->writeCount % CombineProfileRingSize)) : nullptr;
 
     if (static_cast<int>(blockIdx.x) < nGatewayBlocks) {
-      // Multi-CTA warp-specialized RDMA gateway:
-      // - When nGatewayBlocks > 1 (raw stream, 1 SM per QP): CTA q's thread 0 (slot 0 < 32, full
-      //   BlueFlame) exclusively owns QP q so all 4 QPs execute fence.sc.sys + BlueFlame MMIO +
-      //   wait + flush in parallel across 4 SMs with zero warp serialization.
-      // - CTA 0 warps 1..4 overlap both the start barrier AND the end-of-Combine intra-domain
-      //   release wait (ipcW) behind RDMA.
-      // - CTA 0 warps 5..15 reset local dispatch scratch and join the early release counter.
-      static_assert(CombineSingleGroupNThreads >= WARP_SIZE + MaxNumRanks + WARP_SIZE);
+      // Warp-specialized RDMA gateway in CTA 0:
+      // - Warps 0..3 (MaxQpsPerPeer warps): warp q, lane 0 exclusively owns QP q so all active QPs
+      //   execute flush, wait, post (BlueFlame on warp 0 / Doorbell on warps 1..3), and recv wait
+      //   in parallel across 4 SM sub-partitions with zero single-warp serialization.
+      // - Warps 4..7 (MaxNumRanks threads): overlap per-peer polling startBar AND end-of-Combine
+      //   intra-domain release wait (ipcW) behind RDMA.
+      // - Warps 8..15 (256 threads): reset local dispatch scratch and join the early release counter.
+      constexpr int kGatewayThreads = MaxQpsPerPeer * WARP_SIZE;
+      static_assert(CombineSingleGroupNThreads >= kGatewayThreads + MaxNumRanks + WARP_SIZE);
       const int tid = static_cast<int>(threadIdx.x);
-      if (tid < WARP_SIZE) {
+      if (tid < kGatewayThreads) {
         if (blockIdx.x == 0 && profRec != nullptr && tid == 0) {
           profRec->gwEntry = readCombineGlobalTimerNs();
           profRec->numLocalTokens = workload.numTokens_;
         }
         if (hierarchicalCtx.mrcCombineCodec_) {
-          exchangeMrcCombineCodecDirectNoInline(context, flag);
-          if (profRec != nullptr && tid == 0) {
-            profRec->gwDone = readCombineGlobalTimerNs();
+          if (tid < WARP_SIZE) {
+            exchangeMrcCombineCodecDirectNoInline(context, flag);
+            if (profRec != nullptr && tid == 0) {
+              profRec->gwDone = readCombineGlobalTimerNs();
+            }
           }
         } else {
           exchangeMrcCombineDirectStreamNoInline(context, flag, profRec);
         }
-      } else if (blockIdx.x == 0 && tid < WARP_SIZE + MaxNumRanks) {
-        const int peerIdx = tid - WARP_SIZE;
-        if (peerIdx < context->numRanks_ && transport.isIntraDomainPeer(peerIdx)) {
-          if (!transport.isSelf(peerIdx)) {
+      } else if (blockIdx.x == 0 && tid < kGatewayThreads + MaxNumRanks) {
+        const int peerIdx = tid - kGatewayThreads;
+        const bool isIntraPeer = (peerIdx < context->numRanks_) && transport.isIntraDomainPeer(peerIdx);
+        bool waitingPeer = false;
+        if (isIntraPeer) {
+          if (transport.isSelf(peerIdx)) {
+            mscclpp::atomicStore<uint32_t, mscclpp::scopeDevice>(workspace.combineRankReadyFlags_ + peerIdx, flag,
+                                                                 mscclpp::memoryOrderRelease);
+          } else {
             transport.baseMemoryChannels_[peerIdx].signal();
-            transport.baseMemoryChannels_[peerIdx].wait(-1);
+            waitingPeer = true;
           }
-          mscclpp::atomicStore<uint32_t, mscclpp::scopeDevice>(workspace.combineRankReadyFlags_ + peerIdx, flag,
-                                                               mscclpp::memoryOrderRelease);
+        }
+        // Poll each intra-domain peer independently and publish combineRankReadyFlags_[peerIdx]
+        // immediately on arrival instead of waiting for warp reconvergence after the slowest peer,
+        // letting workers start Phase 1 NVLink TMA loads from self and early peers during startBar.
+        while (__any_sync(0xffffffffu, waitingPeer)) {
+          if (waitingPeer && transport.baseMemoryChannels_[peerIdx].poll()) {
+            mscclpp::atomicStore<uint32_t, mscclpp::scopeDevice>(workspace.combineRankReadyFlags_ + peerIdx, flag,
+                                                                 mscclpp::memoryOrderRelease);
+            waitingPeer = false;
+          }
         }
         syncNamedBarrier(1, MaxNumRanks);
         if (peerIdx == 0) {
@@ -1081,9 +1101,9 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
               &hierarchicalCtx.dispatchScratch_->combineAllPeersReadyFlag, flag, mscclpp::memoryOrderRelease);
           if (profRec != nullptr) profRec->gwStartBarrierDone = readCombineGlobalTimerNs();
         }
-        // Wait until warp 0 finishes posting all RDMA WQEs before starting the end-of-Combine
-        // intra-domain release wait (ipcW) so warps 1..4 do not contend with warp 0's
-        // fence.sc.sys + BlueFlame MMIO submission inside CTA 0; ipcW still overlaps 100%
+        // Wait until the gateway warps finish posting all RDMA WQEs before starting the end-of-Combine
+        // intra-domain release wait (ipcW) so warps 4..7 do not contend with gateway
+        // fence.sc.sys + BlueFlame/Doorbell MMIO submission inside CTA 0; ipcW still overlaps 100%
         // behind the inter-domain RDMA wire transfer.
         if (!hierarchicalCtx.mrcCombineCodec_) {
           if (peerIdx == 0) {
@@ -1099,8 +1119,8 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
           transport.baseMemoryChannels_[peerIdx].wait(-1);
         }
       } else if (blockIdx.x == 0) {
-        const int resetTid = tid - (WARP_SIZE + MaxNumRanks);
-        const int resetThreads = CombineSingleGroupNThreads - (WARP_SIZE + MaxNumRanks);
+        const int resetTid = tid - (kGatewayThreads + MaxNumRanks);
+        const int resetThreads = CombineSingleGroupNThreads - (kGatewayThreads + MaxNumRanks);
         for (int idx = resetTid; idx < context->numRanks_; idx += resetThreads) {
           workspace.dispatchRankPayloadSlots_[idx] = 0;
           workspace.dispatchRankPayloadCompletions_[idx] = 0;
@@ -1136,6 +1156,9 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
                                         mscclpp::memoryOrderAcqRel) == nWorkersTotal;
           if (resetIsLastExpertReader) {
             hierarchicalCtx.dispatchScratch_->nCompletedCombineExpertReads = 0;
+            if (!hierarchicalCtx.mrcCombineCodec_) {
+              hierarchicalCtx.dispatchScratch_->nRemoteTokens = 0;
+            }
           }
         }
         syncNamedBarrier(2, resetThreads);
@@ -1220,14 +1243,44 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
         }
       } else {
         const int sendQps = effectiveMrcDirectQps(static_cast<size_t>(activeSendTokens) * tokenBytes, nQps);
+        const int p1LaneIdx = getLaneId();
+        bool allPeersReady = false;
+        bool sendBufFlushed = false;
+        auto refreshAllPeersReady = [&] {
+          if (!allPeersReady && group.warpIdx == 0) {
+            bool ready = false;
+            if (p1LaneIdx == 0) {
+              ready =
+                  pollEqual<mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->combineAllPeersReadyFlag, flag);
+            }
+            allPeersReady = __shfl_sync(0xffffffffu, ready, 0);
+          }
+        };
+        auto waitSendBufFlushed = [&] {
+          if (!sendBufFlushed) {
+            waitEqual<mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->combineSendBufFlushedFlag, flag);
+            sendBufFlushed = true;
+          }
+        };
         for (int linearIdx = workerIdx; linearIdx < activeSendTokens; linearIdx += nWorkers) {
           const MrcStreamTokenTarget target =
               mrcCombineStreamTokenTarget(linearIdx, activeSendTokens, sendQps, rawSubWaves);
+          if (rawSubWaves > 1 && target.subWave > 0) {
+            // Gate Wave 1+ on combineQpReady[target.qp] so Wave 0 gets exclusive NVLink bandwidth.
+            if (group.threadIdx == 0) {
+              while (
+                  !pollEqual<mscclpp::scopeDevice>(hierarchicalCtx.dispatchScratch_->combineQpReady + target.qp, flag)) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                __nanosleep(32);
+#endif
+              }
+            }
+            group.sync();
+          }
+          refreshAllPeersReady();
           combineGatewayToken<Mode, Hidden, DispatchType, MaxNTopk>(
               sendBase + static_cast<size_t>(target.tokenIdx) * tokenBytes, expertOutput, target.tokenIdx, workload,
-              context, transport, gateway, workspace, flag, dequantScale, group, [&] {
-                waitEqual<mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->combineSendBufFlushedFlag, flag);
-              });
+              context, transport, gateway, workspace, flag, dequantScale, group, waitSendBufFlushed, allPeersReady);
           // Join all 512 writers before thread 0 release-signals this token's owning (QP, sub-wave).
           group.sync();
           if (group.threadIdx == 0) {
@@ -1261,15 +1314,34 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
       // When a worker owns multiple tokens (numTokens > nWorkers), stash any in-flight remote token's
       // local FP32 partial into combineLocalBuffer_ so subsequent local reductions run 100% overlapped
       // behind RDMA instead of stalling in the post-RDMA tail.
+      __shared__ int readyPendingIdx;
       auto flushPending = [&] {
-        const int nPending = group.control.nPendingTokens;
-        for (int idx = 0; idx < nPending; ++idx) {
-          const int pendingTokenIdx = group.control.pendingTokens[idx];
-          const int pendingRemoteIdx = hierarchicalCtx.combineRemoteTokenIndices_[pendingTokenIdx];
-          if (group.threadIdx == 0 && pendingRemoteIdx >= 0) {
-            waitCombineRemoteToken(context, gateway, pendingRemoteIdx, nExpectedRecvTokens);
+        int remaining = group.control.nPendingTokens;
+        while (remaining > 0) {
+          if (group.threadIdx == 0) {
+            int chosen = 0;
+            if (remaining == 1) {
+              const int rIdx = hierarchicalCtx.combineRemoteTokenIndices_[group.control.pendingTokens[0]];
+              if (rIdx >= 0) waitCombineRemoteToken(context, gateway, rIdx, nExpectedRecvTokens);
+            } else {
+              // Ready-first per-QP release: when multiple pending tokens span different QPs,
+              // finalize whichever QP arrives first instead of blocking head-of-line on a slower QP.
+              chosen = -1;
+              while (chosen < 0) {
+                for (int idx = 0; idx < remaining; ++idx) {
+                  const int rIdx = hierarchicalCtx.combineRemoteTokenIndices_[group.control.pendingTokens[idx]];
+                  if (rIdx < 0 || pollCombineRemoteToken(context, gateway, rIdx, nExpectedRecvTokens)) {
+                    chosen = idx;
+                    break;
+                  }
+                }
+              }
+            }
+            readyPendingIdx = chosen;
           }
           group.sync();
+          const int pendingTokenIdx = group.control.pendingTokens[readyPendingIdx];
+          const int pendingRemoteIdx = hierarchicalCtx.combineRemoteTokenIndices_[pendingTokenIdx];
           const auto* local = reinterpret_cast<const mscclpp::f32x8*>(hierarchicalCtx.combineLocalBuffer_ +
                                                                       static_cast<size_t>(pendingTokenIdx) * Hidden);
           if (hierarchicalCtx.mrcCombineCodec_ && pendingRemoteIdx >= 0) {
@@ -1291,45 +1363,69 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
               }
             }
           }
+          if (remaining > 1) {
+            group.sync();
+            if (group.threadIdx == 0 && readyPendingIdx != remaining - 1) {
+              group.control.pendingTokens[readyPendingIdx] = group.control.pendingTokens[remaining - 1];
+            }
+            group.sync();
+          }
+          --remaining;
         }
-        if (nPending > 0 && group.threadIdx == 0) group.control.nPendingTokens = 0;
+        if (group.threadIdx == 0 && group.control.nPendingTokens > 0) group.control.nPendingTokens = 0;
       };
 
       // Early intra-domain release helper: called as soon as this worker CTA completes its last
       // peer expertOutput read (before waiting on inter-domain RDMA) so the 8-rank IPC release
-      // signal overlaps 100% behind RDMA.
-      __shared__ bool workerIsLastExpertReader;
+      // signal overlaps 100% behind RDMA. Uses warp-0 shuffle (zero 512-thread barriers) since
+      // all TMA bulkLoads already completed before reduceIntraDomainToken's group.sync().
+      const int laneIdx = getLaneId();
       bool signaledExpertReadsDone = false;
       auto notifyExpertReadsDone = [&] {
         if (signaledExpertReadsDone) return;
         signaledExpertReadsDone = true;
-        group.sync();
-        if (group.threadIdx == 0) {
-          workerIsLastExpertReader = mscclpp::atomicFetchAdd<int, mscclpp::scopeDevice>(
-                                         &hierarchicalCtx.dispatchScratch_->nCompletedCombineExpertReads, 1,
-                                         mscclpp::memoryOrderAcqRel) == nWorkers;
-          if (workerIsLastExpertReader) {
-            hierarchicalCtx.dispatchScratch_->nCompletedCombineExpertReads = 0;
-          }
-        }
-        group.sync();
-        if (workerIsLastExpertReader && group.threadIdx < WARP_SIZE) {
-          for (int peer = group.threadIdx; peer < transport.numRanks_; peer += WARP_SIZE) {
-            if (!transport.isSelf(peer) && transport.isIntraDomainPeer(peer)) {
-              transport.baseMemoryChannels_[peer].signal();
+        if (group.warpIdx == 0) {
+          bool isLast = false;
+          if (laneIdx == 0) {
+            // All TMA bulkLoads (Phase 1 + Phase 2) are complete; invalidate the shared mbarrier
+            // here (overlapped behind RDMA) so the raw-stream exit needs no trailing __syncthreads().
+            if (!hierarchicalCtx.mrcCombineCodec_ && !hierarchicalCtx.mrcFinishRdmaBarrier_) {
+              group.control.barrier.invalidate();
+            }
+            isLast = mscclpp::atomicFetchAdd<int, mscclpp::scopeDevice>(
+                         &hierarchicalCtx.dispatchScratch_->nCompletedCombineExpertReads, 1,
+                         mscclpp::memoryOrderAcqRel) == nWorkers;
+            if (isLast) {
+              hierarchicalCtx.dispatchScratch_->nCompletedCombineExpertReads = 0;
+              if (!hierarchicalCtx.mrcCombineCodec_) {
+                hierarchicalCtx.dispatchScratch_->nRemoteTokens = 0;
+              }
             }
           }
-        }
-        if (profWorkerSlot >= 0 && group.threadIdx == 0) {
-          profRec->wEarlyRelDone[profWorkerSlot] = readCombineGlobalTimerNs();
+          isLast = __shfl_sync(0xffffffffu, isLast, 0);
+          if (isLast) {
+            for (int peer = laneIdx; peer < transport.numRanks_; peer += WARP_SIZE) {
+              if (!transport.isSelf(peer) && transport.isIntraDomainPeer(peer)) {
+                transport.baseMemoryChannels_[peer].signal();
+              }
+            }
+          }
+          if (profWorkerSlot >= 0 && laneIdx == 0) {
+            profRec->wEarlyRelDone[profWorkerSlot] = readCombineGlobalTimerNs();
+          }
         }
       };
 
-      const int laneIdx = getLaneId();
+      bool p2AllPeersReady = false;
       for (int tokenIdx = workerIdx; tokenIdx < workload.numTokens_; tokenIdx += nWorkers) {
         const bool hasNextToken = tokenIdx + nWorkers < workload.numTokens_;
-        const bool allPeersReady =
-            pollEqual<mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->combineAllPeersReadyFlag, flag);
+        if (!p2AllPeersReady && group.warpIdx == 0) {
+          bool ready = false;
+          if (laneIdx == 0) {
+            ready = pollEqual<mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->combineAllPeersReadyFlag, flag);
+          }
+          p2AllPeersReady = __shfl_sync(0xffffffffu, ready, 0);
+        }
         const IntraDomainRoute laneRoute =
             group.warpIdx == 0
                 ? resolveLocalRoute<Mode>(tokenIdx, laneIdx, topkIndices, topkWeights, workload, context, workspace)
@@ -1345,7 +1441,7 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
                     rIdx < 0 || pollCombineRemoteToken(context, gateway, rIdx, nExpectedRecvTokens);
               }
             },
-            allPeersReady);
+            p2AllPeersReady);
         if (!hasNextToken) {
           if (profWorkerSlot >= 0 && group.threadIdx == 0) {
             profRec->wPhase2Done[profWorkerSlot] = readCombineGlobalTimerNs();
@@ -1413,7 +1509,32 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
       }
     }
 
+    if (!hierarchicalCtx.mrcCombineCodec_ && !hierarchicalCtx.mrcFinishRdmaBarrier_) {
+      // Raw-stream zero-barrier fast exit:
+      // - combineQpWaveReady was cleared per sub-wave inside CTA 0's waitSubWaveFn (behind RDMA)
+      // - nRemoteTokens was cleared by the last Phase-2 expert reader (behind RDMA)
+      // - worker mbarrier was invalidated in notifyExpertReadsDone() (behind RDMA)
+      // - qpSignals[q] and SQ CQEs are reset/flushed in parallel by CTA 0 warps 0..3 at next entry
+      // Production runs (profRec == nullptr) return immediately with zero trailing __syncthreads()
+      // and zero 129-CTA nCompletedCombineFinalizers atomic contention.
+      if (profRec != nullptr) {
+        __syncthreads();
+        if (threadIdx.x == 0 && mscclpp::atomicFetchAdd<int, mscclpp::scopeDevice>(
+                                    &hierarchicalCtx.dispatchScratch_->nCompletedCombineFinalizers, 1,
+                                    mscclpp::memoryOrderAcqRel) == static_cast<int>(gridDim.x) - 1) {
+          hierarchicalCtx.dispatchScratch_->nCompletedCombineFinalizers = 0;
+          const uint64_t tLast = readCombineGlobalTimerNs();
+          profRec->endLastEntry = tLast;
+          profRec->endIpcWaitDone = tLast;
+          profRec->endDone = tLast;
+          profRing->writeCount += 1u;
+        }
+      }
+      return;
+    }
+
     __syncthreads();
+
     __shared__ bool isLastFinalizer;
     if (threadIdx.x == 0) {
       if (static_cast<int>(blockIdx.x) >= nGatewayBlocks) {
@@ -1440,16 +1561,13 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
     if (isLastFinalizer) {
       const int tid = static_cast<int>(threadIdx.x);
       if (tid < WARP_SIZE) {
-        // Both intra-domain release wait (CTA 0 warps 1..4) and raw-stream QP SQ CQE flush
-        // (gateway CTA(s) warp 0) already completed overlapped behind RDMA and worker finalization.
+        // Both intra-domain release wait (CTA 0 warps 4..7) and raw-stream QP SQ CQE flush
+        // (gateway CTA(s) warps 0..3) already completed overlapped behind RDMA and worker finalization.
         // Only reset QP signal/ready counters here (and flush only on the codec path).
         for (int q = tid; q < nQps; q += WARP_SIZE) {
           hierarchicalCtx.combineControl_->qpSignals[q] = 0;
           hierarchicalCtx.dispatchScratch_->combineQpReady[q] = 0;
           hierarchicalCtx.dispatchScratch_->combineQpSubReady[q] = 0;
-          for (int sw = 0; sw < rawSubWaves; ++sw) {
-            hierarchicalCtx.dispatchScratch_->combineQpWaveReady[q * MrcCombineRawStreamSubWaves + sw] = 0;
-          }
           if (hierarchicalCtx.mrcCombineCodec_) {
             transport.portChannelCtx_->mrcChannels[hierarchicalCtx.gatewayRank_ * nQps + q].flush();
           }

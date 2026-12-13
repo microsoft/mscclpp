@@ -351,53 +351,43 @@ MSCCLPP_DEVICE_INLINE uint64_t readCombineGlobalTimerNs() {
 #endif
 }
 
-// Pipelined streaming Combine direct exchange: splits each active QP lane q into
-// subWaves (1, 2, or 4) contiguous sub-waves, posting RDMA WRITE_WITH_IMM as soon
-// as each sub-wave's tokens are packed and release-publishing qpSignals[q] = 1..subWaves
-// on each sub-wave arrival so worker CTAs overlap finalization behind RDMA.
-// Drains deferred SQ CQEs at Combine entry (hidden inside the ~19 us startBar + Phase 1
-// NVLink pack window) and removes flush from the Combine exit critical path.
+// Pipelined streaming Combine direct exchange: dedicates one CTA-0 warp per QP
+// (warp q, lane 0 exclusively owns QP q for q in [0, numChannels)), eliminating
+// single-warp 4-lane BlueFlame serialization and cross-QP pre-post barriers so
+// each QP posts RDMA WRITE_WITH_IMM immediately as its own sub-wave tokens finish
+// Phase 1. Splits each active QP q into subWaves (1, 2, or 4) contiguous sub-waves,
+// release-publishing qpSignals[q] = 1..subWaves on each sub-wave arrival and
+// clearing combineQpWaveReady[q * 4 + sw] = 0 inline behind RDMA.
+// Drains deferred SQ CQEs in parallel at Combine entry (hidden inside the startBar +
+// Phase 1 NVLink pack window) and removes flush from the Combine exit critical path.
 // Tiny payloads (<= 64 KiB) use QP 0 only.
+// Must be called collectively by all MaxQpsPerPeer * WARP_SIZE threads of warps 0..3.
 MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* context, uint32_t flag,
                                                           CombinePhaseProfileRecord* profRec = nullptr) {
   const auto& gateway = context->hierarchicalCtx_;
   const TransportView transport(context);
   const int numChannels = gateway.portChannelCtx_->numQpsPerPeer;
-  const int lane = static_cast<int>(threadIdx.x);
-  if (lane < numChannels) {
-    MrcDirectGatewayAdapter adapter{gateway.portChannelCtx_->mrcChannels + gateway.gatewayRank_ * numChannels,
-                                    numChannels};
-    // Drain any deferred SQ CQEs from the previous Dispatch + previous Combine at t = 0,
-    // 100% overlapped behind workers' startBar + Phase 1 NVLink TMA loads, then release-signal
-    // combineSendBufFlushedFlag so workers can safely overwrite combineSendBuffer_ even on
-    // back-to-back Combine calls.
-    adapter.flush(lane);
-    __syncwarp((1u << numChannels) - 1u);
-    if (lane == 0) {
-      atomicStore<uint32_t, scopeDevice>(&gateway.dispatchScratch_->combineSendBufFlushedFlag, flag,
-                                         memoryOrderRelease);
-      if (profRec != nullptr) {
-        profRec->endFlushDone = readCombineGlobalTimerNs();
-      }
-    }
-    const size_t tokenBytes =
-        mrcCombineWireTokenBytes(gateway.hidden_, gateway.combineInterDomainDtype_ == DataType::BFLOAT16);
-    const int subWaves = gateway.mrcCombineSubWaves_ > 0 ? gateway.mrcCombineSubWaves_ : MrcCombineRawStreamSubWaves;
-    const int rawTokens = *gateway.nIncomingTokens_;
-    const int activeTokens =
-        rawTokens < 0 ? 0 : (rawTokens > gateway.maxTokensPerRank_ ? gateway.maxTokensPerRank_ : rawTokens);
-    const int rawRecvTokens = gateway.dispatchScratch_->nRemoteTokens;
-    const int activeRecvTokens =
-        rawRecvTokens < 0 ? 0 : (rawRecvTokens > gateway.maxTokensPerRank_ ? gateway.maxTokensPerRank_ : rawRecvTokens);
-    const int sendQps = effectiveMrcDirectQps(static_cast<size_t>(activeTokens) * tokenBytes, numChannels);
-    const int recvQps = effectiveMrcDirectQps(static_cast<size_t>(activeRecvTokens) * tokenBytes, numChannels);
-    const int activeSendLanes = activeTokens < sendQps ? activeTokens : sendQps;
-    const MrcTokenSlice sendSlice = computeMrcTokenSlice(activeTokens, lane, sendQps);
-    const MrcTokenSlice recvSlice = computeMrcTokenSlice(activeRecvTokens, lane, recvQps);
-    const int nSendWaves = mrcSubWaveSignalCount(sendSlice, subWaves > 1 ? subWaves : 1);
-    const size_t dst = transport.symmetricOffset(gateway.combineRecvBuffer_);
-    const size_t src = transport.symmetricOffset(gateway.combineSendBuffer_);
-    if (profRec != nullptr && lane == 0) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warpIdx = tid / WARP_SIZE;
+  const int laneIdx = tid % WARP_SIZE;
+  const bool isQpOwner = (laneIdx == 0) && (warpIdx < numChannels);
+  const int qp = warpIdx;
+  const size_t tokenBytes =
+      mrcCombineWireTokenBytes(gateway.hidden_, gateway.combineInterDomainDtype_ == DataType::BFLOAT16);
+  const int subWaves = gateway.mrcCombineSubWaves_ > 0 ? gateway.mrcCombineSubWaves_ : MrcCombineRawStreamSubWaves;
+  const int rawTokens = *gateway.nIncomingTokens_;
+  const int activeTokens =
+      rawTokens < 0 ? 0 : (rawTokens > gateway.maxTokensPerRank_ ? gateway.maxTokensPerRank_ : rawTokens);
+  const int rawRecvTokens = gateway.dispatchScratch_->nRemoteTokens;
+  const int activeRecvTokens =
+      rawRecvTokens < 0 ? 0 : (rawRecvTokens > gateway.maxTokensPerRank_ ? gateway.maxTokensPerRank_ : rawRecvTokens);
+  const int sendQps = effectiveMrcDirectQps(static_cast<size_t>(activeTokens) * tokenBytes, numChannels);
+  const int recvQps = effectiveMrcDirectQps(static_cast<size_t>(activeRecvTokens) * tokenBytes, numChannels);
+
+  __shared__ int smemPostedQps;
+  if (tid == 0) {
+    smemPostedQps = 0;
+    if (profRec != nullptr) {
       profRec->subWaves = subWaves;
       profRec->activeSendTokens = activeTokens;
       profRec->activeRecvTokens = activeRecvTokens;
@@ -407,17 +397,46 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* c
         profRec->gwSwRecvDone[sw] = 0;
       }
     }
+  }
+  MrcDirectGatewayAdapter adapter{gateway.portChannelCtx_->mrcChannels + gateway.gatewayRank_ * numChannels,
+                                  numChannels, /*deferBf=*/true};
+  // Drain any deferred SQ CQEs from the previous Dispatch + previous Combine at t = 0
+  // in parallel across dedicated QP owner warps, 100% overlapped behind workers'
+  // startBar + Phase 1 NVLink TMA loads, reset qpSignals[qp] = 0 here (happens-before
+  // worker Phase 2 via combineRdmaPostedFlag so the exit path needs no 129-CTA barrier),
+  // and release-signal combineSendBufFlushedFlag so workers can safely overwrite
+  // combineSendBuffer_ even on back-to-back Combine calls.
+  if (isQpOwner) {
+    gateway.combineControl_->qpSignals[qp] = 0;
+    adapter.flush(qp);
+  }
+  syncNamedBarrier(3, MaxQpsPerPeer * WARP_SIZE);
+  if (tid == 0) {
+    atomicStore<uint32_t, scopeDevice>(&gateway.dispatchScratch_->combineSendBufFlushedFlag, flag, memoryOrderRelease);
+    if (profRec != nullptr) {
+      profRec->endFlushDone = readCombineGlobalTimerNs();
+    }
+  }
+
+  if (isQpOwner) {
+    const MrcTokenSlice sendSlice = computeMrcTokenSlice(activeTokens, qp, sendQps);
+    const MrcTokenSlice recvSlice = computeMrcTokenSlice(activeRecvTokens, qp, recvQps);
+    const int nSendWaves = mrcSubWaveSignalCount(sendSlice, subWaves > 1 ? subWaves : 1);
+    const size_t dst = transport.symmetricOffset(gateway.combineRecvBuffer_);
+    const size_t src = transport.symmetricOffset(gateway.combineSendBuffer_);
     exchangeMrcDirectMultiSubWaveStreamLaneAsymRuntime(
-        adapter, lane, sendQps, recvQps, subWaves, dst, src, sendSlice, recvSlice, tokenBytes,
+        adapter, qp, sendQps, recvQps, subWaves, dst, src, sendSlice, recvSlice, tokenBytes,
         [&](int sw, int count) {
-          waitAtLeast<mscclpp::scopeDevice>(
-              gateway.dispatchScratch_->combineQpWaveReady + lane * MrcCombineRawStreamSubWaves + sw, count);
-          if (subWaves == 1 && activeSendLanes > 1 && lane < activeSendLanes) {
-            // Reconverge active QP lanes before postMrcDirectSlice so all QPs share one
-            // warp-converged fence.sc.sys + BlueFlame submit instead of serializing 4x.
-            __syncwarp((1u << activeSendLanes) - 1u);
+          int* waveReady = gateway.dispatchScratch_->combineQpWaveReady + qp * MrcCombineRawStreamSubWaves + sw;
+          waitAtLeast<mscclpp::scopeDevice>(waveReady, count);
+          *waveReady = 0;
+          if (subWaves > 1 && sw == 0) {
+            // Wave 0 for QP qp is packed; immediately release Wave 1+ workers for QP qp
+            // to pack in parallel with Wave 0's RDMA WQE posting and wire serialization.
+            atomicStore<int, scopeDevice>(gateway.dispatchScratch_->combineQpReady + qp, static_cast<int>(flag),
+                                          memoryOrderRelease);
           }
-          if (profRec != nullptr && lane == 0 && sw < CombineProfileMaxWaves) {
+          if (profRec != nullptr && qp == 0 && sw < CombineProfileMaxWaves) {
             profRec->gwSwWaitReady[sw] = readCombineGlobalTimerNs();
           }
         },
@@ -426,11 +445,10 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* c
             profRec->gwSwPosted[sw] = readCombineGlobalTimerNs();
           }
           if (sw + 1 == nSendWaves) {
-            // Release Phase 2 workers and CTA 0 ipcW only AFTER all active QPs finish BlueFlame
-            // posting so neither NVLink TMA thundering-herd traffic nor CTA 0 sys-scope IPC polls
-            // contend with fence.sc.sys + PCIe BAR MMIO submission.
-            __syncwarp((1u << sendQps) - 1u);
-            if (q == 0) {
+            // Each active QP q < sendQps executes its final wave (sw + 1 == nSendWaves)
+            // exactly once regardless of token count (including 0-token or unequal per-QP
+            // wave counts). The last QP warp releases Phase 2 workers and CTA 0 ipcW.
+            if (atomicAdd(&smemPostedQps, 1) == sendQps - 1) {
               atomicStore<uint32_t, scopeDevice>(&gateway.dispatchScratch_->combineRdmaPostedFlag, flag,
                                                  memoryOrderRelease);
             }
@@ -444,7 +462,13 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* c
           }
         },
         MrcDirectMaxWqeBytes, /*deferFlush=*/true);
-    if (profRec != nullptr && lane == 0) {
+    // Complete any deferred BlueFlame TMA source wait (overlapped behind RDMA wire time)
+    // before CTA 0 exits and releases its shared WQE staging slot.
+    adapter.waitBlueFlame();
+  }
+  if (profRec != nullptr) {
+    syncNamedBarrier(3, MaxQpsPerPeer * WARP_SIZE);
+    if (tid == 0) {
       profRec->gwDone = readCombineGlobalTimerNs();
     }
   }

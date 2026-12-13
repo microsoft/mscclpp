@@ -80,7 +80,7 @@ inline bool resolveMrcCombineInterDomainBf16(bool ctorBf16, int combineCodec, in
   return ctorBf16 || combineCodec == 2 || combineBf16 == 1;
 }
 
-// 0 = auto (2 for BF16, 4 for FP32); explicit 1, 2, or 4 overrides raw streaming Combine sub-waves per QP.
+// 0 = auto (1 for BF16, 4 for FP32); explicit 1, 2, or 4 overrides raw streaming Combine sub-waves per QP.
 inline int parseMrcCombineSubWaves(const char* setting) {
   if (setting == nullptr || std::strcmp(setting, "0") == 0 || std::strcmp(setting, "auto") == 0) return 0;
   if (std::strcmp(setting, "1") == 0) return 1;
