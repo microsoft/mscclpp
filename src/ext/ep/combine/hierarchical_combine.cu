@@ -172,18 +172,18 @@ MSCCLPP_DEVICE_INLINE IntraDomainRoute resolveLocalRoute(int tokenIdx, int laneI
 }
 
 template <CombineMode Mode, int Hidden, DispatchDataType DispatchType, int StageSlots>
-MSCCLPP_DEVICE_INLINE void accumulateHierarchicalVector(mscclpp::f32x8& sum, int vectorIdx, const uint8_t* sharedTokens,
-                                                        const float* routeWeights, int nStagedTokens,
-                                                        float dequantScale) {
+MSCCLPP_DEVICE_INLINE void accumulateHierarchicalVector(
+    mscclpp::f32x8& sum, int vectorIdx, const uint8_t* sharedTokens, const float* routeWeights, int nStagedTokens,
+    float dequantScale,
+    size_t stageStrideBytes = static_cast<size_t>(Hidden) * sizeof(DispatchElementType<DispatchType>)) {
   constexpr bool IsDirectSend = Mode == CombineMode::DIRECT_SEND;
-  constexpr size_t HiddenBytes = static_cast<size_t>(Hidden) * sizeof(DispatchElementType<DispatchType>);
   constexpr int NPairsPerVector = mscclpp::f32x8::Size / mscclpp::f32x2::Size;
   auto* sumPairs = reinterpret_cast<mscclpp::f32x2*>(&sum);
 #pragma unroll
   for (int stageIdx = 0; stageIdx < StageSlots; ++stageIdx) {
     if (stageIdx >= nStagedTokens) break;
     const float routeWeight = IsDirectSend ? routeWeights[stageIdx] : 1.0f;
-    const auto* routeToken = sharedTokens + static_cast<size_t>(stageIdx) * HiddenBytes;
+    const auto* routeToken = sharedTokens + static_cast<size_t>(stageIdx) * stageStrideBytes;
     if constexpr (DispatchType == DispatchDataType::BF16) {
       const auto values = mscclpp::to<mscclpp::f32x8>(reinterpret_cast<const mscclpp::bf16x8*>(routeToken)[vectorIdx]);
       const auto* pairs = reinterpret_cast<const mscclpp::f32x2*>(&values);
@@ -231,21 +231,25 @@ MSCCLPP_DEVICE_INLINE void compactIntraDomainRoute(const IntraDomainRoute& laneR
   compactIdx = laneIdx < MaxNTopk ? __popc(validRouteMask & ((1u << laneIdx) - 1u)) : 0;
 }
 
-template <CombineMode Mode, int Hidden, DispatchDataType DispatchType, int StageSlots>
+template <CombineMode Mode, int Hidden, DispatchDataType DispatchType, int StageSlots, bool Sliced = false>
 MSCCLPP_DEVICE_INLINE void loadIntraDomainTokens(int ownerRank, const IntraDomainRoute& laneRoute, int laneIdx,
                                                  bool active, int stageIdx, int nStagedTokens, const void* expertOutput,
                                                  const Workload& workload, const TransportView& transport,
                                                  const WorkspaceView& workspace, uint32_t flag,
                                                  const HierarchicalCombineGroup<StageSlots>& group,
-                                                 bool skipReadyPoll = false) {
+                                                 bool skipReadyPoll = false, size_t sliceByteOffset = 0,
+                                                 size_t sliceBytes = static_cast<size_t>(Hidden) *
+                                                                     sizeof(DispatchElementType<DispatchType>)) {
   constexpr bool IsDirectSend = Mode == CombineMode::DIRECT_SEND;
   constexpr size_t HiddenBytes = static_cast<size_t>(Hidden) * sizeof(DispatchElementType<DispatchType>);
+  const size_t copyOffset = Sliced ? sliceByteOffset : 0;
+  const size_t copyBytes = Sliced ? sliceBytes : HiddenBytes;
   const bool inRound = active && stageIdx >= 0 && stageIdx < StageSlots;
   if (inRound) {
     if constexpr (IsDirectSend) group.control.routeWeights[stageIdx] = laneRoute.weight;
   }
   if (laneIdx == 0 && nStagedTokens > 0) {
-    group.control.barrier.arriveAndExpect(static_cast<uint32_t>(nStagedTokens * HiddenBytes));
+    group.control.barrier.arriveAndExpect(static_cast<uint32_t>(nStagedTokens * copyBytes));
   }
   __syncwarp();
   if (nStagedTokens == 0) return;
@@ -257,8 +261,9 @@ MSCCLPP_DEVICE_INLINE void loadIntraDomainTokens(int ownerRank, const IntraDomai
           static_cast<const uint8_t*>(transport.mappedBuffer(const_cast<void*>(expertOutput), laneRoute.peerRank));
       const size_t sourceTokenIdx = static_cast<size_t>(ownerRank) * workload.maxTokensPerRank_ + laneRoute.slotIdx;
       const size_t inputTokenIdx = IsDirectSend ? sourceTokenIdx * workload.numTopk_ + laneIdx : sourceTokenIdx;
-      mscclpp::bulkLoad(group.sharedTokens + static_cast<size_t>(stageIdx) * HiddenBytes,
-                        peerOutput + inputTokenIdx * HiddenBytes, HiddenBytes, group.control.barrier);
+      mscclpp::bulkLoad(group.sharedTokens + static_cast<size_t>(stageIdx) * copyBytes,
+                        peerOutput + inputTokenIdx * HiddenBytes + copyOffset, static_cast<uint32_t>(copyBytes),
+                        group.control.barrier);
     }
   } else {
     bool pending = inRound;
@@ -270,8 +275,9 @@ MSCCLPP_DEVICE_INLINE void loadIntraDomainTokens(int ownerRank, const IntraDomai
             static_cast<const uint8_t*>(transport.mappedBuffer(const_cast<void*>(expertOutput), laneRoute.peerRank));
         const size_t sourceTokenIdx = static_cast<size_t>(ownerRank) * workload.maxTokensPerRank_ + laneRoute.slotIdx;
         const size_t inputTokenIdx = IsDirectSend ? sourceTokenIdx * workload.numTopk_ + laneIdx : sourceTokenIdx;
-        mscclpp::bulkLoad(group.sharedTokens + static_cast<size_t>(stageIdx) * HiddenBytes,
-                          peerOutput + inputTokenIdx * HiddenBytes, HiddenBytes, group.control.barrier);
+        mscclpp::bulkLoad(group.sharedTokens + static_cast<size_t>(stageIdx) * copyBytes,
+                          peerOutput + inputTokenIdx * HiddenBytes + copyOffset, static_cast<uint32_t>(copyBytes),
+                          group.control.barrier);
         pending = false;
         progressed = true;
       }
@@ -291,15 +297,21 @@ MSCCLPP_DEVICE_INLINE void loadIntraDomainTokens(int ownerRank, const IntraDomai
 
 // Gather intra-domain expert outputs over TMA in StageSlots-sized rounds and accumulate FP32 into tokenSum.
 template <CombineMode Mode, int Hidden, DispatchDataType DispatchType, int MaxNTopk, int StageSlots,
-          typename OnLastLoadFn>
+          bool Sliced = false, typename OnLastLoadFn>
 MSCCLPP_DEVICE_INLINE void reduceIntraDomainToken(
     mscclpp::f32x8 (&tokenSum)[configCellDiv(Hidden / mscclpp::f32x8::Size, HierarchicalCombineGroupThreads)],
     int ownerRank, const IntraDomainRoute& laneRoute, const void* expertOutput, const Workload& workload,
     const TransportView& transport, const WorkspaceView& workspace, uint32_t flag, float dequantScale,
-    const HierarchicalCombineGroup<StageSlots>& group, OnLastLoadFn&& onLastLoad, bool skipReadyPoll = false) {
+    const HierarchicalCombineGroup<StageSlots>& group, OnLastLoadFn&& onLastLoad, bool skipReadyPoll = false,
+    int vecBegin = 0, int vecCount = Hidden / mscclpp::f32x8::Size) {
   constexpr int NHiddenVectors = Hidden / mscclpp::f32x8::Size;
   constexpr int MaxVectorsPerThread = configCellDiv(NHiddenVectors, HierarchicalCombineGroupThreads);
   constexpr int MaxRounds = configCellDiv(MaxNTopk, StageSlots);
+  constexpr size_t ElemVecBytes = static_cast<size_t>(mscclpp::f32x8::Size) * sizeof(DispatchElementType<DispatchType>);
+  constexpr size_t HiddenBytes = static_cast<size_t>(Hidden) * sizeof(DispatchElementType<DispatchType>);
+  const size_t sliceByteOffset = Sliced ? static_cast<size_t>(vecBegin) * ElemVecBytes : 0;
+  const size_t sliceBytes = Sliced ? static_cast<size_t>(vecCount) * ElemVecBytes : HiddenBytes;
+  const int activeVecCount = Sliced ? vecCount : NHiddenVectors;
   const int laneIdx = getLaneId();
 
   bool active = false;
@@ -311,29 +323,31 @@ MSCCLPP_DEVICE_INLINE void reduceIntraDomainToken(
     nRounds = max(1, configCellDiv(nRoutes, StageSlots));
     if (laneIdx == 0) group.control.nRoutes = nRoutes;
   }
-  zeroVectors(tokenSum);
+  if (!Sliced || group.threadIdx < activeVecCount) {
+    zeroVectors(tokenSum);
+  }
 
   for (int roundIdx = 0; roundIdx < MaxRounds; ++roundIdx) {
     const int routeBegin = roundIdx * StageSlots;
     if (group.warpIdx == 0) {
       const int nStagedTokens = min(StageSlots, max(0, nRoutes - routeBegin));
-      loadIntraDomainTokens<Mode, Hidden, DispatchType, StageSlots>(
+      loadIntraDomainTokens<Mode, Hidden, DispatchType, StageSlots, Sliced>(
           ownerRank, laneRoute, laneIdx, active, compactIdx - routeBegin, nStagedTokens, expertOutput, workload,
-          transport, workspace, flag, group, skipReadyPoll);
+          transport, workspace, flag, group, skipReadyPoll, sliceByteOffset, sliceBytes);
       if (laneIdx == 0 && roundIdx + 1 == nRounds) onLastLoad();
     }
     group.sync();
 
     const int totalRoutes = group.control.nRoutes;
     const int nStagedTokens = min(StageSlots, max(0, totalRoutes - routeBegin));
-    if (nStagedTokens > 0) {
+    if (nStagedTokens > 0 && (!Sliced || group.threadIdx < activeVecCount)) {
 #pragma unroll
       for (int stepIdx = 0; stepIdx < MaxVectorsPerThread; ++stepIdx) {
         const int vectorIdx = group.threadIdx + stepIdx * HierarchicalCombineGroupThreads;
-        if (vectorIdx < NHiddenVectors) {
+        if (vectorIdx < activeVecCount) {
           accumulateHierarchicalVector<Mode, Hidden, DispatchType, StageSlots>(
-              tokenSum[stepIdx], vectorIdx, group.sharedTokens, group.control.routeWeights, nStagedTokens,
-              dequantScale);
+              tokenSum[stepIdx], vectorIdx, group.sharedTokens, group.control.routeWeights, nStagedTokens, dequantScale,
+              sliceBytes);
         }
       }
     }
@@ -344,33 +358,40 @@ MSCCLPP_DEVICE_INLINE void reduceIntraDomainToken(
   }
 }
 
-// Gateway path: reduce local-domain contributions for a paired remote token and write into combineSendBuffer_.
+// Gateway path: reduce local-domain contributions for a paired remote token (or a disjoint hidden slice
+// when Sliced == true) and write directly into combineSendBuffer_.
 template <CombineMode Mode, int Hidden, DispatchDataType DispatchType, int MaxNTopk, int StageSlots,
-          typename LoadReadyFn>
+          bool Sliced = false, typename LoadReadyFn>
 MSCCLPP_DEVICE_INLINE void combineGatewayToken(void* dst, const void* expertOutput, int tokenIdx,
                                                const Workload& workload, const DeviceContext* context,
                                                const TransportView& transport, const Gateway& gateway,
                                                const WorkspaceView& workspace, uint32_t flag, float dequantScale,
                                                const HierarchicalCombineGroup<StageSlots>& group,
-                                               LoadReadyFn&& loadReady, bool skipReadyPoll = false) {
+                                               LoadReadyFn&& loadReady, bool skipReadyPoll = false, int vecBegin = 0,
+                                               int vecCount = Hidden / mscclpp::f32x8::Size) {
   constexpr int NHiddenVectors = Hidden / mscclpp::f32x8::Size;
   constexpr int MaxVectorsPerThread = configCellDiv(NHiddenVectors, HierarchicalCombineGroupThreads);
+  const int activeVecCount = Sliced ? vecCount : NHiddenVectors;
+  const int baseVec = Sliced ? vecBegin : 0;
   const IntraDomainRoute laneRoute =
       group.warpIdx == 0 ? resolveGatewayRoute<Mode>(tokenIdx, getLaneId(), workload, context) : IntraDomainRoute{};
   mscclpp::f32x8 tokenSum[MaxVectorsPerThread];
-  reduceIntraDomainToken<Mode, Hidden, DispatchType, MaxNTopk>(tokenSum, gateway.peerRank(), laneRoute, expertOutput,
-                                                               workload, transport, workspace, flag, dequantScale,
-                                                               group, loadReady, skipReadyPoll);
+  reduceIntraDomainToken<Mode, Hidden, DispatchType, MaxNTopk, StageSlots, Sliced>(
+      tokenSum, gateway.peerRank(), laneRoute, expertOutput, workload, transport, workspace, flag, dequantScale, group,
+      loadReady, skipReadyPoll, vecBegin, vecCount);
 
-  const bool bf16InterDomain = useBf16InterDomainCombine(context->hierarchicalCtx_);
+  if (!Sliced || group.threadIdx < activeVecCount) {
+    const bool bf16InterDomain = useBf16InterDomainCombine(context->hierarchicalCtx_);
 #pragma unroll
-  for (int stepIdx = 0; stepIdx < MaxVectorsPerThread; ++stepIdx) {
-    const int vectorIdx = group.threadIdx + stepIdx * HierarchicalCombineGroupThreads;
-    if (vectorIdx < NHiddenVectors) {
-      if (bf16InterDomain) {
-        static_cast<mscclpp::bf16x8*>(dst)[vectorIdx] = mscclpp::to<mscclpp::bf16x8>(tokenSum[stepIdx]);
-      } else {
-        static_cast<mscclpp::f32x8*>(dst)[vectorIdx] = tokenSum[stepIdx];
+    for (int stepIdx = 0; stepIdx < MaxVectorsPerThread; ++stepIdx) {
+      const int localVecIdx = group.threadIdx + stepIdx * HierarchicalCombineGroupThreads;
+      if (localVecIdx < activeVecCount) {
+        const int globalVecIdx = baseVec + localVecIdx;
+        if (bf16InterDomain) {
+          static_cast<mscclpp::bf16x8*>(dst)[globalVecIdx] = mscclpp::to<mscclpp::bf16x8>(tokenSum[stepIdx]);
+        } else {
+          static_cast<mscclpp::f32x8*>(dst)[globalVecIdx] = tokenSum[stepIdx];
+        }
       }
     }
   }
@@ -1036,10 +1057,14 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
     const WorkspaceView workspace(context->workspace_, context->numRanks_, workload.numExperts_);
     const uint32_t flag = getDispatchFlag(workspace);
     const int nQps = transport.portChannelCtx_->numQpsPerPeer;
-    const int nGatewayBlocks = workload.gatewayStage_ >= GatewayStageCombineStream
-                                   ? (workload.gatewayStage_ - GatewayStageCombineStream + 1)
-                                   : 1;
+    const int waveSplits =
+        (workload.gatewayStage_ & GatewayStageCombineStreamWaveSplitsMask) >> GatewayStageCombineStreamWaveSplitsShift;
+    const int baseGatewayStage = workload.gatewayStage_ & ~GatewayStageCombineStreamWaveSplitsMask;
+    const int nGatewayBlocks =
+        baseGatewayStage >= GatewayStageCombineStream ? (baseGatewayStage - GatewayStageCombineStream + 1) : 1;
     const int nWorkersTotal = static_cast<int>(gridDim.x) - nGatewayBlocks;
+    constexpr int TotalAlignedBlocks = mrcCombineWaveP1AlignedBlocks(Hidden, sizeof(DispatchElementType<DispatchType>));
+    constexpr int VecAlign = mrcCombineWaveP1VecAlign(sizeof(DispatchElementType<DispatchType>));
     const int rawSubWaves =
         hierarchicalCtx.mrcCombineSubWaves_ > 0 ? hierarchicalCtx.mrcCombineSubWaves_ : MrcCombineRawStreamSubWaves;
     CombinePhaseProfileRing* const profRing = hierarchicalCtx.combineProfileRing_;
@@ -1070,7 +1095,7 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
             }
           }
         } else {
-          exchangeMrcCombineDirectStreamNoInline(context, flag, profRec);
+          exchangeMrcCombineDirectStreamNoInline(context, flag, profRec, waveSplits, nWorkersTotal, TotalAlignedBlocks);
         }
       } else if (blockIdx.x == 0 && tid < kGatewayThreads + MaxNumRanks) {
         const int peerIdx = tid - kGatewayThreads;
@@ -1262,31 +1287,58 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
             sendBufFlushed = true;
           }
         };
-        for (int linearIdx = workerIdx; linearIdx < activeSendTokens; linearIdx += nWorkers) {
-          const MrcStreamTokenTarget target =
-              mrcCombineStreamTokenTarget(linearIdx, activeSendTokens, sendQps, rawSubWaves);
-          if (rawSubWaves > 1 && target.subWave > 0) {
-            // Gate Wave 1+ on combineQpReady[target.qp] so Wave 0 gets exclusive NVLink bandwidth.
-            if (group.threadIdx == 0) {
-              while (
-                  !pollEqual<mscclpp::scopeDevice>(hierarchicalCtx.dispatchScratch_->combineQpReady + target.qp, flag)) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                __nanosleep(32);
-#endif
-              }
-            }
+        if (useMrcCombineWaveP1(waveSplits, rawSubWaves, sendQps, activeSendTokens)) {
+          // 2-CTA-per-token wave-pipelined Phase 1 (waveSplits == 2): Stage A packs QPs 0+1
+          // (each CTA handling a disjoint 16B-aligned slice of Hidden, zero inter-CTA sync needed),
+          // release-incrementing combineQpWaveReady[qp * 4] so Gateway Warps 0+1 post immediately
+          // while Stage B packs QPs 2+3 without barriers.
+          const int totalTasks =
+              mrcCombineWaveP1TotalTasks(activeSendTokens, sendQps, nWorkers, TotalAlignedBlocks, waveSplits);
+          for (int linearTask = workerIdx; linearTask < totalTasks; linearTask += nWorkers) {
+            const MrcWaveP1TaskTarget task = mrcCombineWaveP1TaskTarget(linearTask, activeSendTokens, sendQps, nWorkers,
+                                                                        TotalAlignedBlocks, waveSplits);
+            const MrcTokenSlice vecSlice =
+                computeMrcHiddenVecSlice(NHiddenVectors, VecAlign, task.splitIdx, task.numSplits);
+            refreshAllPeersReady();
+            combineGatewayToken<Mode, Hidden, DispatchType, MaxNTopk, StageSlots, /*Sliced=*/true>(
+                sendBase + static_cast<size_t>(task.tokenIdx) * tokenBytes, expertOutput, task.tokenIdx, workload,
+                context, transport, gateway, workspace, flag, dequantScale, group, waitSendBufFlushed, allPeersReady,
+                vecSlice.offset, vecSlice.count);
+            // Join all 512 writers before thread 0 release-signals this slice's owning QP.
             group.sync();
+            if (group.threadIdx == 0) {
+              int* readyCounter =
+                  hierarchicalCtx.dispatchScratch_->combineQpWaveReady + task.qp * MrcCombineRawStreamSubWaves;
+              atomicAddReleaseDevice(readyCounter, 1);
+            }
           }
-          refreshAllPeersReady();
-          combineGatewayToken<Mode, Hidden, DispatchType, MaxNTopk>(
-              sendBase + static_cast<size_t>(target.tokenIdx) * tokenBytes, expertOutput, target.tokenIdx, workload,
-              context, transport, gateway, workspace, flag, dequantScale, group, waitSendBufFlushed, allPeersReady);
-          // Join all 512 writers before thread 0 release-signals this token's owning (QP, sub-wave).
-          group.sync();
-          if (group.threadIdx == 0) {
-            int* readyCounter = hierarchicalCtx.dispatchScratch_->combineQpWaveReady +
-                                target.qp * MrcCombineRawStreamSubWaves + target.subWave;
-            atomicAddReleaseDevice(readyCounter, 1);
+        } else {
+          for (int linearIdx = workerIdx; linearIdx < activeSendTokens; linearIdx += nWorkers) {
+            const MrcStreamTokenTarget target =
+                mrcCombineStreamTokenTarget(linearIdx, activeSendTokens, sendQps, rawSubWaves);
+            if (rawSubWaves > 1 && target.subWave > 0) {
+              // Gate Wave 1+ on combineQpReady[target.qp] so Wave 0 gets exclusive NVLink bandwidth.
+              if (group.threadIdx == 0) {
+                while (!pollEqual<mscclpp::scopeDevice>(hierarchicalCtx.dispatchScratch_->combineQpReady + target.qp,
+                                                        flag)) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                  __nanosleep(32);
+#endif
+                }
+              }
+              group.sync();
+            }
+            refreshAllPeersReady();
+            combineGatewayToken<Mode, Hidden, DispatchType, MaxNTopk>(
+                sendBase + static_cast<size_t>(target.tokenIdx) * tokenBytes, expertOutput, target.tokenIdx, workload,
+                context, transport, gateway, workspace, flag, dequantScale, group, waitSendBufFlushed, allPeersReady);
+            // Join all 512 writers before thread 0 release-signals this token's owning (QP, sub-wave).
+            group.sync();
+            if (group.threadIdx == 0) {
+              int* readyCounter = hierarchicalCtx.dispatchScratch_->combineQpWaveReady +
+                                  target.qp * MrcCombineRawStreamSubWaves + target.subWave;
+              atomicAddReleaseDevice(readyCounter, 1);
+            }
           }
         }
       }

@@ -348,6 +348,9 @@ MSCCLPP_DEVICE_INLINE void combineRankMajorTokens(void* output, const void* expe
 
 #endif  // MSCCLPP_BULK_AVAILABLE
 
+inline constexpr int GatewayStageCombineStreamWaveSplitsShift = 8;
+inline constexpr int GatewayStageCombineStreamWaveSplitsMask = 0x3 << GatewayStageCombineStreamWaveSplitsShift;
+
 template <CombineMode Mode, int Hidden, DispatchDataType DispatchType, int ScaleBlockSize, DispatchLayout Layout,
           int MaxNTopk, typename KernelSelector, bool Hierarchical = false>
 inline void combineHiddenMode(void* output, const void* expertOutput, const int64_t* topkIndices,
@@ -388,8 +391,12 @@ inline void combineHiddenMode(void* output, const void* expertOutput, const int6
             streamWork, numBlocks, streamResidentBlocks, context.numSms_, blockLimit,
             context.hierarchicalCtx_.mrcCombineWorkers_, nGatewayBlocks);
         if (streamWorkers > 0) {
+          const int waveSplits = parseMrcCombineWaveSplits(std::getenv("MSCCLPP_EP_MRC_COMBINE_WAVE_SPLITS"));
+          if (waveSplits < 0) EP_THROW("MSCCLPP_EP_MRC_COMBINE_WAVE_SPLITS must be 0, 1, or 2");
           auto streamWorkload = workload;
-          streamWorkload.gatewayStage_ = GatewayStageCombineStream + (nGatewayBlocks - 1);
+          streamWorkload.gatewayStage_ =
+              (GatewayStageCombineStream + (nGatewayBlocks - 1)) |
+              ((waveSplits << GatewayStageCombineStreamWaveSplitsShift) & GatewayStageCombineStreamWaveSplitsMask);
           streamFunc<<<dim3(streamWorkers + nGatewayBlocks), dim3(CombineSingleGroupNThreads), singleGroupSharedBytes,
                        stream>>>(output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, streamWorkload,
                                  recvBuffer, dispatchRecvBuffer, context.devicePtr_);

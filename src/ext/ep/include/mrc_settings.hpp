@@ -94,6 +94,16 @@ inline int resolveMrcCombineSubWaves(int requested, bool isBf16) {
   return isBf16 ? 1 : 4;
 }
 
+// Wave-pipelined Phase 1 token-slicing factor on SW=1 raw streaming Combine:
+// 0 = off (per-QP unsliced baseline), 1 = default (per-QP unsliced, zero slicing overhead),
+// 2 = 2-way slicing (Stage A packs QPs 0+1 at 2 CTAs/token, Stage B packs QPs 2+3).
+inline int parseMrcCombineWaveSplits(const char* setting) {
+  if (setting == nullptr || std::strcmp(setting, "1") == 0) return 1;
+  if (std::strcmp(setting, "0") == 0) return 0;
+  if (std::strcmp(setting, "2") == 0) return 2;
+  return -1;
+}
+
 // Opt-in zero-overhead %globaltimer Combine phase profiler (0 = off, 1 = on).
 inline int parseMrcCombineProfile(const char* setting) { return parseMrcBinaryFlag(setting); }
 

@@ -363,7 +363,9 @@ MSCCLPP_DEVICE_INLINE uint64_t readCombineGlobalTimerNs() {
 // Tiny payloads (<= 64 KiB) use QP 0 only.
 // Must be called collectively by all MaxQpsPerPeer * WARP_SIZE threads of warps 0..3.
 MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* context, uint32_t flag,
-                                                          CombinePhaseProfileRecord* profRec = nullptr) {
+                                                          CombinePhaseProfileRecord* profRec = nullptr,
+                                                          int waveSplits = 1, int nWorkers = 0,
+                                                          int totalAlignedBlocks = 1) {
   const auto& gateway = context->hierarchicalCtx_;
   const TransportView transport(context);
   const int numChannels = gateway.portChannelCtx_->numQpsPerPeer;
@@ -419,6 +421,7 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* c
   }
 
   if (isQpOwner) {
+    const bool useWaveP1 = useMrcCombineWaveP1(waveSplits, subWaves, sendQps, activeTokens);
     const MrcTokenSlice sendSlice = computeMrcTokenSlice(activeTokens, qp, sendQps);
     const MrcTokenSlice recvSlice = computeMrcTokenSlice(activeRecvTokens, qp, recvQps);
     const int nSendWaves = mrcSubWaveSignalCount(sendSlice, subWaves > 1 ? subWaves : 1);
@@ -428,7 +431,9 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* c
         adapter, qp, sendQps, recvQps, subWaves, dst, src, sendSlice, recvSlice, tokenBytes,
         [&](int sw, int count) {
           int* waveReady = gateway.dispatchScratch_->combineQpWaveReady + qp * MrcCombineRawStreamSubWaves + sw;
-          waitAtLeast<mscclpp::scopeDevice>(waveReady, count);
+          const int waitCount =
+              useWaveP1 ? (count * mrcCombineWaveP1Splits(count, nWorkers, totalAlignedBlocks, waveSplits)) : count;
+          waitAtLeast<mscclpp::scopeDevice>(waveReady, waitCount);
           *waveReady = 0;
           if (subWaves > 1 && sw == 0) {
             // Wave 0 for QP qp is packed; immediately release Wave 1+ workers for QP qp
@@ -577,9 +582,11 @@ static __device__ __noinline__ void exchangeMrcGatewayDirectNoInline(const Devic
   exchangeMrcGatewayDirect(context, dispatch);
 }
 
-static __device__ __noinline__ void exchangeMrcCombineDirectStreamNoInline(
-    const DeviceContext* context, uint32_t flag, CombinePhaseProfileRecord* profRec = nullptr) {
-  exchangeMrcCombineDirectStream(context, flag, profRec);
+static __device__ __noinline__ void exchangeMrcCombineDirectStreamNoInline(const DeviceContext* context, uint32_t flag,
+                                                                           CombinePhaseProfileRecord* profRec = nullptr,
+                                                                           int waveSplits = 1, int nWorkers = 0,
+                                                                           int totalAlignedBlocks = 1) {
+  exchangeMrcCombineDirectStream(context, flag, profRec, waveSplits, nWorkers, totalAlignedBlocks);
 }
 
 static __device__ __noinline__ void exchangeMrcCombineCodecDirectNoInline(const DeviceContext* context, uint32_t flag) {

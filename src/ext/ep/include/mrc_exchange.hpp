@@ -291,6 +291,94 @@ mrcCombineStreamTokenTarget(int linearIdx, int activeTokens, int numQps, int num
   return {-1, 0, 0};
 }
 
+// Configurable wave-pipelined Phase 1 helpers for SW=1 raw streaming Combine:
+// - waveSplits in {0, 1}: unsliced 1-whole-token-per-CTA path with independent per-QP ready counters.
+// - waveSplits == 2: 2-CTA-per-token slicing (Stage A packs QPs 0+1, Stage B packs QPs 2+3; each CTA
+//   handles a disjoint 16-byte-aligned slice of Hidden with zero inter-CTA sync).
+inline constexpr int MrcCombineWaveP1MaxSplits = 2;
+
+MSCCLPP_HOST_DEVICE_INLINE constexpr int mrcCombineWaveP1VecAlign(size_t elemBytes) {
+  const size_t vecBytes = 8 * elemBytes;
+  return (vecBytes == 0 || vecBytes >= 16) ? 1 : static_cast<int>(16 / vecBytes);
+}
+
+MSCCLPP_HOST_DEVICE_INLINE constexpr int mrcCombineWaveP1AlignedBlocks(int hidden, size_t elemBytes) {
+  if (hidden <= 0 || (hidden % 8) != 0) return 1;
+  const int nHiddenVectors = hidden / 8;
+  const int vecAlign = mrcCombineWaveP1VecAlign(elemBytes);
+  if (vecAlign <= 0 || (nHiddenVectors % vecAlign) != 0) return 1;
+  const int blocks = nHiddenVectors / vecAlign;
+  return blocks > 0 ? blocks : 1;
+}
+
+MSCCLPP_HOST_DEVICE_INLINE constexpr bool useMrcCombineWaveP1(int waveSplits, int subWaves, int sendQps,
+                                                              int activeTokens) {
+  return waveSplits > 1 && subWaves == 1 && sendQps > 1 && activeTokens > 0;
+}
+
+MSCCLPP_HOST_DEVICE_INLINE constexpr int mrcCombineWaveP1Splits(int qpTokenCount, int nWorkers, int totalAlignedBlocks,
+                                                                int maxSplits = MrcCombineWaveP1MaxSplits) {
+  if (qpTokenCount <= 0 || nWorkers <= 0 || totalAlignedBlocks <= 1 || maxSplits <= 1) return 1;
+  int splits = nWorkers / qpTokenCount;
+  if (splits < 1) splits = 1;
+  if (splits > maxSplits) splits = maxSplits;
+  if (splits > totalAlignedBlocks) splits = totalAlignedBlocks;
+  return splits;
+}
+
+MSCCLPP_HOST_DEVICE_INLINE constexpr MrcTokenSlice computeMrcHiddenVecSlice(int nHiddenVectors, int vecAlign,
+                                                                            int splitIdx, int numSplits) {
+  if (numSplits <= 1) return splitIdx == 0 ? MrcTokenSlice{0, nHiddenVectors} : MrcTokenSlice{nHiddenVectors, 0};
+  if (splitIdx < 0 || splitIdx >= numSplits) return {nHiddenVectors, 0};
+  const int align = vecAlign > 0 ? vecAlign : 1;
+  const int totalBlocks = nHiddenVectors / align;
+  const int base = totalBlocks / numSplits;
+  const int rem = totalBlocks % numSplits;
+  const int blockCount = base + (splitIdx < rem ? 1 : 0);
+  const int blockBegin = splitIdx * base + (splitIdx < rem ? splitIdx : rem);
+  return {blockBegin * align, blockCount * align};
+}
+
+struct MrcWaveP1TaskTarget {
+  int tokenIdx;
+  int qp;
+  int splitIdx;
+  int numSplits;
+};
+
+MSCCLPP_HOST_DEVICE_INLINE constexpr int mrcCombineWaveP1TotalTasks(int activeTokens, int sendQps, int nWorkers,
+                                                                    int totalAlignedBlocks,
+                                                                    int maxSplits = MrcCombineWaveP1MaxSplits) {
+  if (activeTokens <= 0 || sendQps <= 0) return 0;
+  int total = 0;
+  for (int q = 0; q < sendQps; ++q) {
+    const MrcTokenSlice qpSlice = computeMrcTokenSlice(activeTokens, q, sendQps);
+    if (qpSlice.count <= 0) continue;
+    total += qpSlice.count * mrcCombineWaveP1Splits(qpSlice.count, nWorkers, totalAlignedBlocks, maxSplits);
+  }
+  return total;
+}
+
+// Exact bijection mapping linearTask in [0, totalTasks) to (tokenIdx, qp, splitIdx, numSplits)
+// in QP-major order so all worker CTAs pack QP 0 first, then QP 1, QP 2, QP 3.
+MSCCLPP_HOST_DEVICE_INLINE constexpr MrcWaveP1TaskTarget mrcCombineWaveP1TaskTarget(
+    int linearTask, int activeTokens, int sendQps, int nWorkers, int totalAlignedBlocks,
+    int maxSplits = MrcCombineWaveP1MaxSplits) {
+  if (activeTokens <= 0 || sendQps <= 0 || linearTask < 0) return {-1, 0, 0, 1};
+  int rem = linearTask;
+  for (int q = 0; q < sendQps; ++q) {
+    const MrcTokenSlice qpSlice = computeMrcTokenSlice(activeTokens, q, sendQps);
+    if (qpSlice.count <= 0) continue;
+    const int splits = mrcCombineWaveP1Splits(qpSlice.count, nWorkers, totalAlignedBlocks, maxSplits);
+    const int qpTasks = qpSlice.count * splits;
+    if (rem < qpTasks) {
+      return {qpSlice.offset + rem / splits, q, rem % splits, splits};
+    }
+    rem -= qpTasks;
+  }
+  return {-1, 0, 0, 1};
+}
+
 // Sub-wave pipelined streaming Combine lane: posts sub-wave 0 via RDMA WRITE (no signal)
 // as soon as sub-wave 0 tokens are packed, then posts sub-wave 1 via RDMA WRITE_WITH_IMM
 // once sub-wave 1 is packed. Receiver still waits once per QP (RC in-order delivery).
