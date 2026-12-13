@@ -408,13 +408,13 @@ struct GpuNetIoImmediateDeviceHandle {
     }
   }
 
-  template <auto Mode>
-  MSCCLPP_DEVICE_INLINE void write(const GpuNetIoMemoryDeviceHandle& dst, uint64_t dstOffset,
+  template <auto Mode, bool WaitBlueFlameSource = true>
+  MSCCLPP_DEVICE_INLINE bool write(const GpuNetIoMemoryDeviceHandle& dst, uint64_t dstOffset,
                                    const GpuNetIoMemoryDeviceHandle& src, uint64_t srcOffset, uint64_t size,
                                    bool notify, uint32_t controlImmediate = 0) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
     immediateRequire(size <= UINT32_MAX, "Immediate WRITE exceeds one work request");
-    if (!notify && size == 0) return;
+    if (!notify && size == 0) return false;
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
     const uint64_t sqLimit = sendSqBackpressureLimit(q->sq_wqe_num, q->cq_sq.cqe_num);
     if (q->sq_rsvd_index - q->cq_sq.cqe_ci >= sqLimit) flushQp(q, 100000000, /*forcePublish=*/true);
@@ -422,32 +422,57 @@ struct GpuNetIoImmediateDeviceHandle {
         controlImmediate ? controlImmediate : (notify ? static_cast<uint32_t>(++counters[1] & sequenceMask) : 0);
     const auto index = doca_gpu_dev_verbs_reserve_wq_slots<sharing, DOCA_GPUNETIO_VERBS_QP_SQ, false>(q, 1);
     auto* globalWqe = doca_gpu_dev_verbs_get_wqe_ptr(q, index);
+    const uint32_t bytes = static_cast<uint32_t>(size);
+    const bool isInline = bytes > 0 && bytes <= 16 && bytes % 4 == 0 && (src.addr + srcOffset) % 4 == 0;
+    const int mirrorEnd = isInline ? 8 : (bytes == 0 ? 4 : 6);
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
     const uint32_t slot = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
-    if (size <= 512 * 1024 && slot < 32) {
+    if (slot < 32) {
       static_assert(sizeof(GpuNetIoWqeSlot) == sizeof(doca_gpu_dev_verbs_wqe));
       __shared__ GpuNetIoWqeSlot slots[32];
       auto* staged = reinterpret_cast<doca_gpu_dev_verbs_wqe*>(slots[slot].storage);
-      prepare(q, staged, index, dst.addr + dstOffset, dst.key, src.addr + srcOffset, src.key,
-              static_cast<uint32_t>(size), notify, sequence);
+      prepare(q, staged, index, dst.addr + dstOffset, dst.key, src.addr + srcOffset, src.key, bytes, notify, sequence);
       auto* d = reinterpret_cast<uint64_t*>(globalWqe);
       auto* s = reinterpret_cast<uint64_t*>(staged);
-      for (int segment = 0; segment < 8; segment += 2) doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
+      for (int segment = 0; segment < mirrorEnd; segment += 2)
+        doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
       asm volatile("" ::: "memory");
       doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
       bulkFence();
       doca_gpu_dev_verbs_submit_bf<sharing, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>(q, index + 1, staged);
       bulkStoreCommit();
-      bulkStoreWaitSource();
-      return;
+      if constexpr (WaitBlueFlameSource) {
+        bulkStoreWaitSource();
+        return false;
+      } else {
+        return true;
+      }
     }
 #endif
-    prepare(q, globalWqe, index, dst.addr + dstOffset, dst.key, src.addr + srcOffset, src.key,
-            static_cast<uint32_t>(size), notify, sequence);
+    doca_gpu_dev_verbs_wqe localWqe;
+    prepare(q, &localWqe, index, dst.addr + dstOffset, dst.key, src.addr + srcOffset, src.key, bytes, notify, sequence);
+    auto* d = reinterpret_cast<uint64_t*>(globalWqe);
+    auto* s = reinterpret_cast<uint64_t*>(&localWqe);
+    for (int segment = 0; segment < mirrorEnd; segment += 2) doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
     asm volatile("" ::: "memory");
     doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
     doca_gpu_dev_verbs_submit_db<sharing, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT,
                                  DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
+    return false;
+  }
+
+  template <auto Mode>
+  MSCCLPP_DEVICE_INLINE void writeAndFlush(const GpuNetIoMemoryDeviceHandle& dst, uint64_t dstOffset,
+                                           const GpuNetIoMemoryDeviceHandle& src, uint64_t srcOffset, uint64_t size,
+                                           bool notify, int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
+    acknowledgeReceived();
+    [[maybe_unused]] const bool bfPending =
+        write<Mode, /*WaitBlueFlameSource=*/false>(dst, dstOffset, src, srcOffset, size, notify);
+    flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
+#if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
+    if (bfPending) bulkStoreWaitSource();
+#endif
   }
 
   MSCCLPP_DEVICE_INLINE bool useCompact(const GpuNetIoMemoryDeviceHandle& dst, uint64_t offset, int64_t delta) const {
@@ -520,9 +545,16 @@ struct GpuNetIoImmediateDeviceHandle {
     flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
   }
 #else
-  template <auto Mode>
-  MSCCLPP_DEVICE_INLINE void write(const GpuNetIoMemoryDeviceHandle&, uint64_t, const GpuNetIoMemoryDeviceHandle&,
+  template <auto Mode, bool WaitBlueFlameSource = true>
+  MSCCLPP_DEVICE_INLINE bool write(const GpuNetIoMemoryDeviceHandle&, uint64_t, const GpuNetIoMemoryDeviceHandle&,
                                    uint64_t, uint64_t, bool, uint32_t = 0) {
+    immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
+    return false;
+  }
+  template <auto Mode>
+  MSCCLPP_DEVICE_INLINE void writeAndFlush(const GpuNetIoMemoryDeviceHandle&, uint64_t,
+                                           const GpuNetIoMemoryDeviceHandle&, uint64_t, uint64_t, bool,
+                                           int64_t = 100000000) {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
   }
   template <auto Mode>

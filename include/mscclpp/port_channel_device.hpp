@@ -698,8 +698,8 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void putWithSignalAndFlush(uint64_t dstOffset, uint64_t srcOffset, uint64_t size,
                                                    int64_t maxSpinCount = 100000000) {
-    putWithSignal<Mode>(dstOffset, srcOffset, size);
-    flush<Mode>(maxSpinCount);
+    validate(dstOffset, srcOffset, size);
+    immediate_.writeAndFlush<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, true, maxSpinCount);
   }
   /// Put, signal and flush using the same offset in each region.
   template <Concurrency Mode = Concurrency::Exclusive>
