@@ -106,7 +106,8 @@ class MscclppEPComm:
             self.quant.format == ep.DispatchDataType.FP8_E4M3_STATIC
             and self.quant.input_mode == ep.QuantConfig.InputMode.PREQUANTIZED
         ):
-            q_fp8 = quantize_fp8_static(inputs, self.quant.scale)
+            dispatch_scale = self.quant.scale[0] if isinstance(self.quant.scale, tuple) else self.quant.scale
+            q_fp8 = quantize_fp8_static(inputs, dispatch_scale)
             self.dispatch_input = self._update_inplace(self.dispatch_input, q_fp8)
             self.dispatch_quant = None
         else:
@@ -140,10 +141,19 @@ class MscclppEPComm:
 
         self.quant = _build_quant_config(config, ep)
         self.group = mscclpp.CommGroup(torch_group=dist.group.WORLD)
-        if self.group.nranks_per_ipc_domain != world:
+        cross_domain = self.group.nranks_per_ipc_domain != world
+        if cross_domain and not (self.mode == "latency" and self.layout == "rank_major"):
             raise RuntimeError(
-                f"MSCCL++ EP requires one IPC/MNNVL domain ({self.group.nranks_per_ipc_domain}/{world} ranks)"
+                f"MSCCL++ {self.mode} {self.layout} EP requires one IPC/MNNVL domain "
+                f"({self.group.nranks_per_ipc_domain}/{world} ranks)"
             )
+        hierarchical_options: dict[str, Any] = {}
+        if config.qps_per_peer is not None:
+            hierarchical_options["qps_per_peer"] = config.qps_per_peer
+        if config.n_tokens_per_chunk is not None:
+            hierarchical_options["n_tokens_per_chunk"] = config.n_tokens_per_chunk
+        if config.combine_inter_domain_dtype == "bf16":
+            hierarchical_options["combine_inter_domain_dtype"] = torch.bfloat16
         self.comm = ep.MoECommunicator(
             ep.MoECommunicatorConfig(
                 comm=self.group,
@@ -157,6 +167,7 @@ class MscclppEPComm:
                 combine_mode=getattr(ep.CombineMode, self.combine_mode_name.upper()),
                 quant=self.quant,
                 num_blocks=config.comm_blocks,
+                **hierarchical_options,
             )
         )
         if not self.comm.is_available():
@@ -173,18 +184,22 @@ class MscclppEPComm:
                 self.num_recv_tokens = _received_tokens(topk_ids, rank, world, config.experts_per_rank)
 
         multinode = config.gpus_per_node < world
+        transport = "cuda_ipc_gpunetio" if cross_domain else ("cuda_ipc_mnnvl" if multinode else "cuda_ipc")
         self._meta = {
             "communication_backend": "mscclpp-ep",
             "mscclpp_version": mscclpp.__version__,
             "ipc_domain_ranks": self.group.nranks_per_ipc_domain,
-            "communication_transport": "cuda_ipc_mnnvl" if multinode else "cuda_ipc",
+            "communication_transport": transport,
             "communication_mode": self.mode,
             "dispatch_layout": self.layout,
             "combine_mode": self.combine_mode_name,
             "dispatch_dtype": config.dispatch_dtype,
             "combine_dtype": config.combine_dtype,
+            "combine_inter_domain_dtype": config.combine_inter_domain_dtype,
             "fp8_input_mode": config.fp8_input_mode,
             "comm_blocks": config.comm_blocks,
+            "qps_per_peer": config.qps_per_peer,
+            "n_tokens_per_chunk": config.n_tokens_per_chunk,
         }
         if getattr(self.comm, "num_blocks", None) is not None:
             self._meta["num_blocks"] = self.comm.num_blocks

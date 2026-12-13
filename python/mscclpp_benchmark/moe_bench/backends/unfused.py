@@ -29,6 +29,8 @@ def simulated_gemm_output(
 ) -> Any:
     """Simulate downstream expert GEMM output: identity for BF16; dequantize for FP8 / MXFP8."""
     scale = getattr(quant, "scale", None)
+    if isinstance(scale, tuple):
+        scale = scale[0]
     bscales = block_scales if block_scales is not None else getattr(quant, "block_scales", None)
     if dispatch_dtype == "bf16" and scale is None and bscales is None:
         return tokens
