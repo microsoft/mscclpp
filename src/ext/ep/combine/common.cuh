@@ -25,6 +25,8 @@ constexpr int DirectSendMaxNWorkers = WARP_SIZE;
 constexpr int HierarchicalCombineNWarpGroups = 2;
 constexpr int HierarchicalCombineGroupWarps = CombineNWarps / HierarchicalCombineNWarpGroups;
 constexpr int HierarchicalCombineGroupThreads = HierarchicalCombineGroupWarps * WARP_SIZE;
+constexpr int CombineSingleGroupNWarps = HierarchicalCombineGroupWarps;
+constexpr int CombineSingleGroupNThreads = HierarchicalCombineGroupThreads;
 static_assert(CombineNWarps % HierarchicalCombineNWarpGroups == 0);
 
 MSCCLPP_HOST_DEVICE_INLINE size_t directSendControlBytes(int nLocalExperts) {
@@ -92,6 +94,33 @@ MSCCLPP_HOST_DEVICE_INLINE constexpr int hierarchicalCombineGroupStageSlots() {
     --nSlots;
   }
   return nSlots;
+}
+
+template <int Hidden, DispatchDataType DispatchType, int MaxNTopk>
+MSCCLPP_HOST_DEVICE_INLINE constexpr int hierarchicalCombineSingleGroupStageSlots() {
+  static_assert(MaxNTopk == 8 || MaxNTopk == MaxNumTopk);
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  constexpr size_t StaticSharedHeadroomBytes = 8 * 1024;
+#else
+  constexpr size_t StaticSharedHeadroomBytes = 0;
+#endif
+  constexpr size_t MaxGroupBytes = OptimizedDynamicSharedMemoryBytes - StaticSharedHeadroomBytes;
+  int nSlots = MaxNTopk;
+  while (nSlots > 1 &&
+         configAlign<size_t>(static_cast<size_t>(nSlots) * Hidden * sizeof(DispatchElementType<DispatchType>) +
+                                 sizeof(HierarchicalCombineGroupControl<MaxNTopk>),
+                             BufferAlignmentBytes) > MaxGroupBytes) {
+    --nSlots;
+  }
+  return nSlots;
+}
+
+template <int Hidden, DispatchDataType DispatchType, int MaxNTopk>
+MSCCLPP_HOST_DEVICE_INLINE constexpr size_t combineSingleGroupSharedBytes() {
+  constexpr int StageSlots = hierarchicalCombineSingleGroupStageSlots<Hidden, DispatchType, MaxNTopk>();
+  constexpr size_t SharedBytes = hierarchicalCombineGroupSharedBytesForSlots<Hidden, DispatchType, StageSlots>();
+  static_assert(SharedBytes <= OptimizedDynamicSharedMemoryBytes);
+  return SharedBytes;
 }
 
 template <int Hidden, DispatchDataType DispatchType, int MaxNTopk>
@@ -343,9 +372,82 @@ inline void combineHiddenMode(void* output, const void* expertOutput, const int6
   const int blockLimit = staged ? parseMrcWorkerBlocks(std::getenv("MSCCLPP_EP_MRC_WORKER_BLOCKS")) : 0;
   if (blockLimit < 0) EP_THROW("MSCCLPP_EP_MRC_WORKER_BLOCKS must be an integer in [1,128]");
   EP_HOST_ASSERT(residentBlocks > 0 && (staged || residentBlocks >= numBlocks));
+  if constexpr (Hierarchical) {
+    if (staged && context.hierarchicalCtx_.mrcFused_) {
+      const size_t singleGroupSharedBytes = combineSingleGroupSharedBytes<Hidden, DispatchType, MaxNTopk>();
+      if (context.hierarchicalCtx_.mrcCombineStream_) {
+        auto streamFunc = KernelSelector::template getStream<Hidden, DispatchType, ScaleBlockSize, Layout, MaxNTopk>();
+        static thread_local KernelConfigCache streamConfig;
+        const int streamResidentBlocks =
+            configureKernel(streamFunc, CombineSingleGroupNThreads, singleGroupSharedBytes, context, streamConfig);
+        const int streamWork = std::max(workload.numTokens_, workload.maxTokensPerRank_);
+        const int nGatewayBlocks = fusedCombineStreamGatewayBlocks(context.hierarchicalCtx_.mrcCombineCodec_,
+                                                                   context.hierarchicalCtx_.mrcNumQpsPerPeer_,
+                                                                   streamResidentBlocks, context.numSms_);
+        const int streamWorkers = fusedCombineCoResidentWorkersForGateways(
+            streamWork, numBlocks, streamResidentBlocks, context.numSms_, blockLimit,
+            context.hierarchicalCtx_.mrcCombineWorkers_, nGatewayBlocks);
+        if (streamWorkers > 0) {
+          auto streamWorkload = workload;
+          streamWorkload.gatewayStage_ = GatewayStageCombineStream + (nGatewayBlocks - 1);
+          streamFunc<<<dim3(streamWorkers + nGatewayBlocks), dim3(CombineSingleGroupNThreads), singleGroupSharedBytes,
+                       stream>>>(output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, streamWorkload,
+                                 recvBuffer, dispatchRecvBuffer, context.devicePtr_);
+          MSCCLPP_CUDATHROW(cudaGetLastError());
+          return;
+        }
+      }
+      auto singleGroupFunc =
+          KernelSelector::template getSingleGroup<Hidden, DispatchType, ScaleBlockSize, Layout, MaxNTopk>();
+      static thread_local KernelConfigCache singleGroupConfig;
+      const int singleResidentBlocks = configureKernel(singleGroupFunc, CombineSingleGroupNThreads,
+                                                       singleGroupSharedBytes, context, singleGroupConfig);
+      // Stage A: fused control + 1-group/CTA remote_reduce (8 stage slots = 1 TMA round, up to 128 worker SMs).
+      const int remoteBlocks = fusedCombineControlRemoteBlocks(workload.maxTokensPerRank_, 1, numBlocks + 1,
+                                                               singleResidentBlocks, context.numSms_, blockLimit);
+      auto remoteWorkload = workload;
+      remoteWorkload.gatewayStage_ = GatewayStageCombineControlRemoteReduce;
+      singleGroupFunc<<<dim3(remoteBlocks), dim3(CombineSingleGroupNThreads), singleGroupSharedBytes, stream>>>(
+          output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, remoteWorkload, recvBuffer,
+          dispatchRecvBuffer, context.devicePtr_);
+      MSCCLPP_CUDATHROW(cudaGetLastError());
+
+      // Stage B/C: either co-resident direct-fused (CTA 0 RDMA exchange + CTAs 1..coResidentLocalBlocks local_finish)
+      // or separate uncontended RDMA exchange followed by local_finish.
+      const int coResidentLocalBlocks =
+          context.hierarchicalCtx_.mrcDirectFused_
+              ? fusedCombineCoResidentWorkers(workload.numTokens_, numBlocks, singleResidentBlocks, context.numSms_,
+                                              blockLimit, context.hierarchicalCtx_.mrcCombineWorkers_)
+              : 0;
+      if (coResidentLocalBlocks > 0) {
+        auto fusedWorkload = workload;
+        fusedWorkload.gatewayStage_ = GatewayStageCombineExchangeLocalFinish;
+        const int launchBlocks = coResidentLocalBlocks + 1;
+        singleGroupFunc<<<dim3(launchBlocks), dim3(CombineSingleGroupNThreads), singleGroupSharedBytes, stream>>>(
+            output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, fusedWorkload, recvBuffer,
+            dispatchRecvBuffer, context.devicePtr_);
+        MSCCLPP_CUDATHROW(cudaGetLastError());
+      } else {
+        const int localBlocks = fusedCombineFinalizeBlocks(workload.numTokens_, numBlocks, singleResidentBlocks,
+                                                           context.numSms_, blockLimit);
+        launchMrcGatewayExchange(context, false, stream);
+        auto localWorkload = workload;
+        localWorkload.gatewayStage_ = GatewayStageCombineLocalFinish;
+        singleGroupFunc<<<dim3(localBlocks), dim3(CombineSingleGroupNThreads), singleGroupSharedBytes, stream>>>(
+            output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, localWorkload, recvBuffer,
+            dispatchRecvBuffer, context.devicePtr_);
+        MSCCLPP_CUDATHROW(cudaGetLastError());
+      }
+      return;
+    }
+  }
+  const bool fuseExchangeAndLocal = staged && context.hierarchicalCtx_.mrcDirectFused_ && residentBlocks > 1;
   for (int stage = 0; stage < (staged ? 5 : 1); ++stage) {
-    if (staged && stage == 2) {
+    if (staged && stage == 2 && !fuseExchangeAndLocal) {
       launchMrcGatewayExchange(context, false, stream);
+      continue;
+    }
+    if (staged && stage == 3 && fuseExchangeAndLocal) {
       continue;
     }
     if (staged && stage == 4) {
@@ -354,10 +456,18 @@ inline void combineHiddenMode(void* output, const void* expertOutput, const int6
     }
     auto launchWorkload = workload;
     if (staged) launchWorkload.gatewayStage_ = stage;
-    const int launchBlocks = staged ? stagedGatewayBlocks(false, stage, workload.numTokens_, workload.maxTokensPerRank_,
-                                                          HierarchicalCombineNWarpGroups, numBlocks, residentBlocks,
-                                                          context.numSms_, blockLimit)
-                                    : numBlocks;
+    int launchBlocks = staged ? stagedGatewayBlocks(false, stage == 2 ? 3 : stage, workload.numTokens_,
+                                                    workload.maxTokensPerRank_, HierarchicalCombineNWarpGroups,
+                                                    numBlocks, residentBlocks, context.numSms_, blockLimit)
+                              : numBlocks;
+    if (staged && stage == 2 && fuseExchangeAndLocal) {
+      // Reserve CTA 0 for RDMA exchange and cap local CTAs to residentBlocks - 1 so all CTAs are co-resident.
+      int localBlocks = std::min(launchBlocks, residentBlocks - 1);
+      if (context.hierarchicalCtx_.mrcCombineWorkers_ > 0) {
+        localBlocks = std::min(localBlocks, context.hierarchicalCtx_.mrcCombineWorkers_);
+      }
+      launchBlocks = localBlocks + 1;
+    }
     combineFunc<<<dim3(launchBlocks), dim3(CombineNThreads), sharedBytes, stream>>>(
         output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, launchWorkload, recvBuffer,
         dispatchRecvBuffer, context.devicePtr_);

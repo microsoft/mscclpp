@@ -283,6 +283,160 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirect(const DeviceContext* context
   }
 }
 
+// Pipelined streaming Combine direct exchange: splits each active QP lane q into
+// subWaves (1, 2, or 4) contiguous sub-waves, posting RDMA WRITE_WITH_IMM as soon
+// as each sub-wave's tokens are packed and release-publishing qpSignals[q] = 1..subWaves
+// on each sub-wave arrival so worker CTAs overlap finalization behind RDMA.
+// Drains deferred SQ CQEs at Combine entry (hidden inside the ~19 us startBar + Phase 1
+// NVLink pack window) and removes flush from the Combine exit critical path.
+// Tiny payloads (<= 64 KiB) use QP 0 only.
+MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* context, uint32_t flag) {
+  const auto& gateway = context->hierarchicalCtx_;
+  const TransportView transport(context);
+  const int numChannels = gateway.portChannelCtx_->numQpsPerPeer;
+  const int lane = static_cast<int>(threadIdx.x);
+  if (lane < numChannels) {
+    MrcDirectGatewayAdapter adapter{gateway.portChannelCtx_->mrcChannels + gateway.gatewayRank_ * numChannels,
+                                    numChannels};
+    // Drain any deferred SQ CQEs from the previous Dispatch + previous Combine at t = 0,
+    // 100% overlapped behind workers' startBar + Phase 1 NVLink TMA loads, then release-signal
+    // combineSendBufFlushedFlag so workers can safely overwrite combineSendBuffer_ even on
+    // back-to-back Combine calls.
+    adapter.flush(lane);
+    __syncwarp((1u << numChannels) - 1u);
+    if (lane == 0) {
+      atomicStore<uint32_t, scopeDevice>(&gateway.dispatchScratch_->combineSendBufFlushedFlag, flag,
+                                         memoryOrderRelease);
+    }
+    const size_t tokenBytes =
+        mrcCombineWireTokenBytes(gateway.hidden_, gateway.combineInterDomainDtype_ == DataType::BFLOAT16);
+    const int subWaves = gateway.mrcCombineSubWaves_ > 0 ? gateway.mrcCombineSubWaves_ : MrcCombineRawStreamSubWaves;
+    const int rawTokens = *gateway.nIncomingTokens_;
+    const int activeTokens =
+        rawTokens < 0 ? 0 : (rawTokens > gateway.maxTokensPerRank_ ? gateway.maxTokensPerRank_ : rawTokens);
+    const int rawRecvTokens = gateway.dispatchScratch_->nRemoteTokens;
+    const int activeRecvTokens =
+        rawRecvTokens < 0 ? 0 : (rawRecvTokens > gateway.maxTokensPerRank_ ? gateway.maxTokensPerRank_ : rawRecvTokens);
+    const int sendQps = effectiveMrcDirectQps(static_cast<size_t>(activeTokens) * tokenBytes, numChannels);
+    const int recvQps = effectiveMrcDirectQps(static_cast<size_t>(activeRecvTokens) * tokenBytes, numChannels);
+    const int activeSendLanes = activeTokens < sendQps ? activeTokens : sendQps;
+    const MrcTokenSlice sendSlice = computeMrcTokenSlice(activeTokens, lane, sendQps);
+    const MrcTokenSlice recvSlice = computeMrcTokenSlice(activeRecvTokens, lane, recvQps);
+    const int nSendWaves = mrcSubWaveSignalCount(sendSlice, subWaves > 1 ? subWaves : 1);
+    const size_t dst = transport.symmetricOffset(gateway.combineRecvBuffer_);
+    const size_t src = transport.symmetricOffset(gateway.combineSendBuffer_);
+    exchangeMrcDirectMultiSubWaveStreamLaneAsymRuntime(
+        adapter, lane, sendQps, recvQps, subWaves, dst, src, sendSlice, recvSlice, tokenBytes,
+        [&](int sw, int count) {
+          waitAtLeast<mscclpp::scopeDevice>(
+              gateway.dispatchScratch_->combineQpWaveReady + lane * MrcCombineRawStreamSubWaves + sw, count);
+          if (subWaves == 1 && activeSendLanes > 1 && lane < activeSendLanes) {
+            // Reconverge active QP lanes before postMrcDirectSlice so all QPs share one
+            // warp-converged fence.sc.sys + BlueFlame submit instead of serializing 4x.
+            __syncwarp((1u << activeSendLanes) - 1u);
+          }
+        },
+        [&](int q, int sw) {
+          if (sw + 1 == nSendWaves) {
+            // Release Phase 2 workers and CTA 0 ipcW only AFTER all active QPs finish BlueFlame
+            // posting so neither NVLink TMA thundering-herd traffic nor CTA 0 sys-scope IPC polls
+            // contend with fence.sc.sys + PCIe BAR MMIO submission.
+            __syncwarp((1u << sendQps) - 1u);
+            if (q == 0) {
+              atomicStore<uint32_t, scopeDevice>(&gateway.dispatchScratch_->combineRdmaPostedFlag, flag,
+                                                 memoryOrderRelease);
+            }
+          }
+        },
+        [&](int q, int waveDone) {
+          atomicStore<uint64_t, scopeDevice>(gateway.combineControl_->qpSignals + q, static_cast<uint64_t>(waveDone),
+                                             memoryOrderRelease);
+        },
+        MrcDirectMaxWqeBytes, /*deferFlush=*/true);
+  }
+}
+
+// Keep DOCA GPUNetIO register usage isolated from multi-CTA fused combine workers.
+// Runs on Warp 0 only inside warp-specialized CTA 0 (no __syncthreads(), no cross-QP __syncwarp()).
+// Splits each active QP lane q into MrcCombineStreamSubWaves (2) contiguous EPC-C-EX16 sub-frames:
+// sub-wave 0 fires via RDMA WRITE (no signal) immediately after Wave 1 (~16 tokens/QP across ALL 4 QPs),
+// saturating the NIC ~6-10 us earlier; sub-wave 1 fires via RDMA WRITE_WITH_IMM once Wave 2 completes.
+// Receiver still waits once per QP (RC in-order delivery). Tiny batches (<= 64 KiB raw) use QP 0 only.
+MSCCLPP_DEVICE_INLINE void exchangeMrcCombineCodecDirect(const DeviceContext* context, uint32_t flag) {
+  const auto& gateway = context->hierarchicalCtx_;
+  const TransportView transport(context);
+  const int numChannels = gateway.portChannelCtx_->numQpsPerPeer;
+  const int lane = static_cast<int>(threadIdx.x);
+  if (lane < numChannels) {
+    const size_t rawTokenBytes = static_cast<size_t>(gateway.hidden_) * sizeof(float);
+    const int rawTokens = *gateway.nIncomingTokens_;
+    const int activeSendTokens =
+        rawTokens < 0 ? 0 : (rawTokens > gateway.maxTokensPerRank_ ? gateway.maxTokensPerRank_ : rawTokens);
+    const int rawRecvTokens = gateway.dispatchScratch_->nRemoteTokens;
+    const int activeRecvTokens =
+        rawRecvTokens < 0 ? 0 : (rawRecvTokens > gateway.maxTokensPerRank_ ? gateway.maxTokensPerRank_ : rawRecvTokens);
+    const int sendQps = effectiveMrcDirectQps(static_cast<size_t>(activeSendTokens) * rawTokenBytes, numChannels);
+    const int recvQps = effectiveMrcDirectQps(static_cast<size_t>(activeRecvTokens) * rawTokenBytes, numChannels);
+    const size_t subSlotCap = static_cast<size_t>(gateway.combineCodecFrameCap_);
+    MrcDirectGatewayAdapter adapter{gateway.portChannelCtx_->mrcChannels + gateway.gatewayRank_ * numChannels,
+                                    numChannels};
+    const size_t dst = transport.symmetricOffset(gateway.combineRecvBuffer_);
+    const size_t src = transport.symmetricOffset(gateway.combineSendBuffer_);
+    if (lane < sendQps) {
+      const MrcTokenSlice tokenSlice = computeMrcTokenSlice(activeSendTokens, lane, sendQps);
+      const MrcTokenSlice sub0 = computeMrcSubWaveSlice(tokenSlice, 0, MrcCombineStreamSubWaves);
+      const MrcTokenSlice sub1 = computeMrcSubWaveSlice(tokenSlice, 1, MrcCombineStreamSubWaves);
+      const int slot0 = lane * MrcCombineStreamSubWaves;
+      const int slot1 = slot0 + 1;
+      auto* sendBase = static_cast<uint8_t*>(gateway.combineSendBuffer_);
+      if (sub0.count > 0 && sub1.count > 0) {
+        waitAtLeast<mscclpp::scopeDevice>(gateway.dispatchScratch_->combineQpReady + lane, sub0.count);
+        const uint32_t frameBytes0 = codec::epccFusedFinalizeQpFrame(
+            sendBase + static_cast<size_t>(slot0) * subSlotCap,
+            gateway.dispatchScratch_->combineCodecPayloadCursor + slot0, static_cast<uint32_t>(sub0.count),
+            static_cast<uint32_t>(gateway.hidden_), static_cast<uint64_t>(flag), static_cast<uint32_t>(context->rank_),
+            static_cast<uint32_t>(gateway.gatewayRank_), gateway.combineCodecFrameCap_);
+        gateway.dispatchScratch_->combineCodecSendBytes[slot0] = frameBytes0;
+        __threadfence_system();
+        const size_t sub0Offset = static_cast<size_t>(slot0) * subSlotCap;
+        const size_t sub0Bytes = static_cast<size_t>(frameBytes0);
+        for (size_t off = 0; off < sub0Bytes; off += MrcDirectMaxWqeBytes) {
+          const size_t chunk = (sub0Bytes - off) < MrcDirectMaxWqeBytes ? (sub0Bytes - off) : MrcDirectMaxWqeBytes;
+          adapter.put(lane, dst + sub0Offset + off, src + sub0Offset + off, chunk);
+        }
+
+        waitAtLeast<mscclpp::scopeDevice>(gateway.dispatchScratch_->combineQpSubReady + lane, sub1.count);
+        const uint32_t frameBytes1 = codec::epccFusedFinalizeQpFrame(
+            sendBase + static_cast<size_t>(slot1) * subSlotCap,
+            gateway.dispatchScratch_->combineCodecPayloadCursor + slot1, static_cast<uint32_t>(sub1.count),
+            static_cast<uint32_t>(gateway.hidden_), static_cast<uint64_t>(flag), static_cast<uint32_t>(context->rank_),
+            static_cast<uint32_t>(gateway.gatewayRank_), gateway.combineCodecFrameCap_);
+        gateway.dispatchScratch_->combineCodecSendBytes[slot1] = frameBytes1;
+        __threadfence_system();
+        const MrcSlice slice1{static_cast<size_t>(slot1) * subSlotCap, static_cast<size_t>(frameBytes1)};
+        postMrcDirectSlice(adapter, lane, 0, 0, 0, dst, src, slice1, MrcDirectMaxWqeBytes);
+      } else {
+        if (sub0.count > 0) {
+          waitAtLeast<mscclpp::scopeDevice>(gateway.dispatchScratch_->combineQpReady + lane, sub0.count);
+        }
+        const uint32_t frameBytes0 = codec::epccFusedFinalizeQpFrame(
+            sendBase + static_cast<size_t>(slot0) * subSlotCap,
+            gateway.dispatchScratch_->combineCodecPayloadCursor + slot0, static_cast<uint32_t>(sub0.count),
+            static_cast<uint32_t>(gateway.hidden_), static_cast<uint64_t>(flag), static_cast<uint32_t>(context->rank_),
+            static_cast<uint32_t>(gateway.gatewayRank_), gateway.combineCodecFrameCap_);
+        gateway.dispatchScratch_->combineCodecSendBytes[slot0] = frameBytes0;
+        __threadfence_system();
+        const MrcSlice slice0{static_cast<size_t>(slot0) * subSlotCap, static_cast<size_t>(frameBytes0)};
+        postMrcDirectSlice(adapter, lane, 0, 0, 0, dst, src, slice0, MrcDirectMaxWqeBytes);
+      }
+    }
+    if (lane < recvQps) {
+      adapter.wait(lane);
+      atomicStore<uint64_t, scopeSystem>(gateway.combineControl_->qpSignals + lane, 1, memoryOrderRelease);
+    }
+  }
+}
+
 // Co-resident 1-kernel streaming Dispatch direct exchange (CTA 0 of hierarchicalDispatchKernelStream):
 // waits for worker CTAs to finish Phase-1A remote packing/encoding (dispatchSendReady >= 1), fires
 // the 1-RTT RDMA exchange immediately (overlapping with worker Phase 1B/2 intra-domain NVLink TMA),
@@ -303,6 +457,15 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcDispatchDirectStream(const DeviceContext* 
 
 static __device__ __noinline__ void exchangeMrcGatewayDirectNoInline(const DeviceContext* context, bool dispatch) {
   exchangeMrcGatewayDirect(context, dispatch);
+}
+
+static __device__ __noinline__ void exchangeMrcCombineDirectStreamNoInline(const DeviceContext* context,
+                                                                           uint32_t flag) {
+  exchangeMrcCombineDirectStream(context, flag);
+}
+
+static __device__ __noinline__ void exchangeMrcCombineCodecDirectNoInline(const DeviceContext* context, uint32_t flag) {
+  exchangeMrcCombineCodecDirect(context, flag);
 }
 
 static __device__ __noinline__ void exchangeMrcDispatchDirectStreamNoInline(const DeviceContext* context) {
