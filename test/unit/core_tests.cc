@@ -81,6 +81,30 @@ TEST(GpuImmediateProtocolTest, AcknowledgmentWindowAndWrap) {
   EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 6, 5, 5 + Handle::compactWindow + 1, next));
 }
 
+TEST(GpuImmediateProtocolTest, SendCqPublishBatchAndBackpressure) {
+  using Handle = mscclpp::detail::GpuNetIoImmediateDeviceHandle;
+  EXPECT_EQ(Handle::sendCqPublishBatch(1024), 64ULL);
+  EXPECT_EQ(Handle::sendCqPublishBatch(64), 16ULL);
+  EXPECT_EQ(Handle::sendCqPublishBatch(16), 4ULL);
+  EXPECT_EQ(Handle::sendCqPublishBatch(4), 1ULL);
+  EXPECT_EQ(Handle::sendCqPublishBatch(1), 1ULL);
+
+  EXPECT_FALSE(Handle::shouldPublishSendCq(0, 2, 1024, false));
+  EXPECT_FALSE(Handle::shouldPublishSendCq(60, 63, 1024, false));
+  EXPECT_TRUE(Handle::shouldPublishSendCq(62, 64, 1024, false));
+  EXPECT_TRUE(Handle::shouldPublishSendCq(63, 65, 1024, false));
+  EXPECT_TRUE(Handle::shouldPublishSendCq(0, 200, 1024, false));
+  EXPECT_TRUE(Handle::shouldPublishSendCq(2, 2, 1024, true));
+  EXPECT_TRUE(Handle::shouldPublishSendCq(0, 1, 4, false));
+
+  for (uint32_t depth : {4U, 16U, 64U, 256U, 1024U}) {
+    const uint64_t batch = Handle::sendCqPublishBatch(depth);
+    const uint64_t limit = Handle::sendSqBackpressureLimit(depth, depth);
+    EXPECT_GT(limit, 0ULL);
+    EXPECT_LT((limit - 1) + (batch - 1), depth);
+  }
+}
+
 TEST(ReceiveVisibilityTest, PreservesLegacyEndpointWireFormat) {
   using namespace mscclpp;
   struct LegacyConfig {
