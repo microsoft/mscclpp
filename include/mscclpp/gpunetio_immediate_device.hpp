@@ -87,6 +87,26 @@ struct GpuNetIoImmediateDeviceHandle {
     return true;
   }
 
+  MSCCLPP_HOST_DEVICE_INLINE static uint64_t sendCqPublishBatch(uint32_t cqeNum) {
+    const uint64_t quarter = static_cast<uint64_t>(cqeNum) / 4;
+    if (quarter >= 64) return 64;
+    uint64_t batch = 1;
+    while ((batch << 1) <= quarter) batch <<= 1;
+    return batch;
+  }
+
+  MSCCLPP_HOST_DEVICE_INLINE static bool shouldPublishSendCq(uint64_t prevCi, uint64_t newCi, uint32_t cqeNum,
+                                                             bool forcePublish) {
+    if (forcePublish) return true;
+    const uint64_t batch = sendCqPublishBatch(cqeNum);
+    return (prevCi & ~(batch - 1)) != (newCi & ~(batch - 1));
+  }
+
+  MSCCLPP_HOST_DEVICE_INLINE static uint64_t sendSqBackpressureLimit(uint32_t sqWqeNum, uint32_t cqeNum) {
+    const uint64_t batch = sendCqPublishBatch(cqeNum);
+    return sqWqeNum > batch ? static_cast<uint64_t>(sqWqeNum) - batch : 1;
+  }
+
 #if defined(MSCCLPP_DEVICE_COMPILE)
 #if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && defined(MSCCLPP_GPUNETIO_SDK)
   static constexpr auto sharing = DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE;
@@ -100,9 +120,16 @@ struct GpuNetIoImmediateDeviceHandle {
 #endif
   }
 
-  MSCCLPP_DEVICE_INLINE static void flushQp(doca_gpu_dev_verbs_qp* q, int64_t maxSpinCount) {
+  MSCCLPP_DEVICE_INLINE static void publishSendCq(doca_gpu_dev_verbs_qp* q, uint64_t consumed) {
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_system> consumer(*q->cq_sq.dbrec);
+    consumer.store(doca_gpu_dev_verbs_bswap32(static_cast<uint32_t>(consumed) & DOCA_GPUNETIO_VERBS_CQE_CI_MASK),
+                   cuda::memory_order_release);
+  }
+
+  MSCCLPP_DEVICE_INLINE static void flushQp(doca_gpu_dev_verbs_qp* q, int64_t maxSpinCount, bool forcePublish = false) {
     const uint64_t ticket = q->sq_rsvd_index;
     if (ticket == 0) return;
+    const uint64_t prevCi = q->cq_sq.cqe_ci;
     int64_t spins = 0;
     int status;
     while ((status = doca_gpu_dev_verbs_poll_one_cq_at<sharing, DOCA_GPUNETIO_VERBS_QP_SQ>(&q->cq_sq, ticket - 1)) ==
@@ -111,9 +138,17 @@ struct GpuNetIoImmediateDeviceHandle {
     }
     asm volatile("" ::: "memory");
     immediateRequire(status == 0, "Immediate send CQ error");
-    cuda::atomic_ref<uint32_t, cuda::thread_scope_system> consumer(*q->cq_sq.dbrec);
-    consumer.store(doca_gpu_dev_verbs_bswap32(static_cast<uint32_t>(q->cq_sq.cqe_ci) & DOCA_GPUNETIO_VERBS_CQE_CI_MASK),
-                   cuda::memory_order_release);
+    const uint64_t newCi = q->cq_sq.cqe_ci;
+    if (shouldPublishSendCq(prevCi, newCi, q->cq_sq.cqe_num, forcePublish)) publishSendCq(q, newCi);
+  }
+
+  MSCCLPP_DEVICE_INLINE static uint64_t receivePublishBatch(const doca_gpu_dev_verbs_qp* q) {
+    const uint64_t rqLimit = q->rq_wqe_num / 2;
+    const uint64_t cqLimit = (static_cast<uint64_t>(q->cq_rq.cqe_mask) + 1) / 2;
+    const uint64_t limit = rqLimit < cqLimit ? rqLimit : cqLimit;
+    if (limit >= 64) return 64;
+    if (limit >= 16) return 16;
+    return 1;
   }
 
   MSCCLPP_DEVICE_INLINE static void publishReceives(doca_gpu_dev_verbs_qp* q) {
@@ -213,8 +248,8 @@ struct GpuNetIoImmediateDeviceHandle {
     const auto immediate =
         doca_gpu_dev_verbs_bswap32(doca_gpu_dev_verbs_load_relaxed_sys_global(&entry->imm_inval_pkey));
     immediateRequire(opcode == MLX5_CQE_RESP_WR_IMM, "Immediate receive opcode mismatch");
-    const uint64_t batch = q->rq_wqe_num < 32 ? 1 : 16;
-    if (q->cq_rq.cqe_ci % batch == 0) publishReceives(q);
+    const uint64_t batch = receivePublishBatch(q);
+    if ((q->cq_rq.cqe_ci & (batch - 1)) == 0) publishReceives(q);
     auto* state = mailbox();
     const auto tag = immediate & ~sequenceMask;
     if (tag == commandTag) {
@@ -308,7 +343,8 @@ struct GpuNetIoImmediateDeviceHandle {
     immediateRequire(size <= UINT32_MAX, "Immediate WRITE exceeds one work request");
     if (!notify && size == 0) return;
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
-    if (q->sq_rsvd_index - q->cq_sq.cqe_ci >= q->sq_wqe_num) flushQp(q, 100000000);
+    const uint64_t sqLimit = sendSqBackpressureLimit(q->sq_wqe_num, q->cq_sq.cqe_num);
+    if (q->sq_rsvd_index - q->cq_sq.cqe_ci >= sqLimit) flushQp(q, 100000000, /*forcePublish=*/true);
     const uint32_t sequence =
         controlImmediate ? controlImmediate : (notify ? static_cast<uint32_t>(++counters[1] & sequenceMask) : 0);
     const auto index = doca_gpu_dev_verbs_reserve_wq_slots<sharing, DOCA_GPUNETIO_VERBS_QP_SQ, false>(q, 1);
