@@ -8,9 +8,7 @@ FetchContent_Declare(json
 FetchContent_MakeAvailable(json)
 
 function(add_mscclpp_test_executable name sources)
-    if(MSCCLPP_USE_ROCM)
-        set_source_files_properties(${sources} PROPERTIES LANGUAGE CXX)
-    endif()
+    mscclpp_configure_rocm_sources(ALL ${sources} common.cc CU ${sources})
     add_executable(${name} ${sources} common.cc)
     target_link_libraries(${name} ${TEST_LIBS_COMMON} MPI::MPI_CXX nlohmann_json::nlohmann_json)
     target_include_directories(${name} ${TEST_INC_COMMON} ${TEST_INC_INTERNAL})
