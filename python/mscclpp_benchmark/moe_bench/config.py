@@ -99,6 +99,7 @@ class MoEBenchConfig:
     activation_scale: float | None = None
     cache_dir: str | None = None
     w4_profile: str | None = None
+    ranks_per_rack: int = 0
     bootstrap_port: int | None = None
     bootstrap_retries: int = 3
     autotune: bool = False
@@ -242,6 +243,8 @@ class MoEBenchConfig:
             raise ValueError(f"routing={self.routing!r} requires multiple nodes (world_size > gpus_per_node)")
 
         if self.backend == "unfused":
+            if self.ranks_per_rack:
+                raise ValueError("--ranks-per-rack applies only to --backend megamoe")
             if self.comm not in SUPPORTED_UNFUSED_LAYOUTS or self.comm_mode not in ("latency", "throughput"):
                 raise ValueError(f"Unsupported unfused comm={self.comm!r} or comm_mode={self.comm_mode!r}")
             layout = self.effective_layout
@@ -343,6 +346,14 @@ class MoEBenchConfig:
                     f"Unsupported megamoe dtype pair ({self.weight_dtype!r}, {self.activation_dtype!r}); "
                     f"supported: {valid_pairs}"
                 )
+            if type(self.ranks_per_rack) is not int or not (
+                self.ranks_per_rack == 0
+                or (1 <= self.ranks_per_rack <= 72 and self.world_size % self.ranks_per_rack == 0)
+            ):
+                raise ValueError(
+                    f"ranks_per_rack must be 0 (detect) or in [1, 72] and divide world_size ({self.world_size}); "
+                    f"got {self.ranks_per_rack!r}"
+                )
             if self.weight_dtype == "mxfp8" and self.autotune:
                 raise ValueError("--autotune is not supported for MegaMoE W8A16 (weight_dtype='mxfp8')")
             if self.activation_scale is not None:
@@ -412,6 +423,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--activation-scale", type=float, default=None)
     p.add_argument("--cache-dir", default=None)
     p.add_argument("--w4-profile", nargs="?", const="", default=None)
+    p.add_argument(
+        "--ranks-per-rack",
+        type=int,
+        default=0,
+        help="MegaMoE ranks per NVLink rack (0 = detect from the NVLink fabric); a value smaller than the fabric "
+        "sends traffic between its racks over InfiniBand",
+    )
     p.add_argument("--bootstrap-port", type=int, default=None)
     p.add_argument("--bootstrap-retries", type=int, default=3)
     p.add_argument(

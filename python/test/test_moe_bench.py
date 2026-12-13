@@ -86,7 +86,7 @@ def test_registry_cli_defaults_and_comm_blocks():
     mm = config_from_args(
         p.parse_args(
             "--backend megamoe --weight-dtype mxfp4 --activation-dtype mxfp8 --input-mode direct "
-            "--sm-margin 0 --w4-profile --autotune --bootstrap-retries 2".split()
+            "--sm-margin 0 --w4-profile --autotune --bootstrap-retries 2 --ranks-per-rack 4".split()
         ),
         world_size=8,
         gpus_per_node=8,
@@ -99,7 +99,7 @@ def test_registry_cli_defaults_and_comm_blocks():
         0,
         "",
     )
-    assert mm.autotune is True and mm.bootstrap_retries == 2
+    assert mm.autotune is True and mm.bootstrap_retries == 2 and mm.ranks_per_rack == 4
 
 
 def test_config_validation_errors():
@@ -178,6 +178,10 @@ def test_config_validation_errors():
             "finite positive",
         ),
         ({"backend": "megamoe", "bootstrap_retries": 0}, "bootstrap_retries"),
+        ({"backend": "megamoe", "world_size": 8, "gpus_per_node": 4, "ranks_per_rack": 3}, "ranks_per_rack"),
+        ({"backend": "megamoe", "world_size": 144, "gpus_per_node": 4, "ranks_per_rack": 144}, "ranks_per_rack"),
+        ({"backend": "megamoe", "ranks_per_rack": -1}, "ranks_per_rack"),
+        ({"ranks_per_rack": 1}, "--backend megamoe"),
         ({"rtol": -1e-4}, "rtol"),
         ({"atol": float("-inf")}, "atol"),
     ]

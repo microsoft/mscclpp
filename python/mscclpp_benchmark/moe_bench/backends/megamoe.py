@@ -121,6 +121,7 @@ class MegaMoELayer(MoELayerBackend):
             activation_dtype=cfg.activation_dtype,
             activation_scale=cfg.activation_scale,
             combine_route_weights=cfg.combine_route_weights,
+            ranks_per_rack=cfg.ranks_per_rack,
         )
         kernel, kernel_selection = self._resolve_w4a8_kernel(mm, torch)
 
@@ -181,6 +182,7 @@ class MegaMoELayer(MoELayerBackend):
             "autotune": bool(cfg.autotune),
             "kernel_selection": kernel_selection,
             "cta_count": getattr(self.context, "cta_count", None),
+            "ranks_per_rack": getattr(self.context, "ranks_per_rack", None),
             "workspace_bytes": getattr(self.context, "workspace_bytes", None),
             "kernel_id": getattr(self.context, "kernel_id", None),
             "kernel_config": getattr(self.context, "effective_kernel_config", None),
