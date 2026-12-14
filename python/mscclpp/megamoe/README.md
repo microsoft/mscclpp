@@ -129,8 +129,7 @@ kernel = compile_kernel(W4A8KernelConfig(adaptive_cache_weights=True))
 
 Packaged exact-match W4A8 and W8A16 policies can be loaded with
 `mscclpp.megamoe.resolve_moe_kernel_config` (or
-`mscclpp.megamoe.profiles.resolve_moe_kernel_config`). Resident-grid results can
-be loaded with `mscclpp.megamoe.resident_tuning.resolve_resident_tuning`.
+`mscclpp.megamoe.profiles.resolve_moe_kernel_config`).
 
 JIT profile JSON is grouped by GPU model, for example `"GB300": {"entries": [...],
 "provenance": {...}}`. Entries match on `weight_dtype` (`"mxfp4"` for W4A8,
@@ -147,8 +146,7 @@ using N128 (`sm_margin=0`). The packaged GB200 EP32 profiles cover H4096/I6656,
 buckets (max_tokens 320, 640, and 1280) using `tile_n=192`, `load_stages=6`,
 `dispatch_chunk=4096`, `balanced_token_tiles=True`, `offload_output_store=True`,
 and `spread_cluster_scheduling=True`. Select packaged or external profiles with
-`--moe-profile` in the benchmark. Resident-grid tuning metadata is separate from
-the selectable JIT policies.
+`--moe-profile` in the benchmark.
 
 ## Benchmark
 
