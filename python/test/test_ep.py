@@ -26,6 +26,7 @@ from mscclpp.ep import (
     MoEMode,
     QuantConfig,
 )
+from mscclpp.ep._cpp import NativeQuantConfig
 from mscclpp.gpu import current_device
 
 NUM_TOPK = 8
@@ -79,10 +80,16 @@ def test_config_required_arguments(name):
 
 def test_local_id_flag_preserves_positional_config_compatibility():
     parameters = tuple(inspect.signature(MoECommunicatorConfig).parameters)
-    assert parameters[-1] == "emit_local_expert_ids"
+    assert parameters[12] == "emit_local_expert_ids"
 
 
 def test_config_validation_at_construction(ep_group):
+    native_quant = NativeQuantConfig()
+    assert native_quant.scale == (1.0, None)
+    native_quant.scale = (0.5, 0.25)
+    assert native_quant.scale == (0.5, 0.25)
+    native_quant.scale = (0.5, None)
+    assert native_quant.scale == (0.5, None)
     config = MoECommunicatorConfig(
         comm=ep_group,
         num_experts=NUM_LOCAL_EXPERTS * ep_group.nranks,
@@ -90,8 +97,16 @@ def test_config_validation_at_construction(ep_group):
         topk=NUM_TOPK,
         max_tokens_per_rank=4,
     )
+    assert replace(config, topk=16).topk == 16
     with pytest.raises(ValueError, match="topk"):
-        replace(config, topk=9)
+        replace(config, topk=17)
+    with pytest.raises(ValueError, match="2 <= combine <= 128"):
+        replace(
+            config,
+            output_layout=DispatchLayout.RANK_MAJOR,
+            invalid_token_expert_id=None,
+            num_blocks=(ep_group.nranks + 2, 1),
+        )
     with pytest.raises(ValueError, match="output_layout"):
         replace(config, output_layout=DispatchLayout.TOKEN_MAJOR)
     for device in (torch.cuda.current_device(), "cuda:0"):
@@ -117,6 +132,17 @@ def test_config_validation_at_construction(ep_group):
         ),
     )
     assert fp8_combine.quant.combine_format == DispatchDataType.FP8_E4M3_STATIC
+    assert fp8_combine.quant.scale == 0.5
+    independent_combine = replace(fp8_combine, quant=replace(fp8_combine.quant, scale=(448 / 24.375, 448 / 79488.0)))
+    assert independent_combine.quant.scale == (448 / 24.375, 448 / 79488.0)
+    for combine_scale in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="quant.scale must be finite and positive"):
+            replace(fp8_combine, quant=replace(fp8_combine.quant, scale=(0.5, combine_scale)))
+    for combine_scale in (True, "1.0"):
+        with pytest.raises(TypeError, match="quant.scale must be a real number"):
+            replace(fp8_combine, quant=replace(fp8_combine.quant, scale=(0.5, combine_scale)))
+    with pytest.raises(ValueError, match="combine scale is supported only by FP8_E4M3_STATIC combine input"):
+        replace(static_fp8, quant=replace(static_fp8.quant, scale=(0.5, 1.0)))
     fused_static_fp8 = replace(
         static_fp8,
         quant=QuantConfig(
@@ -254,6 +280,12 @@ def test_config_validation_at_construction(ep_group):
             invalid_token_expert_id=None,
             emit_local_expert_ids=True,
         )
+    assert config.combine_inter_domain_dtype == torch.float32
+    assert replace(config, combine_inter_domain_dtype=torch.bfloat16).combine_inter_domain_dtype == torch.bfloat16
+    with pytest.raises(TypeError, match="combine_inter_domain_dtype must be a torch.dtype"):
+        replace(config, combine_inter_domain_dtype="bf16")
+    with pytest.raises(ValueError, match="combine_inter_domain_dtype must be torch.float32 or torch.bfloat16"):
+        replace(config, combine_inter_domain_dtype=torch.float16)
 
 
 @pytest.mark.parametrize("mode", [MoEMode.LATENCY, MoEMode.THROUGHPUT])
@@ -285,12 +317,13 @@ def test_config_resolution_at_construction(ep_group, mode):
     assert runtime.num_blocks == config.num_blocks
 
 
-def token_routes(rank, world_size, token, num_tokens):
+def token_routes(rank, world_size, token, num_tokens, num_topk=NUM_TOPK, expert_stride=NUM_LOCAL_EXPERTS):
     if token == num_tokens - 1:
-        return [-1] * NUM_TOPK
+        return [-1] * num_topk
     num_experts = NUM_LOCAL_EXPERTS * world_size
     base = (rank * NUM_LOCAL_EXPERTS + token * 7) % num_experts
-    routes = [(base + topk * 5) % num_experts for topk in range(NUM_TOPK)]
+    # Advance the local expert after wrapping ranks to keep top-k experts distinct.
+    routes = [(base + topk * expert_stride + topk // world_size) % num_experts for topk in range(num_topk)]
     if token == 1:
         routes[1] = -1
     return routes
@@ -325,16 +358,26 @@ CASES = [
 
 
 def _rank_major_quantized_reference(
-    input, routes, weights, world_size, combine_mode, apply_router_weights, dispatch_scale, combine_fp8
+    input,
+    routes,
+    weights,
+    world_size,
+    combine_mode,
+    apply_router_weights,
+    dispatch_scale,
+    combine_fp8,
+    combine_scale=None,
 ):
     valid_routes = routes >= 0
     real_input = input.float()
     if dispatch_scale is not None:
         real_input = (real_input * dispatch_scale).to(torch.float8_e4m3fn).float() / dispatch_scale
+    if combine_scale is None:
+        combine_scale = dispatch_scale
 
     def stage(values):
         if combine_fp8:
-            return (values * dispatch_scale).to(torch.float8_e4m3fn).float() / dispatch_scale
+            return (values * combine_scale).to(torch.float8_e4m3fn).float() / combine_scale
         return values.to(torch.bfloat16).float()
 
     if combine_mode == CombineMode.DIRECT_SEND:
@@ -364,6 +407,9 @@ def _run_dispatch_combine_case(
     hidden_size,
     input_mode=QuantConfig.InputMode.PREQUANTIZED,
     combine_format=DispatchDataType.BF16,
+    combine_scale=None,
+    num_topk=NUM_TOPK,
+    expert_stride=NUM_LOCAL_EXPERTS,
 ):
     num_tokens, capacity, active_capacity = 5, 8, 6
     num_experts = NUM_LOCAL_EXPERTS * ep_group.nranks
@@ -378,17 +424,20 @@ def _run_dispatch_combine_case(
         combine_mode=combine_mode,
         num_experts=num_experts,
         hidden_size=hidden_size,
-        topk=NUM_TOPK,
+        topk=num_topk,
         max_tokens_per_rank=capacity,
     ) as runtime:
         stream = torch.cuda.Stream()
         with torch.cuda.stream(stream):
             routes = torch.tensor(
-                [token_routes(ep_group.my_rank, ep_group.nranks, token, num_tokens) for token in range(num_tokens)],
+                [
+                    token_routes(ep_group.my_rank, ep_group.nranks, token, num_tokens, num_topk, expert_stride)
+                    for token in range(num_tokens)
+                ],
                 dtype=torch.int64,
                 device="cuda",
             )
-            weights = torch.full((num_tokens, NUM_TOPK), 1.0 / NUM_TOPK, device="cuda")
+            weights = torch.full((num_tokens, num_topk), 1.0 / num_topk, device="cuda")
             output_count = None
             preparation = None
             if prepared:
@@ -406,12 +455,14 @@ def _run_dispatch_combine_case(
 
             values = (
                 (torch.arange(num_tokens, device="cuda") + ep_group.my_rank * num_tokens) % 15 + 1
-            ).float() * NUM_TOPK
+            ).float() * num_topk
             input = values[:, None].expand(-1, hidden_size).to(torch.bfloat16).contiguous()
             static_scale = 0.5 if static_fp8 else None
+            expert_scale = static_scale if combine_scale is None else combine_scale
+            expected_scale = (static_scale, combine_scale) if combine_scale is not None else static_scale
             quant = QuantConfig(
                 format=data_type,
-                scale=static_scale,
+                scale=expected_scale,
                 input_mode=input_mode,
                 combine_format=combine_format,
             )
@@ -439,7 +490,9 @@ def _run_dispatch_combine_case(
             else:
                 assert result.quant is None
             if static_scale is not None:
-                assert result.quant.scale == static_scale
+                assert result.quant.scale == (
+                    (static_scale, expert_scale) if combine_format == DispatchDataType.FP8_E4M3_STATIC else static_scale
+                )
                 assert result.quant.block_scales is None
                 assert result.quant.input_mode == QuantConfig.InputMode.PREQUANTIZED
             elif mxfp8:
@@ -513,7 +566,7 @@ def _run_dispatch_combine_case(
 
             if layout == DispatchLayout.EXPERT_MAJOR:
                 if combine_mode == CombineMode.DIRECT_SEND and apply_router_weights is False:
-                    tokens = tokens / NUM_TOPK
+                    tokens = tokens / num_topk
                 expert_output = tokens.to(torch.bfloat16)
             elif mode == MoEMode.LATENCY and combine_mode == CombineMode.DIRECT_SEND:
                 valid_routes = (result.topk_ids >= 0) & (result.topk_ids < num_experts)
@@ -521,7 +574,7 @@ def _run_dispatch_combine_case(
                 if apply_router_weights is False:
                     expert_output = expert_output * result.weights[..., None]
                 expert_output = (
-                    (expert_output * static_scale).to(torch.float8_e4m3fn)
+                    (expert_output * expert_scale).to(torch.float8_e4m3fn)
                     if combine_format == DispatchDataType.FP8_E4M3_STATIC
                     else expert_output.to(torch.bfloat16)
                 )
@@ -531,7 +584,7 @@ def _run_dispatch_combine_case(
                 )
                 expert_output = tokens * local_weights.sum(dim=-1, keepdim=True)
                 expert_output = (
-                    (expert_output * static_scale).to(torch.float8_e4m3fn)
+                    (expert_output * expert_scale).to(torch.float8_e4m3fn)
                     if combine_format == DispatchDataType.FP8_E4M3_STATIC
                     else expert_output.to(torch.bfloat16)
                 )
@@ -552,6 +605,7 @@ def _run_dispatch_combine_case(
                     apply_router_weights,
                     static_scale,
                     combine_format == DispatchDataType.FP8_E4M3_STATIC,
+                    combine_scale=combine_scale,
                 )
             stream.synchronize()
             torch.testing.assert_close(
@@ -560,18 +614,20 @@ def _run_dispatch_combine_case(
                 rtol=0,
                 atol=1 if quantized or combine_format == DispatchDataType.FP8_E4M3_STATIC else 0,
             )
-            torch.testing.assert_close(weights, torch.full_like(weights, 1.0 / NUM_TOPK), rtol=0, atol=0)
+            torch.testing.assert_close(weights, torch.full_like(weights, 1.0 / num_topk), rtol=0, atol=0)
             if mode == MoEMode.THROUGHPUT:
                 torch.testing.assert_close(result.tokens.view(torch.uint8), dispatched_bytes, rtol=0, atol=0)
             elif static_scale is not None:
                 for source in range(ep_group.nranks):
                     expected_values = []
                     for token in range(num_tokens):
-                        source_routes = token_routes(source, ep_group.nranks, token, num_tokens)
+                        source_routes = token_routes(
+                            source, ep_group.nranks, token, num_tokens, num_topk, expert_stride
+                        )
                         if any(
                             expert >= 0 and expert // NUM_LOCAL_EXPERTS == ep_group.my_rank for expert in source_routes
                         ):
-                            source_value = ((token + source * num_tokens) % 15 + 1) * NUM_TOPK
+                            source_value = ((token + source * num_tokens) % 15 + 1) * num_topk
                             expected_values.append(source_value * static_scale)
                     expected_rows = (
                         torch.tensor(expected_values, device="cuda")[:, None]
@@ -588,7 +644,7 @@ def _run_dispatch_combine_case(
             for source in range(ep_group.nranks):
                 rank_row = 0
                 for token in range(num_tokens):
-                    all_routes = token_routes(source, ep_group.nranks, token, num_tokens)
+                    all_routes = token_routes(source, ep_group.nranks, token, num_tokens, num_topk, expert_stride)
                     local_routes = [
                         expert
                         for expert in all_routes
@@ -611,20 +667,20 @@ def _run_dispatch_combine_case(
                             [expert % NUM_LOCAL_EXPERTS if expert in local_routes else -1 for expert in all_routes]
                         )
                         expected_recv_weights.append(
-                            [1.0 / NUM_TOPK if expert in local_routes else 0.0 for expert in all_routes]
+                            [1.0 / num_topk if expert in local_routes else 0.0 for expert in all_routes]
                         )
             if counts is not None:
                 assert counts.cpu().tolist() == expected_counts
             if received_rows:
                 rows = torch.tensor(received_rows, device="cuda")
                 torch.testing.assert_close(
-                    result.topk_ids.reshape(-1, NUM_TOPK)[rows],
+                    result.topk_ids.reshape(-1, num_topk)[rows],
                     torch.tensor(expected_ids, dtype=torch.int32, device="cuda"),
                     rtol=0,
                     atol=0,
                 )
                 torch.testing.assert_close(
-                    result.weights.reshape(-1, NUM_TOPK)[rows],
+                    result.weights.reshape(-1, num_topk)[rows],
                     torch.tensor(expected_recv_weights, device="cuda"),
                     rtol=0,
                     atol=0,
@@ -632,13 +688,14 @@ def _run_dispatch_combine_case(
 
 
 @pytest.mark.nranks(8)
-@pytest.mark.parametrize("hidden_size", [1024, 2048, 4096])
+@pytest.mark.parametrize("num_topk", [8, 16])
+@pytest.mark.parametrize("hidden_size", [1024, 1280, 1536, 2048, 4096, 8192])
 @pytest.mark.parametrize("apply_router_weights", [None, False])
-def test_dispatch_combine_correctness(ep_group, apply_router_weights, hidden_size):
+def test_dispatch_combine_correctness(ep_group, apply_router_weights, hidden_size, num_topk):
     for case in CASES:
-        _run_dispatch_combine_case(ep_group, *case, apply_router_weights, hidden_size)
+        _run_dispatch_combine_case(ep_group, *case, apply_router_weights, hidden_size, num_topk=num_topk)
         ep_group.barrier()
-        mode, layout, data_type, _, _ = case
+        _, _, data_type, _, _ = case
         if data_type == DispatchDataType.FP8_E4M3_STATIC:
             _run_dispatch_combine_case(
                 ep_group,
@@ -646,6 +703,7 @@ def test_dispatch_combine_correctness(ep_group, apply_router_weights, hidden_siz
                 apply_router_weights,
                 hidden_size,
                 input_mode=QuantConfig.InputMode.QUANTIZE,
+                num_topk=num_topk,
             )
             ep_group.barrier()
             _run_dispatch_combine_case(
@@ -655,8 +713,49 @@ def test_dispatch_combine_correctness(ep_group, apply_router_weights, hidden_siz
                 hidden_size,
                 input_mode=QuantConfig.InputMode.QUANTIZE,
                 combine_format=DispatchDataType.FP8_E4M3_STATIC,
+                num_topk=num_topk,
             )
             ep_group.barrier()
+
+
+@pytest.mark.parametrize("combine_mode", [CombineMode.RANK_LOCAL_REDUCE, CombineMode.DIRECT_SEND])
+@pytest.mark.parametrize("input_mode", [QuantConfig.InputMode.PREQUANTIZED, QuantConfig.InputMode.QUANTIZE])
+@pytest.mark.parametrize("apply_router_weights", [None, False])
+def test_rank_major_independent_fp8_combine_scale(ep_group, combine_mode, input_mode, apply_router_weights):
+    _run_dispatch_combine_case(
+        ep_group,
+        MoEMode.LATENCY,
+        DispatchLayout.RANK_MAJOR,
+        DispatchDataType.FP8_E4M3_STATIC,
+        combine_mode,
+        False,
+        apply_router_weights,
+        1024,
+        input_mode=input_mode,
+        combine_format=DispatchDataType.FP8_E4M3_STATIC,
+        combine_scale=448 / 79488.0,
+    )
+
+
+@pytest.mark.nranks(16)
+@pytest.mark.parametrize("num_topk", [9, 16])
+@pytest.mark.parametrize("layout", [DispatchLayout.TOKEN_MAJOR, DispatchLayout.RANK_MAJOR])
+@pytest.mark.parametrize("data_type", [DispatchDataType.BF16, DispatchDataType.FP8_E4M3])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_throughput_combine_two_rounds(ep_group, num_topk, layout, data_type, prepared):
+    routes = token_routes(ep_group.my_rank, ep_group.nranks, 0, 5, num_topk)
+    assert len({expert // NUM_LOCAL_EXPERTS for expert in routes if expert >= 0}) == num_topk > 8
+    _run_dispatch_combine_case(
+        ep_group,
+        MoEMode.THROUGHPUT,
+        layout,
+        data_type,
+        CombineMode.RANK_LOCAL_REDUCE,
+        prepared,
+        apply_router_weights=None,
+        hidden_size=1024,
+        num_topk=num_topk,
+    )
 
 
 def test_fused_static_fp8_matches_prequantized_payload(ep_group):
@@ -790,6 +889,14 @@ def test_preparation_validation(ep_group):
             ):
                 with pytest.raises(Error, match="must match the preparation"):
                     runtime.dispatch(payload, ids, prepare_handle=preparation, runtime_max_tokens_per_rank=active)
+            with pytest.raises(Error, match="must match the preparation"):
+                runtime.dispatch(
+                    input,
+                    routes,
+                    prepare_handle=preparation,
+                    runtime_max_tokens_per_rank=active_capacity,
+                    stream=torch.cuda.Stream(),
+                )
 
             result, handle = runtime.dispatch(
                 input, routes, prepare_handle=preparation, runtime_max_tokens_per_rank=active_capacity
@@ -833,10 +940,9 @@ def test_dispatch_handle_validation(ep_group):
             input = torch.ones((num_tokens, HIDDEN), dtype=torch.bfloat16, device="cuda")
             with pytest.raises(ValueError, match="dtype"):
                 runtime.dispatch(input.float(), routes, stream=other_stream)
-            assert runtime._stream is None
 
             result, handle = runtime.dispatch(input, routes)
-            assert runtime._stream.cuda_stream == stream.cuda_stream
+            assert handle._stream.cuda_stream == stream.cuda_stream
             with pytest.raises(TypeError, match="DispatchHandle"):
                 runtime.combine(result.tokens, object())
             with pytest.raises(ValueError, match="belongs to another MoECommunicator"):
@@ -853,12 +959,21 @@ def test_dispatch_handle_validation(ep_group):
                     runtime.combine(result.tokens, replace(handle, **invalid))
             with pytest.raises(TypeError):
                 runtime.combine(result.tokens, replace(handle, _native=object()))
-            with pytest.raises(ValueError, match="another CUDA stream"):
+            with pytest.raises(ValueError, match="CUDA stream of its dispatch"):
                 runtime.combine(result.tokens, handle, stream=other_stream)
 
             combined = runtime.combine(result.tokens, handle)
             stream.synchronize()
             torch.testing.assert_close(combined, input * NUM_TOPK, rtol=0, atol=0)
+
+        # A later dispatch/combine pair may use another stream once ordered after earlier work.
+        other_stream.wait_stream(stream)
+        with torch.cuda.stream(other_stream):
+            result, handle = runtime.dispatch(input, routes)
+            assert handle._stream.cuda_stream == other_stream.cuda_stream
+            combined = runtime.combine(result.tokens, handle)
+        other_stream.synchronize()
+        torch.testing.assert_close(combined, input * NUM_TOPK, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -892,7 +1007,6 @@ def test_runtime_owned_buffers(ep_group, mode, layout):
                     output_buffer=torch.empty_like(buffer),
                     runtime_max_tokens_per_rank=active_capacity,
                 )
-            assert runtime._stream is None
             result, handle = runtime.dispatch(
                 input, routes, output_buffer=buffer, runtime_max_tokens_per_rank=active_capacity
             )
@@ -1105,22 +1219,25 @@ def test_latency_expert_major_graph_replay(ep_group, combine_mode):
 @pytest.mark.parametrize("combine_mode", [CombineMode.RANK_LOCAL_REDUCE, CombineMode.DIRECT_SEND])
 @pytest.mark.parametrize("graph_iterations", [1, 2])
 @pytest.mark.parametrize(
-    "data_type,scale",
+    "data_type,scale,combine_scale",
     [
-        (DispatchDataType.BF16, None),
-        (DispatchDataType.FP8_E4M3_STATIC, 1.0),
-        (DispatchDataType.FP8_E4M3_STATIC, 0.5),
+        (DispatchDataType.BF16, None, None),
+        (DispatchDataType.FP8_E4M3_STATIC, 1.0, None),
+        (DispatchDataType.FP8_E4M3_STATIC, 0.5, None),
+        (DispatchDataType.FP8_E4M3_STATIC, 0.5, 0.25),
     ],
 )
-def test_latency_rank_major_graph_replay(ep_group, combine_mode, graph_iterations, data_type, scale):
+def test_latency_rank_major_graph_replay(ep_group, combine_mode, graph_iterations, data_type, scale, combine_scale):
     num_tokens = ep_group.nranks + 2
     capacity, active_capacity = num_tokens + 1, num_tokens
     fp8 = data_type == DispatchDataType.FP8_E4M3_STATIC
+    expected_scale = (scale, combine_scale) if combine_scale is not None else scale
     quant = QuantConfig(
         format=data_type,
-        scale=scale,
+        scale=expected_scale,
         combine_format=DispatchDataType.FP8_E4M3_STATIC if fp8 else DispatchDataType.BF16,
     )
+    expert_scale = scale if combine_scale is None else combine_scale
     with initialized_runtime(
         ep_group,
         mode=MoEMode.LATENCY,
@@ -1158,14 +1275,17 @@ def test_latency_rank_major_graph_replay(ep_group, combine_mode, graph_iteration
                     runtime_max_tokens_per_rank=active_capacity,
                 )
                 if combine_mode == CombineMode.DIRECT_SEND:
-                    result.combine_input_buffer[..., 0, :].copy_(result.tokens)
+                    tokens = result.tokens.float()
+                    if fp8:
+                        tokens = tokens / scale * expert_scale
+                    result.combine_input_buffer[..., 0, :].copy_(tokens)
                 else:
                     tokens = result.tokens.float()
                     if fp8:
                         tokens = torch.where(tokens == 0, tokens, tokens * (1.0 / scale))
                     rank_partials = tokens * result.weights.sum(dim=-1, keepdim=True)
                     if fp8:
-                        rank_partials = (rank_partials * scale).to(torch.float8_e4m3fn)
+                        rank_partials = (rank_partials * expert_scale).to(torch.float8_e4m3fn)
                     else:
                         rank_partials = rank_partials.to(torch.bfloat16)
                     result.combine_input_buffer.copy_(rank_partials)
@@ -1208,7 +1328,7 @@ def test_latency_rank_major_graph_replay(ep_group, combine_mode, graph_iteration
                 torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
             if fp8:
-                assert result.quant.scale == scale
+                assert result.quant.scale == (scale, expert_scale)
             else:
                 assert result.quant is None
             assert handle.output_info.quant is result.quant

@@ -21,9 +21,10 @@ struct ThroughputRuntimeContext;
 /// sized from the runtime configuration. LATENCY exposes expert-major or
 /// rank-major rows. THROUGHPUT exposes compact token-major or fixed-stride
 /// rank-major rows within that storage and keeps routing workspace private.
-/// Operations enqueue asynchronously on the supplied CUDA stream. All GPU work
-/// sharing a runtime, including expert computation, must use that same stream.
-/// Cross-stream execution is not supported.
+/// Operations enqueue asynchronously on the supplied CUDA stream. A dispatch,
+/// its expert computation, and its combine must use the same stream. Later
+/// operations may use another stream only if the caller orders them after all
+/// earlier GPU work sharing the runtime, including CUDA graph replays.
 /// Host calls sharing a runtime must be serialized.
 class MoERuntime {
  public:
@@ -32,7 +33,8 @@ class MoERuntime {
   /// Only resources required by @p mode are allocated. Mode-specific
   /// communicator buffers are deferred until initialize().
   /// The configured capacity, dimensions, and layout must match across ranks.
-  /// Both modes support 1-64 ranks within one CUDA IPC domain.
+  /// Both modes support 1-64 ranks within one CUDA IPC domain, and latency mode supports up to 128 ranks across two
+  /// domains.
   /// @param communicator Initialized MSCCL++ communicator.
   /// @param mode Runtime algorithm family.
   /// @param maxTokensPerRank Fixed per-rank token capacity.
@@ -41,12 +43,17 @@ class MoERuntime {
   /// @param numTopk Number of routed experts per token, in [1, 8].
   /// @param outputLayout Dispatch output layout.
   /// @param combineMode Latency-mode combine algorithm.
+  /// @param qpsPerPeer Queue pairs per peer for cross-domain hierarchical EP, in [1, 4].
+  /// @param nTokensPerChunk Tokens per RDMA chunk for cross-domain hierarchical EP, in [1, 128].
+  /// @param combineInterDomainDtype Data type (`FLOAT32` or `BFLOAT16`) used to transfer remote-domain partial sums
+  /// over RDMA in cross-domain hierarchical combine.
   /// @throws EPException For an unsupported mode or invalid configuration.
   /// @warning @p communicator is retained by reference and must remain alive
   /// until initialize() returns.
   MoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank, int hidden, int numExperts,
              int numTopk, DispatchLayout outputLayout = DispatchLayout::EXPERT_MAJOR,
-             CombineMode combineMode = CombineMode::RANK_LOCAL_REDUCE);
+             CombineMode combineMode = CombineMode::RANK_LOCAL_REDUCE, int qpsPerPeer = 4, int nTokensPerChunk = 8,
+             mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32);
   /// Release owned resources without explicitly synchronizing user streams.
   /// The caller must ensure all local and peer GPU work using these resources,
   /// including graph replays, has completed before destruction.
@@ -141,6 +148,8 @@ class MoERuntime {
   /// handle requests automatic GPU preparation; a non-empty handle skips count
   /// recomputation. Both paths support CUDA graph capture. Keep routing
   /// unchanged when replaying a graph that does not recompute preparation.
+  /// @warning Hierarchical aggregate combine requires a fresh dispatch before each
+  /// combine, including graph replays.
   /// @param request Dispatch inputs, outputs, and CUDA stream.
   /// @return A non-owning handle identifying this dispatch. The matching
   /// successful combine consumes the handle. In THROUGHPUT mode, starting a
@@ -186,7 +195,9 @@ class MoERuntime {
 std::shared_ptr<MoERuntime> createMoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank,
                                              int hidden, int numExperts, int numTopk,
                                              DispatchLayout outputLayout = DispatchLayout::EXPERT_MAJOR,
-                                             CombineMode combineMode = CombineMode::RANK_LOCAL_REDUCE);
+                                             CombineMode combineMode = CombineMode::RANK_LOCAL_REDUCE,
+                                             int qpsPerPeer = 4, int nTokensPerChunk = 8,
+                                             mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32);
 
 }  // namespace ep
 }  // namespace mscclpp

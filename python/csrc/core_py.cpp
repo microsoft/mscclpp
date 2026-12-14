@@ -106,15 +106,21 @@ void register_core(nb::module_& m) {
   nb::enum_<Transport>(m, "CppTransport")
       .value("Unknown", Transport::Unknown)
       .value("CudaIpc", Transport::CudaIpc)
-      .value("IB0", Transport::IB0)
-      .value("IB1", Transport::IB1)
-      .value("IB2", Transport::IB2)
-      .value("IB3", Transport::IB3)
-      .value("IB4", Transport::IB4)
-      .value("IB5", Transport::IB5)
-      .value("IB6", Transport::IB6)
-      .value("IB7", Transport::IB7)
+      .value("RDMA0", Transport::RDMA0)
+      .value("RDMA1", Transport::RDMA1)
+      .value("RDMA2", Transport::RDMA2)
+      .value("RDMA3", Transport::RDMA3)
+      .value("RDMA4", Transport::RDMA4)
+      .value("RDMA5", Transport::RDMA5)
+      .value("RDMA6", Transport::RDMA6)
+      .value("RDMA7", Transport::RDMA7)
       .value("NumTransports", Transport::NumTransports);
+
+  // Reuse the RDMA enum objects so aliases retain canonical names and identity.
+  for (int i = 0; i < 8; ++i) {
+    m.attr("CppTransport").attr(("IB" + std::to_string(i)).c_str()) =
+        m.attr("CppTransport").attr(("RDMA" + std::to_string(i)).c_str());
+  }
 
   nb::class_<TransportFlags>(m, "CppTransportFlags")
       .def(nb::init<>())
@@ -160,7 +166,8 @@ void register_core(nb::module_& m) {
   nb::enum_<EndpointConfig::Ib::Mode>(m, "CppIbMode")
       .value("Default", EndpointConfig::Ib::Mode::Default)
       .value("Host", EndpointConfig::Ib::Mode::Host)
-      .value("HostNoAtomic", EndpointConfig::Ib::Mode::HostNoAtomic);
+      .value("HostNoAtomic", EndpointConfig::Ib::Mode::HostNoAtomic)
+      .value("Device", EndpointConfig::Ib::Mode::Device);
 
   nb::class_<EndpointConfig::Ib>(m, "CppEndpointConfigIb")
       .def(nb::init<>())
@@ -319,10 +326,10 @@ NB_MODULE(_mscclpp, m) {
 #endif
   register_env(m);
   register_error(m);
+  register_semaphore(m);
   register_port_channel(m);
   register_memory_channel(m);
   register_fifo(m);
-  register_semaphore(m);
   register_utils(m);
   register_core(m);
   register_numa(m);

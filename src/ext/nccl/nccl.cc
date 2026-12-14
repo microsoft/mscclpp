@@ -572,7 +572,9 @@ NCCL_API ncclResult_t ncclBroadcast(const void* sendbuff, void* recvbuff, size_t
                                     *reinterpret_cast<ncclComm_t*>(comm->mscclppNcclComm), stream);
   }
 
-  mscclpp::DataType dtype = ncclDataTypeToMscclpp(datatype);
+  // Types without a native equivalent (e.g. ncclInt8, ncclFloat64) skip the native algorithms and use the fallback.
+  mscclpp::DataType dtype = mscclpp::DataType::UINT8;
+  const bool nativeDtype = tryNcclDataTypeToMscclpp(datatype, dtype);
   static std::unordered_map<std::string, std::vector<uint64_t>> hints{{"root", {static_cast<uint64_t>(root)}}};
   hints["root"][0] = static_cast<uint64_t>(root);
 
@@ -587,7 +589,7 @@ NCCL_API ncclResult_t ncclBroadcast(const void* sendbuff, void* recvbuff, size_t
                                         .collective = "broadcast",
                                         .dtype = dtype,
                                         .hints = hints};
-  auto algo = comm->algorithmCollection.selectAlgorithm(request);
+  auto algo = nativeDtype ? comm->algorithmCollection.selectAlgorithm(request) : nullptr;
   if (algo != nullptr) {
     std::unordered_map<std::string, uintptr_t> extras{{"root", reinterpret_cast<uintptr_t>(&root)}};
     return static_cast<ncclResult_t>(algo->execute(comm->comm, sendbuff, recvbuff, bytes, bytes, dtype,
@@ -630,7 +632,9 @@ NCCL_API ncclResult_t ncclAllReduce(const void* sendbuff, void* recvbuff, size_t
     return mscclppNcclOps.AllReduce(sendbuff, recvbuff, count, datatype, reductionOperation,
                                     *reinterpret_cast<ncclComm_t*>(comm->mscclppNcclComm), stream);
   }
-  mscclpp::DataType dtype = ncclDataTypeToMscclpp(datatype);
+  // Types without a native equivalent (e.g. ncclInt8, ncclFloat64) skip the native algorithms and use the fallback.
+  mscclpp::DataType dtype = mscclpp::DataType::UINT8;
+  const bool nativeDtype = tryNcclDataTypeToMscclpp(datatype, dtype);
   const bool symmetricMemory = mscclpp::env()->ncclSymmetricMemory;
   mscclpp::CollectiveRequest request = {.worldSize = comm->worldSize,
                                         .nRanksPerNode = comm->nRanksPerNode,
@@ -643,7 +647,12 @@ NCCL_API ncclResult_t ncclAllReduce(const void* sendbuff, void* recvbuff, size_t
                                         .dtype = dtype,
                                         .hints = {}};
 
-  auto algo = comm->algorithmCollection.selectAlgorithm(request);
+  // Reduction ops without a native implementation (only sum and min have one) also use the fallback, and so does
+  // min on uint32: the native kernels reduce UINT32 as int32, which only gives the right result for sum.
+  const mscclpp::ReduceOp mscclppOp = ncclRedOpToMscclpp(reductionOperation);
+  const bool nativeOp = mscclppOp != mscclpp::ReduceOp::NOP &&
+                        !(dtype == mscclpp::DataType::UINT32 && mscclppOp == mscclpp::ReduceOp::MIN);
+  auto algo = (nativeDtype && nativeOp) ? comm->algorithmCollection.selectAlgorithm(request) : nullptr;
   if (algo != nullptr) {
     return static_cast<ncclResult_t>(algo->execute(comm->comm, sendbuff, recvbuff, bytes, bytes, dtype,
                                                    ncclRedOpToMscclpp(reductionOperation), stream, comm->executor, 0, 0,
@@ -687,7 +696,9 @@ NCCL_API ncclResult_t ncclReduceScatter(const void* sendbuff, void* recvbuff, si
 
   int rank = comm->comm->bootstrap()->getRank();
   int nRank = comm->comm->bootstrap()->getNranks();
-  mscclpp::DataType dtype = ncclDataTypeToMscclpp(datatype);
+  // Types without a native equivalent (e.g. ncclInt8, ncclFloat64) skip the native algorithms and use the fallback.
+  mscclpp::DataType dtype = mscclpp::DataType::UINT8;
+  const bool nativeDtype = tryNcclDataTypeToMscclpp(datatype, dtype);
   const bool symmetricMemory = mscclpp::env()->ncclSymmetricMemory;
   mscclpp::CollectiveRequest request = {.worldSize = comm->worldSize,
                                         .nRanksPerNode = comm->nRanksPerNode,
@@ -699,7 +710,10 @@ NCCL_API ncclResult_t ncclReduceScatter(const void* sendbuff, void* recvbuff, si
                                         .collective = "reducescatter",
                                         .dtype = dtype,
                                         .hints = {}};
-  auto algo = comm->algorithmCollection.selectAlgorithm(request);
+  const mscclpp::ReduceOp mscclppOp = ncclRedOpToMscclpp(op);
+  const bool nativeOp = mscclppOp != mscclpp::ReduceOp::NOP &&
+                        !(dtype == mscclpp::DataType::UINT32 && mscclppOp == mscclpp::ReduceOp::MIN);
+  auto algo = (nativeDtype && nativeOp) ? comm->algorithmCollection.selectAlgorithm(request) : nullptr;
   if (algo != nullptr) {
     return static_cast<ncclResult_t>(algo->execute(comm->comm, sendbuff, recvbuff, bytes * nRank, bytes, dtype,
                                                    ncclRedOpToMscclpp(op), stream, comm->executor, 0, 0,
@@ -712,7 +726,8 @@ NCCL_API ncclResult_t ncclReduceScatter(const void* sendbuff, void* recvbuff, si
   }
 
   WARN(MSCCLPP_NCCL, "No FallBack implementation for ReduceScatter");
-  return ncclInternalError;
+  // A type without a native equivalent is a usage error, like in the other collectives.
+  return (nativeDtype && nativeOp) ? ncclInternalError : ncclInvalidUsage;
 }
 
 NCCL_API ncclResult_t ncclAllGather(const void* sendbuff, void* recvbuff, size_t sendcount, ncclDataType_t datatype,
@@ -742,7 +757,9 @@ NCCL_API ncclResult_t ncclAllGather(const void* sendbuff, void* recvbuff, size_t
                                     *reinterpret_cast<ncclComm_t*>(comm->mscclppNcclComm), stream);
   }
 
-  mscclpp::DataType dtype = ncclDataTypeToMscclpp(datatype);
+  // Types without a native equivalent (e.g. ncclInt8, ncclFloat64) skip the native algorithms and use the fallback.
+  mscclpp::DataType dtype = mscclpp::DataType::UINT8;
+  const bool nativeDtype = tryNcclDataTypeToMscclpp(datatype, dtype);
   const bool symmetricMemory = mscclpp::env()->ncclSymmetricMemory;
   mscclpp::CollectiveRequest request = {.worldSize = comm->worldSize,
                                         .nRanksPerNode = comm->nRanksPerNode,
@@ -755,7 +772,7 @@ NCCL_API ncclResult_t ncclAllGather(const void* sendbuff, void* recvbuff, size_t
                                         .dtype = dtype,
                                         .hints = {}};
 
-  auto algo = comm->algorithmCollection.selectAlgorithm(request);
+  auto algo = nativeDtype ? comm->algorithmCollection.selectAlgorithm(request) : nullptr;
   if (algo != nullptr) {
     return static_cast<ncclResult_t>(algo->execute(comm->comm, sendbuff, recvbuff, bytes, bytes * nRank, dtype,
                                                    mscclpp::ReduceOp::NOP, stream, comm->executor, 0, 0,
