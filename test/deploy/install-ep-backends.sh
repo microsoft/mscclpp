@@ -1,7 +1,8 @@
 #!/bin/bash
-# Install PyTorch and the latest NCCL-EP and DeepEP for the unified EP benchmark. Run after
-# MSCCL++ is installed, in the base-dev-cuda13.x image. Installing PyTorch here rather than
-# using a separate torch image avoids pulling a second multi-GB image onto the GB200 nodes.
+# Install PyTorch, FlashInfer and the latest NCCL-EP and DeepEP for the unified MoE/EP benchmark
+# (mscclpp_benchmark.moe_bench). Run after MSCCL++ is installed, in the base-dev-cuda13.x image.
+# Installing PyTorch here rather than using a separate torch image avoids pulling a second
+# multi-GB image onto the GB200 nodes. FlashInfer provides the expert MLP of the unfused MoE layer.
 #
 # NCCL-EP requires the NCCL version it is validated with, while DeepEP requires a newer one.
 # NCCL-EP's NCCL stays in the Python environment. DeepEP is built against the latest NCCL,
@@ -14,6 +15,8 @@
 # Environment overrides:
 #   TORCH_SPEC            pip requirement for PyTorch (default: torch==2.11.0)
 #   TORCH_INDEX_URL       PyTorch wheel index (default: https://download.pytorch.org/whl/cu130)
+#   FLASHINFER_SPECS      pip requirements for FlashInfer compute, as in the moe-flashinfer extra
+#                         (default: flashinfer-python>=0.7.1 nvidia-cutlass-dsl>=4.8.0)
 #   NCCL_EP_SPEC          pip requirement for NCCL-EP  (default: nccl-extensions[cu13])
 #   CUDA_CORE_SPEC        pip requirement for cuda-core (default: cuda-core[cu13])
 #   DEEPEP_NCCL_SPEC      pip requirement for DeepEP's NCCL (default: nvidia-nccl-cu13, i.e. latest)
@@ -31,6 +34,7 @@ set -euo pipefail
 
 TORCH_SPEC="${TORCH_SPEC:-torch==2.11.0}"
 TORCH_INDEX_URL="${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu130}"
+FLASHINFER_SPECS="${FLASHINFER_SPECS:-flashinfer-python>=0.7.1 nvidia-cutlass-dsl>=4.8.0}"
 NCCL_EP_SPEC="${NCCL_EP_SPEC:-nccl-extensions[cu13]}"
 CUDA_CORE_SPEC="${CUDA_CORE_SPEC:-cuda-core[cu13]}"
 DEEPEP_NCCL_SPEC="${DEEPEP_NCCL_SPEC:-nvidia-nccl-cu13}"
@@ -55,6 +59,12 @@ if [ ! -f /usr/include/elfutils/libdwfl.h ]; then
     apt-get install -y --no-install-recommends libdw-dev
     rm -rf /var/lib/apt/lists/*
 fi
+
+echo "=== Installing FlashInfer (${FLASHINFER_SPECS}) for the unfused MoE layer"
+# Pin PyTorch so pip does not replace the build installed above.
+# shellcheck disable=SC2086
+pip install --no-cache-dir ${FLASHINFER_SPECS} "${TORCH_SPEC}" \
+    --index-url "${TORCH_INDEX_URL}" --extra-index-url https://pypi.org/simple
 
 echo "=== Installing latest NCCL-EP (${NCCL_EP_SPEC}) and its validated NCCL"
 # NCCL-EP depends on cuda-core without its CUDA extra, so pip does not enforce cuda-core's
@@ -101,7 +111,7 @@ printf 'DEEPEP_PYTHONPATH=%s\nDEEPEP_CUDA_HOME=%s\n' "${DEEPEP_NCCL_DIR}" "${DEE
 echo "=== Verifying EP backends"
 # Run outside the repository so Python imports the installed packages.
 cd /tmp
-python -c "import torch, nccl.core, nccl.ep, mscclpp.ep"
+python -c "import torch, flashinfer, nccl.core, nccl.ep, mscclpp.ep, mscclpp_benchmark.moe_bench"
 PYTHONPATH="${DEEPEP_NCCL_DIR}" python -c "
 import torch, deep_ep
 loaded = {l.split()[-1] for l in open('/proc/self/maps') if 'libnccl' in l}
@@ -122,6 +132,8 @@ versions = {
     "torch": version("torch"),
     "torch_cuda": torch.version.cuda,
     "mscclpp": version("mscclpp"),
+    "flashinfer": version("flashinfer-python"),
+    "nvidia_cutlass_dsl": version("nvidia-cutlass-dsl"),
     "nccl_ep": version("nccl-extensions"),
     "nccl4py": version("nccl4py"),
     "nccl_for_nccl_ep_and_mscclpp": version("nvidia-nccl-cu13"),

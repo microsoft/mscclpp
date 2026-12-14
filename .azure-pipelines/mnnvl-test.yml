@@ -22,8 +22,10 @@ pr:
     include:
     - .azure-pipelines/mnnvl-test.yml
     - python/mscclpp/ep/**
-    - python/mscclpp_benchmark/ep/**
+    - python/mscclpp/megamoe/**
+    - python/mscclpp_benchmark/moe_bench/**
     - src/ext/ep/**
+    - src/ext/megamoe/**
     - test/deploy/install-ep-backends.sh
     - test/deploy/run-ep-benchmark.sh
     - test/deploy/summarize_ep_benchmark.py
@@ -40,6 +42,10 @@ parameters:
   - 1
   - 2
   - 4
+- name: epBenchmarkFused
+  displayName: Build MSCCL++ MegaMoE and benchmark the fused MoE layer
+  type: boolean
+  default: true
 
 variables:
   - group: mscclpp
@@ -143,8 +149,8 @@ jobs:
           /root/venv/bin/python3 -m mscclpp_benchmark.bench_collective --collective allgather --dtype float16 --symmetric-memory --buffer-mode out-of-place
 
 - job: EpBenchmark
-  displayName: Unified EP benchmark (MSCCL++ vs NCCL-EP vs DeepEP)
-  timeoutInMinutes: 120
+  displayName: Unified MoE/EP benchmark (MSCCL++ vs NCCL-EP vs DeepEP, unfused vs fused)
+  timeoutInMinutes: 150
   # Shares the GB200 nodes, container name and deploy directory with MultiNodesTest.
   dependsOn: MultiNodesTest
   condition: succeededOrFailed()
@@ -202,7 +208,12 @@ jobs:
       resourceGroup: mscclpp
       gpuArch: '100a'
       buildTests: 'false'
-      cmakeArgs: '-DMSCCLPP_USE_IB=OFF'
+      # MSCCLPP_BUILD_EXT_MEGAMOE builds the fused MegaMoE backend where the source tree has it;
+      # otherwise CMake ignores it and run-ep-benchmark.sh skips the fused case.
+      ${{ if parameters.epBenchmarkFused }}:
+        cmakeArgs: '-DMSCCLPP_USE_IB=OFF -DMSCCLPP_BUILD_EXT_MEGAMOE=ON'
+      ${{ else }}:
+        cmakeArgs: '-DMSCCLPP_USE_IB=OFF'
       deployArgs: 'multi-node-test false cuda'
       # Docker storage and the deploy directory go on the data NVMe; the root disk cannot
       # hold the ~7 GB the EP backends install into the container.
@@ -211,7 +222,7 @@ jobs:
   - template: templates/run-remote-task.yml
     parameters:
       name: InstallEpBackends
-      displayName: Install latest NCCL-EP and DeepEP
+      displayName: Install FlashInfer and latest NCCL-EP and DeepEP
       runRemoteArgs: '--hostfile $(System.DefaultWorkingDirectory)/test/deploy/hostfile --user azhpcuser'
       remoteScript: |
         bash test/deploy/install-ep-backends.sh
@@ -219,7 +230,7 @@ jobs:
   - template: templates/run-remote-task.yml
     parameters:
       name: RunEpBenchmark
-      displayName: Run unified EP benchmark
+      displayName: Run unified MoE/EP benchmark
       runRemoteArgs: '--host $(headNode) --user azhpcuser'
       remoteScript: |
         # Collected from /mnt/nvme/mscclpp-ci/mscclpp/ep-benchmark-results on the node by the next step.

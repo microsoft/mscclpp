@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
-"""Summarize unified EP benchmark logs written by run-ep-benchmark.sh.
+"""Summarize unified MoE/EP benchmark results written by run-ep-benchmark.sh.
 
-Reads ep-<mode>-<backend>.log (benchmark output) and ep-<mode>-<backend>.status (exit code)
-from a results directory and writes there:
+Reads cases.tsv (case table), ep-<case>.json (moe_bench --json-output) and ep-<case>.status
+(exit code or "skipped") from a results directory and writes there:
   results.json  every parsed metric, plus versions and workload
-  results.csv   one row per (mode, backend)
+  results.csv   one row per case
   summary.md    comparison tables for the Azure Pipelines run summary page
 """
 
@@ -16,130 +16,161 @@ import argparse
 import csv
 import datetime
 import json
-import re
 from pathlib import Path
 
-BACKEND_NAMES = {"mscclpp": "MSCCL++ EP", "nccl": "NCCL-EP", "deepep": "DeepEP"}
-REFERENCE_BACKEND = "mscclpp"
-
-_NUM = r"([0-9.]+)"
-_HOST_LINE = re.compile(rf"^(Dispatch|Combine)(?: \(.+?\))?: avg={_NUM} us, min={_NUM} us, max={_NUM} us")
-_HOST_TOTAL = re.compile(rf"^Total \(D\+C\): avg={_NUM} us, min={_NUM} us, max={_NUM} us")
-_KERNEL_DISPATCH = re.compile(rf"^Dispatch:\s+avg={_NUM} us, min={_NUM} us .*max={_NUM} us")
-_KERNEL_COMBINE = re.compile(rf"^Combine:\s+avg={_NUM} us, min={_NUM} us, max={_NUM} us")
-_KERNEL_TOTAL = re.compile(rf"^Total \(D\+C\): avg={_NUM} us \(dispatch avg \+ combine avg\), floor={_NUM} us")
-_SUMMARY = re.compile(r"^=== Summary \[(\w+)\] \((\w+), across (\d+) ranks\) ===")
-_CONFIG = re.compile(r"^Resolved config: (.+)$")
-_BYTES = re.compile(rf"^Logical routed bytes: dispatch={_NUM} MB .*combine={_NUM} MB")
+COMM_NAMES = {"mscclpp-ep": "MSCCL++ EP", "nccl-ep": "NCCL-EP", "deepep": "DeepEP"}
+REFERENCE_COMM = "mscclpp-ep"
+GROUP_TITLES = {
+    "comm-latency": "EP dispatch + combine, latency mode (`--compute none`)",
+    "comm-throughput": "EP dispatch + combine, throughput mode (`--compute none`)",
+    "layer": "MoE layer: unfused EP + FlashInfer MXFP8/MXFP4 grouped GEMM vs fused MSCCL++ MegaMoE (W4A8)",
+}
 
 
-def parse_log(text: str) -> dict:
-    """Parse one backend's benchmark summary. Returns {} when no summary was printed."""
-    result: dict = {}
-    section = None
-    for raw in text.splitlines():
-        line = raw.strip()
-        if m := _SUMMARY.match(line):
-            result["ranks"] = int(m.group(3))
-            continue
-        if not result:
-            continue
-        if m := _CONFIG.match(line):
-            result["config"] = dict(item.split("=", 1) for item in m.group(1).split(", ") if "=" in item)
-        elif line.startswith("--- Host-observed"):
-            section = "host"
-        elif line.startswith("--- Kernel-only"):
-            section = "kernel"
-        elif section == "host" and (m := _HOST_LINE.match(line)):
-            phase = m.group(1).lower()
-            result[f"host_{phase}_avg_us"], result[f"host_{phase}_min_us"], result[f"host_{phase}_max_us"] = (
-                float(v) for v in m.groups()[1:]
-            )
-        elif section == "host" and (m := _HOST_TOTAL.match(line)):
-            result["host_total_avg_us"], result["host_total_min_us"], result["host_total_max_us"] = (
-                float(v) for v in m.groups()
-            )
-        elif section == "kernel" and (m := _KERNEL_DISPATCH.match(line)):
-            result["kernel_dispatch_avg_us"], result["kernel_dispatch_min_us"], result["kernel_dispatch_max_us"] = (
-                float(v) for v in m.groups()
-            )
-        elif section == "kernel" and (m := _KERNEL_COMBINE.match(line)):
-            result["kernel_combine_avg_us"], result["kernel_combine_min_us"], result["kernel_combine_max_us"] = (
-                float(v) for v in m.groups()
-            )
-        elif section == "kernel" and (m := _KERNEL_TOTAL.match(line)):
-            result["kernel_total_avg_us"], result["kernel_total_floor_us"] = (float(v) for v in m.groups())
-        elif m := _BYTES.match(line):
-            result["dispatch_mb"], result["combine_mb"] = (float(v) for v in m.groups())
-    return result
+def read_cases(results_dir: Path) -> list[dict]:
+    with open(results_dir / "cases.tsv", newline="") as f:
+        return list(csv.DictReader(f, delimiter="\t"))
 
 
-def collect(results_dir: Path, modes: list[str], backends: list[str]) -> list[dict]:
+def _get(data: dict | None, *keys):
+    for key in keys:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
+def parse_result(data: dict) -> dict:
+    """Flatten the moe_bench JSON summary into the metrics shown in the comparison tables."""
+    cfg = data.get("config", {})
+    meta = data.get("metadata", {})
+    latency = data.get("latency", {})
+    correctness = data.get("correctness")
+    return {
+        "ranks": cfg.get("world_size"),
+        "layer_backend": meta.get("layer_backend", cfg.get("backend")),
+        "layout": cfg.get("effective_layout") if cfg.get("backend") == "unfused" else None,
+        "combine_mode": cfg.get("combine_mode") if cfg.get("backend") == "unfused" else None,
+        "graph": cfg.get("graph"),
+        "median_us": _get(latency, "slowest_rank", "median_us"),
+        "p95_us": _get(latency, "slowest_rank", "p95_us"),
+        "mean_us": _get(latency, "slowest_rank", "mean_us"),
+        "min_us": _get(latency, "slowest_rank", "min_us"),
+        "max_us": _get(latency, "slowest_rank", "max_us"),
+        "throughput_tokens_per_s": latency.get("throughput_tokens_per_s"),
+        "phase_dispatch_us": _get(latency, "phases", "dispatch", "max_rank_median_us"),
+        "phase_compute_us": _get(latency, "phases", "compute", "max_rank_median_us"),
+        "phase_combine_us": _get(latency, "phases", "combine", "max_rank_median_us"),
+        "kernel_dispatch_avg_us": _get(data, "kernel_profile", "dispatch", "avg_us"),
+        "kernel_combine_avg_us": _get(data, "kernel_profile", "combine", "avg_us"),
+        "check": correctness.get("status") if correctness else None,
+        "stable": _get(data, "stability", "split_prefix_pass"),
+    }
+
+
+def collect(results_dir: Path) -> list[dict]:
     rows = []
-    for mode in modes:
-        for backend in backends:
-            log = results_dir / f"ep-{mode}-{backend}.log"
-            status_file = results_dir / f"ep-{mode}-{backend}.status"
-            exit_code = int(status_file.read_text().strip()) if status_file.exists() else None
-            metrics = parse_log(log.read_text(errors="replace")) if log.exists() else {}
-            if exit_code == 0 and "kernel_total_avg_us" in metrics:
-                status = "ok"
-            elif exit_code == 0 and metrics:
-                status = "no kernel timing"
-            elif exit_code is None and not log.exists():
-                status = "not run"
-            else:
-                status = f"failed (exit {exit_code})"
-            rows.append({"mode": mode, "backend": backend, "status": status, "exit_code": exit_code, **metrics})
+    for case in read_cases(results_dir):
+        case_id = case["id"]
+        status_file = results_dir / f"ep-{case_id}.status"
+        json_file = results_dir / f"ep-{case_id}.json"
+        raw_status = status_file.read_text().strip() if status_file.exists() else None
+        exit_code = int(raw_status) if raw_status and raw_status.lstrip("-").isdigit() else None
+        metrics = {}
+        if json_file.exists():
+            try:
+                metrics = parse_result(json.loads(json_file.read_text()))
+            except (ValueError, AttributeError) as exc:
+                metrics = {"parse_error": str(exc)}
+        if raw_status == "skipped":
+            status = "skipped"
+        elif raw_status is None:
+            status = "not run"
+        elif exit_code == 0 and metrics.get("median_us") is not None:
+            status = "ok"
+        elif exit_code == 0:
+            status = "no results"
+        else:
+            status = f"failed (exit {raw_status})"
+        rows.append({**case, "status": status, "exit_code": exit_code, **metrics})
     return rows
 
 
 def _fmt(value) -> str:
-    return f"{value:.2f}" if isinstance(value, (int, float)) else "–"
+    return f"{value:,.2f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "–"
+
+
+def _name(row: dict) -> str:
+    if row["group"] == "layer":
+        if row["comm"] == "megamoe":
+            return "MSCCL++ MegaMoE (fused)"
+        return f"{COMM_NAMES.get(row['comm'], row['comm'])} + FlashInfer (unfused)"
+    return COMM_NAMES.get(row["comm"], row["comm"])
+
+
+def _reference(rows: list[dict], row: dict) -> dict | None:
+    return next((r for r in rows if r["group"] == row["group"] and r["comm"] == REFERENCE_COMM), None)
 
 
 def _speedup(rows: list[dict], row: dict) -> str:
-    """How many times faster MSCCL++ EP is than `row` (kernel-only total). >1 means MSCCL++ is faster."""
-    if row["backend"] == REFERENCE_BACKEND:
+    """Other case's median divided by the MSCCL++ EP case's median; above 1 means it is slower."""
+    ref = _reference(rows, row)
+    if ref is row:
         return "baseline"
-    ref = next((r for r in rows if r["mode"] == row["mode"] and r["backend"] == REFERENCE_BACKEND), None)
-    ours = ref.get("kernel_total_avg_us") if ref else None
-    theirs = row.get("kernel_total_avg_us")
+    ours = ref.get("median_us") if ref else None
+    theirs = row.get("median_us")
     if not ours or not theirs:
         return "–"
     return f"{theirs / ours:.2f}×"
 
 
-def write_markdown(path: Path, rows: list[dict], versions: dict, workload: str, ranks: str) -> None:
-    lines = ["# Unified EP benchmark: MSCCL++ EP vs NCCL-EP vs DeepEP", ""]
+def _check(row: dict) -> str:
+    return row.get("check") or "–"
+
+
+def write_markdown(path: Path, rows: list[dict], versions: dict, common_args: str, ranks: str) -> None:
+    lines = ["# Unified MoE/EP benchmark: MSCCL++ vs NCCL-EP vs DeepEP, unfused vs fused", ""]
     lines.append(
-        f"Workload: `{workload}` on {ranks} GPUs. Times are microseconds per dispatch + combine, lower is better."
+        f"{ranks} GPUs, `{common_args}`. Times are slowest-rank microseconds per MoE call "
+        "(median and p95 over timed iterations), lower is better."
     )
     lines.append("")
-    for mode in dict.fromkeys(r["mode"] for r in rows):
-        mode_rows = [r for r in rows if r["mode"] == mode]
-        lines += [
-            f"## {mode.title()} mode",
-            "",
-            "| Backend | Layout | Dispatch | Combine | **Total** | MSCCL++ speedup | Host-observed total | Status |",
-            "|---|---|--:|--:|--:|--:|--:|---|",
-        ]
-        for r in mode_rows:
-            lines.append(
-                f"| {BACKEND_NAMES.get(r['backend'], r['backend'])} "
-                f"| {r.get('config', {}).get('layout', '–')} "
-                f"| {_fmt(r.get('kernel_dispatch_avg_us'))} "
-                f"| {_fmt(r.get('kernel_combine_avg_us'))} "
-                f"| **{_fmt(r.get('kernel_total_avg_us'))}** "
-                f"| {_speedup(mode_rows, r)} "
-                f"| {_fmt(r.get('host_total_avg_us'))} "
-                f"| {r['status']} |"
-            )
+    for group in dict.fromkeys(r["group"] for r in rows):
+        group_rows = [r for r in rows if r["group"] == group]
+        lines += [f"## {GROUP_TITLES.get(group, group)}", ""]
+        lines += [f"Workload: `{w}`" for w in dict.fromkeys(r.get("workload", "") for r in group_rows)]
+        lines.append("")
+        if group == "layer":
+            lines += [
+                "| Implementation | Median | P95 | Tokens/s | vs MSCCL++ EP unfused | Check | Status |",
+                "|---|--:|--:|--:|--:|---|---|",
+            ]
+            for r in group_rows:
+                lines.append(
+                    f"| {_name(r)} | **{_fmt(r.get('median_us'))}** | {_fmt(r.get('p95_us'))} "
+                    f"| {_fmt(r.get('throughput_tokens_per_s'))} | {_speedup(group_rows, r)} "
+                    f"| {_check(r)} | {r['status']} |"
+                )
+        else:
+            lines += [
+                "| Backend | Layout | Combine mode | Graph | Median | P95 | Dispatch kernels | Combine kernels "
+                "| vs MSCCL++ EP | Check | Status |",
+                "|---|---|---|---|--:|--:|--:|--:|--:|---|---|",
+            ]
+            for r in group_rows:
+                lines.append(
+                    f"| {_name(r)} | {r.get('layout') or '–'} | {r.get('combine_mode') or '–'} "
+                    f"| {r.get('graph') or '–'} | **{_fmt(r.get('median_us'))}** | {_fmt(r.get('p95_us'))} "
+                    f"| {_fmt(r.get('kernel_dispatch_avg_us'))} | {_fmt(r.get('kernel_combine_avg_us'))} "
+                    f"| {_speedup(group_rows, r)} | {_check(r)} | {r['status']} |"
+                )
         lines.append("")
     lines += [
-        "Dispatch, Combine and Total are GPU kernel times (PyTorch profiler, averaged across ranks). "
-        "MSCCL++ speedup is the other backend's Total divided by MSCCL++'s; above 1 means MSCCL++ is faster. "
-        "Host-observed total is wall-clock time measured from the CPU and includes launch overhead.",
+        "Median and P95 are CUDA-event times of the slowest rank per iteration. Dispatch and Combine kernels "
+        "are average GPU kernel times from a separate Kineto pass (`--profile-kernels`). "
+        "The vs MSCCL++ EP columns divide the row's median by the MSCCL++ EP row's median in the same table; "
+        "above 1 means the row is slower. Check is the `--check` numerical verification result. The fused "
+        "MegaMoE row is skipped unless MSCCL++ is built with `MSCCLPP_BUILD_EXT_MEGAMOE=ON`.",
         "",
     ]
     if versions:
@@ -150,34 +181,31 @@ def write_markdown(path: Path, rows: list[dict], versions: dict, workload: str, 
 
 
 CSV_FIELDS = [
-    "mode", "backend", "status", "exit_code", "ranks", "layout",
-    "kernel_dispatch_avg_us", "kernel_dispatch_min_us", "kernel_combine_avg_us",
-    "kernel_total_avg_us", "kernel_total_floor_us",
-    "host_dispatch_avg_us", "host_combine_avg_us", "host_total_avg_us", "host_total_min_us", "host_total_max_us",
-    "dispatch_mb", "combine_mb",
+    "id", "group", "comm", "status", "exit_code", "ranks", "layer_backend", "layout", "combine_mode", "graph",
+    "median_us", "p95_us", "mean_us", "min_us", "max_us", "throughput_tokens_per_s",
+    "phase_dispatch_us", "phase_compute_us", "phase_combine_us",
+    "kernel_dispatch_avg_us", "kernel_combine_avg_us", "check", "stable", "workload", "args",
 ]  # fmt: skip
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("results_dir", type=Path)
-    parser.add_argument("--modes", default="latency throughput")
-    parser.add_argument("--backends", default="nccl mscclpp deepep")
-    parser.add_argument("--workload", default="")
+    parser.add_argument("--common-args", default="")
     parser.add_argument("--versions-file", type=Path)
     args = parser.parse_args()
 
-    rows = collect(args.results_dir, args.modes.split(), args.backends.split())
+    rows = collect(args.results_dir)
     versions = {}
     if args.versions_file and args.versions_file.exists():
         versions = json.loads(args.versions_file.read_text())
-    ranks = ", ".join(sorted({str(r["ranks"]) for r in rows if "ranks" in r})) or "?"
+    ranks = ", ".join(sorted({str(r["ranks"]) for r in rows if r.get("ranks")})) or "?"
 
     (args.results_dir / "results.json").write_text(
         json.dumps(
             {
                 "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                "workload": args.workload,
+                "common_args": args.common_args,
                 "versions": versions,
                 "results": rows,
             },
@@ -188,9 +216,8 @@ def main() -> None:
     with open(args.results_dir / "results.csv", "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
         writer.writeheader()
-        for r in rows:
-            writer.writerow({**r, "layout": r.get("config", {}).get("layout", "")})
-    write_markdown(args.results_dir / "summary.md", rows, versions, args.workload, ranks)
+        writer.writerows(rows)
+    write_markdown(args.results_dir / "summary.md", rows, versions, args.common_args, ranks)
     print((args.results_dir / "summary.md").read_text())
 
 
