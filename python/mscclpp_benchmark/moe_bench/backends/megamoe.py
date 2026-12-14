@@ -95,6 +95,10 @@ class MegaMoELayer(MoELayerBackend):
                 profile_path=cfg.moe_profile or None,
                 device_name=device_name,
             )
+            if cfg.graph == "layer" and cfg.capacity_tokens != cfg.tokens_per_rank and kcfg.fixed_token_count:
+                raise mm.MoEKernelProfileMismatchError(
+                    "fixed_token_count=True requires equal input row counts across ranks during graph capture"
+                )
             kernel = mm.compile_kernel(kcfg, cache_dir=cfg.cache_dir)
             return kernel, ("moe_profile" if explicit_path else "packaged_profile")
         except (mm.MoEKernelProfileMismatchError, FileNotFoundError) as exc:

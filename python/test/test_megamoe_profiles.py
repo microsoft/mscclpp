@@ -5,7 +5,6 @@
 
 from copy import deepcopy
 import json
-from pathlib import Path
 
 import pytest
 from mscclpp.megamoe import (
@@ -15,97 +14,37 @@ from mscclpp.megamoe import (
     resolve_moe_kernel_config,
 )
 from mscclpp.megamoe.jit import W4A8KernelConfig, W8A16KernelConfig
+from mscclpp_benchmark.moe_bench.backends.megamoe_autotune import save_moe_profile_entry
 
 
-@pytest.fixture(autouse=True)
-def gb300_device(monkeypatch):
-    monkeypatch.setattr(profiles, "_current_gpu_name", lambda: "NVIDIA GB300")
-
-
-def _config(tokens=128, world_size=32, **overrides):
+def _config(tokens=128, world_size=4, **overrides):
     fields = {
         "rank": 0,
         "world_size": world_size,
         "max_tokens": tokens,
         "hidden": 4096,
-        "intermediate": 6656,
-        "num_experts": 32 * world_size,
-        "top_k": 8,
+        "intermediate": 4352,
+        "num_experts": 4 * world_size,
+        "top_k": 2,
     }
     fields.update(overrides)
     return MegaMoEConfig(**fields)
 
 
-@pytest.mark.parametrize(
-    "tokens,tile_k,load_stages,dispatch_warps,dispatch_stages",
-    [
-        (32, 128, 8, 2, 2),
-        (64, 128, 8, 2, 1),
-        (128, 128, 8, 2, 2),
-        (256, 128, 8, 2, 1),
-        (512, 128, 8, 2, 1),
-        (1024, 256, 4, 4, 1),
-    ],
-)
-def test_packaged_gb300_ep32_dynamic_n128_policy(tokens, tile_k, load_stages, dispatch_warps, dispatch_stages):
-    assert resolve_moe_kernel_config(_config(tokens)) == W4A8KernelConfig(
-        tile_n=128,
-        tile_k=tile_k,
-        load_stages=load_stages,
-        num_warps=16,
-        transfer_registers=128,
-        load_warps=2,
-        epilogue_tokens=32,
-        epilogue_warps=4,
-        epilogue_registers=224,
-        dispatch_chunk=4096,
-        dispatch_warps=dispatch_warps,
-        dispatch_stages=dispatch_stages,
-        fixed_token_count=True,
-        expert_major_tasks=False,
-        cache_weights=False,
-        cluster_size=2,
-        adaptive_cache_weights=False,
-    )
-
-
-
-@pytest.mark.parametrize(
-    "max_tokens,tile_n,load_stages,dispatch_chunk,dispatch_stages,bulk_reduce_combine",
-    [
-        (320, 192, 6, 4096, 1, False),
-        (640, 192, 6, 4096, 1, False),
-        (1280, 256, 5, 2048, 2, True),
-    ],
-)
-@pytest.mark.parametrize("device_name", ["GB200", "NVIDIA GB200"])
-def test_packaged_gb200_ep32_policy(
-    max_tokens, tile_n, load_stages, dispatch_chunk, dispatch_stages, bulk_reduce_combine, device_name
-):
-    config = _config(tokens=max_tokens, num_experts=4 * 32)
-    assert resolve_moe_kernel_config(config, device_name=device_name) == W4A8KernelConfig(
-        tile_n=tile_n,
-        tile_k=128,
-        load_stages=load_stages,
-        num_warps=16,
-        transfer_registers=128,
-        load_warps=2,
-        epilogue_tokens=32,
-        epilogue_warps=4,
-        epilogue_registers=224,
-        dispatch_chunk=dispatch_chunk,
-        dispatch_warps=4,
-        dispatch_stages=dispatch_stages,
-        fixed_token_count=False,
-        expert_major_tasks=False,
-        cache_weights=False,
-        cluster_size=2,
-        adaptive_cache_weights=False,
-        balanced_token_tiles=True,
-        offload_output_store=True,
-        spread_cluster_scheduling=True,
-        bulk_reduce_combine=bulk_reduce_combine,
-    )
+@pytest.fixture(autouse=True)
+def synthetic_profiles(tmp_path, monkeypatch):
+    path = tmp_path / "profiles.json"
+    for tokens in (128, 256):
+        save_moe_profile_entry(
+            path,
+            mm_config=_config(tokens),
+            kernel_config=W4A8KernelConfig(),
+            device_name="GB300",
+            routing="balanced",
+            expert_placement="default",
+        )
+    monkeypatch.setattr(profiles, "DEFAULT_PROFILE_PATH", path)
+    monkeypatch.setattr(profiles, "_current_gpu_name", lambda: "NVIDIA GB300")
 
 
 @pytest.mark.parametrize("device_name", ["GB300", "NVIDIA GB300"])
@@ -119,8 +58,7 @@ def test_offline_device_selection_does_not_query_cuda(monkeypatch):
         raise AssertionError("explicit device selection must not query CUDA")
 
     monkeypatch.setattr(profiles, "_current_gpu_name", unexpected_device_query)
-    assert resolve_moe_kernel_config(_config(), device_name="GB300").tile_n == 128
-    assert resolve_moe_kernel_config(_config(tokens=320, num_experts=4 * 32), device_name="GB200").tile_n == 192
+    assert resolve_moe_kernel_config(_config(), device_name="GB300") == W4A8KernelConfig()
 
 
 def test_detected_gpu_cannot_fall_back_to_other_gpu(monkeypatch):
@@ -157,25 +95,8 @@ def test_same_workload_can_have_distinct_policies_per_gpu(tmp_path):
     profile["GB200"]["entries"][0]["config"]["load_stages"] = 7
     path = tmp_path / "gpus.json"
     path.write_text(json.dumps(profile))
-    assert resolve_moe_kernel_config(_config(32), profile_path=path, device_name="GB200").load_stages == 7
-    assert resolve_moe_kernel_config(_config(32), profile_path=path, device_name="GB300").load_stages == 8
-
-
-@pytest.mark.parametrize(
-    "world_size,tokens,hidden,intermediate,local_experts",
-    [(world_size, tokens, 8192, 4096, 16) for world_size in (4, 32) for tokens in (16, 32, 64, 128)]
-    + [(4, tokens, 4096, 6656, 32) for tokens in (128, 190)],
-)
-def test_removed_packaged_shapes_require_external_profiles(world_size, tokens, hidden, intermediate, local_experts):
-    config = _config(
-        tokens,
-        world_size,
-        hidden=hidden,
-        intermediate=intermediate,
-        num_experts=local_experts * world_size,
-    )
-    with pytest.raises(MoEKernelProfileMismatchError, match="no exact"):
-        resolve_moe_kernel_config(config)
+    assert resolve_moe_kernel_config(_config(128), profile_path=path, device_name="GB200").load_stages == 7
+    assert resolve_moe_kernel_config(_config(128), profile_path=path, device_name="GB300").load_stages == 8
 
 
 @pytest.mark.parametrize(
@@ -185,12 +106,10 @@ def test_removed_packaged_shapes_require_external_profiles(world_size, tokens, h
         _config(128, 2),
         _config(128, hidden=9216),
         _config(128, intermediate=4608),
-        _config(128, num_experts=32),
+        _config(128, num_experts=64),
         _config(128, top_k=7),
         _config(128, gate_up_clamp=0.125),
         _config(128, weight_dtype="mxfp8"),
-        _config(48),
-        _config(32, 4),
     ],
 )
 def test_profile_requires_an_exact_match(config):
@@ -199,8 +118,7 @@ def test_profile_requires_an_exact_match(config):
 
 
 def test_profile_schema_rejects_unknown_policy_fields(tmp_path):
-    packaged = Path(__file__).parents[1] / "mscclpp" / "megamoe" / "megamoe_profiles.json"
-    value = json.loads(packaged.read_text())
+    value = profiles._load_profiles()
     value["GB300"]["entries"][0]["config"]["unknown"] = 1
     path = tmp_path / "moe.json"
     path.write_text(json.dumps(value))
@@ -246,8 +164,6 @@ def test_profiles_default_optional_optimization_flags_off(tmp_path):
 
 
 def test_autotune_save_moe_profile_entry_supports_w4a8_and_w8a16_in_same_file(tmp_path):
-    from mscclpp_benchmark.moe_bench.backends.megamoe_autotune import save_moe_profile_entry
-
     path = tmp_path / "tuned_moe.json"
     cfg_w4_128 = _config(tokens=128, world_size=4, hidden=5120, intermediate=2688, num_experts=32, top_k=14)
     cfg_w4_512 = _config(tokens=512, world_size=4, hidden=5120, intermediate=2688, num_experts=32, top_k=14)
@@ -322,8 +238,6 @@ def test_legacy_w4a8_profile_kind_and_omitted_weight_dtype_still_load(tmp_path):
 
 
 def test_w8a16_profile_rejects_invalid_tmem_budget_and_w4_fields(tmp_path):
-    from mscclpp_benchmark.moe_bench.backends.megamoe_autotune import save_moe_profile_entry
-
     path = tmp_path / "bad_w8.json"
     cfg_w8 = _config(
         tokens=256, world_size=4, hidden=4096, intermediate=4608, num_experts=32, top_k=7, weight_dtype="mxfp8"
@@ -356,7 +270,7 @@ def test_w4a8_profiles_select_optimization_flags_per_token_bucket(
 ):
     profile = profiles._load_profiles()
     entries = {entry["match"]["max_tokens"]: entry for entry in profile["GB300"]["entries"]}
-    small, large = entries[32], entries[64]
+    small, large = entries[128], entries[256]
     profile["GB300"]["entries"] = [small, large]
     small["config"]["expert_major_tasks"] = False
     small["config"]["cache_weights"] = False
@@ -368,8 +282,8 @@ def test_w4a8_profiles_select_optimization_flags_per_token_bucket(
     large["config"]["cluster_size"] = 2
     path = tmp_path / "policies.json"
     path.write_text(json.dumps(profile))
-    small_policy = resolve_moe_kernel_config(_config(32), profile_path=path)
-    large_policy = resolve_moe_kernel_config(_config(64), profile_path=path)
+    small_policy = resolve_moe_kernel_config(_config(128), profile_path=path)
+    large_policy = resolve_moe_kernel_config(_config(256), profile_path=path)
     assert small_policy.expert_major_tasks is False and small_policy.cache_weights is False
     assert small_policy.cluster_size == cluster_size
     assert large_policy.cluster_size == 2
@@ -404,8 +318,7 @@ def test_profiles_roundtrip_adaptive_cache_policy(tmp_path):
 
 
 def test_profile_schema_rejects_duplicates_and_versions(tmp_path):
-    packaged = Path(__file__).parents[1] / "mscclpp" / "megamoe" / "megamoe_profiles.json"
-    value = json.loads(packaged.read_text())
+    value = profiles._load_profiles()
     value["GB300"]["entries"].append(value["GB300"]["entries"][0])
     duplicate = tmp_path / "duplicate.json"
     duplicate.write_text(json.dumps(value))

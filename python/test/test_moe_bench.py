@@ -643,3 +643,31 @@ def test_megamoe_w8a16_autotune_candidates_and_search():
     layer_hit.mm_config = layer.mm_config
     kern, sel = layer_hit._resolve_kernel(mm_w8_hit, "NVIDIA GB200")
     assert kern.config == w8_hit_cfg and sel == "moe_profile"
+
+
+def test_ragged_graph_cannot_reuse_fixed_token_profile():
+    from dataclasses import replace
+    from mscclpp_benchmark.moe_bench.backends.megamoe import MegaMoELayer
+
+    cfg = _cfg(
+        backend="megamoe",
+        weight_dtype="mxfp8",
+        activation_dtype="bf16",
+        world_size=32,
+        gpus_per_node=4,
+        tokens_per_rank=205,
+        volume="ragged",
+        graph="layer",
+        moe_profile="",
+    )
+    assert cfg.capacity_tokens == 256
+    mm = SimpleNamespace(
+        resolve_moe_kernel_config=lambda *a, **kw: SimpleNamespace(fixed_token_count=True),
+        MoEKernelProfileMismatchError=ValueError,
+    )
+    layer = MegaMoELayer(cfg, 0, None)
+    layer.mm_config = SimpleNamespace(is_w8a16=True, combine_route_weights=False, world_size=32)
+    with pytest.raises(RuntimeError, match="equal input row counts"):
+        layer._resolve_kernel(mm, "NVIDIA GB200")
+    layer.config = replace(cfg, autotune=True)
+    assert layer._resolve_kernel(mm, "NVIDIA GB200") == (None, "needs_autotune")

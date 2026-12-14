@@ -139,15 +139,6 @@ GPU's profiles. Offline callers can select a section explicitly with
 `resolve_moe_kernel_config(config, device_name="GB300")`. Profiles use
 `"version": 1` with required GPU-model sections.
 
-The packaged GB300 EP32 profiles cover H4096/I6656, 32 local experts per GPU,
-1024 global experts, top-8, and 32/64/128/256/512/1024 input tokens per rank
-using N128 (`sm_margin=0`). The packaged GB200 EP32 profiles cover H4096/I6656,
-4 local experts per GPU, 128 global experts, top-8, and large-batch ragged token
-buckets (max_tokens 320, 640, and 1280) using `tile_n=192`, `load_stages=6`,
-`dispatch_chunk=4096`, `balanced_token_tiles=True`, `offload_output_store=True`,
-and `spread_cluster_scheduling=True`. Select packaged or external profiles with
-`--moe-profile` in the benchmark.
-
 ## Benchmark
 
 Launch the unified MoE benchmark (`mscclpp_benchmark.moe_bench`) with `torchrun`:

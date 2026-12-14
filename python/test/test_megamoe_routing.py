@@ -14,7 +14,7 @@ select them with ``-k configuration_selection``.
 """
 
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import timedelta
 import gc
 import os
@@ -1040,54 +1040,3 @@ def test_native_w4a8_cluster_variants_match(
                     outputs[0].view(torch.int16), outputs[1].view(torch.int16), rtol=0, atol=0
                 )
             )
-
-
-@_JIT_ONLY
-@pytest.mark.parametrize("capacity", [32, 64, 128, 256, 512, 1024])
-def test_native_w4a8_jit_profile_ep32_graph_correctness(configuration_runtime, capacity):
-    from mscclpp.megamoe.jit import compile_kernel
-    from mscclpp.megamoe.profiles import resolve_moe_kernel_config
-
-    runtime, torch = configuration_runtime, configuration_runtime.torch
-    if runtime.world != 32:
-        pytest.skip("packaged W4A8 JIT graph correctness requires EP32")
-    config = runtime.config(
-        capacity,
-        local_experts=32,
-        top_k=8,
-        hidden=4096,
-        intermediate=6656,
-    )
-    policy = resolve_moe_kernel_config(config)
-    module = runtime.collective(lambda: compile_kernel(policy))
-    weights = _host_weights(config)
-    with _native_case(runtime) as case:
-        context = case.create(config, weights, module)
-        storage = _buffers(runtime, context)
-
-        def check_policy():
-            assert context.kernel_id == module.key
-            assert context.kernel_config == policy
-            effective = context.effective_kernel_config
-            assert {name: effective[name] for name in asdict(policy)} == asdict(policy)
-
-        runtime.collective(check_policy)
-        tokens = 4
-        first = _sample(config, tokens, "hot_first")
-        with torch.cuda.stream(case.stream):
-            _stage(storage, first)
-            _launch(context, storage, tokens, case.stream)
-        runtime.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        case.graphs.append(graph)
-        with torch.cuda.graph(graph, stream=case.stream):
-            _launch(context, storage, tokens, case.stream)
-        for pattern in ("hot_first", "mixed", "masked", "hot_last"):
-            sample = _sample(config, tokens, pattern)
-            expected = _routing_reference(config, sample, weights)
-            with torch.cuda.stream(case.stream):
-                _stage(storage, sample)
-                for _ in range(3):
-                    graph.replay()
-            case.stream.synchronize()
-            _check_output(runtime, storage, sample, expected)
