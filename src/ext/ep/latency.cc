@@ -197,9 +197,7 @@ void MoERuntime::launchLatencyDispatch(const LatencyDispatchRequest& request) {
     EP_HOST_ASSERT(outputTopkWeights == allocationLayout.rankMajorTopkWeightsBuffer_);
   }
 
-  ++context.epoch_;
-  const Workload workload{.epoch_ = context.epoch_,
-                          .numTokens_ = numTokens,
+  const Workload workload{.numTokens_ = numTokens,
                           .hidden_ = hidden,
                           .numTopk_ = numTopk,
                           .numExperts_ = numExperts,
@@ -257,8 +255,7 @@ void MoERuntime::launchLatencyCombine(const LatencyCombineRequest& request) {
     EP_HOST_ASSERT(input == allocationLayout.combineRecvBuffer_);
   }
 
-  const Workload workload{.epoch_ = context.epoch_,
-                          .numTokens_ = numTokens,
+  const Workload workload{.numTokens_ = numTokens,
                           .hidden_ = hidden,
                           .numTopk_ = numTopk,
                           .numExperts_ = numExperts,

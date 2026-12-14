@@ -275,6 +275,19 @@ Expert-grouped layouts populate
 `num_tokens_per_expert`; future layouts that do not expose per-expert grouping
 can leave those fields as `None`.
 
+### CUDA graph replay in latency mode
+
+Both `EXPERT_MAJOR` and `RANK_MAJOR` support capturing one or more complete
+`dispatch` -> expert work -> `combine` iterations in a single CUDA graph.
+Call `moe_comm.initialize()` collectively and warm up the operations before
+capture. Use each dispatch handle for its matching combine before the next
+dispatch reuses the metadata. Python checks run during capture, not replay.
+
+Replay collectives in the same order on all ranks. Input, routing, and weight
+values may change in place between replays, but keep buffer addresses, shapes,
+token count, and active capacity fixed. Keep the communicator and all captured
+buffers alive until the last replay finishes on all ranks.
+
 ## Proposed types
 
 ```python

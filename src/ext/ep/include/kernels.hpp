@@ -40,8 +40,6 @@ inline constexpr int MaxWorkerBlocks = 128;
 inline constexpr int MaxDispatchBlocks = MaxWorkerBlocks + DispatchControlBlocks;
 
 struct Workload {
-  /// Host-assigned epoch shared by the matching dispatch and combine calls.
-  uint32_t epoch_;
   /// Number of local input or output tokens.
   int numTokens_;
   /// Hidden dimension size.

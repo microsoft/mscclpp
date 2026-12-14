@@ -150,7 +150,7 @@ def parse_args():
     parser.add_argument(
         "--cuda-graph",
         action="store_true",
-        help="Capture dispatch/combine in CUDA graphs; correctness captures both in one graph",
+        help="Check replay of one and two dispatch/combine pairs per graph; use graphs for benchmarking",
     )
     parser.add_argument("--bench-warmup", type=int, default=5)
     parser.add_argument("--bench-iters", type=int, default=20)
@@ -766,35 +766,54 @@ def main():
     if rank == 0:
         print("PASS", flush=True)
 
-    def _graph_capture(dispatch_buffer, combine_out, expert_output=None):
+    def _run_cuda_graph_correctness(iterations):
+        graph_x = torch.empty_like(x)
+        graph_routes = torch.empty_like(topk_idx)
+        graph_weights = None if topk_weights is None else torch.empty_like(topk_weights)
+        graph_dispatch_buffer = (
+            dispatch_output_buffer
+            if output_layout == ep.DispatchLayout.RANK_MAJOR
+            else torch.empty_like(dispatch_output_buffer)
+        )
+        graph_out = torch.empty_like(out)
         graph = torch.cuda.CUDAGraph()
-        graph_start = torch.cuda.Event(enable_timing=True, external=True)
-        dispatch_end = torch.cuda.Event(enable_timing=True, external=True)
-        graph_end = torch.cuda.Event(enable_timing=True, external=True)
         torch.cuda.synchronize()
         dist.barrier(group=group)
         with torch.cuda.graph(graph):
-            graph_start.record()
-            graph_dout = moe_comm.dispatch(
-                x,
-                topk_idx,
-                topk_weights,
-                output_buffer=dispatch_buffer,
-            )
-            dispatch_end.record()
-            graph_expert_output = stage_simulated_gemm_output(graph_dout[0]) if expert_output is None else expert_output
-            graph_combined_x = moe_comm.combine(graph_expert_output, graph_dout[1], out=combine_out)
-            graph_end.record()
-        return graph, graph_dout, graph_combined_x, graph_start, dispatch_end, graph_end
+            for _ in range(iterations):
+                result, graph_handle = moe_comm.dispatch(
+                    graph_x, graph_routes, graph_weights, output_buffer=graph_dispatch_buffer
+                )
+                expert_output = stage_simulated_gemm_output(result)
+                graph_combined_x = moe_comm.combine(expert_output, graph_handle, out=graph_out)
 
-    def _run_cuda_graph_correctness():
-        graph_dispatch_output_buffer = (
-            dispatch_output_buffer
-            if output_layout == ep.DispatchLayout.RANK_MAJOR
-            else (None if dispatch_output_buffer is None else torch.empty_like(dispatch_output_buffer))
+        counts = (
+            result.layout.num_tokens_per_expert
+            if output_layout == ep.DispatchLayout.EXPERT_MAJOR
+            else result.layout.num_tokens_per_rank
         )
-        graph_out = torch.empty_like(out)
-        graph, _, graph_combined_x, _, _, _ = _graph_capture(graph_dispatch_output_buffer, graph_out)
+        # Activate a previously idle peer, then drop all routes and reactivate it.
+        for value, shift in ((1, 0), (6, 1), (8, None), (12, 1)):
+            graph_x.fill_(rank + value)
+            graph_routes.fill_(-1)
+            weight = 1.0 if graph_weights is None or shift == 0 else 0.5
+            if graph_weights is not None:
+                graph_weights.fill_(weight)
+            expected_counts = torch.zeros_like(counts)
+            if shift is not None:
+                graph_routes[:, 0] = ((rank + shift) % num_ranks) * num_local_experts
+                source = (rank - shift) % num_ranks
+                expected_counts[0 if output_layout == ep.DispatchLayout.EXPERT_MAJOR else source] = num_tokens
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(counts, expected_counts, rtol=0, atol=0)
+            expected_output = torch.zeros_like(graph_x) if shift is None else graph_x * weight
+            torch.testing.assert_close(graph_combined_x, expected_output, rtol=0, atol=0)
+
+        graph_x.copy_(x)
+        graph_routes.copy_(topk_idx)
+        if graph_weights is not None:
+            graph_weights.copy_(topk_weights)
         graph.replay()
         torch.cuda.synchronize()
 
@@ -806,12 +825,13 @@ def main():
         )
         if rank == 0:
             print(
-                f"[cuda graph dispatch+combine] OK max|got-expected|={graph_diff:.4e}",
+                f"[cuda graph dispatch+combine] OK pairs={iterations} max|got-expected|={graph_diff:.4e}",
                 flush=True,
             )
 
     if args.cuda_graph:
-        _run_cuda_graph_correctness()
+        for iterations in (1, 2):
+            _run_cuda_graph_correctness(iterations)
 
     # ------------------------------------------------------------------
     # Optional benchmark. CUDA graph mode captures every timed iteration into
