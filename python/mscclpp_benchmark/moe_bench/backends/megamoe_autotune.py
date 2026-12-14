@@ -744,7 +744,7 @@ def autotune_megamoe_kernel(
 autotune_w4a8_kernel = autotune_megamoe_kernel
 
 
-def save_w4a8_profile_entry(
+def save_moe_profile_entry(
     profile_path: str | Path,
     *,
     mm_config: Any,
@@ -753,8 +753,8 @@ def save_w4a8_profile_entry(
     routing: str,
     expert_placement: str,
 ) -> Path:
-    """Create or merge an exact-match W4A8 entry into a v1 ``megamoe_w4a8_profiles.json`` file."""
-    from mscclpp.megamoe.w4a8 import PROFILE_KIND, PROFILE_VERSION, _gpu_key, _validate_profile
+    """Create or merge an exact-match W4A8/W8A16 entry into a v1 ``megamoe_profiles.json`` file."""
+    from mscclpp.megamoe.profiles import PROFILE_KIND, PROFILE_VERSION, _gpu_key, _validate_profile
 
     dest = Path(profile_path)
     gpu_key = _gpu_key(device_name)
@@ -767,6 +767,7 @@ def save_w4a8_profile_entry(
         "local_experts": mm_config.local_experts,
         "top_k": mm_config.top_k,
         "gate_up_clamp": "negative" if mm_config.gate_up_clamp < 0 else "nonnegative",
+        "weight_dtype": mm_config.weight_dtype,
     }
     entry = {"match": match, "config": asdict(kernel_config)}
 
@@ -774,6 +775,8 @@ def save_w4a8_profile_entry(
         with dest.open(encoding="utf-8") as src:
             data = json.load(src)
         _validate_profile(data)
+        if mm_config.is_w8a16:
+            data["kind"] = PROFILE_KIND
     else:
         data = {
             "_license": "Copyright (c) Microsoft Corporation. Licensed under the MIT License.",
@@ -791,14 +794,19 @@ def save_w4a8_profile_entry(
                 "hardware": f"NVIDIA {gpu_key} EP{mm_config.world_size} H{mm_config.hidden}/I{mm_config.intermediate}",
                 "source": "mscclpp_benchmark.moe_bench --backend megamoe --autotune",
                 "scope": (
-                    f"unclamped EP{mm_config.world_size} E{mm_config.num_experts}/top-{mm_config.top_k} "
+                    f"unclamped {mm_config.weight_dtype} EP{mm_config.world_size} "
+                    f"E{mm_config.num_experts}/top-{mm_config.top_k} "
                     f"routing={routing} placement={expert_placement} sm_margin={mm_config.sm_margin}"
                 ),
             },
         }
         data[gpu_key] = section
     else:
-        entries = [e for e in section["entries"] if e["match"] != match]
+        entries = [
+            e
+            for e in section["entries"]
+            if {**e["match"], "weight_dtype": e["match"].get("weight_dtype", "mxfp4")} != match
+        ]
         entries.append(entry)
         section["entries"] = entries
         section["provenance"]["measured_at"] = today

@@ -98,8 +98,8 @@ class MoEBenchConfig:
     combine_route_weights: bool = False
     activation_scale: float | None = None
     cache_dir: str | None = None
-    w4_profile: str | None = None
-    w4_profile_out: str | None = None
+    moe_profile: str | None = None
+    moe_profile_out: str | None = None
     trace_out: str | None = None
     bootstrap_port: int | None = None
     bootstrap_retries: int = 3
@@ -245,15 +245,13 @@ class MoEBenchConfig:
 
         if self.trace_out is not None and self.backend != "megamoe":
             raise ValueError("--trace-out is supported only for --backend megamoe")
-        if self.w4_profile_out is not None:
+        if self.moe_profile_out is not None:
             if self.backend != "megamoe":
-                raise ValueError("--w4-profile-out is supported only for --backend megamoe")
-            if self.weight_dtype == "mxfp8":
-                raise ValueError("--w4-profile-out is not supported for MegaMoE W8A16 (weight_dtype='mxfp8')")
+                raise ValueError("--moe-profile-out is supported only for --backend megamoe")
             if not self.autotune:
-                raise ValueError("--w4-profile-out requires --autotune")
+                raise ValueError("--moe-profile-out requires --autotune")
             if self.gate_up_clamp >= 0:
-                raise ValueError("--w4-profile-out requires an unclamped activation (--gate-up-clamp < 0)")
+                raise ValueError("--moe-profile-out requires an unclamped activation (--gate-up-clamp < 0)")
 
         if self.backend == "unfused":
             if self.comm not in SUPPORTED_UNFUSED_LAYOUTS or self.comm_mode not in ("latency", "throughput"):
@@ -423,11 +421,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--combine-route-weights", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--activation-scale", type=float, default=None)
     p.add_argument("--cache-dir", default=None)
-    p.add_argument("--w4-profile", nargs="?", const="", default=None)
     p.add_argument(
-        "--w4-profile-out",
+        "--moe-profile",
+        "--w4-profile",
+        dest="moe_profile",
+        nargs="?",
+        const="",
         default=None,
-        help="Optional output path to write/merge the winning MegaMoE W4A8 policy in w4a8 profile JSON format",
+        help="Optional MegaMoE W4A8/W8A16 profile JSON path (omit value to use packaged profiles)",
+    )
+    p.add_argument(
+        "--moe-profile-out",
+        "--w4-profile-out",
+        dest="moe_profile_out",
+        default=None,
+        help="Optional output path to write/merge the winning MegaMoE W4A8/W8A16 policy in profile JSON format",
     )
     p.add_argument(
         "--trace-out",

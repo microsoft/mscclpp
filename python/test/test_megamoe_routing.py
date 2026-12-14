@@ -1046,7 +1046,7 @@ def test_native_w4a8_cluster_variants_match(
 @pytest.mark.parametrize("capacity", [32, 64, 128, 256, 512, 1024])
 def test_native_w4a8_jit_profile_ep32_graph_correctness(configuration_runtime, capacity):
     from mscclpp.megamoe.jit import compile_kernel
-    from mscclpp.megamoe.w4a8 import resolve_w4a8_kernel_config
+    from mscclpp.megamoe.profiles import resolve_moe_kernel_config
 
     runtime, torch = configuration_runtime, configuration_runtime.torch
     if runtime.world != 32:
@@ -1058,7 +1058,7 @@ def test_native_w4a8_jit_profile_ep32_graph_correctness(configuration_runtime, c
         hidden=4096,
         intermediate=6656,
     )
-    policy = resolve_w4a8_kernel_config(config)
+    policy = resolve_moe_kernel_config(config)
     module = runtime.collective(lambda: compile_kernel(policy))
     weights = _host_weights(config)
     with _native_case(runtime) as case:

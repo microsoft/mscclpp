@@ -13,7 +13,7 @@ from typing import Any
 
 from ..config import MoEBenchConfig
 from .base import MoELayerBackend
-from .megamoe_autotune import _dist_all_gather, autotune_megamoe_kernel, save_w4a8_profile_entry
+from .megamoe_autotune import _dist_all_gather, autotune_megamoe_kernel, save_moe_profile_entry
 
 
 @dataclass(frozen=True)
@@ -27,8 +27,8 @@ class _MegaMoEAPI:
     quantize_mxfp4: Any
     quantize_mxfp8: Any
     compile_kernel: Any
-    resolve_w4a8_kernel_config: Any
-    W4A8KernelProfileMismatchError: type[Exception]
+    resolve_moe_kernel_config: Any
+    MoEKernelProfileMismatchError: type[Exception]
 
 
 def is_megamoe_available() -> bool:
@@ -58,7 +58,7 @@ class MegaMoELayer(MoELayerBackend):
             from mscclpp.megamoe import MegaMoE, MegaMoEConfig, is_available
             from mscclpp.megamoe._quantization import quantize_mxfp4, quantize_mxfp8
             from mscclpp.megamoe.jit import W4A8KernelConfig, W8A16KernelConfig, compile_kernel
-            from mscclpp.megamoe.w4a8 import W4A8KernelProfileMismatchError, resolve_w4a8_kernel_config
+            from mscclpp.megamoe.profiles import MoEKernelProfileMismatchError, resolve_moe_kernel_config
         except ImportError as exc:
             raise RuntimeError("Backend 'megamoe' requires mscclpp built with MSCCLPP_BUILD_EXT_MEGAMOE=ON.") from exc
         if not is_available():
@@ -73,41 +73,38 @@ class MegaMoELayer(MoELayerBackend):
             quantize_mxfp4=quantize_mxfp4,
             quantize_mxfp8=quantize_mxfp8,
             compile_kernel=compile_kernel,
-            resolve_w4a8_kernel_config=resolve_w4a8_kernel_config,
-            W4A8KernelProfileMismatchError=W4A8KernelProfileMismatchError,
+            resolve_moe_kernel_config=resolve_moe_kernel_config,
+            MoEKernelProfileMismatchError=MoEKernelProfileMismatchError,
         )
 
-    def _resolve_w4a8_kernel(self, mm: _MegaMoEAPI, device_name: str | None) -> tuple[Any, str]:
+    def _resolve_kernel(self, mm: _MegaMoEAPI, device_name: str | None) -> tuple[Any, str]:
         cfg = self.config
-        if self.mm_config.is_w8a16:
-            is_local = (
-                not self.mm_config.combine_route_weights
-                and self.mm_config.world_size == 1
-                and self.mm_config.num_experts == 1
-                and self.mm_config.top_k == 1
-            )
-            if cfg.autotune and not is_local:
-                return None, "needs_autotune"
+        is_local_w8 = (
+            self.mm_config.is_w8a16
+            and not self.mm_config.combine_route_weights
+            and self.mm_config.world_size == 1
+            and self.mm_config.num_experts == 1
+            and self.mm_config.top_k == 1
+        )
+        if is_local_w8 or (cfg.moe_profile is None and not cfg.autotune):
             return None, "builtin_aot"
-        if cfg.w4_profile is None and not cfg.autotune:
-            return None, "builtin_aot"
-        explicit_path = bool(cfg.w4_profile)
+        explicit_path = bool(cfg.moe_profile)
         try:
-            kcfg = mm.resolve_w4a8_kernel_config(
+            kcfg = mm.resolve_moe_kernel_config(
                 self.mm_config,
-                profile_path=cfg.w4_profile or None,
+                profile_path=cfg.moe_profile or None,
                 device_name=device_name,
             )
             kernel = mm.compile_kernel(kcfg, cache_dir=cfg.cache_dir)
-            return kernel, ("w4_profile" if explicit_path else "packaged_profile")
-        except (mm.W4A8KernelProfileMismatchError, FileNotFoundError) as exc:
+            return kernel, ("moe_profile" if explicit_path else "packaged_profile")
+        except (mm.MoEKernelProfileMismatchError, FileNotFoundError) as exc:
             if not cfg.autotune:
                 if explicit_path:
                     raise RuntimeError(
-                        f"Explicit --w4-profile {cfg.w4_profile!r} does not match this GPU/workload: {exc}"
+                        f"Explicit --moe-profile {cfg.moe_profile!r} does not match this GPU/workload: {exc}"
                     ) from exc
                 raise RuntimeError(
-                    f"{exc}. Re-run with --autotune to explore W4A8 policies online, or omit --w4-profile."
+                    f"{exc}. Re-run with --autotune to explore policies online, or omit --moe-profile."
                 ) from exc
             return None, "needs_autotune"
 
@@ -135,7 +132,7 @@ class MegaMoELayer(MoELayerBackend):
         device_name = (
             torch.cuda.get_device_name(self.device) if hasattr(torch, "cuda") and torch.cuda.is_available() else None
         )
-        kernel, kernel_selection = self._resolve_w4a8_kernel(mm, device_name)
+        kernel, kernel_selection = self._resolve_kernel(mm, device_name)
 
         addr, port = os.environ.get("MASTER_ADDR", "127.0.0.1"), cfg.bootstrap_port or (
             int(os.environ.get("MASTER_PORT", "29500")) + 1
@@ -199,12 +196,12 @@ class MegaMoELayer(MoELayerBackend):
             kernel_selection = "autotuned"
 
         saved_profile_path: str | None = None
-        if cfg.w4_profile_out is not None and kernel is not None:
+        if cfg.moe_profile_out is not None and kernel is not None:
             save_err: str | None = None
             if self.rank == 0:
                 try:
-                    saved = save_w4a8_profile_entry(
-                        cfg.w4_profile_out,
+                    saved = save_moe_profile_entry(
+                        cfg.moe_profile_out,
                         mm_config=self.mm_config,
                         kernel_config=kernel.config,
                         device_name=device_name or "SM100",
@@ -216,7 +213,7 @@ class MegaMoELayer(MoELayerBackend):
                     save_err = f"{type(exc).__name__}: {exc}"
             save_errors = [err for err in _dist_all_gather(cfg.world_size, save_err) if err is not None]
             if save_errors:
-                raise RuntimeError(f"Rank 0 failed to write --w4-profile-out: {save_errors[0]}")
+                raise RuntimeError(f"Rank 0 failed to write --moe-profile-out: {save_errors[0]}")
 
         self._kernel = kernel
         self.context = mm.MegaMoE(self.mm_config, self.communicator, *weights, kernel=kernel)
@@ -239,7 +236,7 @@ class MegaMoELayer(MoELayerBackend):
             "kernel_id": getattr(self.context, "kernel_id", None),
             "kernel_config": getattr(self.context, "effective_kernel_config", None),
             "autotune_results": autotune_results,
-            "w4_profile_out": saved_profile_path,
+            "moe_profile_out": saved_profile_path,
         }
 
     def refresh_input(self, inputs: Any) -> None:

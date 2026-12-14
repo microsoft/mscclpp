@@ -245,8 +245,8 @@ def format_summary(summary: dict) -> str:
         )
         for rank_idx, rec in enumerate(ok[:5], 1):
             lines.append(f"  #{rank_idx}  {rec['median_us']:7.2f} us  [stage {rec['stage']}]  {rec['label']}")
-        if meta.get("w4_profile_out"):
-            lines.append(f"  Saved W4A8 profile: {meta['w4_profile_out']}")
+        if meta.get("moe_profile_out"):
+            lines.append(f"  Saved MegaMoE profile: {meta['moe_profile_out']}")
     if meta.get("trace_out"):
         lines.append(f"Perfetto trace: {meta['trace_out']}")
     if summary.get("kernel_profile") is not None:

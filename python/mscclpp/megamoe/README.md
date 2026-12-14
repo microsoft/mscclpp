@@ -127,15 +127,18 @@ compare policies on the same workload before enabling it.
 kernel = compile_kernel(W4A8KernelConfig(adaptive_cache_weights=True))
 ```
 
-Packaged exact-match policies can be loaded with
-`mscclpp.megamoe.w4a8.resolve_w4a8_kernel_config`. Resident-grid results can be
-loaded with `mscclpp.megamoe.resident_tuning.resolve_resident_tuning`.
+Packaged exact-match W4A8 and W8A16 policies can be loaded with
+`mscclpp.megamoe.resolve_moe_kernel_config` (or
+`mscclpp.megamoe.profiles.resolve_moe_kernel_config`). Resident-grid results can
+be loaded with `mscclpp.megamoe.resident_tuning.resolve_resident_tuning`.
 
 JIT profile JSON is grouped by GPU model, for example `"GB300": {"entries": [...],
-"provenance": {...}}`. Resolution automatically uses the current CUDA device name
-and never falls back to another GPU's profiles. Offline callers can select a
-section explicitly with `resolve_w4a8_kernel_config(config, device_name="GB300")`.
-Profiles use `"version": 1` with required GPU-model sections.
+"provenance": {...}}`. Entries match on `weight_dtype` (`"mxfp4"` for W4A8,
+default when omitted; `"mxfp8"` for W8A16) alongside workload shape. Resolution
+automatically uses the current CUDA device name and never falls back to another
+GPU's profiles. Offline callers can select a section explicitly with
+`resolve_moe_kernel_config(config, device_name="GB300")`. Profiles use
+`"version": 1` with required GPU-model sections.
 
 The packaged GB300 EP32 profiles cover H4096/I6656, 32 local experts per GPU,
 1024 global experts, top-8, and 32/64/128/256/512/1024 input tokens per rank
@@ -143,8 +146,8 @@ using N128 (`sm_margin=0`). The packaged GB200 EP32 profiles cover H4096/I6656,
 4 local experts per GPU, 128 global experts, top-8, and large-batch ragged token
 buckets (max_tokens 320, 640, and 1280) using `tile_n=192`, `load_stages=6`,
 `dispatch_chunk=4096`, `balanced_token_tiles=True`, `offload_output_store=True`,
-and `spread_cluster_scheduling=True`. Select packaged profiles with
-`--w4-profile` in the benchmark. Resident-grid tuning metadata is separate from
+and `spread_cluster_scheduling=True`. Select packaged or external profiles with
+`--moe-profile` in the benchmark. Resident-grid tuning metadata is separate from
 the selectable JIT policies.
 
 ## Benchmark
@@ -158,9 +161,9 @@ torchrun --standalone --nproc-per-node=4 -m mscclpp_benchmark.moe_bench \
   --sm-margin 0 --check
 ```
 
-Use `--w4-profile` to select an exact packaged or external W4A8 policy, or pass
-`--autotune` (optionally with `--w4-profile-out <path>`) to search W4A8 policies
-online whenever no JSON profile entry matches. Use `--routing` (`balanced`,
+Use `--moe-profile` to select an exact packaged or external W4A8/W8A16 policy,
+or pass `--autotune` (optionally with `--moe-profile-out <path>`) to search
+policies online whenever no JSON profile entry matches. Use `--routing` (`balanced`,
 `zipf`, `zipf_skewed`, `hot_experts`, or `lognormal` with `--lognormal-sigma`
 and `--expert-placement balanced`) to benchmark skewed routing distributions.
 Use `--activation-dtype fp8_static` with optional `--activation-scale` for

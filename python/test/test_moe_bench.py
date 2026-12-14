@@ -86,13 +86,13 @@ def test_registry_cli_defaults_and_comm_blocks():
     mm = config_from_args(
         p.parse_args(
             "--backend megamoe --weight-dtype mxfp4 --activation-dtype mxfp8 --input-mode direct "
-            "--sm-margin 0 --w4-profile --w4-profile-out out/w4.json --trace-out out/trace.json.gz "
+            "--sm-margin 0 --moe-profile --moe-profile-out out/moe.json --trace-out out/trace.json.gz "
             "--autotune --bootstrap-retries 2".split()
         ),
         world_size=8,
         gpus_per_node=8,
     )
-    assert (mm.backend, mm.weight_dtype, mm.activation_dtype, mm.input_mode, mm.sm_margin, mm.w4_profile) == (
+    assert (mm.backend, mm.weight_dtype, mm.activation_dtype, mm.input_mode, mm.sm_margin, mm.moe_profile) == (
         "megamoe",
         "mxfp4",
         "mxfp8",
@@ -103,9 +103,15 @@ def test_registry_cli_defaults_and_comm_blocks():
     assert (
         mm.autotune is True
         and mm.bootstrap_retries == 2
-        and mm.w4_profile_out == "out/w4.json"
+        and mm.moe_profile_out == "out/moe.json"
         and mm.trace_out == "out/trace.json.gz"
     )
+    mm_alias = config_from_args(
+        p.parse_args("--backend megamoe --w4-profile p.json --w4-profile-out o.json --autotune".split()),
+        world_size=8,
+        gpus_per_node=8,
+    )
+    assert mm_alias.moe_profile == "p.json" and mm_alias.moe_profile_out == "o.json"
 
 
 def test_config_validation_errors():
@@ -184,14 +190,10 @@ def test_config_validation_errors():
         ),
         ({"backend": "megamoe", "bootstrap_retries": 0}, "bootstrap_retries"),
         ({"backend": "unfused", "trace_out": "trace.json.gz"}, "--backend megamoe"),
-        ({"backend": "unfused", "autotune": True, "w4_profile_out": "out.json"}, "--backend megamoe"),
-        ({"backend": "megamoe", "autotune": False, "w4_profile_out": "out.json"}, "requires --autotune"),
+        ({"backend": "unfused", "autotune": True, "moe_profile_out": "out.json"}, "--backend megamoe"),
+        ({"backend": "megamoe", "autotune": False, "moe_profile_out": "out.json"}, "requires --autotune"),
         (
-            {"backend": "megamoe", "weight_dtype": "mxfp8", "activation_dtype": "bf16", "w4_profile_out": "out.json"},
-            "W8A16",
-        ),
-        (
-            {"backend": "megamoe", "autotune": True, "gate_up_clamp": 7.0, "w4_profile_out": "out.json"},
+            {"backend": "megamoe", "autotune": True, "gate_up_clamp": 7.0, "moe_profile_out": "out.json"},
             "unclamped",
         ),
         ({"rtol": -1e-4}, "rtol"),
@@ -204,7 +206,9 @@ def test_config_validation_errors():
     MoEBenchConfig(
         backend="megamoe", weight_dtype="mxfp4", activation_dtype="fp8_static", activation_scale=0.5
     ).validate()
-    MoEBenchConfig(backend="megamoe", weight_dtype="mxfp8", activation_dtype="bf16", autotune=True).validate()
+    MoEBenchConfig(
+        backend="megamoe", weight_dtype="mxfp8", activation_dtype="bf16", autotune=True, moe_profile_out="out.json"
+    ).validate()
 
 
 @pytest.mark.parametrize("preset", ROUTING_PRESETS)
@@ -497,7 +501,7 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
     assert records[0]["median_us"] == pytest.approx(85.0)
     assert any(r["status"] == "runtime_error" for r in records)
 
-    # Verify MegaMoELayer._resolve_w4a8_kernel triggers online autotune on miss when autotune=True.
+    # Verify MegaMoELayer._resolve_kernel triggers online autotune on miss when autotune=True.
     class _Mismatch(Exception):
         pass
 
@@ -505,19 +509,19 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
         raise _Mismatch("no exact entry")
 
     mm_stub = SimpleNamespace(
-        resolve_w4a8_kernel_config=_always_miss,
+        resolve_moe_kernel_config=_always_miss,
         compile_kernel=lambda kcfg, cache_dir=None: SimpleNamespace(config=kcfg),
-        W4A8KernelProfileMismatchError=_Mismatch,
+        MoEKernelProfileMismatchError=_Mismatch,
     )
-    cfg_auto = _cfg(backend="megamoe", autotune=True, w4_profile="nonexistent.json")
+    cfg_auto = _cfg(backend="megamoe", autotune=True, moe_profile="nonexistent.json")
     layer = MegaMoELayer(cfg_auto, 0, None)
     layer.mm_config = SimpleNamespace(is_w8a16=False)
-    assert layer._resolve_w4a8_kernel(mm_stub, "NVIDIA GB200") == (None, "needs_autotune")
+    assert layer._resolve_kernel(mm_stub, "NVIDIA GB200") == (None, "needs_autotune")
 
-    layer_strict = MegaMoELayer(_cfg(backend="megamoe", autotune=False, w4_profile="missing.json"), 0, None)
+    layer_strict = MegaMoELayer(_cfg(backend="megamoe", autotune=False, moe_profile="missing.json"), 0, None)
     layer_strict.mm_config = SimpleNamespace(is_w8a16=False)
-    with pytest.raises(RuntimeError, match="Explicit --w4-profile"):
-        layer_strict._resolve_w4a8_kernel(mm_stub, "NVIDIA GB200")
+    with pytest.raises(RuntimeError, match="Explicit --moe-profile"):
+        layer_strict._resolve_kernel(mm_stub, "NVIDIA GB200")
 
     # Verify terminal formatting renders autotune top-5 summary and saved path.
     summary = summarize_run(
@@ -531,11 +535,11 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
             "layer_backend": "megamoe",
             "kernel_selection": "autotuned",
             "autotune_results": records,
-            "w4_profile_out": str(tmp_path / "profiles.json"),
+            "moe_profile_out": str(tmp_path / "profiles.json"),
         },
     )
     text = format_summary(summary)
-    assert "MegaMoE autotune (" in text and "Saved W4A8 profile:" in text
+    assert "MegaMoE autotune (" in text and "Saved MegaMoE profile:" in text
 
 
 def test_megamoe_w8a16_autotune_candidates_and_search():
@@ -615,6 +619,27 @@ def test_megamoe_w8a16_autotune_candidates_and_search():
     assert best.adaptive_cache_weights is True and best.expert_major_tasks is True
     assert records[0]["median_us"] == pytest.approx(173.0)
 
+    class _W8Mismatch(Exception):
+        pass
+
+    mm_w8_miss = SimpleNamespace(
+        resolve_moe_kernel_config=lambda *a, **kw: (_ for _ in ()).throw(_W8Mismatch("no entry")),
+        compile_kernel=lambda kcfg, cache_dir=None: SimpleNamespace(config=kcfg),
+        MoEKernelProfileMismatchError=_W8Mismatch,
+    )
     layer = MegaMoELayer(_cfg(backend="megamoe", weight_dtype="mxfp8", activation_dtype="bf16", autotune=True), 0, None)
     layer.mm_config = SimpleNamespace(is_w8a16=True, combine_route_weights=False, world_size=4, num_experts=32, top_k=7)
-    assert layer._resolve_w4a8_kernel(SimpleNamespace(), "NVIDIA GB200") == (None, "needs_autotune")
+    assert layer._resolve_kernel(mm_w8_miss, "NVIDIA GB200") == (None, "needs_autotune")
+
+    w8_hit_cfg = _StubW8Config(tile_n=192, load_stages=4, transform_stages=2)
+    mm_w8_hit = SimpleNamespace(
+        resolve_moe_kernel_config=lambda *a, **kw: w8_hit_cfg,
+        compile_kernel=lambda kcfg, cache_dir=None: SimpleNamespace(config=kcfg),
+        MoEKernelProfileMismatchError=_W8Mismatch,
+    )
+    layer_hit = MegaMoELayer(
+        _cfg(backend="megamoe", weight_dtype="mxfp8", activation_dtype="bf16", moe_profile="w8.json"), 0, None
+    )
+    layer_hit.mm_config = layer.mm_config
+    kern, sel = layer_hit._resolve_kernel(mm_w8_hit, "NVIDIA GB200")
+    assert kern.config == w8_hit_cfg and sel == "moe_profile"
