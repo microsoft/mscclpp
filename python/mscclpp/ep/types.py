@@ -153,7 +153,11 @@ _CombineContext = Union[
 
 @dataclass
 class DispatchHandle:
-    """Opaque dispatch metadata consumed by :meth:`MoECommunicator.combine`."""
+    """Opaque dispatch metadata consumed by :meth:`MoECommunicator.combine`.
+
+    Latency dispatch reuses metadata, so combine before the next dispatch.
+    Python handle checks run during CUDA graph capture, not on replay.
+    """
 
     output_info: DispatchOutputInfo
     _context: _CombineContext

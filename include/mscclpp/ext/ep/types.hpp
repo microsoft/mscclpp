@@ -53,6 +53,9 @@ enum class DispatchDataType {
 };
 
 /// Arguments for latency-mode dispatch.
+///
+/// Keep the runtime and all referenced buffers alive until the matching
+/// combine GPU work and any CUDA graph replays using them have finished.
 struct LatencyDispatchRequest {
   /// Dispatch output buffer.
   void* output;

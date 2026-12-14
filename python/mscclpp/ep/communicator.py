@@ -159,6 +159,11 @@ class MoECommunicator:
         previous_handle: Optional[DispatchHandle] = None,
         runtime_max_tokens_per_rank: Optional[int] = None,
     ) -> Tuple[DispatchOutput, DispatchHandle]:
+        """Dispatch tokens and return the output and matching combine handle.
+
+        In latency mode, capture one or more complete dispatch, expert work,
+        and combine iterations per CUDA graph after initialization and warmup.
+        """
         return self._runtime.dispatch(
             input,
             topk_ids,

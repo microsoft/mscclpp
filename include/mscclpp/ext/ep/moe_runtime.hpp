@@ -81,16 +81,21 @@ class MoERuntime {
   /// LatencyDispatchRequest for LATENCY or a ThroughputDispatchRequest for
   /// THROUGHPUT. Output buffers remain owned by the caller unless obtained
   /// through a runtime buffer accessor.
+  ///
+  /// In LATENCY mode, initialize and warm up the runtime before CUDA graph
+  /// capture. A graph may contain one or more complete dispatch, expert work,
+  /// and combine iterations. All ranks must replay them in the same order.
   /// @param request Dispatch inputs, outputs, dimensions, and CUDA stream.
   /// @throws std::invalid_argument If the request type does not match mode().
   void dispatch(const DispatchRequest& request);
 
   /// Combine expert outputs using the configured runtime mode.
   ///
-  /// A combine request must follow its matching dispatch so the runtime can
-  /// reuse routing metadata and synchronization epochs. @p request must contain
-  /// a LatencyCombineRequest for LATENCY or a ThroughputCombineRequest for
-  /// THROUGHPUT.
+  /// A combine request must follow its matching dispatch before the next
+  /// dispatch reuses the routing metadata. Latency synchronization flags
+  /// advance on each dispatch execution, including CUDA graph replay.
+  /// @p request must contain a LatencyCombineRequest for LATENCY or a
+  /// ThroughputCombineRequest for THROUGHPUT.
   /// @param request Combine inputs, outputs, dimensions, and CUDA stream.
   /// @throws std::invalid_argument If the request type does not match mode().
   void combine(const CombineRequest& request);
