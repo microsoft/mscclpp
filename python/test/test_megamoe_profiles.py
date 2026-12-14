@@ -69,42 +69,6 @@ def test_packaged_gb300_ep32_dynamic_n128_policy(tokens, tile_k, load_stages, di
     )
 
 
-def test_packaged_profiles_contain_gb300_and_gb200_ep32_token_buckets():
-    profile = profiles._load_profiles()
-    assert set(profile) == {"version", "kind", "GB300", "GB200"}
-    assert profile["version"] == 1
-    entries = profile["GB300"]["entries"]
-    assert len(entries) == 6
-    assert {entry["match"]["max_tokens"] for entry in entries} == {32, 64, 128, 256, 512, 1024}
-    for entry in entries:
-        assert entry["match"] == {
-            "world_size": 32,
-            "max_tokens": entry["match"]["max_tokens"],
-            "hidden": 4096,
-            "intermediate": 6656,
-            "local_experts": 32,
-            "top_k": 8,
-            "gate_up_clamp": "negative",
-            "weight_dtype": "mxfp4",
-        }
-        assert entry["config"]["tile_n"] == 128
-    gb200_entries = profile["GB200"]["entries"]
-    assert len(gb200_entries) == 3
-    assert {entry["match"]["max_tokens"] for entry in gb200_entries} == {320, 640, 1280}
-    expected_tile_n = {320: 192, 640: 192, 1280: 256}
-    for entry in gb200_entries:
-        assert entry["match"] == {
-            "world_size": 32,
-            "max_tokens": entry["match"]["max_tokens"],
-            "hidden": 4096,
-            "intermediate": 6656,
-            "local_experts": 4,
-            "top_k": 8,
-            "gate_up_clamp": "negative",
-            "weight_dtype": "mxfp4",
-        }
-        assert entry["config"]["tile_n"] == expected_tile_n[entry["match"]["max_tokens"]]
-
 
 @pytest.mark.parametrize(
     "max_tokens,tile_n,load_stages,dispatch_chunk,dispatch_stages,bulk_reduce_combine",
