@@ -63,9 +63,9 @@ def test_registry_cli_defaults_and_comm_blocks():
 
     argv = (
         "--num-experts 64 --comm mscclpp-ep --layout rank_major --compute none --dispatch-dtype fp8_e4m3_static "
-        "--combine-dtype fp8_e4m3_static --fp8-scale 2.5 --fp8-input-mode prequantized --comm-blocks 64,62 "
-        "--routing lognormal --expert-placement balanced --placement-noise 0.2 --graph layer --graph-batch 1 "
-        "--profile-kernels --flush-l2"
+        "--combine-dtype fp8_e4m3_static --combine-inter-domain-dtype bf16 --fp8-scale 2.5 --fp8-input-mode prequantized "
+        "--comm-blocks 64,62 --qps-per-peer 2 --n-tokens-per-chunk 16 --routing lognormal --expert-placement balanced "
+        "--placement-noise 0.2 --graph layer --graph-batch 1 --profile-kernels --flush-l2"
     ).split()
     cfg = config_from_args(p.parse_args(argv), world_size=8, gpus_per_node=8)
     assert (cfg.experts_per_rank, cfg.compute, cfg.dispatch_dtype, cfg.combine_dtype, cfg.comm_blocks) == (
@@ -75,6 +75,7 @@ def test_registry_cli_defaults_and_comm_blocks():
         "fp8_e4m3_static",
         (64, 62),
     )
+    assert (cfg.combine_inter_domain_dtype, cfg.qps_per_peer, cfg.n_tokens_per_chunk) == ("bf16", 2, 16)
     assert cfg.fp8_scale == pytest.approx(2.5) and cfg.expert_placement == "balanced"
     assert cfg.profile_kernels is True and cfg.flush_l2 is True
 
@@ -143,6 +144,16 @@ def test_config_validation_errors():
         ),
         ({"fp8_scale": 0.0}, "fp8_scale"),
         ({"fp8_scale": float("nan")}, "fp8_scale"),
+        ({"qps_per_peer": 0}, "qps_per_peer"),
+        ({"comm": "mscclpp-ep", "qps_per_peer": 5}, "qps-per-peer"),
+        ({"comm": "deepep", "compute": "none", "qps_per_peer": 2}, "qps-per-peer"),
+        ({"n_tokens_per_chunk": 129}, "n_tokens_per_chunk"),
+        ({"comm": "nccl-ep", "compute": "none", "n_tokens_per_chunk": 16}, "n-tokens-per-chunk"),
+        ({"combine_inter_domain_dtype": "fp16"}, "combine_inter_domain_dtype"),
+        (
+            {"comm": "mscclpp-ep", "layout": "expert_major", "compute": "none", "combine_inter_domain_dtype": "bf16"},
+            "combine-inter-domain-dtype",
+        ),
         ({"routing": "lognormal", "expert_placement": "invalid"}, "expert_placement"),
         ({"routing": "lognormal", "placement_noise": -0.1}, "placement_noise"),
         ({"routing": "balanced", "expert_placement": "balanced"}, "expert_placement='balanced'"),
@@ -262,6 +273,8 @@ def test_reference_compare_and_simulated_gemm_output():
 
     assert simulated_gemm_output(x, dispatch_dtype="bf16") is x
     assert np.allclose(simulated_gemm_output(x * 2.5, dispatch_dtype="fp8_e4m3_static", fp8_scale=2.5), x, atol=1e-5)
+    q_pair = SimpleNamespace(scale=(2.5, 4.0), block_scales=None)
+    assert np.allclose(simulated_gemm_output(x * 2.5, dispatch_dtype="fp8_e4m3_static", quant=q_pair), x, atol=1e-5)
     q_b128 = SimpleNamespace(scale=None, block_scales=np.full((4, 1), 0.25, dtype=np.float32))
     assert np.allclose(simulated_gemm_output(x / 0.25, dispatch_dtype="fp8_e4m3", quant=q_b128), x, atol=1e-5)
     q_mx = SimpleNamespace(scale=None, block_scales=np.full((4, 4), 128, dtype=np.uint8))

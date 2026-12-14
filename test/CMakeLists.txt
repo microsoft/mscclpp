@@ -11,11 +11,14 @@ set(TEST_INC_COMMON PRIVATE ${PROJECT_SOURCE_DIR}/include SYSTEM PRIVATE ${GPU_I
 set(TEST_INC_INTERNAL PRIVATE ${PROJECT_SOURCE_DIR}/src/core/include)
 
 if(MSCCLPP_USE_ROCM)
+    file(GLOB_RECURSE HIP_SOURCES CONFIGURE_DEPENDS *.cc *.cu)
     file(GLOB_RECURSE CU_SOURCES CONFIGURE_DEPENDS *.cu)
-    set_source_files_properties(${CU_SOURCES} PROPERTIES LANGUAGE CXX)
-    foreach(arch ${MSCCLPP_GPU_ARCHS})
-        add_compile_options(--offload-arch=${arch})
-    endforeach()
+    mscclpp_configure_rocm_sources(ALL ${HIP_SOURCES} CU ${CU_SOURCES})
+    if(MSCCLPP_HIP_LANGUAGE STREQUAL "CXX")
+        foreach(arch ${MSCCLPP_GPU_ARCHS})
+            add_compile_options(--offload-arch=${arch})
+        endforeach()
+    endif()
     add_compile_definitions(__HIP_PLATFORM_AMD__)
 endif()
 
