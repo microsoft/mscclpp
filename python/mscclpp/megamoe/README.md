@@ -68,6 +68,34 @@ output = moe(inputs, topk_ids, topk_weights)
 `inputs` and outputs are BF16. Routing IDs are int32; `-1` masks an unused slot.
 Routing weights are float32.
 
+## Load an existing JSON profile
+
+`MegaMoE` uses the built-in kernel unless you pass `kernel=`. To reuse a profile
+saved by `moe_bench --moe-profile-out` (not the `--json-output` benchmark report),
+run this on each rank after selecting its CUDA device, before graph capture:
+
+```python
+from mscclpp.megamoe import MegaMoE, resolve_moe_kernel_config
+
+policy = resolve_moe_kernel_config(config, profile_path="profiles.json")
+moe = MegaMoE(config, communicator, fc1, fc1_scale, fc2, fc2_scale, kernel=policy)
+output = moe(inputs, topk_ids, topk_weights)
+```
+
+Use the `MegaMoEConfig` and weights for your workload. The resolver returns a
+`W4A8KernelConfig` for `weight_dtype="mxfp4"` or a `W8A16KernelConfig` for
+`weight_dtype="mxfp8"`. Passing the policy directly to `MegaMoE` compiles or
+reuses the cached kernel at construction time, without running autotuning.
+
+Version 1 profiles group entries by GPU model. Within that GPU's section,
+`weight_dtype`, `world_size`, `max_tokens`, `hidden`, `intermediate`,
+`local_experts`, `top_k`, and `gate_up_clamp` (currently unclamped only) must
+match exactly. If an entry omits `weight_dtype`, it defaults to `"mxfp4"`.
+If no entry matches, the resolver raises `MoEKernelProfileMismatchError`.
+
+Omit `profile_path` to use the packaged profile. For offline lookup, pass
+`device_name` explicitly instead of querying CUDA.
+
 ## Kernel policy and JIT
 
 The default `W4A8KernelConfig()` selects the builtin W4A8 kernel and does not
@@ -127,33 +155,25 @@ compare policies on the same workload before enabling it.
 kernel = compile_kernel(W4A8KernelConfig(adaptive_cache_weights=True))
 ```
 
-Packaged exact-match W4A8 and W8A16 policies can be loaded with
-`mscclpp.megamoe.resolve_moe_kernel_config` (or
-`mscclpp.megamoe.profiles.resolve_moe_kernel_config`).
-
-JIT profile JSON is grouped by GPU model, for example `"GB300": {"entries": [...],
-"provenance": {...}}`. Entries match on `weight_dtype` (`"mxfp4"` for W4A8,
-default when omitted; `"mxfp8"` for W8A16) alongside workload shape. Resolution
-automatically uses the current CUDA device name and never falls back to another
-GPU's profiles. Offline callers can select a section explicitly with
-`resolve_moe_kernel_config(config, device_name="GB300")`. Profiles use
-`"version": 1` with required GPU-model sections.
-
 ## Benchmark
 
-Launch the unified MoE benchmark (`mscclpp_benchmark.moe_bench`) with `torchrun`:
+To benchmark an existing profile, use `--moe-profile <path>` with the same
+workload and rank count used for tuning. For example:
 
 ```bash
 torchrun --standalone --nproc-per-node=4 -m mscclpp_benchmark.moe_bench \
   --backend megamoe --weight-dtype mxfp4 --activation-dtype mxfp8 \
   --tokens 128 --hidden 4096 --intermediate 6656 --experts-per-rank 32 --top-k 8 \
-  --sm-margin 0 --check
+  --sm-margin 0 --moe-profile profiles.json --check
 ```
 
-Use `--moe-profile` to select an exact packaged or external W4A8/W8A16 policy,
-or pass `--autotune` (optionally with `--moe-profile-out <path>`) to search
-policies online whenever no JSON profile entry matches. Use `--routing` (`balanced`,
-`zipf`, `zipf_skewed`, `hot_experts`, or `lognormal` with `--lognormal-sigma`
+With `--moe-profile profiles.json` alone, a missing file or unmatched workload
+is an error. Add `--autotune --moe-profile-out profiles.json` to search on a
+miss and save the result for the next run. Omit both `--moe-profile` and
+`--autotune` to benchmark the built-in kernel.
+
+Use `--routing` (`balanced`, `zipf`, `zipf_skewed`, `hot_experts`, or
+`lognormal` with `--lognormal-sigma`
 and `--expert-placement balanced`) to benchmark skewed routing distributions.
 Use `--activation-dtype fp8_static` with optional `--activation-scale` for
 static-scaled FP8 E4M3 activations and FP8 combine, `--weight-dtype mxfp8
