@@ -654,8 +654,8 @@ TEST(CollectiveHybridTest, ReceiveModeAndThresholdScaling) {
 
 #if defined(MSCCLPP_GPUNETIO_SDK)
 
-TEST(CollectiveHybridTest, AlltoAllUniformBoundaryAndUnaligned) {
-  REQUIRE_IBVERBS;
+TEST(CollectiveHybridTest, IbAlltoAllUniformBoundaryAndUnaligned) {
+  REQUIRE_GPUNETIO_SDK;
   if (gEnv->worldSize < 2) SKIP_TEST() << "CollectiveHybridTest requires at least 2 ranks.";
   if (gEnv->rank >= numRanksToUse) return;
 
@@ -707,8 +707,8 @@ TEST(CollectiveHybridTest, AlltoAllUniformBoundaryAndUnaligned) {
   EXPECT_EQ(hostErrors, 0);
 }
 
-TEST(CollectiveHybridTest, EpDispatchCombineMetadataSkewedAndBulk) {
-  REQUIRE_IBVERBS;
+TEST(CollectiveHybridTest, IbEpDispatchCombineMetadataSkewedAndBulk) {
+  REQUIRE_GPUNETIO_SDK;
   if (gEnv->worldSize < 2) SKIP_TEST() << "CollectiveHybridTest requires at least 2 ranks.";
   if (gEnv->rank >= numRanksToUse) return;
 
@@ -782,33 +782,33 @@ TEST(CollectiveHybridTest, EpDispatchCombineMetadataSkewedAndBulk) {
   EXPECT_EQ(hostErrors, 0);
 }
 
-PERF_TEST(CollectiveHybridTest, AlltoAllCurveM7HybridExplicit) {
-  REQUIRE_IBVERBS;
+PERF_TEST(CollectiveHybridTest, IbAlltoAllCurveM7HybridExplicit) {
+  REQUIRE_GPUNETIO_SDK;
   runAlltoAllCurvePerf(CollectiveMode::M7HybridExplicit);
 }
 
-PERF_TEST(CollectiveHybridTest, AlltoAllCurveM6CoalescedExplicit) {
-  REQUIRE_IBVERBS;
+PERF_TEST(CollectiveHybridTest, IbAlltoAllCurveM6CoalescedExplicit) {
+  REQUIRE_GPUNETIO_SDK;
   runAlltoAllCurvePerf(CollectiveMode::M6CoalescedExplicit);
 }
 
-PERF_TEST(CollectiveHybridTest, AlltoAllCurveBaselinePerPeerWait) {
-  REQUIRE_IBVERBS;
+PERF_TEST(CollectiveHybridTest, IbAlltoAllCurveBaselinePerPeerWait) {
+  REQUIRE_GPUNETIO_SDK;
   runAlltoAllCurvePerf(CollectiveMode::BaselinePerPeerWait);
 }
 
-PERF_TEST(CollectiveHybridTest, EpDispatchCombineM7HybridExplicit) {
-  REQUIRE_IBVERBS;
+PERF_TEST(CollectiveHybridTest, IbEpDispatchCombineM7HybridExplicit) {
+  REQUIRE_GPUNETIO_SDK;
   runEpDispatchCombinePerf(CollectiveMode::M7HybridExplicit);
 }
 
-PERF_TEST(CollectiveHybridTest, EpDispatchCombineM6CoalescedExplicit) {
-  REQUIRE_IBVERBS;
+PERF_TEST(CollectiveHybridTest, IbEpDispatchCombineM6CoalescedExplicit) {
+  REQUIRE_GPUNETIO_SDK;
   runEpDispatchCombinePerf(CollectiveMode::M6CoalescedExplicit);
 }
 
-PERF_TEST(CollectiveHybridTest, EpDispatchCombineBaselinePerPeerWait) {
-  REQUIRE_IBVERBS;
+PERF_TEST(CollectiveHybridTest, IbEpDispatchCombineBaselinePerPeerWait) {
+  REQUIRE_GPUNETIO_SDK;
   runEpDispatchCombinePerf(CollectiveMode::BaselinePerPeerWait);
 }
 

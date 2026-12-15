@@ -247,6 +247,8 @@ detail::GpuNetIoImmediateDeviceHandle GpuNetIoConnection::getImmediateBackendInf
   if (memories.empty() || memories.size() > 4096) {
     THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires 1..4096 registered GPU regions");
   }
+  // Retain prior MR snapshot generations until connection teardown so previously extracted
+  // device handles keep valid GPU pointers to their registered region tables.
   if (immediateRegistries_.empty() || immediateRegistries_.back().memories != memories) {
     std::vector<detail::ImmediateRegion> regions;
     for (const auto& [memory, bytes] : memories) {

@@ -15,6 +15,7 @@
 class HybridPortChannelTest : public CommunicatorTestBase {
  protected:
   void SetUp() override {
+    if (gEnv->worldSize < 2) SKIP_TEST() << "HybridPortChannelTest requires at least 2 ranks.";
     setNumRanksToUse(2);
     CommunicatorTestBase::SetUp();
   }
@@ -363,8 +364,73 @@ TEST(HybridPortChannelTest, ThresholdDefaultsAndScratchSizing) {
 
 #if defined(MSCCLPP_GPUNETIO_SDK)
 
-TEST(HybridPortChannelTest, SingleQpBoundarySizesAndUnaligned) {
-  REQUIRE_IBVERBS;
+__global__ void kernelHybridMultiCtaWaveVerify(mscclpp::HybridPortChannelDeviceHandle* handles, const uint64_t* sizes,
+                                               uint64_t recvOffset, int rank, int nIters, int* errors) {
+  const int q = static_cast<int>(blockIdx.x);
+  const uint32_t lane = threadIdx.x;
+  const uint64_t sz = sizes[q];
+  auto& ch = handles[q];
+  const int peer = 1 - rank;
+  for (int iter = 0; iter < nIters; ++iter) {
+    const uint32_t sendSeed = static_cast<uint32_t>((rank << 20) ^ (q << 12) ^ (iter + 1));
+    const uint32_t recvSeed = static_cast<uint32_t>((peer << 20) ^ (q << 12) ^ (iter + 1));
+    for (uint64_t i = lane; i < sz; i += blockDim.x) {
+      ch.localSrcData_[i] = hybridPatternByte(sendSeed, i);
+    }
+    __syncthreads();
+    ch.putBlock(recvOffset, 0, sz);
+    ch.recvBlock(recvOffset, sz);
+    for (uint64_t i = lane; i < sz; i += blockDim.x) {
+      if (ch.localDstData_[recvOffset + i] != hybridPatternByte(recvSeed, i)) {
+        atomicAdd(errors, 1);
+      }
+    }
+    __syncthreads();
+  }
+  if (lane == 0) ch.flush();
+}
+
+TEST(HybridPortChannelTest, IbConstructorValidationErrors) {
+  REQUIRE_GPUNETIO_SDK;
+  if (gEnv->rank >= numRanksToUse) return;
+  const int peer = 1 - communicator->bootstrap()->getRank();
+
+  mscclpp::EndpointConfig config(ibTransport);
+  config.ib.gidIndex = std::stoi(gEnv->args["ib_gid_index"]);
+  config.ib.mode = mscclpp::EndpointConfig::Ib::Mode::DeviceNoAtomic;
+  config.ib.receiveVisibility = mscclpp::ReceiveVisibility::Explicit;
+  auto conn = communicator->connect(config, peer, /*tag=*/590).get();
+  auto rawSem = communicator->buildSemaphore(conn, peer, /*tag=*/591).get();
+  auto sem = std::make_shared<mscclpp::PortDevice2DeviceSemaphore>(rawSem);
+
+  auto dataBuf = mscclpp::GpuBuffer<uint8_t>(4096).memory();
+  auto smallScratchBuf = mscclpp::GpuBuffer<mscclpp::LL16Packet>(4).memory();
+  mscclpp::RegisteredMemory localDataMem;
+  mscclpp::RegisteredMemory remoteDataMem;
+  mscclpp::RegisteredMemory localSmallScratch;
+  mscclpp::RegisteredMemory remoteSmallScratch;
+  registerMemoryPair(dataBuf.get(), 4096, ibTransport, /*tag=*/592, peer, localDataMem, remoteDataMem);
+  registerMemoryPair(smallScratchBuf.get(), 4 * sizeof(mscclpp::LL16Packet), ibTransport, /*tag=*/593, peer,
+                     localSmallScratch, remoteSmallScratch);
+
+  // Reject numSlots < 2 when thresholdBytes > 0.
+  EXPECT_THROW(mscclpp::HybridPortChannel(sem, remoteDataMem, localDataMem, remoteSmallScratch, localSmallScratch,
+                                          /*thresholdBytes=*/4096, /*numSlots=*/1),
+               mscclpp::Error);
+
+  // Reject undersized scratch RegisteredMemory when thresholdBytes > 0.
+  EXPECT_THROW(mscclpp::HybridPortChannel(sem, remoteDataMem, localDataMem, remoteSmallScratch, localSmallScratch,
+                                          /*thresholdBytes=*/4096, /*numSlots=*/4),
+               mscclpp::Error);
+
+  // Zero threshold allows empty scratch RegisteredMemory.
+  mscclpp::HybridPortChannel bulkOnly(sem, remoteDataMem, localDataMem, mscclpp::RegisteredMemory{},
+                                      mscclpp::RegisteredMemory{}, /*thresholdBytes=*/0, /*numSlots=*/4);
+  EXPECT_EQ(bulkOnly.thresholdBytes(), 0ULL);
+}
+
+TEST(HybridPortChannelTest, IbSingleQpBoundarySizesAndUnaligned) {
+  REQUIRE_GPUNETIO_SDK;
   if (gEnv->rank >= numRanksToUse) return;
   const int rank = communicator->bootstrap()->getRank();
 
@@ -399,8 +465,8 @@ TEST(HybridPortChannelTest, SingleQpBoundarySizesAndUnaligned) {
   EXPECT_EQ(hostErrors, 0);
 }
 
-TEST(HybridPortChannelTest, RingWrapAroundEpochWrapAndUnidirectionalCreditSafety) {
-  REQUIRE_IBVERBS;
+TEST(HybridPortChannelTest, IbRingWrapAroundEpochWrapAndUnidirectionalCreditSafety) {
+  REQUIRE_GPUNETIO_SDK;
   if (gEnv->rank >= numRanksToUse) return;
   const int rank = communicator->bootstrap()->getRank();
 
@@ -448,8 +514,8 @@ TEST(HybridPortChannelTest, RingWrapAroundEpochWrapAndUnidirectionalCreditSafety
   EXPECT_EQ(hostErrors, 0);
 }
 
-TEST(HybridPortChannelTest, MultiQpHybridSmallBulkAndMixed) {
-  REQUIRE_IBVERBS;
+TEST(HybridPortChannelTest, IbMultiQpHybridSmallBulkAndMixed) {
+  REQUIRE_GPUNETIO_SDK;
   if (gEnv->rank >= numRanksToUse) return;
   const int rank = communicator->bootstrap()->getRank();
 
@@ -484,23 +550,58 @@ TEST(HybridPortChannelTest, MultiQpHybridSmallBulkAndMixed) {
   EXPECT_EQ(hostErrors, 0);
 }
 
-PERF_TEST(HybridPortChannelTest, SingleQpCurveM7HybridExplicit) {
-  REQUIRE_IBVERBS;
+TEST(HybridPortChannelTest, IbMultiCtaHybridSharedConsistencyWave) {
+  REQUIRE_GPUNETIO_SDK;
+  if (gEnv->rank >= numRanksToUse) return;
+  const int rank = communicator->bootstrap()->getRank();
+
+  constexpr int kNumQps = 4;
+  constexpr uint64_t kPerQpThreshold = 16384;
+  constexpr uint64_t kRecvOffset = 256 * 1024;
+  constexpr size_t kBufBytes = 512 * 1024;
+  constexpr int kIters = 16;
+
+  auto group = setupHybridChannels(kNumQps, kBufBytes, kPerQpThreshold, /*numSlots=*/4, /*tagBase=*/760);
+  mscclpp::GpuBuffer<int> errors(1);
+  MSCCLPP_CUDATHROW(cudaMemset(errors.data(), 0, sizeof(int)));
+  mscclpp::GpuBuffer<uint64_t> devSizes(kNumQps);
+
+  const std::vector<std::vector<uint64_t>> cases = {
+      {13, kPerQpThreshold + 17, 4096, 131072},          // Mixed LL16 + M6 bulk across independent CTAs
+      {kPerQpThreshold + 1, 65536, 131072, 200 * 1024},  // All M6 bulk exercising concurrent shared consistencyQp DUMP
+  };
+
+  for (const auto& hostSizes : cases) {
+    MSCCLPP_CUDATHROW(
+        cudaMemcpy(devSizes.data(), hostSizes.data(), kNumQps * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    kernelHybridMultiCtaWaveVerify<<<kNumQps, 32>>>(group->devHandles.data(), devSizes.data(), kRecvOffset, rank,
+                                                    kIters, errors.data());
+    MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+    communicator->bootstrap()->barrier();
+  }
+
+  int hostErrors = 0;
+  MSCCLPP_CUDATHROW(cudaMemcpy(&hostErrors, errors.data(), sizeof(int), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(hostErrors, 0);
+}
+
+PERF_TEST(HybridPortChannelTest, IbSingleQpCurveM7HybridExplicit) {
+  REQUIRE_GPUNETIO_SDK;
   runHybridCurvePerf(/*numQps=*/1, /*enableLl16=*/true);
 }
 
-PERF_TEST(HybridPortChannelTest, SingleQpCurveM6Explicit) {
-  REQUIRE_IBVERBS;
+PERF_TEST(HybridPortChannelTest, IbSingleQpCurveM6Explicit) {
+  REQUIRE_GPUNETIO_SDK;
   runHybridCurvePerf(/*numQps=*/1, /*enableLl16=*/false);
 }
 
-PERF_TEST(HybridPortChannelTest, MultiQpCurveM7HybridExplicit) {
-  REQUIRE_IBVERBS;
+PERF_TEST(HybridPortChannelTest, IbMultiQpCurveM7HybridExplicit) {
+  REQUIRE_GPUNETIO_SDK;
   runHybridCurvePerf(/*numQps=*/4, /*enableLl16=*/true);
 }
 
-PERF_TEST(HybridPortChannelTest, MultiQpCurveM6Explicit) {
-  REQUIRE_IBVERBS;
+PERF_TEST(HybridPortChannelTest, IbMultiQpCurveM6Explicit) {
+  REQUIRE_GPUNETIO_SDK;
   runHybridCurvePerf(/*numQps=*/4, /*enableLl16=*/false);
 }
 

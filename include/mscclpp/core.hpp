@@ -1030,7 +1030,7 @@ struct DeviceHandleResult<T, Backend> {
 
 /// Result type of the owner's fixed or backend-selected member extractor.
 /// @tparam T Owner type, preserving const and reference qualifiers.
-/// @tparam Backend Optional member selector; Port requires Host or Device.
+/// @tparam Backend Optional member selector; Port requires Host, Device, or DeviceNoAtomic.
 template <class T, auto... Backend>
 using DeviceHandle = typename detail::DeviceHandleResult<T, Backend...>::type;
 

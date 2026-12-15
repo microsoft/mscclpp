@@ -24,7 +24,8 @@ void register_env(nb::module_& m) {
       .def_ro("cache_dir", &Env::cacheDir)
       .def_ro("npkit_dump_dir", &Env::npkitDumpDir)
       .def_ro("cuda_ipc_use_default_stream", &Env::cudaIpcUseDefaultStream)
-      .def_ro("ib_gid_index", &Env::ibGidIndex);
+      .def_ro("ib_gid_index", &Env::ibGidIndex)
+      .def_ro("gpunetio_ll16_threshold", &Env::gpunetioLl16Threshold);
 
   m.def("env", &env);
 }

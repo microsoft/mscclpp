@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <type_traits>
@@ -12,6 +13,20 @@
 
 #include "logger.hpp"
 
+namespace {
+
+bool parseEnvInt64(const char* envCstr, int64_t& parsedOut) {
+  if (envCstr == nullptr || *envCstr == '\0') return false;
+  errno = 0;
+  char* endptr = nullptr;
+  long long parsed = std::strtoll(envCstr, &endptr, 10);
+  if (errno == ERANGE || endptr == envCstr || *endptr != '\0') return false;
+  parsedOut = static_cast<int64_t>(parsed);
+  return true;
+}
+
+}  // namespace
+
 template <typename T>
 T readEnv(const std::string& envName, const T& defaultValue) {
   const char* envCstr = getenv(envName.c_str());
@@ -19,7 +34,8 @@ T readEnv(const std::string& envName, const T& defaultValue) {
   if constexpr (std::is_same_v<T, int>) {
     return atoi(envCstr);
   } else if constexpr (std::is_same_v<T, int64_t>) {
-    return static_cast<int64_t>(std::strtoll(envCstr, nullptr, 10));
+    int64_t parsed = defaultValue;
+    return parseEnvInt64(envCstr, parsed) ? parsed : defaultValue;
   } else if constexpr (std::is_same_v<T, bool>) {
     return (std::string(envCstr) != "0");
   } else {
@@ -101,6 +117,13 @@ std::shared_ptr<Env> env() {
     logEnv("MSCCLPP_FORCE_DISABLE_NVLS", globalEnv->forceDisableNvls);
     logEnv("MSCCLPP_FORCE_DISABLE_GDR", globalEnv->forceDisableGdr);
     logEnv("MSCCLPP_IB_GID_INDEX", globalEnv->ibGidIndex);
+    if (const char* rawLl16 = getenv("MSCCLPP_GPUNETIO_LL16_THRESHOLD")) {
+      int64_t parsed = 0;
+      if (!parseEnvInt64(rawLl16, parsed)) {
+        WARN(mscclpp::ENV, "Invalid MSCCLPP_GPUNETIO_LL16_THRESHOLD='", rawLl16, "'; using default ",
+             globalEnv->gpunetioLl16Threshold);
+      }
+    }
     logEnv("MSCCLPP_GPUNETIO_LL16_THRESHOLD", globalEnv->gpunetioLl16Threshold);
   }
   return globalEnv;

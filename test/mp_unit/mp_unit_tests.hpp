@@ -23,6 +23,38 @@
 #define REQUIRE_IBVERBS SKIP_TEST() << "This test requires IBVerbs that the current build does not support."
 #endif
 
+// Skip the current test if CUDA GPUNetIO SDK, IB devices, SM90+, or mlx5 Data Direct are unavailable on any rank.
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && defined(MSCCLPP_GPUNETIO_SDK)
+inline void requireGpuNetIoSdkCapable(mscclpp::Transport ibTransport) {
+  int localSupport = 0;
+  try {
+    if (mscclpp::getIBDeviceCount() > 0) {
+      int gpuId = 0;
+      int major = 0;
+      MSCCLPP_CUDATHROW(cudaGetDevice(&gpuId));
+      MSCCLPP_CUDATHROW(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, gpuId));
+      if (major >= 9) {
+        std::string devName = mscclpp::getIBDeviceName(ibTransport);
+        mscclpp::IbCtx ibCtx(devName);
+        localSupport = (ibCtx.isMlx5() && ibCtx.isDataDirect()) ? 1 : 0;
+      }
+    }
+  } catch (...) {
+  }
+  int allSupport = 0;
+  MPI_Allreduce(&localSupport, &allSupport, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (!allSupport) {
+    SKIP_TEST() << "GPUNetIO SDK requires IB devices, SM90+ GPUs, and mlx5 Data Direct on every rank";
+  }
+}
+
+#define REQUIRE_GPUNETIO_SDK \
+  REQUIRE_IBVERBS;           \
+  requireGpuNetIoSdkCapable(ibTransport)
+#else
+#define REQUIRE_GPUNETIO_SDK SKIP_TEST() << "This test requires CUDA, IBVerbs, and MSCCLPP_GPUNETIO_SDK=ON"
+#endif
+
 class MultiProcessTestEnv : public ::mscclpp::test::Environment {
  public:
   MultiProcessTestEnv(int argc, const char** argv);

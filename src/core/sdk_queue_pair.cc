@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#if defined(MSCCLPP_GPUNETIO_SDK) || defined(MSCCLPP_DOCA_PACKET_FACTORY)
+#if defined(MSCCLPP_GPUNETIO_SDK)
 #include "sdk_queue_pair.hpp"
 
 #include <cuda.h>
@@ -18,19 +18,28 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
+#include "logger.hpp"
+
 #if CUDA_VERSION < 12080 || !defined(MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT)
-#error "The packet test requires CUDA >= 12.8 and Data Direct-capable mlx5 headers"
+#error "MSCCLPP_GPUNETIO_SDK requires CUDA >= 12.8 and Data Direct-capable mlx5 headers"
 #endif
 
 namespace mscclpp::detail {
 namespace {
+
+template <typename... Args>
+void warnNoexcept(Args&&... args) noexcept {
+  try {
+    WARN(NET, std::forward<Args>(args)...);
+  } catch (...) {
+  }
+}
 
 void check(doca_error_t status, const char* operation) {
   if (status != DOCA_SUCCESS) throw std::runtime_error(std::string(operation) + ": " + doca_error_get_descr(status));
@@ -53,12 +62,11 @@ template <typename T>
 class Resource {
  public:
   Resource(const char* name, std::function<doca_error_t(T*)> destroy) : name_(name), destroy_(std::move(destroy)) {}
-  ~Resource() {
+  ~Resource() noexcept {
     if (value_) {
       const auto status = destroy_(value_);
       if (status != DOCA_SUCCESS) {
-        std::fprintf(stderr, "%s: %s; refusing to free dependent resources\n", name_, doca_error_get_descr(status));
-        std::terminate();
+        warnNoexcept(name_, " failed during teardown: ", doca_error_get_descr(status));
       }
     }
   }
@@ -111,17 +119,15 @@ struct Registration {
   int fd = -1;
   ibv_mr* mr = nullptr;
 
-  ~Registration() {
+  ~Registration() noexcept {
     if (mr) {
       const int error = ibv_dereg_mr(mr);
       if (error != 0) {
-        std::fprintf(stderr, "ibv_dereg_mr(Data Direct): %s; refusing to free allocation\n", std::strerror(error));
-        std::terminate();
+        warnNoexcept("ibv_dereg_mr(Data Direct) failed during teardown: ", std::strerror(error));
       }
     }
     if (fd >= 0 && ::close(fd) != 0) {
-      std::perror("close(Data Direct DMA-BUF)");
-      std::terminate();
+      warnNoexcept("close(Data Direct DMA-BUF) failed during teardown: ", std::strerror(errno));
     }
   }
 
@@ -177,11 +183,10 @@ std::shared_ptr<void> allocatePacketBuffer(size_t bytes) {
   const size_t allocated = ((bytes + page - 1) / page + 1) * page;
   void* raw = nullptr;
   checkCuda(cudaMalloc(&raw, allocated), "cudaMalloc(packet)");
-  std::shared_ptr<void> owner(raw, [](void* ptr) {
+  std::shared_ptr<void> owner(raw, [](void* ptr) noexcept {
     const auto status = cudaFree(ptr);
     if (status != cudaSuccess) {
-      std::fprintf(stderr, "cudaFree(packet): %s\n", cudaGetErrorString(status));
-      std::terminate();
+      warnNoexcept("cudaFree(packet) failed during teardown: ", cudaGetErrorString(status));
     }
   });
   checkCuda(cudaMemset(raw, 0, allocated), "cudaMemset(packet)");

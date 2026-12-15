@@ -50,7 +50,6 @@ struct SharedConsistencyQp {
   std::unique_ptr<detail::SdkQueuePair> sdkQp;
   std::shared_ptr<detail::ImmediateConsistencyState> state;
   void* deviceQp = nullptr;
-  bool sharedMarked = false;
   ~SharedConsistencyQp() {
     CudaDeviceGuard guard(gpuId);
     state.reset();
@@ -65,11 +64,6 @@ std::shared_ptr<SharedConsistencyQp> getOrCreateSharedConsistencyQp(ibv_pd* pd, 
   std::lock_guard<std::mutex> lock(mutex);
   if (auto it = cache.find(key); it != cache.end()) {
     if (auto existing = it->second.lock()) {
-      if (!existing->sharedMarked) {
-        const uint32_t one = 1;
-        MSCCLPP_CUDATHROW(cudaMemcpy(&existing->state->shared, &one, sizeof(one), cudaMemcpyHostToDevice));
-        existing->sharedMarked = true;
-      }
       return existing;
     }
     cache.erase(it);
@@ -84,6 +78,9 @@ std::shared_ptr<SharedConsistencyQp> getOrCreateSharedConsistencyQp(ibv_pd* pd, 
   auto shared = std::make_shared<SharedConsistencyQp>();
   shared->gpuId = gpuId;
   shared->state = detail::gpuCallocShared<detail::ImmediateConsistencyState>();
+  // Always initialize cached consistency QPs as shared so subsequent QPs never race-promote live kernels.
+  const uint32_t one = 1;
+  MSCCLPP_CUDATHROW(cudaMemcpy(&shared->state->shared, &one, sizeof(one), cudaMemcpyHostToDevice));
   sdkCall([&] {
     shared->sdkQp = std::make_unique<detail::SdkQueuePair>(pd, gpuId, port, gidIndex, /*blueFlame=*/true,
                                                            /*hostBackedRing=*/false);
@@ -134,11 +131,14 @@ GpuNetIoQp::~GpuNetIoQp() {
 }
 
 void GpuNetIoQp::connect(const IbQpInfo& remote) {
+  if (remote.mtu < IBV_MTU_256 || remote.mtu > IBV_MTU_4096) {
+    THROW(NET, Error, ErrorCode::InvalidUsage, "Invalid remote IB MTU enum value: ", static_cast<int>(remote.mtu));
+  }
   detail::PacketPeer peer{};
   std::memcpy(peer.gid.data(), &remote.spn, sizeof(remote.spn));
   std::memcpy(peer.gid.data() + sizeof(remote.spn), &remote.iid, sizeof(remote.iid));
   peer.qpn = remote.qpn;
-  peer.mtu = 128U << remote.mtu;
+  peer.mtu = 128U << static_cast<uint32_t>(remote.mtu);
   peer.lid = remote.lid;
   peer.linkLayer = remote.linkLayer;
   CudaDeviceGuard guard(gpuId_);

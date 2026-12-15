@@ -10,6 +10,12 @@
 
 option(MSCCLPP_GPUNETIO_SDK "Use the DOCA SDK ABI instead of embedded OSS GPUNetIO (opt-in)" OFF)
 if(MSCCLPP_GPUNETIO_SDK)
+    if(NOT MLX5_FOUND)
+        message(FATAL_ERROR "MSCCLPP_GPUNETIO_SDK=ON requires MLX5 Direct Verbs (libmlx5 / mlx5dv.h)")
+    endif()
+    if(CUDAToolkit_VERSION VERSION_LESS "12.8")
+        message(FATAL_ERROR "MSCCLPP_GPUNETIO_SDK=ON requires CUDA Toolkit >= 12.8 (found ${CUDAToolkit_VERSION})")
+    endif()
     set(MSCCLPP_DOCA_SDK_ROOT "/opt/mellanox/doca" CACHE PATH "Matching DOCA SDK headers and libraries")
     find_path(MSCCLPP_DOCA_SDK_INCLUDE doca_verbs_mp.h HINTS ${MSCCLPP_DOCA_SDK_ROOT}/include REQUIRED)
     add_library(mscclpp_gpunetio_headers INTERFACE)
@@ -18,8 +24,7 @@ if(MSCCLPP_GPUNETIO_SDK)
     foreach(component gpunetio verbs common)
         find_library(MSCCLPP_DOCA_${component} NAMES doca_${component}
             HINTS ${MSCCLPP_DOCA_SDK_ROOT}/lib/${CMAKE_LIBRARY_ARCHITECTURE}
-                  ${MSCCLPP_DOCA_SDK_ROOT}/lib64 ${MSCCLPP_DOCA_SDK_ROOT}/lib
-                  /opt/mellanox/doca/lib/${CMAKE_LIBRARY_ARCHITECTURE} REQUIRED)
+                  ${MSCCLPP_DOCA_SDK_ROOT}/lib64 ${MSCCLPP_DOCA_SDK_ROOT}/lib REQUIRED)
         target_link_libraries(mscclpp_gpunetio_headers INTERFACE ${MSCCLPP_DOCA_${component}})
     endforeach()
     return()

@@ -143,12 +143,15 @@ class PortDevice2DeviceSemaphore {
   /// Device-side handle for PortDevice2DeviceSemaphore.
   using DeviceHandle = PortDevice2DeviceSemaphoreDeviceHandle;
 
+  /// Returns the device-side handle.
+  DeviceHandle deviceHandle() const;
+
+ private:
+  friend struct BasePortChannel;
+
   /// Extract SDK immediate progress state, including the registered command mailboxes.
   /// Requires an immediate-mode connection and retains the semaphore's exclusive QP ownership.
   detail::GpuNetIoImmediateDeviceHandle immediateDeviceHandle();
-
-  /// Returns the device-side handle.
-  DeviceHandle deviceHandle() const;
 };
 
 /// @deprecated Use MemoryDevice2DeviceSemaphore instead.

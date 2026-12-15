@@ -118,8 +118,8 @@ immediately, isolating acknowledgment scheduling. General updates use a 64-byte 
 metadata DUMP; compact updates use an immediate plus acknowledgment. These benchmarks do not characterize fan-in.
 
 The `PingPongIbDeviceNoAtomic*` and `PingPongPerfIbDeviceNoAtomic*` tests run the unchanged stock GPU loop through
-the real library. Additional tests cover byte transfers, signal-only operations, sequence wrap, duplicate bindings
-and protocol rejection. Experimental standalone targets below remain distinct controls, not production channels.
+the real library. Additional tests cover byte transfers, signal-only operations, sequence wrap, duplicate bindings,
+protocol rejection, and concurrent shared-consistency-QP waits.
 
 The SDK build also registers `PacketPingPong[Perf]IbDeviceNoAtomic{ExplicitVisibility,ImplicitVisibility}`,
 `BandwidthIbDeviceNoAtomic{ExplicitVisibility,ImplicitVisibility}`,
@@ -132,218 +132,34 @@ show total payload across QPs, not payload per QP. Flush-stress `per-iter/QP` di
 not an independently measured QP latency. Performance bandwidth loops do not validate payload contents; use
 the packet and full ping-pong correctness tests separately.
 
-### Isolated MRC packet ping-pong test
+### HybridPortChannel (LL16 + Bulk Coalesced Waves)
 
-The opt-in `doca_packet_ping_pong` target uses the **direct DOCA SDK RCX factory only**. It shares the LL16
-packet loop with `PacketPingPongIbDeviceMode` and `PacketPingPongPerfIbDeviceMode`, but does not link the
-general PortChannel backend or the open-source GPUNetIO host implementation. The SDK and open-source
-host APIs have different ABIs. Existing library and IB behavior are unchanged.
+`HybridPortChannel` (`include/mscclpp/hybrid_port_channel.hpp`, `include/mscclpp/hybrid_port_channel_device.hpp`)
+layers an automatic message-size router over `PortChannelBackend::DeviceNoAtomic`:
 
-```bash
-cmake -S . -B build-packet -DMSCCLPP_BUILD_TESTS=ON -DMSCCLPP_USE_CUDA=ON \
-  -DMSCCLPP_BUILD_DOCA_PACKET_TEST=ON -DMSCCLPP_DOCA_PACKET_ROOT=/path/to/doca
-cmake --build build-packet --target doca_packet_ping_pong -j2
-# Use two reserved nodes, one MPI rank per node, with the selected GPU/NIC on each:
-mpirun -np 2 --host NODE0,NODE1 build-packet/bin/doca_packet_ping_pong --correctness --bf off
-mpirun -np 2 --host NODE0,NODE1 build-packet/bin/doca_packet_ping_pong --bf on
-```
+- Messages up to `thresholdBytes` route over a bounded `LL16Packet` ring buffer with in-band epoch flags and
+  credit-based flow control, eliminating receive-side `DUMP` overhead for small messages.
+- Messages larger than `thresholdBytes` route over the zero-copy `DeviceNoAtomic` bulk `WRITE_WITH_IMM` path.
+- Multi-peer collective waves (`hybridAlltoAllWaveBlock`, `hybridAlltoAllUniformWaveBlock`, and
+  `completeMultiQpReceiveVisibilityBlock`) coalesce explicit receive-visibility `DUMP` operations to one `DUMP`
+  per distinct NIC consistency domain across the wave, instead of one `DUMP` per peer.
 
-This target requires CUDA >=12.8, SM90+, DOCA SDK 3.2, RCX subtype 0 and Data Direct-capable mlx5 headers/devices.
-Make the SDK runtime libraries available to the dynamic loader on both nodes. Defaults are CUDA device 0,
-`mlx5_2`, port 1, GID 3 and 1024 threads; use `--help` for overrides. CUDA buffers use mandatory PCIe DMA-BUF
-Data Direct registration. SQ/RQ descriptors are host-backed GPU-mapped for the NIC; CQs and doorbell records
-are GPU-resident. GPU threads exclusively own posting and progress; there is no CPU proxy.
+Configure the default aggregate/group LL16 routing threshold with `MSCCLPP_GPUNETIO_LL16_THRESHOLD` (in bytes):
 
-The GPU path reserves one SQ entry, prepares a **plain RDMA WRITE**, submits it and flushes every 64 sends.
-There are no RDMA atomic operations, WRITE-with-Immediate messages, receive-credit pumping, software ACKs,
-command exchanges or DUMP/read operations. An unused RQ/CQ is created because SDK QP export requires it.
-Queue publication uses system scope. BlueFlame is limited to wire writes <=512 KiB and retains the SDK's
-recovery doorbell, global SQ mirror and shared-source drain. The 16-byte wire packet embeds its payload
-in the WQE using cache-global loads of the changing packet flags.
-
-Correctness checks 1000 alternating transfers at 8 B, 4 KiB, 4 MiB and 16 MiB payload sizes. Latency uses
-8 B payload / 16 B wire packets, with 1,000,000 warmup and 1,000,000 measured alternating transfers by default.
-Reported latency is maximum-rank host time **per alternating transfer**, including launch/synchronization
-overhead; approximately double it for full RTT. Both ranks drain their send CQs and then rendezvous outside timing
-before buffers/QPs are released. Packet waits and send-CQ polls explicitly trap on timeout even in Release;
-final verification requires complete send progress and unchanged RQ, GET and DUMP progress.
-
-### Isolated atomic-free full ping-pong test
-
-The same build option also provides `doca_ping_pong`, a test-local, single-owner raw-payload variant of the
-full `PingPongPerf` request/reply loop. It is **not** the IB device-mode RDMA-atomic signaling protocol and
-is not a general PortChannel backend. It uses the same isolated SDK factory and CUDA allocator as the packet test.
-
-```bash
-cmake --build build-packet --target doca_ping_pong -j2
-mpirun -np 2 --host NODE0,NODE1 build-packet/bin/doca_ping_pong --correctness --bf off
-mpirun -np 2 --host NODE0,NODE1 build-packet/bin/doca_ping_pong --correctness --iterations 10000 --bf on
-mpirun -np 2 --host NODE0,NODE1 build-packet/bin/doca_ping_pong --iterations 100000 --warmup 1000 --bf on
-```
-
-Each send posts a raw payload WRITE, **waits for its send completion**, then posts an inline 8-byte monotonic
-sequence-number WRITE. The loop flushes again after notification. This adds two completion phases per send;
-the payload completion is intentional, not an optional latency optimization. Back-to-back payload/token
-WRITEs exposed a new token with a partially stale 4 KiB payload in stress testing. Completion-before-notification
-must be qualified on the selected hardware; strict registration alone is not a publication guarantee.
-The receiver uses a system-acquire token load, then immediately validates every payload element without
-retrying stale data. Producer stores use explicit system fences. A validation failure is logged and rejects
-the run; token and send-CQ waits are bounded.
-
-Both data and tokens use mandatory Data Direct registration **without relaxed ordering**. Tokens have one
-exclusive writer; sequence assignment is not a replacement for multi-writer atomic accumulation. No RDMA
-atomics, WRITE-with-Immediate, receive progress, software ACK, GET or DUMP operation is added.
-
-Correctness covers 4 B, 4 KiB, 4 MiB and 16 MiB raw payloads. Latency uses 4 B payload plus 8 B notification
-per send. The output's `rdma_data_bytes_per_send=12` counts RDMA data bytes, **not** network-frame bytes or protocol overhead.
-By default there are 1000 warmup and 1000 measured ping-pong iterations. Each measured launch of N iterations
-has N requests and N-1 replies, matching the full test's final-iteration behavior. Per-rank send counts in the
-output include warmup; rank 1 omits one reply per launch.
-
-`us_per_ping_pong_iteration` is maximum-rank host elapsed time divided by N: approximately full RTT,
-**not** the packet test's alternating-transfer unit, and must not be doubled. Timing includes kernel launch,
-device synchronization, payload generation/validation, producer fences, both completion phases and result
-readback. Closing drain/rendezvous is outside timing. `us_per_actual_one_way_transfer` divides the same
-elapsed time by 2*N-1; it is a normalized average, not an independently measured directional latency.
-
-When comparing against HostNoAtomic, match the application loop, CUDA allocation, threads, iteration counts
-and timing, but state the different signaling protocols: HostNoAtomic uses WRITE-with-Immediate and CPU-to-GPU
-signal forwarding. A median of repeated run averages is neither a per-message median nor a tail-latency metric.
-
-## Isolated WRITE-with-Immediate full ping-pong
-
-The same opt-in build also provides `doca_immediate_ping_pong`. It runs the identical full
-request/reply helper, CUDA allocation, payload validation, producer fences and timing as
-`doca_ping_pong`, but implements `putWithSignal` with one payload WRITE-with-Immediate.
-The 32-bit immediate carries a monotonically increasing notification sequence, not application
-payload. The exclusive GPU owner polls and validates its receive CQ, then advances its local
-notification counter. This is a single-QP benchmark channel, not general accumulation support.
-
-```bash
-mpirun -np 2 --host node0,node1 ./build/bin/doca_immediate_ping_pong \
-  --nic mlx5_2 --gpu 0 --bf on --visibility dump --correctness --iterations 10000
-```
-
-`--visibility dump` is the default: after acquiring the receive CQE, the owner completes a
-one-byte local DUMP on a separate self-connected RCX QP before publishing the notification.
-There is no intermediate sender payload-completion wait or second network notification WRITE.
-`--visibility native` explicitly skips DUMP and relies on qualified native GPUDirect ordering
-for the actual CQ/payload mappings. A receive CQ acquire alone does not prove that ordering;
-native mode is experimental and must be correctness-qualified on each intended configuration.
-
-Both modes use local send-completion `flush`, matching the IB device/sequence benchmark contract,
-not the older MRC backend's stronger peer-software-ACK drain. Receive descriptors are initialized
-before either peer sends; receive CQ/RQ credits publish every 16 notifications and fully drain
-outside timing. There are no software ACKs, remote reads or RDMA atomics. A 4-byte latency send
-has 4 RDMA data bytes plus immediate metadata, not a separate 8-byte token WRITE.
-The output retains the full-RTT-like `us_per_ping_pong_iteration` unit and labels visibility policy
-and network-write/DUMP counts separately.
-
-### Stock PingPongPerf adapter
-
-`mp_unit_doca_ping_pong_tests` uses the repository test framework and the **unchanged stock
-ping-pong device loop**, shared with `mp_unit_tests` through `test/ping_pong.cuh`. Its channel
-setup supplies the `putWithSignal`/`wait`/`poll`/`flush` implementation. SDK ABI isolation still
-requires a separate executable; this does not add general MRC PortChannel or accumulation support.
-
-```bash
-cmake --build build-packet --target mp_unit_doca_ping_pong_tests -j2
-mpirun -np 2 --host NODE0,NODE1 build-packet/bin/mp_unit_doca_ping_pong_tests --exclude-perf-tests
-mpirun -np 2 --host NODE0,NODE1 build-packet/bin/mp_unit_doca_ping_pong_tests \
-  --filter PortChannelOneToOneTest.PingPongPerfIbDocaMrcMode
-```
-
-Defaults are visible CUDA device 0, `mlx5_2`, port 1/GID 3, BlueFlame on and conservative DUMP
-visibility. Export `CUDA_VISIBLE_DEVICES` and `MSCCLPP_DOCA_STOCK_NIC` on both ranks as needed.
-`MSCCLPP_DOCA_STOCK_BF=on|off` controls BlueFlame; `MSCCLPP_DOCA_STOCK_VISIBILITY=dump|native`
-selects visibility. Native mode retains the same explicit hardware/mapping qualification boundary.
-
-Performance keeps the stock 4-byte payload, 1024 threads, 1000 warmup and 1000 measured iterations,
-mapped-host result flag, and rank-0 steady-clock timing **including the closing MPI barrier**.
-That rendezvous uses MPI rather than the stock fixture's core-library TCP bootstrap barrier.
-The stock loop's validation, poll limit, barriers and lack of explicit producer fences are preserved.
-The adapter kernel has a 1024-thread launch bound to keep the SDK path within the register budget.
-Result checks and final queue accounting occur outside the captured timing. Correctness and poll
-tests cover 4 B, 4 KiB, 4 MiB and 16 MiB; a separate 20000-iteration-per-size stress test crosses the
-16-bit receive doorbell boundary without changing performance settings.
-
-The adapter uses a 16 MiB CUDA allocation plus scratch with mandatory strict PCIe Data Direct
-registration, not the stock fixture's NVLS-capable `GpuBuffer` allocation. Report this allocation
-difference when comparing HostNoAtomic. `us_per_iteration` is approximately full RTT and must not
-be doubled. These fixed-1000, closing-barrier-inclusive results are not the earlier prototype's
-100000-iteration, maximum-rank, result-readback-inclusive measurements.
-
-#### Independent stock-loop experiments
-
-`MSCCLPP_BUILD_DOCA_STOCK_EXPERIMENTS=ON` adds seven separate
-`mp_unit_doca_stock_<experiment>_tests` targets; the option defaults off and the
-ordinary stock target remains the baseline. Each executable enables only one change:
-
-| Experiment | Implementation change |
-| --- | --- |
-| `native4` | Compile-time native visibility, 4-byte payload and normal-wait specialization |
-| `parameters` | Kernel-parameter channel handles instead of constant-memory storage |
-| `owner_local` | Owner-private send/receive counters, written back at kernel exit |
-| `receive64` | Capacity-bounded receive CQ/RQ publication batches of up to 64 |
-| `send16` | Capacity-bounded send-CQ consumer publication batches of up to 16 |
-| `cold_paths` | Outlined DUMP and diagnostic/error paths |
-| `write4` | Direct four-byte inline WRITE-with-Immediate WQE preparation |
-
-```bash
-cmake -S . -B build-packet -DMSCCLPP_BUILD_DOCA_STOCK_EXPERIMENTS=ON
-cmake --build build-packet --target mp_unit_doca_stock_native4_tests -j2
-```
-
-These targets retain the baseline loop, thread count, validation and timing.
-`native4` uses its specialized kernel only for native-visibility, four-byte,
-normal-wait launches. Larger payloads, poll and conservative visibility retain
-their generic paths. Every `flush` still waits for local send completion;
-batching defers only doorbell-record publication, and final drain publishes the tails.
-Owner-local state requires one exclusive progress owner and no concurrent state
-observer; device faults can bypass its final write-back. NIC-visible queues,
-CQEs, doorbells and payload buffers remain in their original memory.
-
-`MSCCLPP_BUILD_DOCA_STOCK_PROFILE=ON` adds `mp_unit_doca_stock_profile_tests`.
-It samples every 32nd measured `putWithSignal`, `flush` and `wait`, with timestamp-pair
-calibration and per-rank host launch/barrier timestamps. Warmup is uninstrumented.
-This executable is diagnostic only: instrumentation changes its kernel footprint.
-The first sampled operation must be accounted once rather than extrapolated as a
-steady-state sample. GPU timestamps bracket thread 0, and overlapping rank durations
-must not be added together. Cross-host wall-clock comparisons require clock-sync evidence.
-
-`MSCCLPP_BUILD_PATH_PROFILE=ON` additionally enables matched pathway diagnostics
-in `mp_unit_tests`' stock HostNoAtomic performance test and adds
-`mp_unit_doca_path_profile_tests` for the native Lean baseline. Select
-`MSCCLPP_PATH_PROFILE_LEVEL=0|1|2`: disabled diagnostics, full-operation GPU
-totals, or GPU subphase samples plus CPU proxy/verbs/forwarding totals.
-Subphase samples use period 31 to cover the 16-receive publication cadence.
-Both retain the original stock loop, allocation policies and completion waits;
-HostNoAtomic retains its TCP bootstrap barriers and Lean retains MPI barriers.
-Host/GPU timestamps and first-operation totals distinguish startup from steady
-state without comparing absolute clocks across nodes. All diagnostic output
-and readback follow captured timing. Compare against separate uninstrumented
-controls: profiling can perturb register pressure, polling and scheduling, and
-overlapping CPU and GPU durations must not be added.
-
-`MSCCLPP_BUILD_DOCA_STOCK_FOLLOWUPS=ON` adds three more independent targets:
-`mp_unit_doca_stock_cqfast_tests`, `mp_unit_doca_stock_bf_overlap_tests` and
-`mp_unit_doca_stock_wqe_template_tests`. The CQ variant caches immutable queue
-metadata and exclusive-owner progress, retaining system-scope acquire ordering,
-receive opcode/sequence checks and error reporting. Hardware-visible objects
-stay in their original memory. The BF variant delays its source-consumption
-wait until after send-CQ polling, but `flush` completes both and a subsequent post
-waits before reusing shared WQE storage. Its private pending state must not be
-copied while a source transfer is outstanding. The template variant initializes
-the fixed four-byte BF header on first use and patches the index, sequence and
-payload thereafter; other sizes and regular doorbells use the original path.
-Both posting variants retain the complete global SQ mirror and publication ordering.
+- Unset or `< 0`: uses the built-in heuristic (`defaultLl16Threshold(numQps)`: 32 KiB for 1 QP or 16 KiB aggregate
+  for multi-QP groups; `defaultPerQpLl16Threshold(numQps)` divides this evenly across `numQps`).
+- `0`: disables LL16 routing and forces the zero-copy bulk path for all sizes.
+- `> 0`: overrides the aggregate/group threshold (`defaultLl16Threshold(numQps)`) to the specified byte size
+  (`defaultPerQpLl16Threshold(numQps)` divides it evenly across `numQps`).
 
 ## Requirements
 
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR
   (`DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_BF`). Device code must target `sm_90` or newer.
-- RDMA atomics on both sides for `accumulate`; a GPUNetIO endpoint cannot connect to an endpoint in `HostNoAtomic`
-  mode.
+- For `EndpointConfig::Ib::Mode::Device`, RDMA atomics are required on both sides (including for `accumulate`); a
+  `Mode::Device` endpoint cannot connect to an endpoint in `HostNoAtomic` mode. `EndpointConfig::Ib::Mode::DeviceNoAtomic`
+  (when built with `MSCCLPP_GPUNETIO_SDK=ON`) does not require NIC RDMA atomics, but requires mlx5 Data Direct and
+  CUDA >= 12.8.
 - The local endpoint must be on a GPU (`EndpointConfig::device.type == DeviceType::GPU`).
 
 ## Usage

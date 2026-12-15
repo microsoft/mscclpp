@@ -37,7 +37,6 @@
 #endif  // defined(MSCCLPP_USE_MLX5DV)
 #endif  // defined(USE_IBVERBS)
 #include "logger.hpp"
-#include "path_cpu_profile.hpp"
 #include "serialization.hpp"
 
 #if !defined(MSCCLPP_USE_ROCM)
@@ -127,6 +126,10 @@ IbMr::IbMr(ibv_pd* pd, void* buff, std::size_t size, bool isDataDirect) : mr_(nu
     size_t offsetInDmaBuf = buffIntPtr % pageSize;
     int accessFlags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
                       IBV_ACCESS_RELAXED_ORDERING | IBV_ACCESS_REMOTE_ATOMIC;
+
+#if defined(MSCCLPP_GPUNETIO_SDK) && !defined(MSCCLPP_USE_MLX5DV)
+#error "MSCCLPP_GPUNETIO_SDK requires MSCCLPP_USE_MLX5DV"
+#endif
 
 #if defined(MSCCLPP_USE_MLX5DV)
     if (isDataDirect) {
@@ -1069,16 +1072,7 @@ void IBConnection::recvThreadFunc() {
   if (!qp) return;
 
   while (!stopRecvThread_.load(std::memory_order_relaxed)) {
-#if defined(MSCCLPP_PATH_PROFILE)
-    const auto profileRecvBegin =
-        detail::path_cpu::active.load(std::memory_order_acquire) ? detail::path_cpu::clock() : 0;
-#endif
     int wcNum = qp->pollRecvCq();
-#if defined(MSCCLPP_PATH_PROFILE)
-    if (wcNum > 0 && profileRecvBegin) {
-      detail::path_cpu::Scope completedPoll(detail::path_cpu::ReceiveCq, profileRecvBegin);
-    }
-#endif
     if (wcNum < 0) {
       recvThreadErrorMsg_ = "pollRecvCq failed";
       recvThreadError_.store(true, std::memory_order_release);
@@ -1111,7 +1105,6 @@ void IBConnection::recvThreadFunc() {
       // Forward the token to the semaphore's inbound token address via atomicStore
       // through the GDRCopy BAR1 mapping. The GPU reads with system-scope acquire.
       if (signalAddr_ != 0) {
-        MSCCLPP_PATH_CPU_SCOPE(profileForward, Forward);
         if (signalGdrMap_ && signalGdrMap_->valid()) {
           atomicStore(signalGdrMap_->hostPtr(), newValueHost, memoryOrderRelaxed);
         } else {
@@ -1122,7 +1115,6 @@ void IBConnection::recvThreadFunc() {
       }
 
       // Post another recv for future messages
-      MSCCLPP_PATH_CPU_SCOPE(profileRepost, Repost);
       qp->stageRecv(/*wrId=*/0);
       qp->postRecv();
     }
@@ -1240,7 +1232,6 @@ void IBConnection::stopSignalForwarding() {
 
 void IBConnection::write(RegisteredMemory dst, uint64_t dstOffset, RegisteredMemory src, uint64_t srcOffset,
                          uint64_t size) {
-  MSCCLPP_PATH_CPU_SCOPE(profileWrite, Write);
 #if defined(ENABLE_NPKIT) && defined(ENABLE_NPKIT_EVENT_CONN_IB_WRITE_ENTRY)
   NpKit::CollectCpuEvent(NPKIT_EVENT_CONN_IB_WRITE_ENTRY, uint32_t(size), 0, *NpKit::GetCpuTimestamp(), 0);
 #endif
@@ -1273,7 +1264,6 @@ void IBConnection::write(RegisteredMemory dst, uint64_t dstOffset, RegisteredMem
 }
 
 void IBConnection::updateAndSync(RegisteredMemory dst, uint64_t dstOffset, uint64_t* src, uint64_t newValue) {
-  MSCCLPP_PATH_CPU_SCOPE(profileSignal, Signal);
 #if defined(ENABLE_NPKIT) && defined(ENABLE_NPKIT_EVENT_CONN_IB_UPDATE_AND_SYNC_ENTRY)
   NpKit::CollectCpuEvent(NPKIT_EVENT_CONN_IB_UPDATE_AND_SYNC_ENTRY, 0, 0, *NpKit::GetCpuTimestamp(), 0);
 #endif
@@ -1392,7 +1382,6 @@ bool IBConnection::progressFlush() {
     return true;  // QP expired or CQ already drained.
   }
 
-  MSCCLPP_PATH_CPU_SCOPE(profileSendCq, SendCq);
   int wcNum = qp->pollSendCq();
   if (wcNum < 0) {
     THROW(NET, IbError, errno, "pollSendCq failed in progressFlush");

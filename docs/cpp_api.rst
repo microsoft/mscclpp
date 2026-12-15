@@ -55,6 +55,8 @@ Connection Setup and Memory Management
 
 .. doxygenenum:: mscclpp::DeviceType
 
+.. doxygenenum:: mscclpp::ReceiveVisibility
+
 .. doxygenenum:: mscclpp::Transport
 
 .. doxygenfunction:: mscclpp::connectNvlsCollective
@@ -94,6 +96,13 @@ Channels
 
 .. doxygenstruct:: mscclpp::PortChannel
    :members:
+
+.. doxygenclass:: mscclpp::HybridPortChannel
+   :members:
+
+.. doxygenfunction:: mscclpp::defaultLl16Threshold
+
+.. doxygenfunction:: mscclpp::defaultPerQpLl16Threshold
 
 .. doxygenstruct:: mscclpp::SwitchChannel
    :members:
@@ -245,7 +254,7 @@ For initialized ``MemoryChannel memory`` and Host-backed ``PortChannel host``:
    mscclpp::DeviceHandle<mscclpp::PortChannel, Backend::Host> hostHandle =
        mscclpp::deviceHandle<Backend::Host>(host);
 
-Port extraction requires one Host or Device selector; fixed Memory/Switch extraction uses no selector.
+Port extraction requires one Host, Device, or DeviceNoAtomic selector; fixed Memory/Switch extraction uses no selector.
 Unsupported selectors or counts, including omitted Port selectors, are compile-time errors.
 The alias follows the member call's exact result type on ``Owner&``; helpers use a named lvalue and
 preserve const/reference results without extending owner lifetime. Keep owners and buffers alive during GPU use.
@@ -275,6 +284,9 @@ guarantee. Rebuild consumers.
 .. doxygenstruct:: mscclpp::BasePortChannelDeviceHandle< PortChannelBackend::Device >
    :members:
 
+.. doxygenstruct:: mscclpp::BasePortChannelDeviceHandle< PortChannelBackend::DeviceNoAtomic >
+   :members:
+
 .. doxygenunion:: mscclpp::LL16Packet
 
 .. doxygenunion:: mscclpp::LL8Packet
@@ -287,6 +299,23 @@ guarantee. Rebuild consumers.
 
 .. doxygenstruct:: mscclpp::PortChannelDeviceHandle< PortChannelBackend::Device >
    :members:
+
+.. doxygenstruct:: mscclpp::PortChannelDeviceHandle< PortChannelBackend::DeviceNoAtomic >
+   :members:
+
+.. doxygenstruct:: mscclpp::HybridPortChannelState
+   :members:
+
+.. doxygenstruct:: mscclpp::HybridPortChannelDeviceHandle
+   :members:
+
+.. doxygenenum:: mscclpp::HybridReceiveMode
+
+.. doxygenfunction:: mscclpp::completeMultiQpReceiveVisibilityBlock
+
+.. doxygenfunction:: mscclpp::hybridAlltoAllWaveBlock
+
+.. doxygenfunction:: mscclpp::hybridAlltoAllUniformWaveBlock
 
 .. doxygenstruct:: mscclpp::SwitchChannelDeviceHandle
    :members:

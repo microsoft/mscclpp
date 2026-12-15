@@ -627,15 +627,37 @@ struct PortChannelDeviceHandle<PortChannelBackend::Device>
 #endif  // defined(MSCCLPP_DEVICE_COMPILE)
 };
 
+struct BasePortChannel;
+
+namespace detail {
+template <typename Handle>
+MSCCLPP_HOST_DEVICE_INLINE GpuNetIoImmediateDeviceHandle& immediateHandle(Handle& handle);
+template <typename Handle>
+MSCCLPP_HOST_DEVICE_INLINE const GpuNetIoImmediateDeviceHandle& immediateHandle(const Handle& handle);
+}  // namespace detail
+
 /// Device-backend base handle without NIC atomics. Concurrent QP ownership is unsupported.
 template <>
 struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
   /// Caller concurrency scope; only Exclusive is supported.
   using Concurrency = BasePortChannelDeviceHandle<PortChannelBackend::Host>::Concurrency;
-  detail::GpuNetIoImmediateDeviceHandle immediate_;  ///< Non-owning QP/progress state retained by the channel owner.
-  DeviceMemoryHandle signalTarget_{};                ///< Remote registered semaphore region for zero-byte signals.
+  DeviceMemoryHandle signalTarget_{};  ///< Remote registered semaphore region for zero-byte signals.
+
+  MSCCLPP_HOST_DEVICE_INLINE BasePortChannelDeviceHandle() = default;
+
+  /// Returns an opaque identifier for this channel's receive-visibility consistency domain,
+  /// or `nullptr` if receive visibility is implicit and requires no explicit `DUMP`.
+  MSCCLPP_HOST_DEVICE_INLINE const void* consistencyDomain() const {
+    return immediate_.implicitVisibility ? nullptr : immediate_.consistencyQp;
+  }
 
 #if defined(MSCCLPP_DEVICE_COMPILE)
+  /// Put bytes between arbitrary registered memory handles without signaling.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void put(const DeviceMemoryHandle& dst, uint64_t dstOffset, const DeviceMemoryHandle& src,
+                                 uint64_t srcOffset, uint64_t size) {
+    immediate_.write<Mode>(dst, dstOffset, src, srcOffset, size, false);
+  }
   /// Send a signal without a payload.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void signal() {
@@ -665,9 +687,37 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
     return immediate_.waitWithoutFlush(maxSpinCount);
   }
   /// Flush receive DMA visibility for payloads whose notifications were consumed with waitWithoutFlush().
-  MSCCLPP_DEVICE_INLINE void completeReceiveVisibility() { immediate_.completeReceiveVisibility(); }
+  MSCCLPP_DEVICE_INLINE void completeReceiveVisibility(int64_t maxSpinCount = 100000000) {
+    immediate_.completeReceiveVisibility(maxSpinCount);
+  }
 #endif
+
+ protected:
+  detail::GpuNetIoImmediateDeviceHandle immediate_{};  ///< Non-owning QP/progress state retained by the channel owner.
+
+ private:
+  friend struct BasePortChannel;
+  template <typename Handle>
+  friend MSCCLPP_HOST_DEVICE_INLINE detail::GpuNetIoImmediateDeviceHandle& detail::immediateHandle(Handle& handle);
+  template <typename Handle>
+  friend MSCCLPP_HOST_DEVICE_INLINE const detail::GpuNetIoImmediateDeviceHandle& detail::immediateHandle(
+      const Handle& handle);
+
+  MSCCLPP_HOST_DEVICE_INLINE BasePortChannelDeviceHandle(detail::GpuNetIoImmediateDeviceHandle immediate,
+                                                         DeviceMemoryHandle signalTarget)
+      : signalTarget_(signalTarget), immediate_(immediate) {}
 };
+
+namespace detail {
+template <typename Handle>
+MSCCLPP_HOST_DEVICE_INLINE GpuNetIoImmediateDeviceHandle& immediateHandle(Handle& handle) {
+  return handle.immediate_;
+}
+template <typename Handle>
+MSCCLPP_HOST_DEVICE_INLINE const GpuNetIoImmediateDeviceHandle& immediateHandle(const Handle& handle) {
+  return handle.immediate_;
+}
+}  // namespace detail
 
 /// Atomic-free channel handle with registered-memory bindings.
 template <>
@@ -678,7 +728,18 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
   uint64_t dstBytes_ = 0;           ///< Destination capacity in bytes.
   uint64_t srcBytes_ = 0;           ///< Source capacity in bytes.
 
+  MSCCLPP_HOST_DEVICE_INLINE PortChannelDeviceHandle() = default;
+  MSCCLPP_HOST_DEVICE_INLINE PortChannelDeviceHandle(
+      BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> base, DeviceMemoryHandle dstMemory,
+      DeviceMemoryHandle srcMemory, uint64_t dstBytes, uint64_t srcBytes)
+      : BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>(base),
+        dstMemory_(dstMemory),
+        srcMemory_(srcMemory),
+        dstBytes_(dstBytes),
+        srcBytes_(srcBytes) {}
+
 #if defined(MSCCLPP_DEVICE_COMPILE)
+  using BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::put;
   /// Put bytes without signaling. Offsets and byte counts need not be word aligned.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void put(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {

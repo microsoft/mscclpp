@@ -566,9 +566,14 @@ def test_port_channel_host_backend_api(mpi_group: MpiGroup):
 def test_port_channel_device_backend_api(mpi_group: MpiGroup):
     from mscclpp import _mscclpp as native
 
-    local_support = not is_hip and os.environ.get("MSCCLPP_DISABLE_IB_TESTS", "0") == "0" and is_bulk_supported()
+    local_support = (
+        not is_hip
+        and not getattr(native, "gpunetio_sdk_enabled", False)
+        and os.environ.get("MSCCLPP_DISABLE_IB_TESTS", "0") == "0"
+        and is_bulk_supported()
+    )
     if not all(mpi_group.comm.allgather(local_support)):
-        pytest.skip("Requires CUDA GPUNetIO, enabled IB tests and SM90+ on every participating rank")
+        pytest.skip("Requires OSS CUDA GPUNetIO, enabled IB tests and SM90+ on every participating rank")
     group = CommGroup(mpi_group.comm)
     config = EndpointConfig(group.my_ib_device(group.my_rank % group.nranks_per_node))
     config.ib_mode = IbMode.Device

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "assert_device.hpp"
 #include "packet_device.hpp"
 #include "port_channel_device.hpp"
 
@@ -223,25 +224,37 @@ struct HybridPortChannelDeviceHandle {
     return needsFlush;
   }
 
+#if defined(MSCCLPP_DEVICE_CUDA)
+  using WarpMask = unsigned;
+  static constexpr WarpMask kFullWarpMask = 0xffffffffU;
+  MSCCLPP_DEVICE_INLINE static void warpSync(WarpMask mask) { __syncwarp(mask); }
+  MSCCLPP_DEVICE_INLINE static bool warpAny(WarpMask mask, bool pred) { return __any_sync(mask, pred) != 0; }
+#else
+  using WarpMask = uint64_t;
+  static constexpr WarpMask kFullWarpMask = ~uint64_t{0};
+  MSCCLPP_DEVICE_INLINE static void warpSync(WarpMask) { __builtin_amdgcn_wave_barrier(); }
+  MSCCLPP_DEVICE_INLINE static bool warpAny(WarpMask, bool pred) { return __any(pred) != 0; }
+#endif
+
   /// Warp/sub-warp cooperative hybrid send. Lane 0 of the group is the exclusive QP owner.
   MSCCLPP_DEVICE_INLINE void putWarp(uint64_t dstOffset, uint64_t srcOffset, uint64_t size, uint32_t lane,
-                                     uint32_t groupSize, unsigned mask, int64_t maxSpinCount = 100000000) {
-    putCooperative(dstOffset, srcOffset, size, lane, groupSize, [mask]() { __syncwarp(mask); }, maxSpinCount);
+                                     uint32_t groupSize, WarpMask mask, int64_t maxSpinCount = 100000000) {
+    putCooperative(dstOffset, srcOffset, size, lane, groupSize, [mask]() { warpSync(mask); }, maxSpinCount);
   }
 
   /// Warp/sub-warp cooperative hybrid receive without flushing M6 visibility.
   MSCCLPP_DEVICE_INLINE bool recvWarpWithoutFlush(uint64_t dstOffset, uint64_t size, uint32_t lane, uint32_t groupSize,
-                                                  unsigned mask, int64_t maxSpinCount = 100000000) {
-    return recvCooperativeWithoutFlush(dstOffset, size, lane, groupSize, [mask]() { __syncwarp(mask); }, maxSpinCount);
+                                                  WarpMask mask, int64_t maxSpinCount = 100000000) {
+    return recvCooperativeWithoutFlush(dstOffset, size, lane, groupSize, [mask]() { warpSync(mask); }, maxSpinCount);
   }
 
   /// Warp/sub-warp cooperative hybrid receive with visibility completion.
   MSCCLPP_DEVICE_INLINE void recvWarp(uint64_t dstOffset, uint64_t size, uint32_t lane, uint32_t groupSize,
-                                      unsigned mask, int64_t maxSpinCount = 100000000) {
+                                      WarpMask mask, int64_t maxSpinCount = 100000000) {
     const bool needsFlush = recvWarpWithoutFlush(dstOffset, size, lane, groupSize, mask, maxSpinCount);
-    if (__any_sync(mask, needsFlush)) {
-      if (lane == 0) dataChannel_.completeReceiveVisibility();
-      __syncwarp(mask);
+    if (warpAny(mask, needsFlush)) {
+      if (lane == 0) dataChannel_.completeReceiveVisibility(maxSpinCount);
+      warpSync(mask);
     }
   }
 
@@ -262,13 +275,19 @@ struct HybridPortChannelDeviceHandle {
   MSCCLPP_DEVICE_INLINE void recvBlock(uint64_t dstOffset, uint64_t size, int64_t maxSpinCount = 100000000) {
     const bool needsFlush = recvBlockWithoutFlush(dstOffset, size, maxSpinCount);
     if (__syncthreads_or(needsFlush)) {
-      if (threadIdx.x == 0) dataChannel_.completeReceiveVisibility();
+      if (threadIdx.x == 0) dataChannel_.completeReceiveVisibility(maxSpinCount);
       __syncthreads();
     }
   }
 
+  /// Returns an opaque identifier for this channel's receive-visibility consistency domain,
+  /// or `nullptr` if receive visibility is implicit.
+  MSCCLPP_HOST_DEVICE_INLINE const void* consistencyDomain() const { return dataChannel_.consistencyDomain(); }
+
   /// Flush receive DMA visibility for M6 bulk payloads whose notifications were consumed without flush.
-  MSCCLPP_DEVICE_INLINE void completeReceiveVisibility() { dataChannel_.completeReceiveVisibility(); }
+  MSCCLPP_DEVICE_INLINE void completeReceiveVisibility(int64_t maxSpinCount = 100000000) {
+    dataChannel_.completeReceiveVisibility(maxSpinCount);
+  }
 
   /// Wait for strict local completion of all posted sends on this QP.
   MSCCLPP_DEVICE_INLINE void flush(int64_t maxSpinCount = 100000000) { dataChannel_.flush(maxSpinCount); }
@@ -320,8 +339,7 @@ struct HybridPortChannelDeviceHandle {
     const uint64_t localOff = (1ULL + static_cast<uint64_t>(slot) * slotPackets_) * sizeof(LL16Packet);
     const uint64_t remoteOff = halfRingBytes_ + localOff;
     const uint64_t wireBytes = static_cast<uint64_t>(numPackets) * sizeof(LL16Packet);
-    dataChannel_.immediate_.write<Concurrency::Exclusive>(remoteScratchMemory_, remoteOff, localScratchMemory_,
-                                                          localOff, wireBytes, /*notify=*/false);
+    dataChannel_.put<Concurrency::Exclusive>(remoteScratchMemory_, remoteOff, localScratchMemory_, localOff, wireBytes);
   }
 
   MSCCLPP_DEVICE_INLINE void advanceRecvAndAck(uint64_t seq, uint32_t flag) {
@@ -332,8 +350,8 @@ struct HybridPortChannelDeviceHandle {
       const uint32_t aFlag = state_->ackFlag;
       state_->ackFlag = nextFlag(aFlag);
       localSendScratch_[0].write(static_cast<uint32_t>(nextRecv), static_cast<uint32_t>(nextRecv >> 32), aFlag);
-      dataChannel_.immediate_.write<Concurrency::Exclusive>(remoteScratchMemory_, halfRingBytes_, localScratchMemory_,
-                                                            /*srcOffset=*/0, sizeof(LL16Packet), /*notify=*/false);
+      dataChannel_.put<Concurrency::Exclusive>(remoteScratchMemory_, halfRingBytes_, localScratchMemory_,
+                                               /*srcOffset=*/0, sizeof(LL16Packet));
     }
   }
 
@@ -472,20 +490,50 @@ enum class HybridReceiveMode : uint32_t {
 #if defined(MSCCLPP_DEVICE_COMPILE)
 /// Coalesce M6 receive visibility completion across multiple QPs participating in a warp wave.
 /// Issues at most one shared `DUMP` if any QP took the bulk path (`needsFlush == true`).
+/// @note All QPs in the warp wave must share `leaderChan`'s consistency domain (NIC/PD/port/GID).
 MSCCLPP_DEVICE_INLINE void completeMultiQpReceiveVisibilityWarp(HybridPortChannelDeviceHandle& leaderChan,
-                                                                bool needsFlush, bool isLeader, unsigned mask) {
-  if (__any_sync(mask, needsFlush)) {
-    if (isLeader) leaderChan.completeReceiveVisibility();
-    __syncwarp(mask);
+                                                                bool needsFlush, bool isLeader,
+                                                                HybridPortChannelDeviceHandle::WarpMask mask,
+                                                                int64_t maxSpinCount = 100000000) {
+  if (HybridPortChannelDeviceHandle::warpAny(mask, needsFlush)) {
+    if (isLeader) leaderChan.completeReceiveVisibility(maxSpinCount);
+    HybridPortChannelDeviceHandle::warpSync(mask);
   }
 }
 
 /// Coalesce M6 receive visibility completion across multiple QPs participating in a CTA wave.
 /// Issues at most one shared `DUMP` if any QP took the bulk path (`needsFlush == true`).
+/// @note All QPs in the CTA wave must share `leaderChan`'s consistency domain (NIC/PD/port/GID).
 MSCCLPP_DEVICE_INLINE void completeMultiQpReceiveVisibilityBlock(HybridPortChannelDeviceHandle& leaderChan,
-                                                                 bool needsFlush, bool isLeader) {
+                                                                 bool needsFlush, bool isLeader,
+                                                                 int64_t maxSpinCount = 100000000) {
   if (__syncthreads_or(needsFlush)) {
-    if (isLeader) leaderChan.completeReceiveVisibility();
+    if (isLeader) leaderChan.completeReceiveVisibility(maxSpinCount);
+    __syncthreads();
+  }
+}
+
+/// Coalesce M6 receive visibility completion across all distinct NIC consistency domains in `peerChans`.
+/// Issues one `DUMP` per distinct non-implicit `consistencyDomain()` if any QP in the wave took the bulk path.
+MSCCLPP_DEVICE_INLINE void completeMultiQpReceiveVisibilityBlock(HybridPortChannelDeviceHandle* peerChans, int numPeers,
+                                                                 bool needsFlush, int64_t maxSpinCount = 100000000) {
+  if (__syncthreads_or(needsFlush)) {
+    if (threadIdx.x == 0) {
+      for (int p = 0; p < numPeers; ++p) {
+        const void* domain = peerChans[p].consistencyDomain();
+        if (domain == nullptr) continue;
+        bool seen = false;
+        for (int q = 0; q < p; ++q) {
+          if (peerChans[q].consistencyDomain() == domain) {
+            seen = true;
+            break;
+          }
+        }
+        if (!seen) {
+          peerChans[p].completeReceiveVisibility(maxSpinCount);
+        }
+      }
+    }
     __syncthreads();
   }
 }
@@ -538,13 +586,19 @@ MSCCLPP_DEVICE_INLINE void hybridAlltoAllWaveBlock(HybridPortChannelDeviceHandle
                                                    const uint64_t* sendSizes, const uint64_t* recvDstOffsets,
                                                    const uint64_t* recvSizes, uint8_t* selfDst, const uint8_t* selfSrc,
                                                    uint64_t selfSize, int64_t maxSpinCount = 100000000) {
-  const uint32_t warpId = threadIdx.x / 32U;
-  const uint32_t lane = threadIdx.x % 32U;
-  const uint32_t numWarps = blockDim.x / 32U;
+  const uint32_t wSize = static_cast<uint32_t>(warpSize);
+  const uint32_t numWarps = blockDim.x / wSize;
+  MSCCLPP_ASSERT_DEVICE(numWarps > 0, "hybridAlltoAllWaveBlock requires blockDim.x >= warpSize");
+  if (numWarps == 0) return;
+  const uint32_t warpId = threadIdx.x / wSize;
+  const uint32_t lane = threadIdx.x % wSize;
 
   // Phase 1: Post remote sends for all peers (LL16 small / M6 bulk).
-  for (int p = static_cast<int>(warpId); p < numPeers; p += static_cast<int>(numWarps)) {
-    peerChans[p].putWarp(sendDstOffsets[p], sendSrcOffsets[p], sendSizes[p], lane, 32U, 0xffffffffU, maxSpinCount);
+  if (warpId < numWarps) {
+    for (int p = static_cast<int>(warpId); p < numPeers; p += static_cast<int>(numWarps)) {
+      peerChans[p].putWarp(sendDstOffsets[p], sendSrcOffsets[p], sendSizes[p], lane, wSize,
+                           HybridPortChannelDeviceHandle::kFullWarpMask, maxSpinCount);
+    }
   }
 
   // Phase 2: Overlap local self-rank copy while remote RDMA transfers are in flight.
@@ -554,17 +608,20 @@ MSCCLPP_DEVICE_INLINE void hybridAlltoAllWaveBlock(HybridPortChannelDeviceHandle
 
   // Phase 3: Receive from all remote peers with optional wave-coalesced M6 DUMP.
   bool anyNeedsFlush = false;
-  for (int p = static_cast<int>(warpId); p < numPeers; p += static_cast<int>(numWarps)) {
-    if constexpr (Mode == HybridReceiveMode::CoalescedWave) {
-      anyNeedsFlush |=
-          peerChans[p].recvWarpWithoutFlush(recvDstOffsets[p], recvSizes[p], lane, 32U, 0xffffffffU, maxSpinCount);
-    } else {
-      peerChans[p].recvWarp(recvDstOffsets[p], recvSizes[p], lane, 32U, 0xffffffffU, maxSpinCount);
+  if (warpId < numWarps) {
+    for (int p = static_cast<int>(warpId); p < numPeers; p += static_cast<int>(numWarps)) {
+      if constexpr (Mode == HybridReceiveMode::CoalescedWave) {
+        anyNeedsFlush |= peerChans[p].recvWarpWithoutFlush(recvDstOffsets[p], recvSizes[p], lane, wSize,
+                                                           HybridPortChannelDeviceHandle::kFullWarpMask, maxSpinCount);
+      } else {
+        peerChans[p].recvWarp(recvDstOffsets[p], recvSizes[p], lane, wSize,
+                              HybridPortChannelDeviceHandle::kFullWarpMask, maxSpinCount);
+      }
     }
   }
 
   if constexpr (Mode == HybridReceiveMode::CoalescedWave) {
-    completeMultiQpReceiveVisibilityBlock(peerChans[0], anyNeedsFlush, threadIdx.x == 0);
+    completeMultiQpReceiveVisibilityBlock(peerChans, numPeers, anyNeedsFlush, maxSpinCount);
   } else {
     __syncthreads();
   }
@@ -578,15 +635,21 @@ MSCCLPP_DEVICE_INLINE void hybridAlltoAllUniformWaveBlock(HybridPortChannelDevic
                                                           uint64_t peerStride, uint64_t perPeerBytes,
                                                           int64_t maxSpinCount = 100000000) {
   const int numPeers = worldSize - 1;
-  const uint32_t warpId = threadIdx.x / 32U;
-  const uint32_t lane = threadIdx.x % 32U;
-  const uint32_t numWarps = blockDim.x / 32U;
+  const uint32_t wSize = static_cast<uint32_t>(warpSize);
+  const uint32_t numWarps = blockDim.x / wSize;
+  MSCCLPP_ASSERT_DEVICE(numWarps > 0, "hybridAlltoAllUniformWaveBlock requires blockDim.x >= warpSize");
+  if (numWarps == 0) return;
+  const uint32_t warpId = threadIdx.x / wSize;
+  const uint32_t lane = threadIdx.x % wSize;
 
   const uint64_t remoteDstOff = dstBaseOffset + static_cast<uint64_t>(rank) * peerStride;
-  for (int p = static_cast<int>(warpId); p < numPeers; p += static_cast<int>(numWarps)) {
-    const int peerRank = (p < rank) ? p : (p + 1);
-    const uint64_t localSrcOff = srcBaseOffset + static_cast<uint64_t>(peerRank) * peerStride;
-    peerChans[p].putWarp(remoteDstOff, localSrcOff, perPeerBytes, lane, 32U, 0xffffffffU, maxSpinCount);
+  if (warpId < numWarps) {
+    for (int p = static_cast<int>(warpId); p < numPeers; p += static_cast<int>(numWarps)) {
+      const int peerRank = (p < rank) ? p : (p + 1);
+      const uint64_t localSrcOff = srcBaseOffset + static_cast<uint64_t>(peerRank) * peerStride;
+      peerChans[p].putWarp(remoteDstOff, localSrcOff, perPeerBytes, lane, wSize,
+                           HybridPortChannelDeviceHandle::kFullWarpMask, maxSpinCount);
+    }
   }
 
   if (perPeerBytes > 0) {
@@ -596,19 +659,22 @@ MSCCLPP_DEVICE_INLINE void hybridAlltoAllUniformWaveBlock(HybridPortChannelDevic
   }
 
   bool anyNeedsFlush = false;
-  for (int p = static_cast<int>(warpId); p < numPeers; p += static_cast<int>(numWarps)) {
-    const int peerRank = (p < rank) ? p : (p + 1);
-    const uint64_t localDstOff = dstBaseOffset + static_cast<uint64_t>(peerRank) * peerStride;
-    if constexpr (Mode == HybridReceiveMode::CoalescedWave) {
-      anyNeedsFlush |=
-          peerChans[p].recvWarpWithoutFlush(localDstOff, perPeerBytes, lane, 32U, 0xffffffffU, maxSpinCount);
-    } else {
-      peerChans[p].recvWarp(localDstOff, perPeerBytes, lane, 32U, 0xffffffffU, maxSpinCount);
+  if (warpId < numWarps) {
+    for (int p = static_cast<int>(warpId); p < numPeers; p += static_cast<int>(numWarps)) {
+      const int peerRank = (p < rank) ? p : (p + 1);
+      const uint64_t localDstOff = dstBaseOffset + static_cast<uint64_t>(peerRank) * peerStride;
+      if constexpr (Mode == HybridReceiveMode::CoalescedWave) {
+        anyNeedsFlush |= peerChans[p].recvWarpWithoutFlush(localDstOff, perPeerBytes, lane, wSize,
+                                                           HybridPortChannelDeviceHandle::kFullWarpMask, maxSpinCount);
+      } else {
+        peerChans[p].recvWarp(localDstOff, perPeerBytes, lane, wSize, HybridPortChannelDeviceHandle::kFullWarpMask,
+                              maxSpinCount);
+      }
     }
   }
 
   if constexpr (Mode == HybridReceiveMode::CoalescedWave) {
-    completeMultiQpReceiveVisibilityBlock(peerChans[0], anyNeedsFlush, threadIdx.x == 0);
+    completeMultiQpReceiveVisibilityBlock(peerChans, numPeers, anyNeedsFlush, maxSpinCount);
   } else {
     __syncthreads();
   }

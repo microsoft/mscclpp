@@ -127,7 +127,7 @@ struct BasePortChannel {
   BasePortChannel(SemaphoreId semaphoreId, std::shared_ptr<Host2DeviceSemaphore> semaphore,
                   std::shared_ptr<Proxy> proxy);
 
-  /// Constructor for a channel in device mode (PortChannelBackend::Device).
+  /// Constructor for a channel in device mode (PortChannelBackend::Device or PortChannelBackend::DeviceNoAtomic).
   /// @param semaphore The semaphore of a PortChannel device-mode connection.
   /// @throws Error with InvalidUsage if semaphore is null or moved from.
   explicit BasePortChannel(std::shared_ptr<PortDevice2DeviceSemaphore> semaphore);
@@ -155,7 +155,7 @@ struct BasePortChannel {
   BasePortChannel& operator=(BasePortChannel&& other) noexcept = default;
 
   /// Device-side handle for BasePortChannel.
-  /// @tparam Backend PortChannelBackend::Host or PortChannelBackend::Device.
+  /// @tparam Backend PortChannelBackend::Host, PortChannelBackend::Device, or PortChannelBackend::DeviceNoAtomic.
   template <PortChannelBackend Backend>
   using DeviceHandle = BasePortChannelDeviceHandle<Backend>;
 
@@ -198,7 +198,7 @@ struct PortChannel : public BasePortChannel {
   PortChannel(SemaphoreId semaphoreId, std::shared_ptr<Host2DeviceSemaphore> semaphore, std::shared_ptr<Proxy> proxy,
               MemoryId dst, MemoryId src);
 
-  /// Constructor for a channel in device mode (PortChannelBackend::Device).
+  /// Constructor for a channel in device mode (PortChannelBackend::Device or PortChannelBackend::DeviceNoAtomic).
   /// See BasePortChannel for semaphore requirements.
   /// @param semaphore The semaphore of a PortChannel device-mode connection.
   /// @param dst The destination registered memory.
@@ -231,7 +231,7 @@ struct PortChannel : public BasePortChannel {
   PortChannel& operator=(PortChannel&& other) noexcept = default;
 
   /// Device-side handle for PortChannel.
-  /// @tparam Backend PortChannelBackend::Host or PortChannelBackend::Device.
+  /// @tparam Backend PortChannelBackend::Host, PortChannelBackend::Device, or PortChannelBackend::DeviceNoAtomic.
   template <PortChannelBackend Backend>
   using DeviceHandle = PortChannelDeviceHandle<Backend>;
 

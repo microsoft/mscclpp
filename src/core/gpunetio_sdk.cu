@@ -11,11 +11,19 @@ __global__ void initializeSdkReceiveQueue(detail::GpuNetIoImmediateDeviceHandle 
 }  // namespace
 
 void initializeSdkReceives(void* qp) {
+  cudaStream_t stream = nullptr;
+  MSCCLPP_CUDATHROW(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  struct StreamGuard {
+    cudaStream_t stream;
+    ~StreamGuard() {
+      if (stream != nullptr) cudaStreamDestroy(stream);
+    }
+  } guard{stream};
   detail::GpuNetIoImmediateDeviceHandle handle{};
   handle.qp = qp;
-  initializeSdkReceiveQueue<<<1, 1>>>(handle);
+  initializeSdkReceiveQueue<<<1, 1, 0, stream>>>(handle);
   MSCCLPP_CUDATHROW(cudaGetLastError());
-  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  MSCCLPP_CUDATHROW(cudaStreamSynchronize(stream));
 }
 }  // namespace mscclpp
 #endif

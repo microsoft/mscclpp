@@ -288,6 +288,12 @@ struct GpuNetIoImmediateDeviceHandle {
     if ((tid & 31U) == 0U && (tid >> 5) < 32U) return 32U + (tid >> 5);
     return blueFlameSlotCount;
   }
+
+  MSCCLPP_DEVICE_INLINE static doca_gpu_dev_verbs_wqe* blueFlameWqeSlot(uint32_t slot) {
+    static_assert(sizeof(GpuNetIoWqeSlot) == sizeof(doca_gpu_dev_verbs_wqe));
+    __shared__ GpuNetIoWqeSlot slots[blueFlameSlotCount];
+    return reinterpret_cast<doca_gpu_dev_verbs_wqe*>(slots[slot].storage);
+  }
 #endif
 
   MSCCLPP_DEVICE_INLINE ReceiveDmaTicket submitReceiveDmaSlot(doca_gpu_dev_verbs_qp* q, uint64_t index) {
@@ -295,9 +301,7 @@ struct GpuNetIoImmediateDeviceHandle {
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
     const uint32_t slot = blueFlameSlot();
     if (slot < blueFlameSlotCount) {
-      static_assert(sizeof(GpuNetIoWqeSlot) == sizeof(doca_gpu_dev_verbs_wqe));
-      __shared__ GpuNetIoWqeSlot slots[blueFlameSlotCount];
-      auto* staged = reinterpret_cast<doca_gpu_dev_verbs_wqe*>(slots[slot].storage);
+      auto* staged = blueFlameWqeSlot(slot);
       doca_gpu_dev_verbs_wqe_prepare_dump(q, staged, static_cast<uint16_t>(index),
                                           DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE, scratch.addr, key(scratch.key), 1);
       auto* d = reinterpret_cast<uint64_t*>(globalWqe);
@@ -305,7 +309,9 @@ struct GpuNetIoImmediateDeviceHandle {
       doca_gpu_dev_verbs_store_wqe_seg(d + 0, s + 0);
       doca_gpu_dev_verbs_store_wqe_seg(d + 2, s + 2);
       asm volatile("" ::: "memory");
+      doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
       doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
+      doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
       bulkFence();
       q->sq_wqe_pi = index + 1;
       bulkStore(q->sq_db, staged, 64);
@@ -316,18 +322,20 @@ struct GpuNetIoImmediateDeviceHandle {
     doca_gpu_dev_verbs_wqe_prepare_dump(q, globalWqe, static_cast<uint16_t>(index),
                                         DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE, scratch.addr, key(scratch.key), 1);
     asm volatile("" ::: "memory");
+    doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
     doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
     doca_gpu_dev_verbs_ring_db<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS,
                                DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_ASYNC_STORE_RELEASE>(q, index + 1);
     return {index + 1, false};
   }
 
-  MSCCLPP_DEVICE_INLINE ReceiveDmaTicket postReceiveDma() {
+  MSCCLPP_DEVICE_INLINE ReceiveDmaTicket postReceiveDma(int64_t maxSpinCount = 100000000) {
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(consistencyQp);
     auto* cState = consistencyState;
-    const bool isShared = __builtin_expect(cState->shared != 0, 0);
+    const bool isShared = cState->shared != 0;
     ReceiveDmaTicket result{};
     // Warp-safe GPU spinlock in GPU HBM when multiple QPs share this consistencyQp on (pd, gpu, port, gidIndex).
+    int64_t spins = 0;
     bool done = false;
     while (!done) {
       if (!isShared || tryAcquireConsistencyLock(&cState->lock)) {
@@ -335,12 +343,22 @@ struct GpuNetIoImmediateDeviceHandle {
         const uint64_t sqLimit = sendSqBackpressureLimit(q->sq_wqe_num, q->cq_sq.cqe_num);
         const uint64_t ci = isShared ? loadRelaxedGpuGlobal(&cState->cqeCi) : cState->cqeCi;
         if (__builtin_expect(index - ci >= sqLimit, 0)) {
-          drainConsistencyCqLocked(q, cState, index, 100000000, /*forcePublish=*/true);
+          drainConsistencyCqLocked(q, cState, index, maxSpinCount, /*forcePublish=*/true);
         }
         cState->rsvdIndex = index + 1;
         result = submitReceiveDmaSlot(q, index);
-        if (isShared) releaseConsistencyLock(&cState->lock);
+        if (isShared) {
+#if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
+          if (result.bfPending) {
+            bulkStoreWait();
+            result.bfPending = false;
+          }
+#endif
+          releaseConsistencyLock(&cState->lock);
+        }
         done = true;
+      } else {
+        immediateRequire(maxSpinCount < 0 || ++spins != maxSpinCount, "Immediate consistency lock timeout");
       }
     }
     return result;
@@ -371,12 +389,15 @@ struct GpuNetIoImmediateDeviceHandle {
     immediateRequire(opcode != MLX5_CQE_REQ_ERR && opcode != MLX5_CQE_INVALID, "Immediate send CQ error");
     const uint64_t prevCi = atomicMaxReleaseGpuGlobal(&cState->cqeCi, ticket);
     if (ticket > prevCi && shouldPublishSendCq(prevCi, ticket, cqeNum, /*forcePublish=*/false)) {
+      int64_t lockSpins = 0;
       bool done = false;
       while (!done) {
         if (tryAcquireConsistencyLock(&cState->lock)) {
           publishSendCq(q, loadRelaxedGpuGlobal(&cState->cqeCi));
           releaseConsistencyLock(&cState->lock);
           done = true;
+        } else {
+          immediateRequire(maxSpinCount < 0 || ++lockSpins != maxSpinCount, "Immediate consistency lock timeout");
         }
       }
     }
@@ -387,7 +408,7 @@ struct GpuNetIoImmediateDeviceHandle {
     auto* cState = consistencyState;
     const uint64_t ticket = dma.ticket;
     if (ticket > 0) {
-      if (__builtin_expect(cState->shared == 0, 1)) {
+      if (cState->shared == 0) {
         const uint64_t target = ticket - 1;
         const uint32_t cqeNum = q->cq_sq.cqe_num;
         auto* entry = reinterpret_cast<mlx5_cqe64*>(q->cq_sq.cqe_daddr) + (target & q->cq_sq.cqe_mask);
@@ -416,9 +437,9 @@ struct GpuNetIoImmediateDeviceHandle {
     if (localControl.addr != 0) reinterpret_cast<ImmediateMailbox*>(localControl.addr)->pendingVisibilityFlush = 0;
   }
 
-  MSCCLPP_DEVICE_INLINE void completeReceiveDma() {
-    const ReceiveDmaTicket dma = postReceiveDma();
-    waitReceiveDma(dma);
+  MSCCLPP_DEVICE_INLINE void completeReceiveDma(int64_t maxSpinCount = 100000000) {
+    const ReceiveDmaTicket dma = postReceiveDma(maxSpinCount);
+    waitReceiveDma(dma, maxSpinCount);
   }
 
   MSCCLPP_DEVICE_INLINE static uint64_t scanArrivedReceiveCqes(doca_gpu_dev_verbs_qp* q, uint64_t ticket) {
@@ -629,14 +650,13 @@ struct GpuNetIoImmediateDeviceHandle {
     if (__builtin_expect(state->pendingSignals != 0, 0)) {
       const bool needFlush = state->pendingVisibilityFlush != 0;
       if constexpr (FlushVisibility) {
-        const ReceiveDmaTicket dma = needFlush ? postReceiveDma() : ReceiveDmaTicket{};
+        const ReceiveDmaTicket dma = needFlush ? postReceiveDma(maxSpinCount) : ReceiveDmaTicket{};
         --state->pendingSignals;
         ++counters[0];
-        if (needFlush) waitReceiveDma(dma);
+        if (needFlush) waitReceiveDma(dma, maxSpinCount);
         return false;
       } else {
         const bool needsFlush = !implicitVisibility && needFlush;
-        state->pendingVisibilityFlush = 0;
         --state->pendingSignals;
         ++counters[0];
         return needsFlush;
@@ -677,8 +697,8 @@ struct GpuNetIoImmediateDeviceHandle {
     return waitImpl<false>(maxSpinCount);
   }
 
-  MSCCLPP_DEVICE_INLINE void completeReceiveVisibility() {
-    if (!implicitVisibility) completeReceiveDma();
+  MSCCLPP_DEVICE_INLINE void completeReceiveVisibility(int64_t maxSpinCount = 100000000) {
+    if (!implicitVisibility) completeReceiveDma(maxSpinCount);
   }
 
   MSCCLPP_DEVICE_INLINE static void prepare(doca_gpu_dev_verbs_qp* q, doca_gpu_dev_verbs_wqe* wqe, uint64_t index,
@@ -729,13 +749,13 @@ struct GpuNetIoImmediateDeviceHandle {
   template <auto Mode, bool WaitBlueFlameSource = true>
   MSCCLPP_DEVICE_INLINE bool write(const GpuNetIoMemoryDeviceHandle& dst, uint64_t dstOffset,
                                    const GpuNetIoMemoryDeviceHandle& src, uint64_t srcOffset, uint64_t size,
-                                   bool notify, uint32_t controlImmediate = 0) {
+                                   bool notify, uint32_t controlImmediate = 0, int64_t maxSpinCount = 100000000) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
     immediateRequire(size <= UINT32_MAX, "Immediate WRITE exceeds one work request");
     if (!notify && size == 0) return false;
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
     const uint64_t sqLimit = sendSqBackpressureLimit(q->sq_wqe_num, q->cq_sq.cqe_num);
-    if (q->sq_rsvd_index - q->cq_sq.cqe_ci >= sqLimit) flushQp(q, 100000000, /*forcePublish=*/true);
+    if (q->sq_rsvd_index - q->cq_sq.cqe_ci >= sqLimit) flushQp(q, maxSpinCount, /*forcePublish=*/true);
     uint32_t sequence = controlImmediate;
     if (controlImmediate == 0) {
       if (notify) {
@@ -755,9 +775,7 @@ struct GpuNetIoImmediateDeviceHandle {
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
     const uint32_t slot = blueFlameSlot();
     if (slot < blueFlameSlotCount) {
-      static_assert(sizeof(GpuNetIoWqeSlot) == sizeof(doca_gpu_dev_verbs_wqe));
-      __shared__ GpuNetIoWqeSlot slots[blueFlameSlotCount];
-      auto* staged = reinterpret_cast<doca_gpu_dev_verbs_wqe*>(slots[slot].storage);
+      auto* staged = blueFlameWqeSlot(slot);
       prepare(q, staged, index, dst.addr + dstOffset, dst.key, src.addr + srcOffset, src.key, bytes, notify, sequence);
       auto* d = reinterpret_cast<uint64_t*>(globalWqe);
       auto* s = reinterpret_cast<uint64_t*>(staged);
@@ -765,10 +783,9 @@ struct GpuNetIoImmediateDeviceHandle {
         doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
       asm volatile("" ::: "memory");
       doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
-      if (bytes > 0 && !isInline) {
-        doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
-      }
+      doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
       doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
+      doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
       bulkFence();
       q->sq_wqe_pi = index + 1;
       bulkStore(q->sq_db, staged, 64);
@@ -800,7 +817,7 @@ struct GpuNetIoImmediateDeviceHandle {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
     acknowledgeReceived();
     [[maybe_unused]] const bool bfPending =
-        write<Mode, /*WaitBlueFlameSource=*/false>(dst, dstOffset, src, srcOffset, size, notify);
+        write<Mode, /*WaitBlueFlameSource=*/false>(dst, dstOffset, src, srcOffset, size, notify, 0, maxSpinCount);
     flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
     if (bfPending) bulkStoreWaitSource();
@@ -837,27 +854,27 @@ struct GpuNetIoImmediateDeviceHandle {
   }
 
   template <auto Mode>
-  MSCCLPP_DEVICE_INLINE void writeInlineCommand(uint64_t dstOffset, const ImmediateCommand& command,
-                                                uint32_t immediate) {
+  MSCCLPP_DEVICE_INLINE void writeInlineCommand(uint64_t dstOffset, const ImmediateCommand& command, uint32_t immediate,
+                                                int64_t maxSpinCount = 100000000) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
     const uint64_t sqLimit = sendSqBackpressureLimit(q->sq_wqe_num, q->cq_sq.cqe_num);
-    if (q->sq_rsvd_index - q->cq_sq.cqe_ci >= sqLimit) flushQp(q, 100000000, /*forcePublish=*/true);
+    if (q->sq_rsvd_index - q->cq_sq.cqe_ci >= sqLimit) flushQp(q, maxSpinCount, /*forcePublish=*/true);
     const auto index = doca_gpu_dev_verbs_reserve_wq_slots<sharing, DOCA_GPUNETIO_VERBS_QP_SQ, false>(q, 1);
     auto* globalWqe = doca_gpu_dev_verbs_get_wqe_ptr(q, index);
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
     const uint32_t slot = blueFlameSlot();
     if (slot < blueFlameSlotCount) {
-      static_assert(sizeof(GpuNetIoWqeSlot) == sizeof(doca_gpu_dev_verbs_wqe));
-      __shared__ GpuNetIoWqeSlot slots[blueFlameSlotCount];
-      auto* staged = reinterpret_cast<doca_gpu_dev_verbs_wqe*>(slots[slot].storage);
+      auto* staged = blueFlameWqeSlot(slot);
       prepareInlineCommand(q, staged, index, remoteControl.addr + dstOffset, remoteControl.key, command, immediate);
       auto* d = reinterpret_cast<uint64_t*>(globalWqe);
       auto* s = reinterpret_cast<uint64_t*>(staged);
       for (int segment = 0; segment < 8; segment += 2) doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
       asm volatile("" ::: "memory");
       doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
+      doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
       doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
+      doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
       bulkFence();
       q->sq_wqe_pi = index + 1;
       bulkStore(q->sq_db, staged, 64);
@@ -941,7 +958,7 @@ struct GpuNetIoImmediateDeviceHandle {
 #else
   template <auto Mode, bool WaitBlueFlameSource = true>
   MSCCLPP_DEVICE_INLINE bool write(const GpuNetIoMemoryDeviceHandle&, uint64_t, const GpuNetIoMemoryDeviceHandle&,
-                                   uint64_t, uint64_t, bool, uint32_t = 0) {
+                                   uint64_t, uint64_t, bool, uint32_t = 0, int64_t = 100000000) {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
     return false;
   }
@@ -988,7 +1005,7 @@ struct GpuNetIoImmediateDeviceHandle {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
     return false;
   }
-  MSCCLPP_DEVICE_INLINE void completeReceiveVisibility() {
+  MSCCLPP_DEVICE_INLINE void completeReceiveVisibility(int64_t = 100000000) {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
   }
 #endif
