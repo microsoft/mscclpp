@@ -159,6 +159,54 @@ struct HybridPortChannelDeviceHandle {
     putCooperativeWithThreshold(dstOffset, srcOffset, size, thresholdBytes_, workerId, numWorkers, sync, maxSpinCount);
   }
 
+  /// Cooperative multi-thread LL16-only send (caller has already verified `useLl16(size)`).
+  /// Avoids instantiating the bulk `putWithSignal` branch in callers that manage their own bulk path.
+  template <typename SyncFn>
+  MSCCLPP_DEVICE_INLINE void putLl16Cooperative(uint64_t srcOffset, uint64_t size, uint32_t workerId,
+                                                uint32_t numWorkers, SyncFn&& sync, int64_t maxSpinCount = 100000000) {
+    const uint64_t seq = state_->sendSeq;
+    const uint32_t flag = state_->sendFlag;
+    if (workerId == 0) waitSendCredit(seq, maxSpinCount);
+    sync();
+    const uint32_t slot = static_cast<uint32_t>(seq % numSlots_);
+    packRange(sendSlotPtr(slot), localSrcData_ + srcOffset, size, flag, workerId, numWorkers);
+    if (workerId == 0) {
+      state_->sendSeq = seq + 1;
+      state_->sendFlag = nextFlag(flag);
+    }
+    sync();
+    if (workerId == 0) {
+      postLl16Put(slot, static_cast<uint32_t>(packetsForPayload(size)));
+    }
+  }
+
+  /// Poll a single 8-byte LL16 packet (`packetIndex`) in the current receive slot until its epoch flag matches
+  /// `state_->recvFlag`, without advancing the channel's receive sequence or epoch state.
+  /// Intended for self-describing variable-length frames whose wire byte length is carried in a header packet,
+  /// immediately followed by `recvLl16Cooperative(...)` for the discovered frame length.
+  MSCCLPP_DEVICE_INLINE uint2 peekLl16RecvPacket(uint32_t packetIndex, int64_t maxSpinCount = 100000000) const {
+    const uint64_t seq = state_->recvSeq;
+    const uint32_t flag = state_->recvFlag;
+    const uint32_t slot = static_cast<uint32_t>(seq % numSlots_);
+    return recvSlotPtr(slot)[packetIndex].read(flag, maxSpinCount);
+  }
+
+  /// Cooperative multi-thread LL16-only receive (caller has already verified `useLl16(size)`).
+  /// Avoids instantiating the bulk `waitWithoutFlush` branch in callers that manage their own bulk path.
+  template <typename SyncFn>
+  MSCCLPP_DEVICE_INLINE void recvLl16Cooperative(uint64_t dstOffset, uint64_t size, uint32_t workerId,
+                                                 uint32_t numWorkers, SyncFn&& sync, int64_t maxSpinCount = 100000000) {
+    const uint64_t seq = state_->recvSeq;
+    const uint32_t flag = state_->recvFlag;
+    const uint32_t slot = static_cast<uint32_t>(seq % numSlots_);
+    unpackRange(recvSlotPtr(slot), localDstData_ + dstOffset, size, flag, workerId, numWorkers, maxSpinCount);
+    sync();
+    if (workerId == 0) {
+      advanceRecvAndAck(seq, flag);
+    }
+    sync();
+  }
+
   /// Cooperative multi-thread hybrid send with explicit per-call LL16 threshold override.
   /// @note On the bulk path (`!useLl16`), `sync()` is not invoked before worker 0 posts `putWithSignal()`; callers
   /// must ensure all writes to `localSrcData_` are visible to worker 0 before calling `putCooperative*()`.
@@ -168,20 +216,7 @@ struct HybridPortChannelDeviceHandle {
                                                          uint32_t numWorkers, SyncFn&& sync,
                                                          int64_t maxSpinCount = 100000000) {
     if (useLl16(size, thresholdOverride)) {
-      const uint64_t seq = state_->sendSeq;
-      const uint32_t flag = state_->sendFlag;
-      if (workerId == 0) waitSendCredit(seq, maxSpinCount);
-      sync();
-      const uint32_t slot = static_cast<uint32_t>(seq % numSlots_);
-      packRange(sendSlotPtr(slot), localSrcData_ + srcOffset, size, flag, workerId, numWorkers);
-      if (workerId == 0) {
-        state_->sendSeq = seq + 1;
-        state_->sendFlag = nextFlag(flag);
-      }
-      sync();
-      if (workerId == 0) {
-        postLl16Put(slot, static_cast<uint32_t>(packetsForPayload(size)));
-      }
+      putLl16Cooperative(srcOffset, size, workerId, numWorkers, sync, maxSpinCount);
     } else {
       if (workerId == 0) {
         dataChannel_.putWithSignal(dstOffset, srcOffset, size);
@@ -206,15 +241,7 @@ struct HybridPortChannelDeviceHandle {
                                                                       uint32_t numWorkers, SyncFn&& sync,
                                                                       int64_t maxSpinCount = 100000000) {
     if (useLl16(size, thresholdOverride)) {
-      const uint64_t seq = state_->recvSeq;
-      const uint32_t flag = state_->recvFlag;
-      const uint32_t slot = static_cast<uint32_t>(seq % numSlots_);
-      unpackRange(recvSlotPtr(slot), localDstData_ + dstOffset, size, flag, workerId, numWorkers, maxSpinCount);
-      sync();
-      if (workerId == 0) {
-        advanceRecvAndAck(seq, flag);
-      }
-      sync();
+      recvLl16Cooperative(dstOffset, size, workerId, numWorkers, sync, maxSpinCount);
       return false;
     }
     bool needsFlush = false;
@@ -361,8 +388,14 @@ struct HybridPortChannelDeviceHandle {
     *reinterpret_cast<uint4*>(dst) = make_uint4(v1, flag, v2, flag);
   }
 
-  MSCCLPP_DEVICE_INLINE static void packRange(LL16Packet* dstPkts, const uint8_t* srcBytes, uint64_t size,
-                                              uint32_t flag, uint32_t workerId, uint32_t numWorkers) {
+#if defined(MSCCLPP_DEVICE_CUDA)
+#define MSCCLPP_HYBRID_DEVICE_NOINLINE __device__ __noinline__
+#else
+#define MSCCLPP_HYBRID_DEVICE_NOINLINE MSCCLPP_DEVICE_INLINE
+#endif
+
+  MSCCLPP_HYBRID_DEVICE_NOINLINE static void packRange(LL16Packet* dstPkts, const uint8_t* srcBytes, uint64_t size,
+                                                       uint32_t flag, uint32_t workerId, uint32_t numWorkers) {
     if (size == 0) {
       if (workerId == 0) storePacketRelaxed(&dstPkts[0], 0U, 0U, flag);
       return;
@@ -413,9 +446,9 @@ struct HybridPortChannelDeviceHandle {
     }
   }
 
-  MSCCLPP_DEVICE_INLINE static void unpackRange(const LL16Packet* srcPkts, uint8_t* dstBytes, uint64_t size,
-                                                uint32_t flag, uint32_t workerId, uint32_t numWorkers,
-                                                int64_t maxSpinCount) {
+  MSCCLPP_HYBRID_DEVICE_NOINLINE static void unpackRange(const LL16Packet* srcPkts, uint8_t* dstBytes, uint64_t size,
+                                                         uint32_t flag, uint32_t workerId, uint32_t numWorkers,
+                                                         int64_t maxSpinCount) {
     if (size == 0) {
       if (workerId == 0) (void)srcPkts[0].read(flag, maxSpinCount);
       return;
@@ -476,6 +509,7 @@ struct HybridPortChannelDeviceHandle {
       }
     }
   }
+#undef MSCCLPP_HYBRID_DEVICE_NOINLINE
 #endif  // defined(MSCCLPP_DEVICE_COMPILE)
 };
 

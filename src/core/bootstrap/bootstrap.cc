@@ -4,6 +4,8 @@
 #include <sys/resource.h>
 
 #include <cerrno>
+#include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <mscclpp/core.hpp>
@@ -504,11 +506,31 @@ int TcpBootstrap::Impl::getNranksPerIpcDomain() {
     }
   }
 
+  int requestedSize = 0;
+  if (const char* setting = std::getenv("MSCCLPP_IPC_DOMAIN_SIZE")) {
+    const auto parsed = std::from_chars(setting, setting + std::strlen(setting), requestedSize);
+    if (parsed.ec != std::errc{} || *parsed.ptr != '\0' || requestedSize <= 0) requestedSize = -1;
+  }
+  std::vector<int> requestedSizes(nRanks_);
+  requestedSizes[rank_] = requestedSize;
+  allGather(requestedSizes.data(), sizeof(int));
+  for (int size : requestedSizes) {
+    if (size != requestedSize || size < 0 ||
+        (size > 0 && (size > nRanksPerIpcDomain || nRanksPerIpcDomain % size != 0))) {
+      THROW(NET, Error, ErrorCode::InvalidUsage,
+            "MSCCLPP_IPC_DOMAIN_SIZE must agree on all ranks and subdivide the physical IPC domain");
+    }
+  }
+
   std::stringstream ipcDomainHash;
   ipcDomainHash << std::hex << std::setw(16) << std::setfill('0') << ipcDomainHashes[rank_];
   INFO(NET, "rank ", rank_, " IPC domain fabric hash 0x", ipcDomainHash.str(), " nRanksPerIpcDomain ",
        nRanksPerIpcDomain);
-  nRanksPerIpcDomain_ = nRanksPerIpcDomain;
+  nRanksPerIpcDomain_ = requestedSize > 0 ? requestedSize : nRanksPerIpcDomain;
+  if (requestedSize > 0) {
+    INFO(NET, "rank ", rank_, " using logical IPC domain size ", requestedSize, " within physical IPC domain size ",
+         nRanksPerIpcDomain);
+  }
   return nRanksPerIpcDomain_;
 }
 

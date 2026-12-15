@@ -88,6 +88,30 @@ TEST(GpuImmediateProtocolTest, AcknowledgmentWindowAndWrap) {
   EXPECT_TRUE(Handle::shouldAcknowledgeProgress(5 + Handle::acknowledgmentCreditBatch, 5, true));
 }
 
+TEST(GpuImmediateProtocolTest, SignalImmediateMetaEncodingAndCompat) {
+  using Handle = mscclpp::detail::GpuNetIoImmediateDeviceHandle;
+  for (uint32_t meta = 0; meta <= Handle::signalMetaValueMask; ++meta) {
+    for (bool hasPayload : {false, true}) {
+      for (uint64_t seq : {0ULL, 1ULL, 42ULL, static_cast<uint64_t>(Handle::signalSequenceMask),
+                           static_cast<uint64_t>(Handle::signalSequenceMask) + 1ULL}) {
+        const uint32_t imm = Handle::encodeSignalImmediate(seq, hasPayload, meta);
+        EXPECT_EQ(imm & Handle::tagMask, 0U);
+        EXPECT_EQ((imm & Handle::noPayloadFlag) == 0, hasPayload);
+        EXPECT_EQ(imm & Handle::signalSequenceMask, static_cast<uint32_t>(seq & Handle::signalSequenceMask));
+        EXPECT_EQ(Handle::decodeSignalMeta(imm), meta);
+      }
+    }
+  }
+  // Meta bits above 2 bits are masked off and cannot corrupt tagMask or noPayloadFlag.
+  const uint32_t masked = Handle::encodeSignalImmediate(7, true, 0xffffffffU);
+  EXPECT_EQ(masked & Handle::tagMask, 0U);
+  EXPECT_EQ(masked & Handle::noPayloadFlag, 0U);
+  EXPECT_EQ(Handle::decodeSignalMeta(masked), Handle::signalMetaValueMask);
+  // Default meta = 0 matches legacy sequence | noPayloadFlag layout.
+  EXPECT_EQ(Handle::encodeSignalImmediate(123, true), 123U);
+  EXPECT_EQ(Handle::encodeSignalImmediate(123, false), 123U | Handle::noPayloadFlag);
+}
+
 TEST(GpuImmediateProtocolTest, SendCqPublishBatchAndBackpressure) {
   using Handle = mscclpp::detail::GpuNetIoImmediateDeviceHandle;
   EXPECT_EQ(Handle::sendCqPublishBatch(1024), 64ULL);
@@ -139,9 +163,11 @@ TEST(ReceiveVisibilityTest, PreservesLegacyEndpointWireFormat) {
       detail::serialize(bytes, config);
       EXPECT_TRUE(bytes == expected);
       EndpointConfig decoded;
+      decoded.ib.dedicatedConsistencyQp = true;
       EXPECT_TRUE(detail::deserialize(bytes.cbegin(), decoded) == bytes.cend());
       EXPECT_TRUE(decoded.ib.mode == mode);
       EXPECT_TRUE(decoded.ib.receiveVisibility == visibility);
+      EXPECT_FALSE(decoded.ib.dedicatedConsistencyQp);
       if (mode == EndpointConfig::Ib::Mode::DeviceNoAtomic) {
         detail::serialize(bytes, uint64_t{17});
         detail::serialize(bytes, uint64_t{19});

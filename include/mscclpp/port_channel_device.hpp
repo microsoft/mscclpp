@@ -663,6 +663,11 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
   MSCCLPP_DEVICE_INLINE void signal() {
     immediate_.write<Mode>(signalTarget_, 0, immediate_.scratch, 0, 0, true);
   }
+  /// Send a signal without a payload, carrying 2 bits of metadata in the WRITE_WITH_IMM immediate.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void signalWithMeta(uint32_t meta) {
+    immediate_.write<Mode>(signalTarget_, 0, immediate_.scratch, 0, 0, true, 0, meta);
+  }
   /// Wait for strict local completion of all posted sends.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void flush(int64_t maxSpinCount = 100000000) {
@@ -671,6 +676,10 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
   /// Progress one receive completion without consuming a semaphore notification.
   /// Accumulation requires the receiving QP owner to call progress(), poll() or wait().
   MSCCLPP_DEVICE_INLINE bool progress() { return immediate_.progress(); }
+  /// Progress incoming control and send deferred ACKs without blocking on peer application.
+  /// Returns true when every posted accumulation has a peer application ACK.
+  /// This does not drain local sends or establish application payload consumption.
+  MSCCLPP_DEVICE_INLINE bool pollAccumulates() { return immediate_.pollAccumulates(); }
   /// Wait for peer application of posted accumulations, then drain local sends.
   /// Unlike flush(), this requires continued progress by the peer's QP owner.
   template <Concurrency Mode = Concurrency::Exclusive>
@@ -682,13 +691,31 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
   /// Wait for a validated peer notification and payload visibility.
   MSCCLPP_DEVICE_INLINE void wait(int64_t maxSpinCount = 100000000) { immediate_.wait(maxSpinCount); }
   /// Wait for a validated peer notification without flushing payload visibility.
-  /// @return true if the caller must invoke completeReceiveVisibility() before reading received payloads.
+  /// @return true if the caller must invoke completeReceiveVisibility() or postReceiveVisibility() /
+  /// waitReceiveVisibility() before reading received payloads.
   MSCCLPP_DEVICE_INLINE bool waitWithoutFlush(int64_t maxSpinCount = 100000000) {
     return immediate_.waitWithoutFlush(maxSpinCount);
+  }
+  /// Wait for a validated peer notification without flushing payload visibility, returning 2-bit signal metadata.
+  /// @param metaOut Optional output pointer receiving the 2-bit metadata (0..3) carried in the immediate.
+  /// @return true if the caller must invoke completeReceiveVisibility() or postReceiveVisibility() /
+  /// waitReceiveVisibility() before reading received payloads.
+  MSCCLPP_DEVICE_INLINE bool waitWithoutFlushWithMeta(uint32_t* metaOut, int64_t maxSpinCount = 100000000) {
+    return immediate_.waitWithoutFlushWithMeta(metaOut, maxSpinCount);
   }
   /// Flush receive DMA visibility for payloads whose notifications were consumed with waitWithoutFlush().
   MSCCLPP_DEVICE_INLINE void completeReceiveVisibility(int64_t maxSpinCount = 100000000) {
     immediate_.completeReceiveVisibility(maxSpinCount);
+  }
+  /// Post an asynchronous receive DMA visibility flush and return a ticket for waitReceiveVisibility().
+  MSCCLPP_DEVICE_INLINE detail::GpuNetIoImmediateDeviceHandle::ReceiveDmaTicket postReceiveVisibility(
+      int64_t maxSpinCount = 100000000) {
+    return immediate_.postReceiveVisibility(maxSpinCount);
+  }
+  /// Wait for a previously posted receive DMA visibility flush ticket to complete.
+  MSCCLPP_DEVICE_INLINE void waitReceiveVisibility(
+      const detail::GpuNetIoImmediateDeviceHandle::ReceiveDmaTicket& ticket, int64_t maxSpinCount = 100000000) {
+    immediate_.waitReceiveVisibility(ticket, maxSpinCount);
   }
 #endif
 
@@ -756,6 +783,37 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
   MSCCLPP_DEVICE_INLINE void putWithSignal(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {
     validate(dstOffset, srcOffset, size);
     immediate_.write<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, true);
+  }
+  /// Put bytes and send an ordered peer notification carrying 2 bits of metadata in the WRITE_WITH_IMM immediate.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignalMeta(uint64_t dstOffset, uint64_t srcOffset, uint64_t size, uint32_t meta) {
+    validate(dstOffset, srcOffset, size);
+    immediate_.write<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, true, 0, meta);
+  }
+  /// Put bytes and send an ordered peer notification without waiting for BlueFlame SMEM source release.
+  /// Caller must invoke waitBlueFlameSource() before reusing the BlueFlame slot or exiting the CTA.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE bool putWithSignalDeferredBf(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {
+    validate(dstOffset, srcOffset, size);
+    return immediate_.write<Mode, /*WaitBlueFlameSource=*/false>(dstMemory_, dstOffset, srcMemory_, srcOffset, size,
+                                                                 true);
+  }
+  /// Put bytes and send an ordered peer notification carrying 2 bits of metadata without waiting for BlueFlame SMEM
+  /// source release. Caller must invoke waitBlueFlameSource() before reusing the BlueFlame slot or exiting the CTA.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE bool putWithSignalMetaDeferredBf(uint64_t dstOffset, uint64_t srcOffset, uint64_t size,
+                                                         uint32_t meta) {
+    validate(dstOffset, srcOffset, size);
+    return immediate_.write<Mode, /*WaitBlueFlameSource=*/false>(dstMemory_, dstOffset, srcMemory_, srcOffset, size,
+                                                                 true, 0, meta);
+  }
+  /// Complete any deferred BlueFlame TMA source wait on this thread.
+  MSCCLPP_DEVICE_INLINE static void waitBlueFlameSource(bool pending) {
+#if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
+    if (pending) bulkStoreWaitSource();
+#else
+    (void)pending;
+#endif
   }
   /// Put and signal using the same offset in each region.
   template <Concurrency Mode = Concurrency::Exclusive>

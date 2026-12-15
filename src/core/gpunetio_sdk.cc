@@ -59,6 +59,23 @@ struct SharedConsistencyQp {
   }
 };
 
+std::shared_ptr<SharedConsistencyQp> createConsistencyQp(ibv_pd* pd, int gpuId, int port, int gidIndex, bool shared) {
+  auto qp = std::make_shared<SharedConsistencyQp>();
+  qp->gpuId = gpuId;
+  qp->state = detail::gpuCallocShared<detail::ImmediateConsistencyState>();
+  if (shared) {
+    // Always initialize cached consistency QPs as shared so subsequent QPs never race-promote live kernels.
+    const uint32_t one = 1;
+    MSCCLPP_CUDATHROW(cudaMemcpy(&qp->state->shared, &one, sizeof(one), cudaMemcpyHostToDevice));
+  }
+  sdkCall([&] {
+    qp->sdkQp = std::make_unique<detail::SdkQueuePair>(pd, gpuId, port, gidIndex, /*blueFlame=*/true,
+                                                       /*hostBackedRing=*/false);
+    qp->deviceQp = qp->sdkQp->connect(qp->sdkQp->peer()).qp;
+  });
+  return qp;
+}
+
 std::shared_ptr<SharedConsistencyQp> getOrCreateSharedConsistencyQp(ibv_pd* pd, int gpuId, int port, int gidIndex) {
   static std::mutex mutex;
   static std::unordered_map<ConsistencyQpKey, std::weak_ptr<SharedConsistencyQp>, ConsistencyQpKeyHash> cache;
@@ -77,17 +94,7 @@ std::shared_ptr<SharedConsistencyQp> getOrCreateSharedConsistencyQp(ibv_pd* pd, 
       ++it;
     }
   }
-  auto shared = std::make_shared<SharedConsistencyQp>();
-  shared->gpuId = gpuId;
-  shared->state = detail::gpuCallocShared<detail::ImmediateConsistencyState>();
-  // Always initialize cached consistency QPs as shared so subsequent QPs never race-promote live kernels.
-  const uint32_t one = 1;
-  MSCCLPP_CUDATHROW(cudaMemcpy(&shared->state->shared, &one, sizeof(one), cudaMemcpyHostToDevice));
-  sdkCall([&] {
-    shared->sdkQp = std::make_unique<detail::SdkQueuePair>(pd, gpuId, port, gidIndex, /*blueFlame=*/true,
-                                                           /*hostBackedRing=*/false);
-    shared->deviceQp = shared->sdkQp->connect(shared->sdkQp->peer()).qp;
-  });
+  auto shared = createConsistencyQp(pd, gpuId, port, gidIndex, /*shared=*/true);
   cache[key] = shared;
   return shared;
 }
@@ -100,7 +107,7 @@ GpuNetIoDevice& IbCtx::gpuNetIoDevice() {
   THROW(NET, Error, ErrorCode::InvalidUsage, "OSS GPUNetIO device handles are unavailable in the SDK-provider build");
 }
 
-GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
+GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex, bool dedicatedConsistencyQp)
     : gpuId_(gpuId), gidIndex_(gidIndex < 0 ? 0 : gidIndex) {
   if (!ibCtx.isDataDirect() || !ibCtx.isMlx5()) {
     THROW(NET, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires an mlx5 Data Direct protection domain");
@@ -115,10 +122,12 @@ GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
     sdkQp_ = std::make_unique<detail::SdkQueuePair>(ibCtx.getPd(), gpuId_, port_, gidIndex_, /*blueFlame=*/true,
                                                     /*hostBackedRing=*/false);
   });
-  auto sharedConsistency = getOrCreateSharedConsistencyQp(ibCtx.getPd(), gpuId_, port_, gidIndex_);
-  consistencyQp_ = sharedConsistency->deviceQp;
-  consistencyState_ = sharedConsistency->state.get();
-  sdkConsistencyQp_ = std::move(sharedConsistency);
+  auto consistency = dedicatedConsistencyQp
+                         ? createConsistencyQp(ibCtx.getPd(), gpuId_, port_, gidIndex_, /*shared=*/false)
+                         : getOrCreateSharedConsistencyQp(ibCtx.getPd(), gpuId_, port_, gidIndex_);
+  consistencyQp_ = consistency->deviceQp;
+  consistencyState_ = consistency->state.get();
+  sdkConsistencyQp_ = std::move(consistency);
   const auto local = sdkQp_->peer();
   info_.qpn = local.qpn;
   std::memcpy(&info_.spn, local.gid.data(), sizeof(info_.spn));

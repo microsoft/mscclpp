@@ -48,7 +48,7 @@ struct GpuNetIoDevice {
 class GpuNetIoQp {
  public:
   /// @param ibCtx The IB device context whose protection domain the QP is created on. It must outlive the QP.
-  GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex);
+  GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex, bool dedicatedConsistencyQp = false);
   ~GpuNetIoQp();
 
   /// Addressing info that the remote endpoint needs to connect to this QP.

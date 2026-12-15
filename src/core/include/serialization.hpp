@@ -57,6 +57,7 @@ inline std::vector<char>::const_iterator deserialize(const std::vector<char>::co
   const auto end = deserialize(pos + endpointModeWireOffset, config.ib.mode);
   config.ib.receiveVisibility =
       config.ib.mode == implicitReceiveModeWire ? ReceiveVisibility::Implicit : ReceiveVisibility::Explicit;
+  config.ib.dedicatedConsistencyQp = false;
   if (config.ib.mode == implicitReceiveModeWire) config.ib.mode = EndpointConfig::Ib::Mode::DeviceNoAtomic;
   validateReceiveVisibility(config);
   return end;
