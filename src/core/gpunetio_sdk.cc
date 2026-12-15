@@ -112,7 +112,10 @@ GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
   MSCCLPP_CUDATHROW(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, gpuId_));
   if (major < 9) THROW(NET, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic BlueFlame requires Hopper or newer");
   CudaDeviceGuard guard(gpuId_);
-  sdkCall([&] { sdkQp_ = std::make_unique<detail::SdkQueuePair>(ibCtx.getPd(), gpuId_, port_, gidIndex_, true); });
+  sdkCall([&] {
+    sdkQp_ = std::make_unique<detail::SdkQueuePair>(ibCtx.getPd(), gpuId_, port_, gidIndex_, /*blueFlame=*/true,
+                                                    /*hostBackedRing=*/false);
+  });
   auto sharedConsistency = getOrCreateSharedConsistencyQp(ibCtx.getPd(), gpuId_, port_, gidIndex_);
   consistencyQp_ = sharedConsistency->deviceQp;
   consistencyState_ = sharedConsistency->state.get();
