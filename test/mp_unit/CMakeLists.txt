@@ -7,6 +7,7 @@ target_sources(mp_unit_tests PRIVATE
     ib_tests.cu
     communicator_tests.cu
     port_channel_tests.cu
+    hybrid_port_channel_tests.cu
     memory_channel_tests.cu
     bulk_pattern_tests.cu
     semaphore_perf_tests.cu

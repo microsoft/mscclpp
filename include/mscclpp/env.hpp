@@ -119,6 +119,13 @@ class Env {
   /// Default is 0. Used when `EndpointConfig::Ib::gidIndex` is -1 (unspecified).
   const int ibGidIndex;
 
+  /// Env name: `MSCCLPP_GPUNETIO_LL16_THRESHOLD`. Maximum aggregate/group message size in bytes that uses the
+  /// inline-flagged LL16 small-message path in hybrid GPUNetIO Data Direct visibility transfers before switching to
+  /// zero-copy WRITE_WITH_IMM + coalesced DUMP. For multi-QP transfer groups, callers divide this aggregate threshold
+  /// across QPs (e.g. via `defaultPerQpLl16Threshold(numQps)`). A negative value (default: -1) selects the
+  /// per-configuration default (32 KB for 1-QP, 16 KB aggregate for multi-QP); 0 disables the LL16 path.
+  const int64_t gpunetioLl16Threshold;
+
  private:
   Env();
 
