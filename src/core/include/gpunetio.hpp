@@ -60,17 +60,19 @@ class GpuNetIoQp {
   /// The GPU-resident QP (`doca_gpu_dev_verbs_qp*`) used by device code.
   void* deviceQp() const { return deviceQp_; }
   void* consistencyQp() const { return consistencyQp_; }
+  detail::ImmediateConsistencyState* consistencyState() const { return consistencyState_; }
 
  private:
   GpuNetIoDevice* device_ = nullptr;
 #if defined(MSCCLPP_GPUNETIO_SDK)
   std::unique_ptr<detail::SdkQueuePair> sdkQp_;
-  std::unique_ptr<detail::SdkQueuePair> sdkConsistencyQp_;
+  std::shared_ptr<void> sdkConsistencyQp_;
 #elif defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
   doca_gpu_verbs_qp_hl* qp_ = nullptr;
 #endif
   void* deviceQp_ = nullptr;
   void* consistencyQp_ = nullptr;
+  detail::ImmediateConsistencyState* consistencyState_ = nullptr;
   int gpuId_ = 0;
   int port_ = 0;
   int gidIndex_ = 0;

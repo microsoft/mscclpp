@@ -45,7 +45,7 @@ class SdkQueuePair {
  public:
   SdkQueuePair(const std::string& nic, int port, int gidIndex, std::shared_ptr<void> source,
                std::shared_ptr<void> destination, size_t bytes, bool blueFlame, bool relaxedOrdering = true);
-  SdkQueuePair(ibv_pd* pd, int gpuId, int port, int gidIndex, bool blueFlame);
+  SdkQueuePair(ibv_pd* pd, int gpuId, int port, int gidIndex, bool blueFlame, bool hostBackedRing = true);
   ~SdkQueuePair();
   SdkQueuePair(const SdkQueuePair&) = delete;
   SdkQueuePair& operator=(const SdkQueuePair&) = delete;

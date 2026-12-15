@@ -3,8 +3,11 @@
 
 #if defined(MSCCLPP_GPUNETIO_SDK)
 #include <cstring>
+#include <memory>
 #include <mscclpp/gpu_utils.hpp>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 #include "gpunetio.hpp"
 #include "logger.hpp"
@@ -22,6 +25,72 @@ decltype(auto) sdkCall(F&& operation) {
   } catch (const std::runtime_error& error) {
     THROW(NET, Error, ErrorCode::SystemError, "SDK queue pair: ", error.what());
   }
+}
+
+struct ConsistencyQpKey {
+  ibv_pd* pd;
+  int gpuId;
+  int port;
+  int gidIndex;
+  bool operator==(const ConsistencyQpKey& other) const = default;
+};
+
+struct ConsistencyQpKeyHash {
+  size_t operator()(const ConsistencyQpKey& k) const noexcept {
+    size_t h = std::hash<void*>{}(k.pd);
+    h ^= std::hash<int>{}(k.gpuId) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<int>{}(k.port) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<int>{}(k.gidIndex) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+struct SharedConsistencyQp {
+  int gpuId;
+  std::unique_ptr<detail::SdkQueuePair> sdkQp;
+  std::shared_ptr<detail::ImmediateConsistencyState> state;
+  void* deviceQp = nullptr;
+  bool sharedMarked = false;
+  ~SharedConsistencyQp() {
+    CudaDeviceGuard guard(gpuId);
+    state.reset();
+    sdkQp.reset();
+  }
+};
+
+std::shared_ptr<SharedConsistencyQp> getOrCreateSharedConsistencyQp(ibv_pd* pd, int gpuId, int port, int gidIndex) {
+  static std::mutex mutex;
+  static std::unordered_map<ConsistencyQpKey, std::weak_ptr<SharedConsistencyQp>, ConsistencyQpKeyHash> cache;
+  const ConsistencyQpKey key{pd, gpuId, port, gidIndex};
+  std::lock_guard<std::mutex> lock(mutex);
+  if (auto it = cache.find(key); it != cache.end()) {
+    if (auto existing = it->second.lock()) {
+      if (!existing->sharedMarked) {
+        const uint32_t one = 1;
+        MSCCLPP_CUDATHROW(cudaMemcpy(&existing->state->shared, &one, sizeof(one), cudaMemcpyHostToDevice));
+        existing->sharedMarked = true;
+      }
+      return existing;
+    }
+    cache.erase(it);
+  }
+  for (auto it = cache.begin(); it != cache.end();) {
+    if (it->second.expired()) {
+      it = cache.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  auto shared = std::make_shared<SharedConsistencyQp>();
+  shared->gpuId = gpuId;
+  shared->state = detail::gpuCallocShared<detail::ImmediateConsistencyState>();
+  sdkCall([&] {
+    shared->sdkQp = std::make_unique<detail::SdkQueuePair>(pd, gpuId, port, gidIndex, /*blueFlame=*/true,
+                                                           /*hostBackedRing=*/false);
+    shared->deviceQp = shared->sdkQp->connect(shared->sdkQp->peer()).qp;
+  });
+  cache[key] = shared;
+  return shared;
 }
 }  // namespace
 
@@ -43,16 +112,16 @@ GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
   MSCCLPP_CUDATHROW(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, gpuId_));
   if (major < 9) THROW(NET, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic BlueFlame requires Hopper or newer");
   CudaDeviceGuard guard(gpuId_);
-  sdkCall([&] {
-    sdkQp_ = std::make_unique<detail::SdkQueuePair>(ibCtx.getPd(), gpuId_, port_, gidIndex_, true);
-    sdkConsistencyQp_ = std::make_unique<detail::SdkQueuePair>(ibCtx.getPd(), gpuId_, port_, gidIndex_, true);
-  });
+  sdkCall([&] { sdkQp_ = std::make_unique<detail::SdkQueuePair>(ibCtx.getPd(), gpuId_, port_, gidIndex_, true); });
+  auto sharedConsistency = getOrCreateSharedConsistencyQp(ibCtx.getPd(), gpuId_, port_, gidIndex_);
+  consistencyQp_ = sharedConsistency->deviceQp;
+  consistencyState_ = sharedConsistency->state.get();
+  sdkConsistencyQp_ = std::move(sharedConsistency);
   const auto local = sdkQp_->peer();
   info_.qpn = local.qpn;
   std::memcpy(&info_.spn, local.gid.data(), sizeof(info_.spn));
   std::memcpy(&info_.iid, local.gid.data() + sizeof(info_.spn), sizeof(info_.iid));
   info_.isGrh = true;
-  consistencyQp_ = sdkCall([&] { return sdkConsistencyQp_->connect(sdkConsistencyQp_->peer()).qp; });
 }
 
 GpuNetIoQp::~GpuNetIoQp() {

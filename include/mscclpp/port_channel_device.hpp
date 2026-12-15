@@ -659,6 +659,13 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
   MSCCLPP_DEVICE_INLINE bool poll() { return immediate_.poll(); }
   /// Wait for a validated peer notification and payload visibility.
   MSCCLPP_DEVICE_INLINE void wait(int64_t maxSpinCount = 100000000) { immediate_.wait(maxSpinCount); }
+  /// Wait for a validated peer notification without flushing payload visibility.
+  /// @return true if the caller must invoke completeReceiveVisibility() before reading received payloads.
+  MSCCLPP_DEVICE_INLINE bool waitWithoutFlush(int64_t maxSpinCount = 100000000) {
+    return immediate_.waitWithoutFlush(maxSpinCount);
+  }
+  /// Flush receive DMA visibility for payloads whose notifications were consumed with waitWithoutFlush().
+  MSCCLPP_DEVICE_INLINE void completeReceiveVisibility() { immediate_.completeReceiveVisibility(); }
 #endif
 };
 

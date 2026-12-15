@@ -235,8 +235,9 @@ void GpuNetIoConnection::bindDeviceSemaphore() {
 
 detail::GpuNetIoImmediateDeviceHandle GpuNetIoConnection::getImmediateBackendInfo() const {
   if (!immediate_) THROW(CONN, Error, ErrorCode::InvalidUsage, "Connection does not use DeviceNoAtomic");
-  detail::GpuNetIoImmediateDeviceHandle handle{qp_->deviceQp(), qp_->consistencyQp(), nullptr,
-                                               getDeviceMemoryInfo(atomicFetchMem_), implicitVisibility_};
+  detail::GpuNetIoImmediateDeviceHandle handle{
+      qp_->deviceQp(),    qp_->consistencyQp(), qp_->consistencyState(), nullptr, getDeviceMemoryInfo(atomicFetchMem_),
+      implicitVisibility_};
 #if defined(MSCCLPP_GPUNETIO_SDK)
   std::lock_guard<std::mutex> lock(immediateRegistryMutex_);
   const int gpuId = localEndpoint_.device().id;

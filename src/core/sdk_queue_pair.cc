@@ -194,6 +194,7 @@ struct SdkQueuePair::Impl {
   int port = 0;
   int gidIndex = 0;
   bool blueFlame = false;
+  bool hostBackedRing = true;
   bool connected = false;
   PacketPeer local;
   ibv_pd* domain = nullptr;
@@ -310,7 +311,7 @@ struct SdkQueuePair::Impl {
     createCq(sendRing, sendCq);
     createCq(recvRing, recvCq);
     qpRing.allocate(gpu.get(), device.get(), depth * (sizeof(mlx5_wqe_data_seg) + sizeof(doca_gpu_dev_verbs_wqe)),
-                    true);
+                    hostBackedRing);
     qpDbr.allocate(gpu.get(), device.get(), 2 * sizeof(uint32_t));
     Resource<doca_verbs_qp_init_attr> attr{"doca_verbs_qp_init_attr_destroy", doca_verbs_qp_init_attr_destroy};
     check(doca_verbs_qp_init_attr_create(attr.out()), "doca_verbs_qp_init_attr_create");
@@ -351,7 +352,7 @@ SdkQueuePair::SdkQueuePair(const std::string& nic, int port, int gidIndex, std::
   impl_->initialize(nic, std::move(source), std::move(destination), bytes, relaxedOrdering);
 }
 
-SdkQueuePair::SdkQueuePair(ibv_pd* pd, int gpuId, int port, int gidIndex, bool blueFlame)
+SdkQueuePair::SdkQueuePair(ibv_pd* pd, int gpuId, int port, int gidIndex, bool blueFlame, bool hostBackedRing)
     : impl_(std::make_unique<Impl>()) {
   if (!pd || gpuId < 0 || port < 1 || port > 255 || gidIndex < 0 || gidIndex > 255) {
     throw std::invalid_argument("Invalid borrowed SDK queue pair configuration");
@@ -361,6 +362,7 @@ SdkQueuePair::SdkQueuePair(ibv_pd* pd, int gpuId, int port, int gidIndex, bool b
   impl_->port = port;
   impl_->gidIndex = gidIndex;
   impl_->blueFlame = blueFlame;
+  impl_->hostBackedRing = hostBackedRing;
   impl_->initialize({}, {}, {}, 0, false);
 }
 

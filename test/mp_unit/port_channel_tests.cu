@@ -223,6 +223,8 @@ struct TestPortChannelHandle {
   __device__ void accumulate(uint64_t dstOffset, int64_t value) { chan.template accumulate<Mode>(dstOffset, value); }
   __device__ bool poll() { return chan.poll(); }
   __device__ void wait() { chan.wait(); }
+  __device__ bool waitWithoutFlush() { return chan.waitWithoutFlush(); }
+  __device__ void completeReceiveVisibility() { chan.completeReceiveVisibility(); }
 };
 
 template <mscclpp::PortChannelBackend Backend, Concurrency Mode = Backend == mscclpp::PortChannelBackend::Host
@@ -677,10 +679,10 @@ __global__ void kernelImmediateAccumulate(uint8_t* source, uint8_t* destination,
       channel.wait();
       channel.flushAccumulates<exclusive>();
     } else {
-      auto* consistency = static_cast<doca_gpu_dev_verbs_qp*>(channel.immediate_.consistencyQp);
-      const auto dumps = consistency->sq_rsvd_index;
+      auto* consistencyState = channel.immediate_.consistencyState;
+      const auto dumps = consistencyState->rsvdIndex;
       channel.wait();
-      if (channel.immediate_.implicitVisibility && consistency->sq_rsvd_index - dumps > 3) *ret = 6;
+      if (channel.immediate_.implicitVisibility && consistencyState->rsvdIndex - dumps > 3) *ret = 6;
       expected[0] += 8192;
       expected[1] += 4096;
       for (int word = 0; word < 2; ++word) {
@@ -1536,6 +1538,31 @@ __device__ TestPortChannelHandle<Backend, Mode> getMultiQpPortChannel(int q) {
 
 static constexpr int kMaxMultiQpThreadsPerQp = 2;
 
+template <mscclpp::PortChannelBackend Backend, typename Handle>
+__device__ __forceinline__ void waitMultiQpCoalesced(Handle& portChan, int numQps) {
+  if constexpr (Backend == mscclpp::PortChannelBackend::DeviceNoAtomic) {
+    if (numQps == 1 && blockDim.x == 1) {
+      if (portChan.waitWithoutFlush()) portChan.completeReceiveVisibility();
+    } else if (blockDim.x <= 32) {
+      const bool needsFlush = portChan.waitWithoutFlush();
+      const unsigned mask = (blockDim.x == 32) ? 0xffffffffU : ((1U << blockDim.x) - 1U);
+      if (__any_sync(mask, needsFlush)) {
+        if (threadIdx.x == 0) portChan.completeReceiveVisibility();
+        __syncwarp(mask);
+      }
+    } else {
+      const bool needsFlush = portChan.waitWithoutFlush();
+      if (__syncthreads_or(needsFlush)) {
+        if (threadIdx.x == 0) portChan.completeReceiveVisibility();
+        __syncthreads();
+      }
+    }
+  } else {
+    portChan.wait();
+    __syncthreads();
+  }
+}
+
 // Multi-QP bandwidth kernel: blockDim.x / numQps threads per QP, each putting an equal slice of the QP's payload with
 // putWithSignal, then parallel waits.
 template <mscclpp::PortChannelBackend Backend = mscclpp::PortChannelBackend::Host,
@@ -1554,8 +1581,7 @@ __global__ void kernelMultiQpBandwidth(int nElemPerChan, int nIters, int numQps)
     }
     __syncthreads();
     portChan.putWithSignal(offset, sliceBytes);
-    portChan.wait();
-    __syncthreads();
+    waitMultiQpCoalesced<Backend>(portChan, numQps);
   }
   if constexpr (Backend == mscclpp::PortChannelBackend::DeviceNoAtomic) portChan.flush();
 }
@@ -1739,8 +1765,7 @@ __global__ void kernelMultiQpFlushStress(int nElemPerChan, int nIters, int numQp
     }
     __syncthreads();
     portChan.putWithSignalAndFlush(offset, sliceBytes);
-    portChan.wait();
-    __syncthreads();
+    waitMultiQpCoalesced<Backend>(portChan, numQps);
   }
 }
 
@@ -1891,6 +1916,69 @@ PERF_TEST(PortChannelOneToOneTest, MultiQpFlushStressIbHostNoAtomicMode) {
 SDK_PORT_CHANNEL_TESTS(DeviceNoAtomicExplicitVisibility, ReceiveVisibility::Explicit)
 SDK_PORT_CHANNEL_TESTS(DeviceNoAtomicImplicitVisibility, ReceiveVisibility::Implicit)
 #undef SDK_PORT_CHANNEL_TESTS
+
+__global__ void kernelConcurrentSharedConsistencyWait(int** buffs, int rank, int nIters, int* errors) {
+  const int q = blockIdx.x * blockDim.x + threadIdx.x;
+  auto portChan = getMultiQpPortChannel<mscclpp::PortChannelBackend::DeviceNoAtomic>(q);
+  int* sendBuf = buffs[q];
+  int* recvBuf = sendBuf + 128;
+  const int peer = 1 - rank;
+  for (int i = 0; i < nIters; ++i) {
+    const int sendVal = (rank << 24) ^ (q << 16) ^ (i + 1);
+    const int expectedVal = (peer << 24) ^ (q << 16) ^ (i + 1);
+    sendBuf[0] = sendVal;
+    sendBuf[127] = sendVal;
+    __threadfence();
+    portChan.putWithSignal(128 * sizeof(int), 0, 128 * sizeof(int));
+    // Intentionally uncoalesced wait() across all lanes / CTAs to stress concurrent SharedConsistencyQp access.
+    portChan.wait();
+    if (recvBuf[0] != expectedVal || recvBuf[127] != expectedVal) atomicAdd(errors, 1);
+    portChan.signal();
+    portChan.wait();
+  }
+  portChan.flush();
+}
+
+TEST(PortChannelOneToOneTest, DeviceNoAtomicConcurrentSharedConsistencyWait) {
+  REQUIRE_IBVERBS;
+  if (gEnv->rank >= numRanksToUse) return;
+  constexpr int kNumQps = 4;
+  constexpr int kElemsPerChan = 256;
+  constexpr int kIters = 256;
+  const int rank = communicator->bootstrap()->getRank();
+
+  std::vector<std::shared_ptr<int>> sendBuffs;
+  std::vector<mscclpp::RegisteredMemory> localMems;
+  std::vector<mscclpp::RegisteredMemory> remoteMems;
+  std::vector<TestPortChannel> portChannels;
+  setupMultiQpChannels(kNumQps, kElemsPerChan, IbMode::DeviceNoAtomic, /*tagBase=*/500, sendBuffs, localMems,
+                       remoteMems, portChannels, ReceiveVisibility::Explicit);
+  copyMultiQpChannelsToSymbol(portChannels, IbMode::DeviceNoAtomic);
+
+  std::vector<int*> hostPtrs(kNumQps);
+  for (int q = 0; q < kNumQps; ++q) hostPtrs[q] = sendBuffs[q].get();
+  mscclpp::GpuBuffer<int*> devPtrs(kNumQps);
+  MSCCLPP_CUDATHROW(cudaMemcpy(devPtrs.data(), hostPtrs.data(), kNumQps * sizeof(int*), cudaMemcpyHostToDevice));
+  mscclpp::GpuBuffer<int> errors(1);
+  MSCCLPP_CUDATHROW(cudaMemset(errors.data(), 0, sizeof(int)));
+
+  // 1) Multi-lane same-warp concurrent wait() on shared consistencyQp.
+  kernelConcurrentSharedConsistencyWait<<<1, kNumQps>>>(devPtrs.data(), rank, kIters, errors.data());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  communicator->bootstrap()->barrier();
+
+  // 2) Multi-CTA concurrent wait() on shared consistencyQp.
+  kernelConcurrentSharedConsistencyWait<<<kNumQps, 1>>>(devPtrs.data(), rank, kIters, errors.data());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  communicator->bootstrap()->barrier();
+
+  int hostErrors = 0;
+  MSCCLPP_CUDATHROW(cudaMemcpy(&hostErrors, errors.data(), sizeof(int), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(hostErrors, 0);
+
+  for (auto& m : localMems) registeredMemories.push_back(m);
+  for (auto& m : remoteMems) registeredMemories.push_back(m);
+}
 #endif
 
 // Same-channel concurrent-flush kernel: N GPU threads on the same PortChannel each call
