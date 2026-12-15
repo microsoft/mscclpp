@@ -196,3 +196,36 @@ TEST(Socket, BlockedReceiverShutdownJoinCloseIsBounded) {
     ASSERT_LT(shutdownLatency.count(), MaxShutdownLatency.count());
   }
 }
+
+TEST(Socket, GetAddrFromStringIPv6) {
+  mscclpp::SocketAddress addr{};
+  mscclpp::SocketGetAddrFromString(&addr, "[::1]:50000");
+  EXPECT_EQ(addr.sin6.sin6_family, AF_INET6);
+  EXPECT_EQ(ntohs(addr.sin6.sin6_port), 50000);
+  EXPECT_EQ(addr.sin6.sin6_scope_id, 0U);
+
+  mscclpp::SocketAddress plusPortAddr{};
+  mscclpp::SocketGetAddrFromString(&plusPortAddr, "[::1]:+50000");
+  EXPECT_EQ(ntohs(plusPortAddr.sin6.sin6_port), 50000);
+
+  mscclpp::SocketAddress scopedAddr{};
+  mscclpp::SocketGetAddrFromString(&scopedAddr, "[fe80::1%lo]:50001");
+  EXPECT_EQ(scopedAddr.sin6.sin6_family, AF_INET6);
+  EXPECT_EQ(ntohs(scopedAddr.sin6.sin6_port), 50001);
+
+  // Overlong interface scope name must not overflow fixed stack buffers.
+  mscclpp::SocketAddress longIfAddr{};
+  const std::string longScoped = "[fe80::1%" + std::string(128, 'x') + "]:50002";
+  mscclpp::SocketGetAddrFromString(&longIfAddr, longScoped.c_str());
+  EXPECT_EQ(ntohs(longIfAddr.sin6.sin6_port), 50002);
+
+  for (const char* invalid : {"[::1]", "[::1", "[::1]50000"}) {
+    try {
+      mscclpp::SocketAddress bad{};
+      mscclpp::SocketGetAddrFromString(&bad, invalid);
+      FAIL() << "Expected invalid IPv6 address to throw: " << invalid;
+    } catch (const mscclpp::Error& error) {
+      EXPECT_TRUE(error.getErrorCode() == mscclpp::ErrorCode::InvalidUsage);
+    }
+  }
+}
