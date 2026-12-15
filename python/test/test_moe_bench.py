@@ -407,6 +407,7 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
         cluster_size: int = 2
         adaptive_cache_weights: bool = False
         balanced_token_tiles: bool = False
+        balanced_token_alignment: int = 32
         offload_output_store: bool = False
         spread_cluster_scheduling: bool = False
         bulk_reduce_combine: bool = False
@@ -430,9 +431,12 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
     )
 
     s2_dw4 = stage2_scheduler_candidates(_StubW4Config(tile_n=192, load_stages=7, dispatch_chunk=2560))
-    assert len(s2_dw4) == 7
+    assert len(s2_dw4) == 11
+    assert {c.balanced_token_alignment for c in s2_dw4 if c.balanced_token_tiles} == {16, 32}
     s2_dw2 = stage2_scheduler_candidates(_StubW4Config(tile_n=128, load_stages=8, dispatch_warps=2, dispatch_stages=2))
-    assert len(s2_dw2) == 3 and all(not c.offload_output_store for c in s2_dw2)
+    assert len(s2_dw2) == 5 and all(not c.offload_output_store for c in s2_dw2)
+    s2_wide = stage2_scheduler_candidates(_StubW4Config(tile_n=256, balanced_token_alignment=16))
+    assert {c.balanced_token_alignment for c in s2_wide if c.balanced_token_tiles} == {16}
     s3 = stage3_cache_candidates(_StubW4Config(tile_n=256, load_stages=6, dispatch_chunk=2048, dispatch_stages=2))
     assert len(s3) == 5 and all(not c.bulk_reduce_combine for c in s3)
     assert all(not (c.cache_weights and c.adaptive_cache_weights) for c in s3)
@@ -498,6 +502,7 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
     assert (
         best.adaptive_cache_weights is True and best.expert_major_tasks is False and best.bulk_reduce_combine is False
     )
+    assert best.balanced_token_alignment == 16
     assert records[0]["median_us"] == pytest.approx(85.0)
     assert any(r["status"] == "runtime_error" for r in records)
 
@@ -568,6 +573,7 @@ def test_megamoe_w8a16_autotune_candidates_and_search():
         cache_weights: bool = False
         adaptive_cache_weights: bool = False
         balanced_token_tiles: bool = False
+        balanced_token_alignment: int = 32
         spread_cluster_scheduling: bool = False
 
     for hidden in (4096, 5120):
@@ -579,7 +585,14 @@ def test_megamoe_w8a16_autotune_candidates_and_search():
         assert any(c.tile_n == 192 and c.transform_stages == 2 and c.load_stages == 5 for c in s1)
 
     s2 = stage2_scheduler_candidates(_StubW8Config(tile_n=192, load_stages=5, transform_stages=2, dispatch_stages=1))
-    assert len(s2) == 3
+    assert len(s2) == 5
+    assert len({format_kernel_label(c) for c in s2}) == 5
+    assert {(c.balanced_token_alignment, c.spread_cluster_scheduling) for c in s2 if c.balanced_token_tiles} == {
+        (16, False),
+        (16, True),
+        (32, False),
+        (32, True),
+    }
     s3 = stage3_cache_candidates(_StubW8Config(tile_n=192, load_stages=5, transform_stages=2, dispatch_stages=1))
     assert len(s3) == 5
 
@@ -587,7 +600,7 @@ def test_megamoe_w8a16_autotune_candidates_and_search():
         out = []
         for cfg in batch:
             lat = 200.0 if cfg.tile_n == 128 else (188.0 if cfg.tile_n == 160 else 182.0)
-            if cfg.balanced_token_tiles and cfg.spread_cluster_scheduling:
+            if cfg.balanced_token_tiles and cfg.balanced_token_alignment == 16 and cfg.spread_cluster_scheduling:
                 lat -= 5.0
             if cfg.adaptive_cache_weights and cfg.expert_major_tasks:
                 lat -= 4.0
@@ -616,6 +629,7 @@ def test_megamoe_w8a16_autotune_candidates_and_search():
         True,
         True,
     )
+    assert best.balanced_token_alignment == 16
     assert best.adaptive_cache_weights is True and best.expert_major_tasks is True
     assert records[0]["median_us"] == pytest.approx(173.0)
 

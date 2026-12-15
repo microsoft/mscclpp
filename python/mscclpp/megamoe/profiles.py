@@ -35,6 +35,7 @@ _W4A8_OPTIONAL_CONFIG = (
     "cluster_size",
     "adaptive_cache_weights",
     "balanced_token_tiles",
+    "balanced_token_alignment",
     "offload_output_store",
     "spread_cluster_scheduling",
     "bulk_reduce_combine",
@@ -45,6 +46,7 @@ _W8A16_OPTIONAL_CONFIG = (
     "cache_weights",
     "adaptive_cache_weights",
     "balanced_token_tiles",
+    "balanced_token_alignment",
     "spread_cluster_scheduling",
 )
 

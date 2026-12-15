@@ -438,7 +438,8 @@ def test_native_compute_only_graph(weight_dtype):
     del graph, context
 
 
-def test_native_w4a8_jit_tile_n192(tmp_path):
+@pytest.mark.parametrize("alignment", [16, 32])
+def test_native_w4a8_jit_tile_n192(tmp_path, alignment):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
@@ -456,6 +457,7 @@ def test_native_w4a8_jit_tile_n192(tmp_path):
         dispatch_chunk=2560,
         expert_major_tasks=True,
         balanced_token_tiles=True,
+        balanced_token_alignment=alignment,
         offload_output_store=True,
         spread_cluster_scheduling=True,
     )
@@ -465,8 +467,7 @@ def test_native_w4a8_jit_tile_n192(tmp_path):
         pytest.skip(f"requires JIT toolchain/headers: {exc}")
     device = torch.device("cuda", torch.cuda.current_device())
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-    # Exercises TileN=192, balanced 32-row tiling (400 -> 160 + 160 + 80), expert-major grouping, SFB sub-atom slicing,
-    # output store offload, and spread cluster scheduling.
+    # N192 splits 400 rows as 144 + 144 + 112 at alignment 16, versus 160 + 160 + 80 at alignment 32.
     config = _config(
         world_size=1,
         max_tokens=400,
@@ -486,6 +487,7 @@ def test_native_w4a8_jit_tile_n192(tmp_path):
     assert context.effective_kernel_config["dispatch_chunk"] == 2560
     assert context.effective_kernel_config["expert_major_tasks"] is True
     assert context.effective_kernel_config["balanced_token_tiles"] is True
+    assert context.effective_kernel_config["balanced_token_alignment"] == alignment
     assert context.effective_kernel_config["offload_output_store"] is True
     assert context.effective_kernel_config["spread_cluster_scheduling"] is True
     inputs = torch.randn((400, 5120), device=device, dtype=torch.bfloat16).mul_(0.125)
@@ -560,6 +562,7 @@ def test_native_w4a8_tile_n256_and_bulk_reduce_combine_option(tmp_path, bulk_red
     weights = _weights(config, device)
     context = MegaMoE(config, Communicator(bootstrap), *weights, kernel=kernel)
     assert context.effective_kernel_config["tile_n"] == 256
+    assert context.effective_kernel_config["balanced_token_alignment"] == 16
     assert context.effective_kernel_config["bulk_reduce_combine"] is bulk_reduce_combine
     inputs = torch.randn((300, 5120), device=device, dtype=torch.bfloat16).mul_(0.125)
     base_ids = torch.arange(300, device=device, dtype=torch.int32).unsqueeze(1)
@@ -576,8 +579,8 @@ def test_native_w4a8_tile_n256_and_bulk_reduce_combine_option(tmp_path, bulk_red
     del context
 
 
-@pytest.mark.parametrize("tile_n,transform_stages", [(160, 3), (192, 2)])
-def test_native_w8a16_jit_wide_tile_n_and_topk7(tmp_path, tile_n, transform_stages):
+@pytest.mark.parametrize("tile_n,transform_stages,alignment", [(160, 3, 32), (192, 2, 16)])
+def test_native_w8a16_jit_wide_tile_n_and_topk7(tmp_path, tile_n, transform_stages, alignment):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
     from mscclpp.megamoe.jit import W8A16KernelConfig, compile_kernel
@@ -598,6 +601,7 @@ def test_native_w8a16_jit_wide_tile_n_and_topk7(tmp_path, tile_n, transform_stag
         dispatch_chunk=2048,
         dispatch_stages=1,
         balanced_token_tiles=True,
+        balanced_token_alignment=alignment,
         spread_cluster_scheduling=True,
         adaptive_cache_weights=True,
         expert_major_tasks=True,
@@ -631,6 +635,7 @@ def test_native_w8a16_jit_wide_tile_n_and_topk7(tmp_path, tile_n, transform_stag
         2048,
     )
     assert eff["balanced_token_tiles"] is True and eff["spread_cluster_scheduling"] is True
+    assert eff["balanced_token_alignment"] == alignment
     assert eff["adaptive_cache_weights"] is True and eff["expert_major_tasks"] is True
     inputs = torch.randn((220, 4096), device=device, dtype=torch.bfloat16).mul_(0.125)
     base_ids = torch.arange(220, device=device, dtype=torch.int32).unsqueeze(1)

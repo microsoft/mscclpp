@@ -141,6 +141,7 @@ void register_megamoe(nb::module_& m) {
       .def_prop_ro("kernel_cache_weights", &MegaMoeContext::kernelCacheWeights)
       .def_prop_ro("kernel_adaptive_cache_weights", &MegaMoeContext::kernelAdaptiveCacheWeights)
       .def_prop_ro("kernel_balanced_token_tiles", &MegaMoeContext::kernelBalancedTokenTiles)
+      .def_prop_ro("kernel_balanced_token_alignment", &MegaMoeContext::kernelBalancedTokenAlignment)
       .def_prop_ro("kernel_offload_output_store", &MegaMoeContext::kernelOffloadOutputStore)
       .def_prop_ro("kernel_spread_cluster_scheduling", &MegaMoeContext::kernelSpreadClusterScheduling)
       .def_prop_ro("kernel_bulk_reduce_combine", &MegaMoeContext::kernelBulkReduceCombine)

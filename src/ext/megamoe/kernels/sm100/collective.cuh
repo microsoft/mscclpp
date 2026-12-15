@@ -69,7 +69,7 @@ struct W8A16CollectiveTypesT {
   static constexpr bool WeightMxfp4 = false;
   static constexpr bool LocalExpert = Local;
   static constexpr int EffectiveTileN = TileN;
-  static constexpr int BalancedTokenAlignment = 32;
+  static constexpr int BalancedTokenAlignment = W8BalancedTokenAlignment;
   using WarpSchedule = W8A16WarpSchedule<Local>;
   using Tiles = TileConfig<TileN, 128>;
   using Mainloop = W8A16MainloopT<TileN, LoadStages, TransformStages, AccumStages, BalancedTokenTiles>;
@@ -103,7 +103,7 @@ struct W4A8CollectiveTypesT {
   static constexpr bool LocalExpert = false;
   static constexpr int ClusterSize = W4ClusterSize;
   static constexpr int EffectiveTileN = effectiveTileN(TileN_);
-  static constexpr int BalancedTokenAlignment = (EffectiveTileN % 32 == 0) ? 32 : 16;
+  static constexpr int BalancedTokenAlignment = W4BalancedTokenAlignment;
   static constexpr int AccumStages = numAccumStages(TileN_, TileK_);
   using WarpSchedule = W4A8WarpScheduleT<NumWarps, EpilogueWarps, DispatchWarps>;
   using Tiles = TileConfig<TileN_, TileK_>;

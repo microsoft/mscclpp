@@ -188,7 +188,13 @@ def test_autotune_save_moe_profile_entry_supports_w4a8_and_w8a16_in_same_file(tm
         spread_cluster_scheduling=True,
     )
     kcfg_w4_a2 = W4A8KernelConfig(
-        tile_n=192, load_stages=7, dispatch_chunk=2560, fixed_token_count=True, adaptive_cache_weights=True
+        tile_n=192,
+        load_stages=7,
+        dispatch_chunk=2560,
+        fixed_token_count=True,
+        adaptive_cache_weights=True,
+        balanced_token_tiles=True,
+        balanced_token_alignment=16,
     )
     kcfg_w8 = W8A16KernelConfig(
         tile_n=192,
@@ -199,6 +205,7 @@ def test_autotune_save_moe_profile_entry_supports_w4a8_and_w8a16_in_same_file(tm
         dispatch_stages=2,
         fixed_token_count=True,
         balanced_token_tiles=True,
+        balanced_token_alignment=16,
         adaptive_cache_weights=True,
         expert_major_tasks=True,
     )
@@ -223,6 +230,13 @@ def test_autotune_save_moe_profile_entry_supports_w4a8_and_w8a16_in_same_file(tm
     assert resolve_moe_kernel_config(cfg_w4_128, profile_path=path, device_name="GB200") == kcfg_w4_a2
     assert resolve_moe_kernel_config(cfg_w4_512, profile_path=path, device_name="GB200") == kcfg_w4_b
     assert resolve_moe_kernel_config(cfg_w8_128, profile_path=path, device_name="GB200") == kcfg_w8
+
+    for entry in loaded["GB200"]["entries"]:
+        del entry["config"]["balanced_token_alignment"]
+    path.write_text(json.dumps(loaded))
+    for config, alignment in ((cfg_w4_128, 32), (cfg_w4_512, 16), (cfg_w8_128, 32)):
+        policy = resolve_moe_kernel_config(config, profile_path=path, device_name="GB200")
+        assert policy.balanced_token_alignment == alignment
 
 
 def test_legacy_w4a8_profile_kind_and_omitted_weight_dtype_still_load(tmp_path):

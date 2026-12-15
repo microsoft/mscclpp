@@ -285,6 +285,7 @@ class MegaMoE:
             "cache_weights": self._native.kernel_cache_weights,
             "adaptive_cache_weights": self._native.kernel_adaptive_cache_weights,
             "balanced_token_tiles": self._native.kernel_balanced_token_tiles,
+            "balanced_token_alignment": self._native.kernel_balanced_token_alignment,
             "offload_output_store": self._native.kernel_offload_output_store,
             "spread_cluster_scheduling": self._native.kernel_spread_cluster_scheduling,
             "bulk_reduce_combine": self._native.kernel_bulk_reduce_combine,

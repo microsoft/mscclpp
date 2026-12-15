@@ -125,6 +125,12 @@ policy knobs—including `load_stages`, `dispatch_chunk` (including `2560`),
 and `bulk_reduce_combine`—are independently configurable across all supported
 `tile_n` values.
 
+For W4A8 and W8A16, set `balanced_token_tiles=True` and
+`balanced_token_alignment=16` or `32` to align the non-final token tiles of a
+multi-tile expert. The default is 32 rows, except for W4A8 N256, whose 240-row
+cap requires 16. Stage 2 of autotuning compares greedy tiling with each valid
+balanced alignment and saves the selected alignment in the profile JSON.
+
 JIT environment variables:
 
 - `MSCCLPP_MEGAMOE_NVCC`: path to `nvcc` (>=13.0); defaults to `$CUDA_HOME/bin/nvcc`.

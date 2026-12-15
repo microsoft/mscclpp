@@ -55,6 +55,9 @@
 #ifndef MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES
 #define MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES 0
 #endif
+#ifndef MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_ALIGNMENT
+#define MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_ALIGNMENT (MSCCLPP_MEGAMOE_W4_TILE_N == 256 ? 16 : 32)
+#endif
 #ifndef MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE
 #define MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE 0
 #endif
@@ -100,6 +103,9 @@
 #ifndef MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_TILES
 #define MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_TILES 0
 #endif
+#ifndef MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_ALIGNMENT
+#define MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_ALIGNMENT 32
+#endif
 #ifndef MSCCLPP_MEGAMOE_W8_SPREAD_CLUSTER_SCHEDULING
 #define MSCCLPP_MEGAMOE_W8_SPREAD_CLUSTER_SCHEDULING 0
 #endif
@@ -117,6 +123,7 @@ constexpr bool W8ExpertMajorTasks = MSCCLPP_MEGAMOE_W8_EXPERT_MAJOR_TASKS != 0;
 constexpr bool W8CacheWeights = MSCCLPP_MEGAMOE_W8_CACHE_WEIGHTS != 0;
 constexpr bool W8AdaptiveCacheWeights = MSCCLPP_MEGAMOE_W8_ADAPTIVE_CACHE_WEIGHTS != 0;
 constexpr bool W8BalancedTokenTiles = MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_TILES != 0;
+constexpr int W8BalancedTokenAlignment = MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_ALIGNMENT;
 constexpr bool W8SpreadClusterScheduling = MSCCLPP_MEGAMOE_W8_SPREAD_CLUSTER_SCHEDULING != 0;
 
 static_assert(W8TileN == 128 || W8TileN == 160 || W8TileN == 192,
@@ -128,6 +135,7 @@ static_assert(W8AccumStages * W8TileN + W8TransformStages * 64 <= 512, "W8A16 TM
 static_assert(W8DispatchChunk == 512 || W8DispatchChunk == 1024 || W8DispatchChunk == 2048 || W8DispatchChunk == 2560 ||
               W8DispatchChunk == 3072 || W8DispatchChunk == 4096);
 static_assert(W8DispatchStages == 1 || W8DispatchStages == 2);
+static_assert(W8BalancedTokenAlignment == 16 || W8BalancedTokenAlignment == 32);
 static_assert(!(W8CacheWeights && W8AdaptiveCacheWeights), "Static and adaptive weight caching are mutually exclusive");
 
 constexpr int W4ClusterSize = MSCCLPP_MEGAMOE_W4_CLUSTER_SIZE;
@@ -149,6 +157,7 @@ constexpr bool W4ExpertMajorTasks = MSCCLPP_MEGAMOE_W4_EXPERT_MAJOR_TASKS != 0;
 constexpr bool W4CacheWeights = MSCCLPP_MEGAMOE_W4_CACHE_WEIGHTS != 0;
 constexpr bool W4AdaptiveCacheWeights = MSCCLPP_MEGAMOE_W4_ADAPTIVE_CACHE_WEIGHTS != 0;
 constexpr bool W4BalancedTokenTiles = MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES != 0;
+constexpr int W4BalancedTokenAlignment = MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_ALIGNMENT;
 constexpr bool W4OffloadOutputStore = MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE != 0;
 constexpr bool W4SpreadClusterScheduling = MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING != 0;
 constexpr bool W4BulkReduceCombine = MSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE != 0;
@@ -177,6 +186,7 @@ static_assert(MSCCLPP_MEGAMOE_W4_EXPERT_MAJOR_TASKS == 0 || MSCCLPP_MEGAMOE_W4_E
 static_assert(MSCCLPP_MEGAMOE_W4_CACHE_WEIGHTS == 0 || MSCCLPP_MEGAMOE_W4_CACHE_WEIGHTS == 1);
 static_assert(MSCCLPP_MEGAMOE_W4_ADAPTIVE_CACHE_WEIGHTS == 0 || MSCCLPP_MEGAMOE_W4_ADAPTIVE_CACHE_WEIGHTS == 1);
 static_assert(MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES == 0 || MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES == 1);
+static_assert(W4BalancedTokenAlignment == 16 || (W4BalancedTokenAlignment == 32 && W4TileN != 256));
 static_assert(MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE == 0 || MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE == 1);
 static_assert(MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING == 0 || MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING == 1);
 static_assert(MSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE == 0 || MSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE == 1);

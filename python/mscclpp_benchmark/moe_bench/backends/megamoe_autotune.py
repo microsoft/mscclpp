@@ -268,48 +268,27 @@ def stage1_w8a16_skeleton_candidates(
     return _dedupe(raw)
 
 
+def _balanced_variants(config: Any) -> list[Any]:
+    # W4A8 N256 uses a 240-row cap, which is not divisible by 32.
+    alignments = (16,) if config.tile_n == 256 else (32, 16)
+    return [replace(config, balanced_token_tiles=True, balanced_token_alignment=a) for a in alignments]
+
+
 def stage2_scheduler_candidates(
     winner: Any,
     *,
     runner_up: Any | None = None,
 ) -> list[Any]:
     """Enumerate all valid scheduler flag combinations on top of ``winner``."""
-    is_w8 = hasattr(winner, "transform_stages")
-    if is_w8:
-        cands = [
-            replace(winner, balanced_token_tiles=bal, spread_cluster_scheduling=spr)
-            for bal in (False, True)
-            for spr in (False, True)
-            if (bal, spr) != (winner.balanced_token_tiles, winner.spread_cluster_scheduling)
-        ]
-        if runner_up is not None and runner_up.tile_n != winner.tile_n:
-            cands.append(replace(runner_up, balanced_token_tiles=True, spread_cluster_scheduling=True))
-        return _dedupe(cands)
-
-    offload_choices = (False, True) if _supports_offload(winner) else (False,)
-    cands = [
-        replace(
-            winner,
-            balanced_token_tiles=bal,
-            offload_output_store=off,
-            spread_cluster_scheduling=spr,
-        )
-        for bal in (False, True)
-        for off in offload_choices
-        for spr in (False, True)
-        if (bal, off, spr)
-        != (winner.balanced_token_tiles, winner.offload_output_store, winner.spread_cluster_scheduling)
-    ]
+    variants = [replace(winner, balanced_token_tiles=False), *_balanced_variants(winner)]
+    if hasattr(winner, "offload_output_store") and _supports_offload(winner):
+        variants = [replace(c, offload_output_store=off) for c in variants for off in (False, True)]
+    cands = [replace(c, spread_cluster_scheduling=spr) for c in variants for spr in (False, True)]
     if runner_up is not None and runner_up.tile_n != winner.tile_n:
-        cands.append(
-            replace(
-                runner_up,
-                balanced_token_tiles=True,
-                offload_output_store=_supports_offload(runner_up),
-                spread_cluster_scheduling=True,
-            )
-        )
-    return _dedupe(cands)
+        if hasattr(runner_up, "offload_output_store"):
+            runner_up = replace(runner_up, offload_output_store=_supports_offload(runner_up))
+        cands.extend(replace(c, spread_cluster_scheduling=True) for c in _balanced_variants(runner_up))
+    return _dedupe([c for c in cands if c != winner])
 
 
 def stage3_cache_candidates(winner: Any) -> list[Any]:
@@ -353,7 +332,7 @@ def format_kernel_label(config: Any) -> str:
     if config.fixed_token_count:
         parts.append("fixed")
     if config.balanced_token_tiles:
-        parts.append("bal")
+        parts.append(f"bal{config.balanced_token_alignment}")
     if getattr(config, "offload_output_store", False):
         parts.append("off")
     if config.spread_cluster_scheduling:

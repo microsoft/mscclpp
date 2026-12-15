@@ -37,8 +37,8 @@ class W4A8KernelConfig:
     L2 priority. Alternatively, ``adaptive_cache_weights`` selects normal priority only
     when an expert's total routed rows exceed ``tile_n``. The two cache policies are
     mutually exclusive and independent of ``expert_major_tasks``; all default to false.
-    ``balanced_token_tiles`` evenly partitions multi-tile experts into 32-row-aligned
-    tiles while keeping the total block count unchanged.
+    ``balanced_token_tiles`` partitions multi-tile experts with ``balanced_token_alignment``
+    rows (16 or 32, default 32). N256 has a 240-row cap and only supports 16.
     ``offload_output_store`` offloads FC2 remote bulk stores onto four spare warps
     (requires ``epilogue_warps=4``, ``epilogue_tokens=32``, ``dispatch_warps>=4``,
     and at least four spare warps).
@@ -73,8 +73,11 @@ class W4A8KernelConfig:
     offload_output_store: bool = False
     spread_cluster_scheduling: bool = False
     bulk_reduce_combine: bool = False
+    balanced_token_alignment: int | None = None
 
     def __post_init__(self):
+        if self.balanced_token_alignment is None:
+            object.__setattr__(self, "balanced_token_alignment", 16 if self.tile_n == 256 else 32)
         allowed = (
             ("cluster_size", (1, 2)),
             ("tile_n", (128, 192, 256)),
@@ -87,6 +90,7 @@ class W4A8KernelConfig:
             ("dispatch_chunk", (512, 1024, 2048, 2560, 3072, 4096)),
             ("dispatch_warps", (2, 4, 8)),
             ("dispatch_stages", (1, 2)),
+            ("balanced_token_alignment", (16,) if self.tile_n == 256 else (16, 32)),
         )
         for name, values in allowed:
             value = getattr(self, name)
@@ -145,6 +149,7 @@ class W8A16KernelConfig:
 
     ``tile_n`` selects the N128 (default), N160, or N192 upper bound with runtime
     sub-tile row sizing. TMEM must satisfy ``accum_stages * tile_n + transform_stages * 64 <= 512``.
+    ``balanced_token_alignment`` selects 16 or 32 rows (default 32) when ``balanced_token_tiles`` is enabled.
     """
 
     tile_n: int = 128
@@ -159,12 +164,14 @@ class W8A16KernelConfig:
     adaptive_cache_weights: bool = False
     balanced_token_tiles: bool = False
     spread_cluster_scheduling: bool = False
+    balanced_token_alignment: int = 32
 
     def __post_init__(self):
         allowed = (
             ("tile_n", (128, 160, 192)),
             ("dispatch_chunk", (512, 1024, 2048, 2560, 3072, 4096)),
             ("dispatch_stages", (1, 2)),
+            ("balanced_token_alignment", (16, 32)),
         )
         for name, values in allowed:
             value = getattr(self, name)
@@ -257,6 +264,7 @@ def _compile_definitions(config):
             "cache_weights": "CACHE_WEIGHTS",
             "adaptive_cache_weights": "ADAPTIVE_CACHE_WEIGHTS",
             "balanced_token_tiles": "BALANCED_TOKEN_TILES",
+            "balanced_token_alignment": "BALANCED_TOKEN_ALIGNMENT",
             "offload_output_store": "OFFLOAD_OUTPUT_STORE",
             "spread_cluster_scheduling": "SPREAD_CLUSTER_SCHEDULING",
             "bulk_reduce_combine": "BULK_REDUCE_COMBINE",
@@ -282,6 +290,7 @@ def _compile_definitions(config):
             "cache_weights": "CACHE_WEIGHTS",
             "adaptive_cache_weights": "ADAPTIVE_CACHE_WEIGHTS",
             "balanced_token_tiles": "BALANCED_TOKEN_TILES",
+            "balanced_token_alignment": "BALANCED_TOKEN_ALIGNMENT",
             "spread_cluster_scheduling": "SPREAD_CLUSTER_SCHEDULING",
         }
         return [

@@ -100,8 +100,10 @@ class MegaMoeContext {
   /// Return whether W4A8 weights and their scales use normal L2 priority only for experts spanning multiple token
   /// tiles.
   bool kernelAdaptiveCacheWeights() const;
-  /// Return whether multi-tile W4A8 experts are partitioned into evenly balanced 32-row-aligned token tiles.
+  /// Return whether multi-tile experts use balanced token tiles.
   bool kernelBalancedTokenTiles() const;
+  /// Return the row alignment used when balancing token tiles.
+  int kernelBalancedTokenAlignment() const;
   /// Return whether W4A8 FC2 remote bulk stores are explicitly offloaded to dedicated warps.
   bool kernelOffloadOutputStore() const;
   /// Return whether W4A8 launches request spread cluster scheduling across GPCs.

@@ -187,7 +187,7 @@ struct JitModule {
     constexpr uint32_t W8OptimizationFlags =
         MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS | MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS |
         MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS | MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_TILES |
-        MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING;
+        MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_ALIGNMENT_16 | MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING;
     constexpr uint32_t W4OptimizationFlags =
         W8OptimizationFlags | MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE | MSCCLPP_MEGAMOE_JIT_BULK_REDUCE_COMBINE;
     if (optimizationFlags & ~(isW8 ? W8OptimizationFlags : W4OptimizationFlags))
@@ -456,7 +456,7 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
                            int(kernelExpertMajorTasks()),
                            int(kernelCacheWeights()),
                            int(kernelAdaptiveCacheWeights()),
-                           int(kernelBalancedTokenTiles()),
+                           kernelBalancedTokenTiles() ? kernelBalancedTokenAlignment() : 0,
                            int(kernelOffloadOutputStore()),
                            int(kernelSpreadClusterScheduling()),
                            int(kernelBulkReduceCombine()),
@@ -632,6 +632,14 @@ bool MegaMoeContext::kernelAdaptiveCacheWeights() const {
 bool MegaMoeContext::kernelBalancedTokenTiles() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_TILES) != 0;
   return config().weightDtype == WeightDtype::Mxfp4 ? W4BalancedTokenTiles : W8BalancedTokenTiles;
+}
+int MegaMoeContext::kernelBalancedTokenAlignment() const {
+  if (impl_->module) {
+    // N256 has a 240-row cap and used 16-row alignment even before the explicit JIT flag.
+    if (kernelTileN() == 256) return 16;
+    return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_ALIGNMENT_16) ? 16 : 32;
+  }
+  return config().weightDtype == WeightDtype::Mxfp4 ? W4BalancedTokenAlignment : W8BalancedTokenAlignment;
 }
 bool MegaMoeContext::kernelOffloadOutputStore() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE) != 0;
