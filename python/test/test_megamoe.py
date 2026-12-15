@@ -33,6 +33,11 @@ def test_config_dimensions_and_policy():
     assert W4A8KernelConfig().cluster_size == 2
 
 
+@pytest.mark.parametrize("weight_dtype", ["mxfp4", "mxfp8"])
+def test_config_accepts_small_aligned_hidden(weight_dtype):
+    assert _config(hidden=128, weight_dtype=weight_dtype).hidden == 128
+
+
 def test_config_preserves_positional_gate_clamp():
     config = MegaMoEConfig(0, 4, 32, 4096, 4352, 64, 7, 32, 0.125)
     assert config.gate_up_clamp == 0.125
@@ -46,7 +51,7 @@ def test_config_preserves_positional_gate_clamp():
         {"world_size": 73},
         {"max_tokens": 0},
         {"max_tokens": True},
-        {"hidden": 3968},
+        {"hidden": 0},
         {"hidden": 4097},
         {"intermediate": 0},
         {"num_experts": 63},

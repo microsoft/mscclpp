@@ -334,8 +334,8 @@ void validateConfig(const Config& c) {
     throw std::invalid_argument("MegaMoE requires 1 <= worldSize <= 72 and rank in [0, worldSize)");
   if (c.weightDtype != WeightDtype::Mxfp4 && c.weightDtype != WeightDtype::Mxfp8)
     throw std::invalid_argument("MegaMoE weightDtype must be Mxfp4 or Mxfp8");
-  if (c.maxTokens < 1 || c.hidden < 4096 || c.intermediate < 128 || c.hidden % 128 || c.intermediate % 128)
-    throw std::invalid_argument("MegaMoE requires positive capacity, hidden >= 4096, and H/I divisible by 128");
+  if (c.maxTokens < 1 || c.hidden < 128 || c.intermediate < 128 || c.hidden % 128 || c.intermediate % 128)
+    throw std::invalid_argument("MegaMoE requires positive capacity and positive multiples of 128 for H/I");
   if (c.hidden > std::numeric_limits<int>::max() / 2 || c.intermediate > std::numeric_limits<int>::max() / 2)
     throw std::invalid_argument("MegaMoE H/I exceed 32-bit indexing");
   if (c.numExperts < 1 || c.numExperts % c.worldSize || c.topK < 1 || c.topK > 32 || c.topK > c.numExperts)

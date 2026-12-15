@@ -24,9 +24,9 @@ require only CUDA 13.0+.
 
 ## Weights and configuration
 
-`MegaMoEConfig` describes a routed MegaMoE context. `hidden` must be at least
-4096; `hidden` and `intermediate` must be divisible by 128. Experts are
-partitioned contiguously across ranks.
+`MegaMoEConfig` requires `hidden` and `intermediate` to be positive multiples
+of 128. Constructing `MegaMoE` also requires a compiled kernel for that exact
+pair of dimensions. Experts are partitioned contiguously across ranks.
 
 For W4A8, FC1 and FC2 values are packed `uint8` MXFP4 tensors:
 

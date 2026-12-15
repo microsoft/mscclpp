@@ -82,8 +82,6 @@ class MegaMoEConfig:
             object.__setattr__(self, "activation_dtype", "bf16")
         elif self.activation_dtype == "bf16" and self.weight_dtype == "mxfp4":
             object.__setattr__(self, "weight_dtype", "mxfp8")
-        if self.hidden < 4096:
-            raise ValueError("MegaMoE requires hidden >= 4096")
         if self.weight_dtype == "mxfp8":
             if self.activation_dtype != "bf16" or self.activation_scale is not None:
                 raise ValueError("weight_dtype='mxfp8' requires activation_dtype='bf16' without activation_scale")

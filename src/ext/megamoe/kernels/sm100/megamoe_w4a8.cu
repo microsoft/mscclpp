@@ -81,7 +81,6 @@ struct W4A8KernelRegistration {
 
 template <int Hidden, int Intermediate>
 constexpr W4A8KernelRegistration registerW4A8Kernel() {
-  static_assert(Hidden >= 4096);
   return {[](const Config& config) { return config.hidden == Hidden && config.intermediate == Intermediate; },
           megaMoeW4A8<Hidden, Intermediate, false, ActivationDtype::Mxfp8>,
           megaMoeW4A8<Hidden, Intermediate, W4FixedTokenCount, ActivationDtype::Mxfp8>,

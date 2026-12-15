@@ -84,7 +84,6 @@ struct W8A16KernelRegistration {
 
 template <int Hidden, int Intermediate>
 constexpr W8A16KernelRegistration registerW8A16Kernel() {
-  static_assert(Hidden >= 4096);
   return {
       [](const Config& config) { return config.hidden == Hidden && config.intermediate == Intermediate; },
       megaMoeW8A16<Hidden, Intermediate, 0, false>,
