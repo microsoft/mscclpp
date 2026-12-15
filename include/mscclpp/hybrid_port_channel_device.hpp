@@ -461,6 +461,14 @@ struct HybridPortChannelDeviceHandle {
 #endif  // defined(MSCCLPP_DEVICE_COMPILE)
 };
 
+/// Receive visibility completion strategy for multi-peer hybrid collective waves.
+enum class HybridReceiveMode : uint32_t {
+  /// Issue an independent visibility flush on each peer channel as it completes.
+  PerPeerWait = 0,
+  /// Consume all peer notifications without flushing, then issue at most one shared `DUMP` per wave.
+  CoalescedWave = 1,
+};
+
 #if defined(MSCCLPP_DEVICE_COMPILE)
 /// Coalesce M6 receive visibility completion across multiple QPs participating in a warp wave.
 /// Issues at most one shared `DUMP` if any QP took the bulk path (`needsFlush == true`).
@@ -478,6 +486,130 @@ MSCCLPP_DEVICE_INLINE void completeMultiQpReceiveVisibilityBlock(HybridPortChann
                                                                  bool needsFlush, bool isLeader) {
   if (__syncthreads_or(needsFlush)) {
     if (isLeader) leaderChan.completeReceiveVisibility();
+    __syncthreads();
+  }
+}
+
+/// Block-cooperative vectorized local copy used to overlap self-rank copies with remote RDMA flight.
+MSCCLPP_DEVICE_INLINE void hybridCopyLocalBlock(uint8_t* dst, const uint8_t* src, uint64_t size) {
+  if (size == 0 || dst == src) return;
+  const bool aligned16 =
+      ((reinterpret_cast<uintptr_t>(dst) & 15ULL) == 0) && ((reinterpret_cast<uintptr_t>(src) & 15ULL) == 0);
+  if (aligned16) {
+    const uint64_t vecCount = size >> 4;
+    uint4* dst4 = reinterpret_cast<uint4*>(dst);
+    const uint4* src4 = reinterpret_cast<const uint4*>(src);
+    for (uint64_t i = threadIdx.x; i < vecCount; i += blockDim.x) {
+      dst4[i] = src4[i];
+    }
+    const uint64_t tailStart = vecCount << 4;
+    for (uint64_t i = tailStart + threadIdx.x; i < size; i += blockDim.x) {
+      dst[i] = src[i];
+    }
+  } else {
+    for (uint64_t i = threadIdx.x; i < size; i += blockDim.x) {
+      dst[i] = src[i];
+    }
+  }
+}
+
+/// Execute one multi-peer AlltoAll / AlltoAllv wave across a CTA using HybridPortChannelDeviceHandles.
+///
+/// Assigns one warp per remote peer (striding if `numPeers > blockDim.x / 32`), posts all remote sends
+/// (LL16 for `size <= threshold`, M6 zero-copy `putWithSignal` otherwise), overlaps the local self-rank copy
+/// with remote network flight, and completes remote receives using either `HybridReceiveMode::CoalescedWave`
+/// (at most one shared `DUMP` for the entire wave) or `HybridReceiveMode::PerPeerWait` (one `DUMP` per bulk peer).
+///
+/// @tparam Mode Receive visibility mode (`CoalescedWave` or `PerPeerWait`).
+/// @param peerChans Array of `numPeers` remote peer hybrid channel handles.
+/// @param numPeers Number of remote peers (`worldSize - 1`, must be >= 1).
+/// @param sendDstOffsets Per-peer remote destination byte offsets (`numPeers` entries).
+/// @param sendSrcOffsets Per-peer local source byte offsets (`numPeers` entries).
+/// @param sendSizes Per-peer send byte sizes (`numPeers` entries).
+/// @param recvDstOffsets Per-peer local receive destination byte offsets (`numPeers` entries).
+/// @param recvSizes Per-peer receive byte sizes (`numPeers` entries).
+/// @param selfDst Local self-copy destination pointer (skipped if `selfSize == 0` or `selfDst == nullptr`).
+/// @param selfSrc Local self-copy source pointer.
+/// @param selfSize Local self-copy size in bytes.
+/// @param maxSpinCount Maximum polling iterations before timeout jailbreak.
+template <HybridReceiveMode Mode = HybridReceiveMode::CoalescedWave>
+MSCCLPP_DEVICE_INLINE void hybridAlltoAllWaveBlock(HybridPortChannelDeviceHandle* peerChans, int numPeers,
+                                                   const uint64_t* sendDstOffsets, const uint64_t* sendSrcOffsets,
+                                                   const uint64_t* sendSizes, const uint64_t* recvDstOffsets,
+                                                   const uint64_t* recvSizes, uint8_t* selfDst, const uint8_t* selfSrc,
+                                                   uint64_t selfSize, int64_t maxSpinCount = 100000000) {
+  const uint32_t warpId = threadIdx.x / 32U;
+  const uint32_t lane = threadIdx.x % 32U;
+  const uint32_t numWarps = blockDim.x / 32U;
+
+  // Phase 1: Post remote sends for all peers (LL16 small / M6 bulk).
+  for (int p = static_cast<int>(warpId); p < numPeers; p += static_cast<int>(numWarps)) {
+    peerChans[p].putWarp(sendDstOffsets[p], sendSrcOffsets[p], sendSizes[p], lane, 32U, 0xffffffffU, maxSpinCount);
+  }
+
+  // Phase 2: Overlap local self-rank copy while remote RDMA transfers are in flight.
+  if (selfSize > 0 && selfDst != nullptr && selfSrc != nullptr) {
+    hybridCopyLocalBlock(selfDst, selfSrc, selfSize);
+  }
+
+  // Phase 3: Receive from all remote peers with optional wave-coalesced M6 DUMP.
+  bool anyNeedsFlush = false;
+  for (int p = static_cast<int>(warpId); p < numPeers; p += static_cast<int>(numWarps)) {
+    if constexpr (Mode == HybridReceiveMode::CoalescedWave) {
+      anyNeedsFlush |=
+          peerChans[p].recvWarpWithoutFlush(recvDstOffsets[p], recvSizes[p], lane, 32U, 0xffffffffU, maxSpinCount);
+    } else {
+      peerChans[p].recvWarp(recvDstOffsets[p], recvSizes[p], lane, 32U, 0xffffffffU, maxSpinCount);
+    }
+  }
+
+  if constexpr (Mode == HybridReceiveMode::CoalescedWave) {
+    completeMultiQpReceiveVisibilityBlock(peerChans[0], anyNeedsFlush, threadIdx.x == 0);
+  } else {
+    __syncthreads();
+  }
+}
+
+/// Uniform-size specialization of `hybridAlltoAllWaveBlock` where every peer transfers `perPeerBytes`
+/// from `srcBase + peerRank * peerStride` to `dstBase + rank * peerStride`.
+template <HybridReceiveMode Mode = HybridReceiveMode::CoalescedWave>
+MSCCLPP_DEVICE_INLINE void hybridAlltoAllUniformWaveBlock(HybridPortChannelDeviceHandle* peerChans, int rank,
+                                                          int worldSize, uint64_t srcBaseOffset, uint64_t dstBaseOffset,
+                                                          uint64_t peerStride, uint64_t perPeerBytes,
+                                                          int64_t maxSpinCount = 100000000) {
+  const int numPeers = worldSize - 1;
+  const uint32_t warpId = threadIdx.x / 32U;
+  const uint32_t lane = threadIdx.x % 32U;
+  const uint32_t numWarps = blockDim.x / 32U;
+
+  const uint64_t remoteDstOff = dstBaseOffset + static_cast<uint64_t>(rank) * peerStride;
+  for (int p = static_cast<int>(warpId); p < numPeers; p += static_cast<int>(numWarps)) {
+    const int peerRank = (p < rank) ? p : (p + 1);
+    const uint64_t localSrcOff = srcBaseOffset + static_cast<uint64_t>(peerRank) * peerStride;
+    peerChans[p].putWarp(remoteDstOff, localSrcOff, perPeerBytes, lane, 32U, 0xffffffffU, maxSpinCount);
+  }
+
+  if (perPeerBytes > 0) {
+    uint8_t* selfDst = peerChans[0].localDstData_ + dstBaseOffset + static_cast<uint64_t>(rank) * peerStride;
+    const uint8_t* selfSrc = peerChans[0].localSrcData_ + srcBaseOffset + static_cast<uint64_t>(rank) * peerStride;
+    hybridCopyLocalBlock(selfDst, selfSrc, perPeerBytes);
+  }
+
+  bool anyNeedsFlush = false;
+  for (int p = static_cast<int>(warpId); p < numPeers; p += static_cast<int>(numWarps)) {
+    const int peerRank = (p < rank) ? p : (p + 1);
+    const uint64_t localDstOff = dstBaseOffset + static_cast<uint64_t>(peerRank) * peerStride;
+    if constexpr (Mode == HybridReceiveMode::CoalescedWave) {
+      anyNeedsFlush |=
+          peerChans[p].recvWarpWithoutFlush(localDstOff, perPeerBytes, lane, 32U, 0xffffffffU, maxSpinCount);
+    } else {
+      peerChans[p].recvWarp(localDstOff, perPeerBytes, lane, 32U, 0xffffffffU, maxSpinCount);
+    }
+  }
+
+  if constexpr (Mode == HybridReceiveMode::CoalescedWave) {
+    completeMultiQpReceiveVisibilityBlock(peerChans[0], anyNeedsFlush, threadIdx.x == 0);
+  } else {
     __syncthreads();
   }
 }
