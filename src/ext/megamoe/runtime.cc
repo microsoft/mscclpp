@@ -653,7 +653,7 @@ bool MegaMoeContext::kernelSpreadClusterScheduling() const {
 }
 bool MegaMoeContext::kernelDynamicScheduling() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_DYNAMIC_SCHEDULING) != 0;
-  return config().weightDtype == WeightDtype::Mxfp4 ? W4DynamicScheduling : W8DynamicScheduling;
+  return useDynamicScheduling(config().weightDtype);
 }
 bool MegaMoeContext::kernelBulkReduceCombine() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_BULK_REDUCE_COMBINE) != 0;

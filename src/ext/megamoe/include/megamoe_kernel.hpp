@@ -19,6 +19,11 @@ enum class WeightDtype : int32_t {
   Mxfp8 = 1,
 };
 
+constexpr bool useDynamicScheduling(WeightDtype dtype) {
+  return dtype == WeightDtype::Mxfp4 ? MSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING != 0
+                                     : MSCCLPP_MEGAMOE_W8_DYNAMIC_SCHEDULING != 0;
+}
+
 enum class ActivationDtype : int32_t {
   Mxfp8 = 0,
   Fp8Static = 1,

@@ -131,7 +131,6 @@ constexpr bool W8AdaptiveCacheWeights = MSCCLPP_MEGAMOE_W8_ADAPTIVE_CACHE_WEIGHT
 constexpr bool W8BalancedTokenTiles = MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_TILES != 0;
 constexpr int W8BalancedTokenAlignment = MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_ALIGNMENT;
 constexpr bool W8SpreadClusterScheduling = MSCCLPP_MEGAMOE_W8_SPREAD_CLUSTER_SCHEDULING != 0;
-constexpr bool W8DynamicScheduling = MSCCLPP_MEGAMOE_W8_DYNAMIC_SCHEDULING != 0;
 
 static_assert(W8TileN == 128 || W8TileN == 160 || W8TileN == 192,
               "MegaMoE W8A16 supports N128, N160, and N192 upper bounds with runtime row sizing");
@@ -168,7 +167,6 @@ constexpr bool W4BalancedTokenTiles = MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES !=
 constexpr int W4BalancedTokenAlignment = MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_ALIGNMENT;
 constexpr bool W4OffloadOutputStore = MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE != 0;
 constexpr bool W4SpreadClusterScheduling = MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING != 0;
-constexpr bool W4DynamicScheduling = MSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING != 0;
 constexpr bool W4BulkReduceCombine = MSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE != 0;
 constexpr int W4TokenStride = W4TileN < 64 ? 64 : W4TileN;
 

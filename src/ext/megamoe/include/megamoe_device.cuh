@@ -209,6 +209,13 @@ struct Task {
   TokenTile tokenTile;
 };
 
+struct TaskQueueStorage {
+  static constexpr int Stages = 2;
+  using PipelineState = hal::StageState<Stages>;
+  hal::StageStorage<Stages> barriers;
+  uint4 descriptors[Stages];
+};
+
 struct Workspace {
   Control* control;
   int* routingCountsPerExpert;
@@ -272,8 +279,8 @@ struct DispatchStorage {
   alignas(128) uint8_t scales[Types::DispatchWarps][NumStages][ScaleStageBytes];
   uint32_t liveRows[2][Types::DispatchWarps];
   // Fit the task queue in the existing tail padding of the dispatch workspace.
-  static_assert(sizeof(scales) % 128 == 0 && sizeof(liveRows) + sizeof(hal::TaskQueue) <= 128);
-  hal::TaskQueue taskQueue;
+  static_assert(sizeof(scales) % 128 == 0 && sizeof(liveRows) + sizeof(TaskQueueStorage) <= 128);
+  TaskQueueStorage taskQueue;
 };
 
 struct EmptyStorage {};

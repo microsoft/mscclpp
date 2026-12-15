@@ -259,8 +259,15 @@ struct TaskScheduler {
   const int numTokenTiles;
   const uint32_t numTasks;
   uint32_t nextId;
-  hal::TaskQueue::PipelineState state;
+  TaskQueueStorage::PipelineState state;
 };
+
+template <int ClusterSize>
+MSCCLPP_DEVICE_INLINE void publishTask(TaskQueueStorage& queue, int slot, uint4 descriptor, int laneIdx) {
+  if (laneIdx < ClusterSize)
+    hal::stageStore<ClusterSize>(&queue.descriptors[slot], descriptor, &queue.barriers.fullBarrier[slot], laneIdx);
+  __syncwarp();
+}
 
 template <class KernelParams, class Storage>
 MSCCLPP_DEVICE_INLINE void runTaskScheduler(const KernelParams& params, Storage& storage,
@@ -270,7 +277,7 @@ MSCCLPP_DEVICE_INLINE void runTaskScheduler(const KernelParams& params, Storage&
   const TaskScheduler scheduler(params, storage, loc.clusterIdx, nTasks, params.workspace.control->numTokenTiles,
                                 params.config.numExperts / params.config.worldSize);
   auto& queue = storage.dispatch.taskQueue;
-  auto state = hal::producerStartState<hal::TaskQueue>();
+  auto state = hal::producerStartState<TaskQueueStorage>();
   while (true) {
     hal::stageWait(&queue.barriers.emptyBarrier[state.index()], state.phase());
     uint32_t ordinal = 0;
@@ -279,8 +286,7 @@ MSCCLPP_DEVICE_INLINE void runTaskScheduler(const KernelParams& params, Storage&
     ordinal = __shfl_sync(0xffffffff, ordinal, 0);
     const Task task = ordinal < uint32_t(nTasks) ? scheduler.taskAt(int(ordinal)) : Task{};
     const auto descriptor = mscclpp::bit_cast<uint4>(TaskDescriptor::make(ordinal, task));
-    if (loc.laneIdx < ClusterSize) hal::publishTask<ClusterSize>(queue, state.index(), descriptor, loc.laneIdx);
-    __syncwarp();
+    publishTask<ClusterSize>(queue, state.index(), descriptor, loc.laneIdx);
     if (ordinal >= uint32_t(nTasks)) break;
     ++state;
   }

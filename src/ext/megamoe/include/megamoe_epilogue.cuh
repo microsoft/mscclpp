@@ -578,7 +578,7 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
     // MMA completion implies all upstream roles have read this task. Only epilogue lanes return the slot.
     scal::cuda::sm100::fence_acq_rel_cta();
     auto& queue = sharedStorage.dispatch.taskQueue;
-    hal::stageArriveCluster(&queue.barriers.emptyBarrier[state.completed % hal::TaskQueue::Stages], 0, 1u);
+    hal::stageArriveCluster(&queue.barriers.emptyBarrier[state.completed % TaskQueueStorage::Stages], 0, 1u);
   }
   traceKernel(KernelTracePhase::EpilogueReady, false, int(task.isFc1));
   for (int tokenOffset = 0; tokenOffset < task.tokenTile.numTokens; tokenOffset += ChunkTokens) {

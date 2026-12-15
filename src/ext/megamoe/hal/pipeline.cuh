@@ -41,13 +41,6 @@ struct StageStorage {
 enum class StageRole { NonParticipant, Producer, Consumer };
 enum class StageReady : uint32_t { WaitAgain = 0, WaitDone = 1 };
 
-struct TaskQueue {
-  static constexpr int Stages = 2;
-  using PipelineState = StageState<Stages>;
-  StageStorage<Stages> barriers;
-  uint4 descriptors[Stages];
-};
-
 template <class Pipeline>
 MSCCLPP_DEVICE_INLINE typename Pipeline::PipelineState producerStartState() {
   return {0, 1u, 0u};
@@ -109,15 +102,15 @@ MSCCLPP_DEVICE_INLINE void stageArriveLeader(const uint64_t* bar) {
 }
 
 template <int ClusterSize>
-MSCCLPP_DEVICE_INLINE void publishTask(TaskQueue& queue, int slot, uint4 descriptor, uint32_t cta) {
-  const uint32_t bar = static_cast<uint32_t>(__cvta_generic_to_shared(&queue.barriers.fullBarrier[slot]));
+MSCCLPP_DEVICE_INLINE void stageStore(uint4* dst, uint4 value, const uint64_t* fullBarrier, uint32_t cta) {
+  const uint32_t bar = static_cast<uint32_t>(__cvta_generic_to_shared(fullBarrier));
   if constexpr (ClusterSize == 1) {
-    queue.descriptors[slot] = descriptor;
+    *dst = value;
     scal::cuda::sm100::mbar_arrive_cta(bar);
   } else {
     static_assert(ClusterSize == 2);
-    const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&queue.descriptors[slot]));
-    scal::cuda::sm100::mbar_arrive_tx_peer(bar, cta, sizeof(descriptor), 1u);
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+    scal::cuda::sm100::mbar_arrive_tx_peer(bar, cta, sizeof(value), 1u);
     asm volatile(
         "{\n\t"
         ".reg .b32 remote_dst, remote_bar;\n\t"
@@ -125,8 +118,8 @@ MSCCLPP_DEVICE_INLINE void publishTask(TaskQueue& queue, int slot, uint4 descrip
         "mapa.shared::cluster.u32 remote_bar, %1, %2;\n\t"
         "st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [remote_dst], {%3,%4,%5,%6}, "
         "[remote_bar];\n\t"
-        "}" ::"r"(dst),
-        "r"(bar), "r"(cta), "r"(descriptor.x), "r"(descriptor.y), "r"(descriptor.z), "r"(descriptor.w)
+        "}" ::"r"(addr),
+        "r"(bar), "r"(cta), "r"(value.x), "r"(value.y), "r"(value.z), "r"(value.w)
         : "memory");
   }
 }
