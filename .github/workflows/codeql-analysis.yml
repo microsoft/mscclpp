@@ -50,19 +50,27 @@ jobs:
       run: |
         df -h
 
-    - name: Initialize CodeQL
-      uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-      with:
-        languages: ${{ matrix.language }}
-
     - name: Dubious ownership exception
       run: |
         git config --global --add safe.directory /__w/mscclpp/mscclpp
 
-    - name: Build
+    - name: Configure and pre-build third-party dependencies
       run: |
         rm -rf build && mkdir build && cd build
         cmake -DMSCCLPP_BYPASS_GPU_CHECK=ON -DMSCCLPP_USE_CUDA=ON -DMSCCLPP_BUILD_TESTS=OFF ..
+        make -j4 mscclpp_gpunetio
+
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      with:
+        languages: ${{ matrix.language }}
+        config: |
+          paths-ignore:
+            - build/_deps
+
+    - name: Build
+      run: |
+        cd build
         make -j4
 
     - name: Perform CodeQL Analysis
@@ -104,6 +112,9 @@ jobs:
       uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         languages: ${{ matrix.language }}
+        config: |
+          paths-ignore:
+            - build/_deps
 
     - name: Dubious ownership exception
       run: |
