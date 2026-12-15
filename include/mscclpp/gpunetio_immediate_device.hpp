@@ -476,8 +476,13 @@ struct GpuNetIoImmediateDeviceHandle {
                                            bool notify, int64_t maxSpinCount = 100000000) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
     acknowledgeReceived();
-    [[maybe_unused]] const bool bfPending =
-        write<Mode, /*WaitBlueFlameSource=*/false>(dst, dstOffset, src, srcOffset, size, notify);
+    [[maybe_unused]] bool bfPending = false;
+    if (notify && size > 4096) {
+      write<Mode, /*WaitBlueFlameSource=*/true>(dst, dstOffset, src, srcOffset, size, /*notify=*/false);
+      bfPending = write<Mode, /*WaitBlueFlameSource=*/false>(remoteControl, 0, scratch, 0, 0, /*notify=*/true);
+    } else {
+      bfPending = write<Mode, /*WaitBlueFlameSource=*/false>(dst, dstOffset, src, srcOffset, size, notify);
+    }
     flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
     if (bfPending) bulkStoreWaitSource();
