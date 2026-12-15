@@ -90,7 +90,7 @@ MSCCLPP_DEVICE_INLINE int runW8A16RoutingStage(const KernelParams& params, int n
 }
 
 // One lane reads one SW128 row. All SMEM reads finish before the stage is released.
-// Converted K16 groups then store in ascending order to TMEM.
+// Each TMEM store covers four consecutive K16 groups.
 template <bool Local = false>
 MSCCLPP_DEVICE_INLINE void transformWeights(
     typename W8A16CollectiveTypesT<Local>::LoadA& load,
@@ -115,26 +115,27 @@ MSCCLPP_DEVICE_INLINE void transformWeights(
     ++loadState;
 
     // Each K32 block shares one E8M0 scale byte; expand once per block and reuse across all 16 BF16 pairs.
-    uint32_t converted[8][8];
+    uint32_t converted[2][32];
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
       const uint32_t expandedScale = hal::expandE8M0ScalePair(blockScales[b]);
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
         const int i = b * 2 + half;
+        uint32_t* dst = converted[i / 4] + (i % 4) * 8;
         const uint32_t words[4] = {raw[i].x, raw[i].y, raw[i].z, raw[i].w};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          converted[i][2 * j] = hal::decodeScaledPairWithExpandedScale(uint16_t(words[j]), expandedScale);
-          converted[i][2 * j + 1] = hal::decodeScaledPairWithExpandedScale(uint16_t(words[j] >> 16), expandedScale);
+          dst[2 * j] = hal::decodeScaledPairWithExpandedScale(uint16_t(words[j]), expandedScale);
+          dst[2 * j + 1] = hal::decodeScaledPairWithExpandedScale(uint16_t(words[j] >> 16), expandedScale);
         }
       }
     }
     transformed.producerAcquire(transformState);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      scal::cuda::sm100::tmem_store_32x32b<8>(w8WeightAddress(weightBase, transformState.index(), i, lane),
-                                              converted[i]);
+    for (int i = 0; i < 2; ++i) {
+      scal::cuda::sm100::tmem_store_32x32b<32>(w8WeightAddress(weightBase, transformState.index(), i * 4, lane),
+                                               converted[i]);
     }
     scal::cuda::sm100::tmem_wait_store();
     transformed.producerCommit(transformState);
