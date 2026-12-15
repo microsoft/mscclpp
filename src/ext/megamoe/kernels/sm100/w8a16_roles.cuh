@@ -155,8 +155,8 @@ MSCCLPP_DEVICE_INLINE void runW8A16TransformRole(const KernelParams& params, int
   const uint32_t weightBase = W8A16CollectiveTypesT<Local>::Mainloop::weightTmemBase(accumulators);
   TaskScheduler scheduler(params, sharedStorage, clusterIdx, nTasks, nTokenTiles, nLocalExperts);
   int i;
-  while (scheduler.nextTaskId(i)) {
-    const Task task = scheduler.taskAt(i, nTokens);
+  Task task;
+  while (scheduler.nextTask(i, task, nTokens)) {
     auto phase = task.isFc1 ? KernelTracePhase::TransformFc1 : KernelTracePhase::TransformFc2;
     traceKernel(phase, true, i);
     transformWeights<Local>(loadPipeline, loadState, transformPipeline, transformState, sharedStorage.tensors,
@@ -233,8 +233,8 @@ MSCCLPP_DEVICE_INLINE void runW8A16LoadAStage(const KernelParams& params, Storag
   TaskScheduler scheduler(params, sharedStorage, threadLoc.clusterIdx, computeCtx.numTasks, computeCtx.numTokenTiles,
                           computeCtx.numLocalExperts);
   int i;
-  while (scheduler.nextTaskId(i)) {
-    const Task task = scheduler.taskAt(i, nTokens);
+  Task task;
+  while (scheduler.nextTask(i, task, nTokens)) {
     auto coord = taskCoord(params, task, threadLoc.ctaIdx);
     int kTiles = numTaskKTiles(params, task, hidden, intermediate);
     const bool weightEvictNormal =
@@ -265,8 +265,8 @@ MSCCLPP_DEVICE_INLINE void runW8A16LoadBStage(const KernelParams& params, Storag
   TaskScheduler scheduler(params, sharedStorage, threadLoc.clusterIdx, computeCtx.numTasks, computeCtx.numTokenTiles,
                           computeCtx.numLocalExperts);
   int i;
-  while (scheduler.nextTaskId(i)) {
-    const Task task = scheduler.taskAt(i, nTokens);
+  Task task;
+  while (scheduler.nextTask(i, task, nTokens)) {
     auto coord = taskCoord(params, task, threadLoc.ctaIdx);
     int kTiles = numTaskKTiles(params, task, hidden, intermediate);
     auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;

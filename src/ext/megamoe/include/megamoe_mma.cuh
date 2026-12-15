@@ -176,8 +176,8 @@ MSCCLPP_DEVICE_INLINE void runW8A16MmaRole(const KernelParams& params, int nToke
     const uint32_t activationBase = static_cast<uint32_t>(__cvta_generic_to_shared(sharedStorage.tensors.smem_B));
     TaskScheduler scheduler(params, sharedStorage, clusterIdx, nTasks, nTokenTiles, nLocalExperts);
     int i;
-    while (scheduler.nextTaskId(i)) {
-      const Task task = scheduler.taskAt(i, nTokens);
+    Task task;
+    while (scheduler.nextTask(i, task, nTokens)) {
       auto phase = task.isFc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
       traceKernel(phase, true, i);
       auto result = mmaW8A16Tiles<Local>(bPipeline, bState, tPipeline, tState, cPipeline, cState, accumulators,
@@ -215,8 +215,8 @@ MSCCLPP_DEVICE_INLINE void runMmaRole(const KernelParams& params, Storage& share
     }
     TaskScheduler scheduler(params, sharedStorage, clusterIdx, nTasks, nTokenTiles, nLocalExperts);
     int i;
-    while (scheduler.nextTaskId(i)) {
-      const Task task = scheduler.taskAt(i);
+    Task task;
+    while (scheduler.nextTask(i, task)) {
       int kTiles = numTaskKTiles(params, task, hidden, intermediate);
       const uint32_t accumulator =
           hal::accumulatorStage<Mainloop::EffectiveTileN>(accumulators, accumulateState.index());

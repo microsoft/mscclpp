@@ -657,8 +657,8 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
   Task nextTask;
   scheduler.prefetchNext(nextTask, nTokens);
   int i;
-  while (scheduler.nextTaskId(i)) {
-    const Task task = KernelParams::Collective::DynamicScheduling ? scheduler.taskAt(i, nTokens) : nextTask;
+  while (scheduler.nextPrefetchedTask(i, nextTask)) {
+    const Task task = nextTask;
     scheduler.prefetchNext(nextTask, nTokens);
     if constexpr (OffloadOutput) {
       if (task.isFc1 && interleaved && prevWasFc2) {

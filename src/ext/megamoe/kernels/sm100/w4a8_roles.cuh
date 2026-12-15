@@ -55,8 +55,8 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
   Task nextTask;
   scheduler.prefetchNext(nextTask);
   int i;
-  while (scheduler.nextTaskId(i)) {
-    const Task task = Types::DynamicScheduling ? scheduler.taskAt(i) : nextTask;
+  while (scheduler.nextPrefetchedTask(i, nextTask)) {
+    const Task task = nextTask;
     const bool weightEvictNormal =
         (Types::LoadWarps == 1 || warpIdx == Schedule::LoadWarp) && task.tokenTile.weightEvictNormal();
     if (!task.isFc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {

@@ -171,26 +171,31 @@ MSCCLPP_DEVICE_INLINE void initTaskQueue(const KernelParams& params, Storage& st
   }
 }
 
-template <class KernelParams, class Storage>
-MSCCLPP_DEVICE_INLINE void runTaskScheduler(const KernelParams& params, Storage& storage,
-                                            const KernelThreadLocation& loc, int nTasks) {
-  constexpr int ClusterSize = KernelParams::Tiles::ClusterSize;
-  if (loc.ctaIdx != 0 || loc.clusterIdx >= nTasks) return;
-  auto& queue = storage.dispatch.taskQueue;
-  auto state = hal::producerStartState<hal::TaskQueue>();
-  while (true) {
-    hal::stageWait(&queue.barriers.emptyBarrier[state.index()], state.phase());
-    uint32_t ordinal = 0;
-    if (loc.laneIdx == 0)
-      ordinal = atomicFetchAdd<uint32_t, scopeDevice>(&params.workspace.control->nextTask, 1u, memoryOrderRelaxed);
-    ordinal = __shfl_sync(0xffffffff, ordinal, 0);
-    if (loc.laneIdx < ClusterSize) hal::publishTask<ClusterSize>(queue, state.index(), ordinal, loc.laneIdx);
-    __syncwarp();
-    // Publish the first out-of-range ticket so every consumer in the cluster stops.
-    if (ordinal >= uint32_t(nTasks)) break;
-    ++state;
+// Tile-group coordinates are only used during resolution. Keep the ordinal for tracing and termination.
+struct TaskDescriptor {
+  uint32_t ordinal;
+  int tileIdx;
+  uint32_t mTileIdx : 30;
+  uint32_t isFc1 : 1;
+  uint32_t weightEvictNormal : 1;
+  int16_t expertIdx;
+  int16_t numTokens;
+
+  MSCCLPP_DEVICE_INLINE static TaskDescriptor make(uint32_t ordinal, const Task& task) {
+    return {ordinal,
+            task.tileIdx,
+            uint32_t(task.mTileIdx),
+            task.isFc1,
+            task.tokenTile.weightEvictNormal(),
+            task.tokenTile.expertIdx,
+            task.tokenTile.numTokens};
   }
-}
+
+  MSCCLPP_DEVICE_INLINE Task task() const {
+    return {bool(isFc1), tileIdx, int(mTileIdx), TokenTile::make(expertIdx, numTokens, 0, 0, weightEvictNormal)};
+  }
+};
+static_assert(sizeof(TaskDescriptor) == sizeof(uint4));
 
 template <class KernelParams>
 struct TaskScheduler {
@@ -203,20 +208,27 @@ struct TaskScheduler {
         numTasks(nTasks),
         nextId(clusterIdx) {}
 
-  MSCCLPP_DEVICE_INLINE bool nextTaskId(int& id) {
+  MSCCLPP_DEVICE_INLINE bool nextPrefetchedTask(int& id, Task& task) {
     // Clusters with no initial work have no scheduler warp publishing to their queue.
     if (nextId >= numTasks) return false;
     if constexpr (KernelParams::Collective::DynamicScheduling) {
       const auto& queue = storage.dispatch.taskQueue;
       hal::stageWait(&queue.barriers.fullBarrier[state.index()], state.phase());
-      nextId = queue.ordinals[state.index()];
+      const auto descriptor = mscclpp::bit_cast<TaskDescriptor>(queue.descriptors[state.index()]);
       ++state;
-      if (nextId >= numTasks) return false;
-      id = int(nextId);
+      if (descriptor.ordinal >= numTasks) return false;
+      id = int(descriptor.ordinal);
+      task = descriptor.task();
     } else {
       id = int(nextId);
       nextId += gridDim.x / KernelParams::Tiles::ClusterSize;
     }
+    return true;
+  }
+
+  MSCCLPP_DEVICE_INLINE bool nextTask(int& id, Task& task, int numTokens = 0) {
+    if (!nextPrefetchedTask(id, task)) return false;
+    if constexpr (!KernelParams::Collective::DynamicScheduling) task = taskAt(id, numTokens);
     return true;
   }
 
@@ -249,6 +261,30 @@ struct TaskScheduler {
   uint32_t nextId;
   hal::TaskQueue::PipelineState state;
 };
+
+template <class KernelParams, class Storage>
+MSCCLPP_DEVICE_INLINE void runTaskScheduler(const KernelParams& params, Storage& storage,
+                                            const KernelThreadLocation& loc, int nTasks) {
+  constexpr int ClusterSize = KernelParams::Tiles::ClusterSize;
+  if (loc.ctaIdx != 0 || loc.clusterIdx >= nTasks) return;
+  const TaskScheduler scheduler(params, storage, loc.clusterIdx, nTasks, params.workspace.control->numTokenTiles,
+                                params.config.numExperts / params.config.worldSize);
+  auto& queue = storage.dispatch.taskQueue;
+  auto state = hal::producerStartState<hal::TaskQueue>();
+  while (true) {
+    hal::stageWait(&queue.barriers.emptyBarrier[state.index()], state.phase());
+    uint32_t ordinal = 0;
+    if (loc.laneIdx == 0)
+      ordinal = atomicFetchAdd<uint32_t, scopeDevice>(&params.workspace.control->nextTask, 1u, memoryOrderRelaxed);
+    ordinal = __shfl_sync(0xffffffff, ordinal, 0);
+    const Task task = ordinal < uint32_t(nTasks) ? scheduler.taskAt(int(ordinal)) : Task{};
+    const auto descriptor = mscclpp::bit_cast<uint4>(TaskDescriptor::make(ordinal, task));
+    if (loc.laneIdx < ClusterSize) hal::publishTask<ClusterSize>(queue, state.index(), descriptor, loc.laneIdx);
+    __syncwarp();
+    if (ordinal >= uint32_t(nTasks)) break;
+    ++state;
+  }
+}
 
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE int numTaskKTiles(const KernelParams&, const Task& task, int hidden, int intermediate) {

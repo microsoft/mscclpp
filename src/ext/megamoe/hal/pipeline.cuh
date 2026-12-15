@@ -45,7 +45,7 @@ struct TaskQueue {
   static constexpr int Stages = 2;
   using PipelineState = StageState<Stages>;
   StageStorage<Stages> barriers;
-  uint32_t ordinals[Stages];
+  uint4 descriptors[Stages];
 };
 
 template <class Pipeline>
@@ -109,23 +109,24 @@ MSCCLPP_DEVICE_INLINE void stageArriveLeader(const uint64_t* bar) {
 }
 
 template <int ClusterSize>
-MSCCLPP_DEVICE_INLINE void publishTask(TaskQueue& queue, int slot, uint32_t ordinal, uint32_t cta) {
+MSCCLPP_DEVICE_INLINE void publishTask(TaskQueue& queue, int slot, uint4 descriptor, uint32_t cta) {
   const uint32_t bar = static_cast<uint32_t>(__cvta_generic_to_shared(&queue.barriers.fullBarrier[slot]));
   if constexpr (ClusterSize == 1) {
-    queue.ordinals[slot] = ordinal;
+    queue.descriptors[slot] = descriptor;
     scal::cuda::sm100::mbar_arrive_cta(bar);
   } else {
     static_assert(ClusterSize == 2);
-    const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&queue.ordinals[slot]));
-    scal::cuda::sm100::mbar_arrive_tx_peer(bar, cta, sizeof(ordinal), 1u);
+    const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&queue.descriptors[slot]));
+    scal::cuda::sm100::mbar_arrive_tx_peer(bar, cta, sizeof(descriptor), 1u);
     asm volatile(
         "{\n\t"
         ".reg .b32 remote_dst, remote_bar;\n\t"
         "mapa.shared::cluster.u32 remote_dst, %0, %2;\n\t"
         "mapa.shared::cluster.u32 remote_bar, %1, %2;\n\t"
-        "st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.b32 [remote_dst], %3, [remote_bar];\n\t"
+        "st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [remote_dst], {%3,%4,%5,%6}, "
+        "[remote_bar];\n\t"
         "}" ::"r"(dst),
-        "r"(bar), "r"(cta), "r"(ordinal)
+        "r"(bar), "r"(cta), "r"(descriptor.x), "r"(descriptor.y), "r"(descriptor.z), "r"(descriptor.w)
         : "memory");
   }
 }
