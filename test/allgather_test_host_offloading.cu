@@ -188,7 +188,6 @@ std::unordered_map<std::string, std::string> parseArgs(int argc, char* argv[]) {
 }
 
 int main(int argc, char* argv[]) {
-  // sleep(10);
   MPI_Init(&argc, &argv);
   auto parsedArgs = parseArgs(argc, argv);
 
@@ -227,7 +226,6 @@ int main(int argc, char* argv[]) {
   if (rank == 0) printf("Setting up the connection in MSCCL++\n");
 
   MyProxyService proxyService(comm, data_d, dataSize);
-  // setupProxyService(comm, proxyService, data_d, dataSize);
 
   if (rank == 0) printf("Launching MSCCL++ proxy threads\n");
   proxyService.start();

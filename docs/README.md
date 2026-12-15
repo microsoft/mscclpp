@@ -1,27 +1,31 @@
 ## How to build docs
 
-1. Install `doxygen`.
+Run all commands below from the `docs/` directory.
 
-    ```bash
-    $ sudo apt-get install doxygen graphviz
-    ```
+1. Install `doxygen` and `graphviz`:
 
-2. Install Python packages below. If you install them on the user's local, you need to include `~/.local/bin` to `$PATH` (to use `sphinx-build`).
+   ```bash
+   sudo apt-get install doxygen graphviz
+   ```
 
-    ```bash
-    $ sudo python3 -m pip install -r ./requirements.txt
-    ```
+2. Create a Python virtual environment and install the documentation dependencies:
 
-3. Create Doxygen documents.
+   ```bash
+   python3 -m venv .venv
+   source .venv/bin/activate
+   python3 -m pip install -r ./requirements.txt
+   ```
 
-    ```bash
-    $ doxygen
-    ```
+3. Generate Doxygen XML:
 
-4. Create Sphinx documents.
+   ```bash
+   doxygen
+   ```
 
-    ```bash
-    $ make html
-    ```
+4. Build the Sphinx HTML documentation (`make html` also generates `python/mscclpp/_version.py` via `setuptools-scm`):
 
-5. Done. The HTML files will be on `_build/` directory.
+   ```bash
+   make html
+   ```
+
+5. The built HTML files are written to `_build/html/`.
