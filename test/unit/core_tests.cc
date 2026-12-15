@@ -79,6 +79,13 @@ TEST(GpuImmediateProtocolTest, AcknowledgmentWindowAndWrap) {
   EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 10, 5, 9, next));
   EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 6, 9, 5, next));
   EXPECT_FALSE(Handle::decodeAcknowledgment(Handle::acknowledgmentTag | 6, 5, 5 + Handle::compactWindow + 1, next));
+
+  EXPECT_EQ(Handle::commandWindow, Handle::compactWindow);
+  EXPECT_FALSE(Handle::shouldAcknowledgeProgress(5, 5, true));
+  EXPECT_FALSE(Handle::shouldAcknowledgeProgress(5, 5, false));
+  EXPECT_TRUE(Handle::shouldAcknowledgeProgress(6, 5, false));
+  EXPECT_FALSE(Handle::shouldAcknowledgeProgress(5 + Handle::acknowledgmentCreditBatch - 1, 5, true));
+  EXPECT_TRUE(Handle::shouldAcknowledgeProgress(5 + Handle::acknowledgmentCreditBatch, 5, true));
 }
 
 TEST(GpuImmediateProtocolTest, SendCqPublishBatchAndBackpressure) {

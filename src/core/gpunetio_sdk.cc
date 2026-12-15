@@ -45,7 +45,7 @@ GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
   CudaDeviceGuard guard(gpuId_);
   sdkCall([&] {
     sdkQp_ = std::make_unique<detail::SdkQueuePair>(ibCtx.getPd(), gpuId_, port_, gidIndex_, true);
-    sdkConsistencyQp_ = std::make_unique<detail::SdkQueuePair>(ibCtx.getPd(), gpuId_, port_, gidIndex_, false);
+    sdkConsistencyQp_ = std::make_unique<detail::SdkQueuePair>(ibCtx.getPd(), gpuId_, port_, gidIndex_, true);
   });
   const auto local = sdkQp_->peer();
   info_.qpn = local.qpn;
