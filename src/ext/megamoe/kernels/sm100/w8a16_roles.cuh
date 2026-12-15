@@ -102,7 +102,6 @@ MSCCLPP_DEVICE_INLINE void transformWeights(
 #pragma unroll 1
   for (int k = 0; k < kTiles; ++k) {
     load.consumerWait(loadState);
-    transformed.producerAcquire(transformState);
     const int stage = loadState.index();
     uint4 raw[8];
 #pragma unroll
@@ -131,6 +130,7 @@ MSCCLPP_DEVICE_INLINE void transformWeights(
         }
       }
     }
+    transformed.producerAcquire(transformState);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       scal::cuda::sm100::tmem_store_32x32b<8>(w8WeightAddress(weightBase, transformState.index(), i, lane),
