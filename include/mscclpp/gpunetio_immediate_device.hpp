@@ -32,17 +32,24 @@ MSCCLPP_DEVICE_INLINE void immediateRequire(bool condition, const char* message)
 }
 #endif
 
-struct alignas(64) ImmediateCommand {
+struct alignas(32) ImmediateCommand {
   uint64_t sequence;
   uint64_t target;
   uint64_t delta;
   uint32_t key;
 };
 
+static constexpr uint32_t immediateCommandWireBytes = 28;
+static_assert(offsetof(ImmediateCommand, sequence) == 0);
+static_assert(offsetof(ImmediateCommand, target) == 8);
+static_assert(offsetof(ImmediateCommand, delta) == 16);
+static_assert(offsetof(ImmediateCommand, key) == 24);
+static_assert(sizeof(ImmediateCommand) == 32);
+
 struct alignas(64) ImmediateMailbox {
+  static constexpr uint64_t commandWindow = 64;
   uint64_t token;
-  ImmediateCommand receive;
-  ImmediateCommand transmit;
+  ImmediateCommand receive[commandWindow];
   uint64_t transmitted;
   uint64_t received;
   uint64_t acknowledged;
@@ -50,8 +57,10 @@ struct alignas(64) ImmediateMailbox {
   uint64_t transmitTarget;
   uint64_t receiveTarget;
   uint64_t acknowledgmentSent;
+  uint64_t dmaVerifiedCi;
   uint32_t transmitKey;
 };
+static_assert(sizeof(ImmediateMailbox) % sizeof(uint64_t) == 0);
 
 struct ImmediateRegion {
   uint64_t address;
@@ -76,7 +85,16 @@ struct GpuNetIoImmediateDeviceHandle {
   static constexpr uint32_t commandTag = 0x80000000;
   static constexpr uint32_t acknowledgmentTag = 0x40000000;
   static constexpr uint32_t compactTag = 0xc0000000;
-  static constexpr uint64_t compactWindow = 64;
+  static constexpr uint64_t compactWindow = ImmediateMailbox::commandWindow;
+  static constexpr uint64_t commandWindow = ImmediateMailbox::commandWindow;
+  static constexpr uint64_t acknowledgmentCreditBatch = commandWindow / 2;
+
+  MSCCLPP_HOST_DEVICE_INLINE static bool shouldAcknowledgeProgress(uint64_t received, uint64_t acknowledgmentSent,
+                                                                   bool deferAcknowledgments) {
+    if (received == acknowledgmentSent) return false;
+    if (!deferAcknowledgments) return true;
+    return received - acknowledgmentSent >= acknowledgmentCreditBatch;
+  }
 
   MSCCLPP_HOST_DEVICE_INLINE static bool decodeAcknowledgment(uint32_t immediate, uint64_t acknowledged,
                                                               uint64_t transmitted, uint64_t& next) {
@@ -192,10 +210,32 @@ struct GpuNetIoImmediateDeviceHandle {
     publishReceives(q);
   }
 
-  __device__ __noinline__ void completeReceiveDma() {
+  MSCCLPP_DEVICE_INLINE void completeReceiveDma() {
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(consistencyQp);
     const auto index = doca_gpu_dev_verbs_reserve_wq_slots<sharing, DOCA_GPUNETIO_VERBS_QP_SQ, false>(q, 1);
-    doca_gpu_dev_verbs_wqe_prepare_dump(q, doca_gpu_dev_verbs_get_wqe_ptr(q, index), static_cast<uint16_t>(index),
+    auto* globalWqe = doca_gpu_dev_verbs_get_wqe_ptr(q, index);
+#if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
+    const uint32_t slot = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+    if (slot < 32) {
+      static_assert(sizeof(GpuNetIoWqeSlot) == sizeof(doca_gpu_dev_verbs_wqe));
+      __shared__ GpuNetIoWqeSlot slots[32];
+      auto* staged = reinterpret_cast<doca_gpu_dev_verbs_wqe*>(slots[slot].storage);
+      doca_gpu_dev_verbs_wqe_prepare_dump(q, staged, static_cast<uint16_t>(index),
+                                          DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE, scratch.addr, key(scratch.key), 1);
+      auto* d = reinterpret_cast<uint64_t*>(globalWqe);
+      auto* s = reinterpret_cast<uint64_t*>(staged);
+      for (int segment = 0; segment < 4; segment += 2) doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
+      asm volatile("" ::: "memory");
+      doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
+      bulkFence();
+      doca_gpu_dev_verbs_submit_bf<sharing, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>(q, index + 1, staged);
+      bulkStoreCommit();
+      flushQp(q, 100000000);
+      bulkStoreWaitSource();
+      return;
+    }
+#endif
+    doca_gpu_dev_verbs_wqe_prepare_dump(q, globalWqe, static_cast<uint16_t>(index),
                                         DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE, scratch.addr, key(scratch.key), 1);
     doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
     asm volatile("" ::: "memory");
@@ -204,12 +244,30 @@ struct GpuNetIoImmediateDeviceHandle {
     flushQp(q, 100000000);
   }
 
+  MSCCLPP_DEVICE_INLINE void ensureReceiveDmaVisible(doca_gpu_dev_verbs_qp* q, uint64_t ticket,
+                                                     ImmediateMailbox* state) {
+    if (__builtin_expect(ticket < state->dmaVerifiedCi, 0)) return;
+    auto* entries = reinterpret_cast<mlx5_cqe64*>(q->cq_rq.cqe_daddr);
+    const uint32_t cqeNum = q->cq_rq.cqe_num;
+    const uint32_t cqeMask = q->cq_rq.cqe_mask;
+    uint64_t scan = ticket + 1;
+    const uint64_t limit = ticket + commandWindow;
+    while (scan < limit) {
+      auto* nextEntry = entries + (scan & cqeMask);
+      const uint8_t nextOpOwn = loadAcquireSysGlobal(&nextEntry->op_own);
+      if ((nextOpOwn & MLX5_CQE_OWNER_MASK) != static_cast<uint8_t>((scan & cqeNum) != 0)) break;
+      ++scan;
+    }
+    completeReceiveDma();
+    state->dmaVerifiedCi = scan;
+  }
+
   MSCCLPP_DEVICE_INLINE ImmediateMailbox* mailbox() const {
     immediateRequire(localControl.addr != 0 && remoteControl.addr != 0, "Immediate control mailbox is unbound");
     return reinterpret_cast<ImmediateMailbox*>(localControl.addr);
   }
 
-  __device__ __noinline__ void sendAcknowledgment(ImmediateMailbox* state) {
+  MSCCLPP_DEVICE_INLINE void sendAcknowledgment(ImmediateMailbox* state) {
     write<ControlOwner::Exclusive>(remoteControl, 0, scratch, 0, 0, true,
                                    acknowledgmentTag | static_cast<uint32_t>(state->received & sequenceMask));
     state->acknowledgmentSent = state->received;
@@ -221,24 +279,28 @@ struct GpuNetIoImmediateDeviceHandle {
 
   MSCCLPP_DEVICE_INLINE void acknowledgeReceived() { acknowledgeReceived(mailbox()); }
 
-  MSCCLPP_DEVICE_INLINE void applyAccumulation(uint64_t target, uint64_t delta, uint64_t sequence,
-                                               bool acknowledge = true) {
+  MSCCLPP_DEVICE_INLINE void applyAccumulation(ImmediateMailbox* state, uint64_t target, uint64_t delta,
+                                               uint64_t sequence) {
     cuda::atomic_ref<uint64_t, cuda::thread_scope_system> value(*reinterpret_cast<uint64_t*>(target));
     value.fetch_add(delta, cuda::memory_order_release);
-    mailbox()->received = sequence;
-    if (acknowledge) acknowledgeReceived();
+    state->received = sequence;
+    if (__builtin_expect(
+            shouldAcknowledgeProgress(state->received, state->acknowledgmentSent, deferCompactAcknowledgments), 0)) {
+      sendAcknowledgment(state);
+    }
   }
 
-  __device__ __noinline__ void receiveCommand(uint32_t immediate) {
+  __device__ __noinline__ void receiveCommand(doca_gpu_dev_verbs_qp* q, uint64_t ticket, uint32_t immediate) {
     auto* state = mailbox();
     // Command metadata is DMA-written even with Implicit payload visibility; keep its visibility conservative.
-    completeReceiveDma();
-    auto* command = &state->receive;
+    ensureReceiveDmaVisible(q, ticket, state);
+    const uint64_t expectedSequence = state->received + 1;
+    auto* command = &state->receive[expectedSequence & (commandWindow - 1)];
     const uint64_t sequence = doca_gpu_dev_verbs_load_relaxed_sys_global(&command->sequence);
     const uint64_t target = doca_gpu_dev_verbs_load_relaxed_sys_global(&command->target);
     const uint64_t delta = doca_gpu_dev_verbs_load_relaxed_sys_global(&command->delta);
     const uint32_t targetKey = doca_gpu_dev_verbs_load_relaxed_sys_global(&command->key);
-    immediateRequire(state->received != UINT64_MAX && sequence == state->received + 1 &&
+    immediateRequire(state->received != UINT64_MAX && sequence == expectedSequence &&
                          (immediate & sequenceMask) == (sequence & sequenceMask) && target % sizeof(uint64_t) == 0,
                      "Immediate accumulation command sequence/alignment mismatch");
     bool allowed = false;
@@ -252,19 +314,20 @@ struct GpuNetIoImmediateDeviceHandle {
     }
     immediateRequire(allowed, "Immediate accumulation target is not registered");
     if (delta == 1) state->receiveTarget = target;
-    applyAccumulation(target, delta, sequence);
+    applyAccumulation(state, target, delta, sequence);
   }
 
-  __device__ __noinline__ void consumeNonSignalCqe(uint32_t immediate, uint32_t tag) {
+  __device__ __noinline__ void consumeNonSignalCqe(doca_gpu_dev_verbs_qp* q, uint64_t ticket, uint32_t immediate,
+                                                   uint32_t tag) {
     auto* state = mailbox();
     if (tag == commandTag) {
-      receiveCommand(immediate);
+      receiveCommand(q, ticket, immediate);
     } else if (tag == compactTag) {
       immediateRequire(state->receiveTarget != 0 && state->received != UINT64_MAX &&
                            (immediate & sequenceMask) == ((state->received + 1) & sequenceMask),
                        "Immediate compact accumulation sequence/binding mismatch");
-      if (!implicitVisibility) completeReceiveDma();
-      applyAccumulation(state->receiveTarget, 1, state->received + 1, !deferCompactAcknowledgments);
+      if (!implicitVisibility) ensureReceiveDmaVisible(q, ticket, state);
+      applyAccumulation(state, state->receiveTarget, 1, state->received + 1);
     } else {
       immediateRequire(tag == acknowledgmentTag, "Immediate receive sequence mismatch");
       uint64_t acknowledged = 0;
@@ -274,8 +337,8 @@ struct GpuNetIoImmediateDeviceHandle {
     }
   }
 
-  MSCCLPP_DEVICE_INLINE bool consumeReceiveCqe(doca_gpu_dev_verbs_qp* q, mlx5_cqe64* entry, uint8_t opOwn,
-                                               bool directConsumeSignal) {
+  MSCCLPP_DEVICE_INLINE bool consumeReceiveCqe(doca_gpu_dev_verbs_qp* q, uint64_t ticket, mlx5_cqe64* entry,
+                                               uint8_t opOwn, bool directConsumeSignal) {
     const auto opcode = opOwn >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
     immediateRequire(opcode == MLX5_CQE_RESP_WR_IMM, "Immediate receive opcode mismatch");
     const auto immediate =
@@ -284,21 +347,21 @@ struct GpuNetIoImmediateDeviceHandle {
     if (__builtin_expect((q->cq_rq.cqe_ci & (batch - 1)) == 0, 0)) publishReceives(q);
     const auto tag = immediate & ~sequenceMask;
     if (__builtin_expect(tag == 0, 1)) {
+      auto* state = mailbox();
       if (directConsumeSignal) {
         const uint64_t nextCounter = counters[0] + 1;
         immediateRequire(immediate == (nextCounter & sequenceMask), "Immediate receive sequence mismatch");
-        if (!implicitVisibility) completeReceiveDma();
+        if (!implicitVisibility) ensureReceiveDmaVisible(q, ticket, state);
         counters[0] = nextCounter;
         return true;
       }
-      auto* state = mailbox();
       immediateRequire(immediate == ((counters[0] + state->pendingSignals + 1) & sequenceMask),
                        "Immediate receive sequence mismatch");
-      if (!implicitVisibility) completeReceiveDma();
+      if (!implicitVisibility) ensureReceiveDmaVisible(q, ticket, state);
       ++state->pendingSignals;
       return true;
     }
-    consumeNonSignalCqe(immediate, tag);
+    consumeNonSignalCqe(q, ticket, immediate, tag);
     return false;
   }
 
@@ -315,7 +378,7 @@ struct GpuNetIoImmediateDeviceHandle {
     const uint8_t opcode = opOwn >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
     immediateRequire(opcode != MLX5_CQE_RESP_ERR && opcode != MLX5_CQE_INVALID, "Immediate receive CQ error");
     q->cq_rq.cqe_ci = ticket + 1;
-    consumeReceiveCqe(q, entry, opOwn, /*directConsumeSignal=*/false);
+    consumeReceiveCqe(q, ticket, entry, opOwn, /*directConsumeSignal=*/false);
     return true;
   }
 
@@ -338,7 +401,7 @@ struct GpuNetIoImmediateDeviceHandle {
     const uint8_t opcode = opOwn >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
     immediateRequire(opcode != MLX5_CQE_RESP_ERR && opcode != MLX5_CQE_INVALID, "Immediate receive CQ error");
     q->cq_rq.cqe_ci = ticket + 1;
-    return consumeReceiveCqe(q, entry, opOwn, /*directConsumeSignal=*/true);
+    return consumeReceiveCqe(q, ticket, entry, opOwn, /*directConsumeSignal=*/true);
   }
 
   MSCCLPP_DEVICE_INLINE void wait(int64_t maxSpinCount = 100000000) {
@@ -367,7 +430,7 @@ struct GpuNetIoImmediateDeviceHandle {
       const uint8_t opcode = opOwn >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
       immediateRequire(opcode != MLX5_CQE_RESP_ERR && opcode != MLX5_CQE_INVALID, "Immediate receive CQ error");
       q->cq_rq.cqe_ci = ticket + 1;
-      if (__builtin_expect(consumeReceiveCqe(q, entry, opOwn, /*directConsumeSignal=*/true), 1)) return;
+      if (__builtin_expect(consumeReceiveCqe(q, ticket, entry, opOwn, /*directConsumeSignal=*/true), 1)) return;
       acknowledgeReceived(state);
     }
   }
@@ -458,7 +521,7 @@ struct GpuNetIoImmediateDeviceHandle {
       }
     }
 #endif
-    doca_gpu_dev_verbs_wqe localWqe;
+    alignas(16) doca_gpu_dev_verbs_wqe localWqe;
     prepare(q, &localWqe, index, dst.addr + dstOffset, dst.key, src.addr + srcOffset, src.key, bytes, notify, sequence);
     auto* d = reinterpret_cast<uint64_t*>(globalWqe);
     auto* s = reinterpret_cast<uint64_t*>(&localWqe);
@@ -476,13 +539,8 @@ struct GpuNetIoImmediateDeviceHandle {
                                            bool notify, int64_t maxSpinCount = 100000000) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
     acknowledgeReceived();
-    [[maybe_unused]] bool bfPending = false;
-    if (notify && size > 4096) {
-      write<Mode, /*WaitBlueFlameSource=*/true>(dst, dstOffset, src, srcOffset, size, /*notify=*/false);
-      bfPending = write<Mode, /*WaitBlueFlameSource=*/false>(remoteControl, 0, scratch, 0, 0, /*notify=*/true);
-    } else {
-      bfPending = write<Mode, /*WaitBlueFlameSource=*/false>(dst, dstOffset, src, srcOffset, size, notify);
-    }
+    [[maybe_unused]] const bool bfPending =
+        write<Mode, /*WaitBlueFlameSource=*/false>(dst, dstOffset, src, srcOffset, size, notify);
     flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
     if (bfPending) bulkStoreWaitSource();
@@ -495,17 +553,76 @@ struct GpuNetIoImmediateDeviceHandle {
            state->transmitKey == dst.key;
   }
 
-  MSCCLPP_DEVICE_INLINE void reserveAccumulate(const GpuNetIoMemoryDeviceHandle& dst, uint64_t offset, int64_t delta,
+  MSCCLPP_DEVICE_INLINE static void prepareInlineCommand(doca_gpu_dev_verbs_qp* q, doca_gpu_dev_verbs_wqe* wqe,
+                                                         uint64_t index, uint64_t destination, uint32_t destinationKey,
+                                                         const ImmediateCommand& command, uint32_t immediate) {
+    doca_gpu_dev_verbs_prepare_inl_rdma_write_wqe_header(q, wqe, static_cast<uint16_t>(index),
+                                                         DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE, destination,
+                                                         key(destinationKey), immediateCommandWireBytes);
+    auto* data = reinterpret_cast<uint32_t*>(wqe) + 8;
+    data[0] = doca_gpu_dev_verbs_bswap32(immediateCommandWireBytes | MLX5_INLINE_SEG);
+    data[1] = static_cast<uint32_t>(command.sequence);
+    data[2] = static_cast<uint32_t>(command.sequence >> 32);
+    data[3] = static_cast<uint32_t>(command.target);
+    data[4] = static_cast<uint32_t>(command.target >> 32);
+    data[5] = static_cast<uint32_t>(command.delta);
+    data[6] = static_cast<uint32_t>(command.delta >> 32);
+    data[7] = command.key;
+    auto* control = reinterpret_cast<doca_gpu_dev_verbs_wqe_ctrl_seg*>(&wqe->dseg0);
+    asm volatile("" ::: "memory");
+    control->opmod_idx_opcode = doca_gpu_dev_verbs_bswap32(
+        (static_cast<uint32_t>(static_cast<uint16_t>(index)) << DOCA_GPUNETIO_VERBS_WQE_IDX_SHIFT) |
+        DOCA_GPUNETIO_MLX5_OPCODE_RDMA_WRITE_IMM);
+    control->imm = doca_gpu_dev_verbs_bswap32(immediate);
+  }
+
+  template <auto Mode>
+  MSCCLPP_DEVICE_INLINE void writeInlineCommand(uint64_t dstOffset, const ImmediateCommand& command,
+                                                uint32_t immediate) {
+    static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
+    auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
+    const uint64_t sqLimit = sendSqBackpressureLimit(q->sq_wqe_num, q->cq_sq.cqe_num);
+    if (q->sq_rsvd_index - q->cq_sq.cqe_ci >= sqLimit) flushQp(q, 100000000, /*forcePublish=*/true);
+    const auto index = doca_gpu_dev_verbs_reserve_wq_slots<sharing, DOCA_GPUNETIO_VERBS_QP_SQ, false>(q, 1);
+    auto* globalWqe = doca_gpu_dev_verbs_get_wqe_ptr(q, index);
+#if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
+    const uint32_t slot = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+    if (slot < 32) {
+      static_assert(sizeof(GpuNetIoWqeSlot) == sizeof(doca_gpu_dev_verbs_wqe));
+      __shared__ GpuNetIoWqeSlot slots[32];
+      auto* staged = reinterpret_cast<doca_gpu_dev_verbs_wqe*>(slots[slot].storage);
+      prepareInlineCommand(q, staged, index, remoteControl.addr + dstOffset, remoteControl.key, command, immediate);
+      auto* d = reinterpret_cast<uint64_t*>(globalWqe);
+      auto* s = reinterpret_cast<uint64_t*>(staged);
+      for (int segment = 0; segment < 8; segment += 2) doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
+      asm volatile("" ::: "memory");
+      doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
+      bulkFence();
+      doca_gpu_dev_verbs_submit_bf<sharing, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>(q, index + 1, staged);
+      bulkStoreCommit();
+      bulkStoreWaitSource();
+      return;
+    }
+#endif
+    alignas(16) doca_gpu_dev_verbs_wqe localWqe;
+    prepareInlineCommand(q, &localWqe, index, remoteControl.addr + dstOffset, remoteControl.key, command, immediate);
+    auto* d = reinterpret_cast<uint64_t*>(globalWqe);
+    auto* s = reinterpret_cast<uint64_t*>(&localWqe);
+    for (int segment = 0; segment < 8; segment += 2) doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
+    asm volatile("" ::: "memory");
+    doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
+    doca_gpu_dev_verbs_submit_db<sharing, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT,
+                                 DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
+  }
+
+  MSCCLPP_DEVICE_INLINE void reserveAccumulate(const GpuNetIoMemoryDeviceHandle&, uint64_t, int64_t,
                                                int64_t maxSpinCount = 100000000) {
     auto* state = mailbox();
-    const bool compact = useCompact(dst, offset, delta);
     int64_t spins = 0;
-    while (compact ? state->transmitted - state->acknowledged >= compactWindow
-                   : state->acknowledged != state->transmitted) {
+    while (state->transmitted - state->acknowledged >= commandWindow) {
       progress();
       immediateRequire(maxSpinCount < 0 || ++spins != maxSpinCount, "Immediate accumulation acknowledgment timeout");
     }
-    if (!compact && state->transmitted != 0) flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
     immediateRequire(state->transmitted != UINT64_MAX, "Immediate accumulation sequence exhausted");
   }
 
@@ -525,14 +642,11 @@ struct GpuNetIoImmediateDeviceHandle {
       submitCompact<Mode>(remoteControl, 0, scratch, 0, 0);
       return;
     }
-    auto* command = &state->transmit;
-    command->sequence = ++state->transmitted;
-    command->target = dst.addr + offset;
-    command->delta = static_cast<uint64_t>(delta);
-    command->key = dst.key;
-    __threadfence_system();
-    write<Mode>(remoteControl, offsetof(ImmediateMailbox, receive), localControl, offsetof(ImmediateMailbox, transmit),
-                sizeof(ImmediateCommand), true, commandTag | static_cast<uint32_t>(state->transmitted & sequenceMask));
+    const uint64_t sequence = ++state->transmitted;
+    const ImmediateCommand command{sequence, dst.addr + offset, static_cast<uint64_t>(delta), dst.key};
+    const uint64_t dstOffset =
+        offsetof(ImmediateMailbox, receive) + (sequence & (commandWindow - 1)) * sizeof(ImmediateCommand);
+    writeInlineCommand<Mode>(dstOffset, command, commandTag | static_cast<uint32_t>(sequence & sequenceMask));
     if (delta == 1) {
       state->transmitTarget = dst.addr + offset;
       state->transmitKey = dst.key;

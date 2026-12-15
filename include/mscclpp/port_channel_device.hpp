@@ -707,7 +707,7 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
     putWithSignalAndFlush<Mode>(offset, offset, size);
   }
   /// Add a signed delta modulo 2^64 to an aligned remote word using receiver-local GPU atomics.
-  /// General commands use one acknowledged slot; repeated +1 updates to its cached target use bounded credits.
+  /// General and compact commands share a bounded credit window with cumulative peer acknowledgments.
   /// Local flush() alone does not establish peer application. Keep both QP owners progressing.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void accumulate(uint64_t dstOffset, int64_t value) {
