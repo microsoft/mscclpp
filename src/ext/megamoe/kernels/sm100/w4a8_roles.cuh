@@ -180,12 +180,13 @@ MSCCLPP_DEVICE_INLINE void initW4A8StaticScaleStage(Storage& sharedStorage) {
     auto* sfbStage0 = reinterpret_cast<uint32_t*>(sharedStorage.tensors.smem_SFB);
     for (int i = threadIdx.x; i < SfbWordsPerStage; i += KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads)
       sfbStage0[i] = 0x7f7f7f7fU;
+    // Publish each CTA's scale writes before the leader can issue tcgen05.cp.
+    scal::cuda::sm100::fence_async_smem_cta();
     if constexpr (Types::Tiles::ClusterSize > 1) {
       hal::clusterSync();
     } else {
       __syncthreads();
     }
-    scal::cuda::sm100::fence_async_smem_cta();
   }
 }
 
