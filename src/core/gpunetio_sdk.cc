@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 #if defined(MSCCLPP_GPUNETIO_SDK)
+#include <infiniband/verbs.h>
+
 #include <cstring>
 #include <memory>
 #include <mscclpp/gpu_utils.hpp>

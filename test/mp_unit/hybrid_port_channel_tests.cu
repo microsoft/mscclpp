@@ -372,16 +372,14 @@ __global__ void kernelHybridMultiCtaWaveVerify(mscclpp::HybridPortChannelDeviceH
   auto& ch = handles[q];
   const int peer = 1 - rank;
   for (int iter = 0; iter < nIters; ++iter) {
-    const uint32_t sendSeed = static_cast<uint32_t>((rank << 20) ^ (q << 12) ^ (iter + 1));
-    const uint32_t recvSeed = static_cast<uint32_t>((peer << 20) ^ (q << 12) ^ (iter + 1));
     for (uint64_t i = lane; i < sz; i += blockDim.x) {
-      ch.localSrcData_[i] = hybridPatternByte(sendSeed, i);
+      ch.localSrcData_[i] = patternByte(rank, q, iter, i);
     }
     __syncthreads();
     ch.putBlock(recvOffset, 0, sz);
     ch.recvBlock(recvOffset, sz);
     for (uint64_t i = lane; i < sz; i += blockDim.x) {
-      if (ch.localDstData_[recvOffset + i] != hybridPatternByte(recvSeed, i)) {
+      if (ch.localDstData_[recvOffset + i] != patternByte(peer, q, iter, i)) {
         atomicAdd(errors, 1);
       }
     }
@@ -414,14 +412,26 @@ TEST(HybridPortChannelTest, IbConstructorValidationErrors) {
                      localSmallScratch, remoteSmallScratch);
 
   // Reject numSlots < 2 when thresholdBytes > 0.
-  EXPECT_THROW(mscclpp::HybridPortChannel(sem, remoteDataMem, localDataMem, remoteSmallScratch, localSmallScratch,
-                                          /*thresholdBytes=*/4096, /*numSlots=*/1),
-               mscclpp::Error);
+  bool threwSmallSlots = false;
+  try {
+    mscclpp::HybridPortChannel badSlots(sem, remoteDataMem, localDataMem, remoteSmallScratch, localSmallScratch,
+                                        /*thresholdBytes=*/4096, /*numSlots=*/1);
+    (void)badSlots;
+  } catch (const mscclpp::Error&) {
+    threwSmallSlots = true;
+  }
+  EXPECT_TRUE(threwSmallSlots);
 
   // Reject undersized scratch RegisteredMemory when thresholdBytes > 0.
-  EXPECT_THROW(mscclpp::HybridPortChannel(sem, remoteDataMem, localDataMem, remoteSmallScratch, localSmallScratch,
-                                          /*thresholdBytes=*/4096, /*numSlots=*/4),
-               mscclpp::Error);
+  bool threwSmallScratch = false;
+  try {
+    mscclpp::HybridPortChannel badScratch(sem, remoteDataMem, localDataMem, remoteSmallScratch, localSmallScratch,
+                                          /*thresholdBytes=*/4096, /*numSlots=*/4);
+    (void)badScratch;
+  } catch (const mscclpp::Error&) {
+    threwSmallScratch = true;
+  }
+  EXPECT_TRUE(threwSmallScratch);
 
   // Zero threshold allows empty scratch RegisteredMemory.
   mscclpp::HybridPortChannel bulkOnly(sem, remoteDataMem, localDataMem, mscclpp::RegisteredMemory{},

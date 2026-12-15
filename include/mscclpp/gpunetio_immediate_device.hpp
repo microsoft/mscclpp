@@ -490,9 +490,10 @@ struct GpuNetIoImmediateDeviceHandle {
                                                uint64_t sequence) {
     // Explicit global-space atomic avoids generic-space atom.add.release.sys PTX that trips
     // compute-sanitizer memcheck on sm_100 when inlined alongside __shared__ TMA staging.
-    uint64_t oldValue;
-    asm volatile("atom.release.sys.global.add.u64 %0, [%1], %2;" : "=l"(oldValue) : "l"(target), "l"(delta) : "memory");
-    (void)oldValue;
+    asm volatile("{\n\t.reg .u64 _unused;\n\tatom.release.sys.global.add.u64 _unused, [%0], %1;\n}"
+                 :
+                 : "l"(target), "l"(delta)
+                 : "memory");
     state->received = sequence;
     if (__builtin_expect(
             shouldAcknowledgeProgress(state->received, state->acknowledgmentSent, deferCompactAcknowledgments), 0)) {
