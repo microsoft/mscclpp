@@ -65,6 +65,7 @@ struct W8A16CollectiveTypesT {
   static constexpr bool BalancedTokenTiles = Local ? false : W8BalancedTokenTiles;
   static constexpr bool OffloadOutputStore = false;
   static constexpr bool SpreadClusterScheduling = Local ? false : W8SpreadClusterScheduling;
+  static constexpr bool DynamicScheduling = !Local && W8DynamicScheduling;
   static constexpr bool BulkReduceCombine = false;
   static constexpr bool WeightMxfp4 = false;
   static constexpr bool LocalExpert = Local;
@@ -98,6 +99,7 @@ struct W4A8CollectiveTypesT {
   static constexpr bool BalancedTokenTiles = BalancedTokenTiles_;
   static constexpr bool OffloadOutputStore = OffloadOutputStore_;
   static constexpr bool SpreadClusterScheduling = SpreadClusterScheduling_;
+  static constexpr bool DynamicScheduling = W4DynamicScheduling;
   static constexpr bool BulkReduceCombine = BulkReduceCombine_;
   static constexpr bool WeightMxfp4 = true;
   static constexpr bool LocalExpert = false;

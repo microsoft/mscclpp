@@ -956,7 +956,9 @@ def test_native_w4a8_expert_task_order_graph_reuse(
 
 
 @_JIT_ONLY
-@pytest.mark.parametrize("flag", ["expert_major_tasks", "cache_weights", "adaptive_cache_weights", "cluster_size"])
+@pytest.mark.parametrize(
+    "flag", ["expert_major_tasks", "cache_weights", "adaptive_cache_weights", "cluster_size", "dynamic_scheduling"]
+)
 def test_native_w4a8_optimization_flags_must_match_across_ranks(routing_runtime, flag):
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
@@ -981,10 +983,13 @@ def test_native_w4a8_optimization_flags_must_match_across_ranks(routing_runtime,
 
 
 @_JIT_ONLY
-@pytest.mark.parametrize("cluster_size,remaining_sms", [(1, 1), (1, 3), (2, 2), (2, 3)])
+@pytest.mark.parametrize(
+    "cluster_size,remaining_sms,dynamic",
+    [(1, 1, False), (1, 3, False), (2, 2, False), (2, 3, False), (1, 3, True), (2, 2, True)],
+)
 @pytest.mark.parametrize("adaptive_cache_weights", [False, True], ids=["static-cache", "adaptive-cache"])
 def test_native_w4a8_cluster_occupancy_and_fixed_graph_replay(
-    routing_runtime, cluster_size, remaining_sms, adaptive_cache_weights
+    routing_runtime, cluster_size, remaining_sms, dynamic, adaptive_cache_weights
 ):
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
@@ -994,6 +999,7 @@ def test_native_w4a8_cluster_occupancy_and_fixed_graph_replay(
     config = replace(config, sm_margin=sms - remaining_sms)
     policy = W4A8KernelConfig(
         cluster_size=cluster_size,
+        dynamic_scheduling=dynamic,
         load_stages=5,
         fixed_token_count=True,
         dispatch_chunk=2048,
@@ -1010,6 +1016,7 @@ def test_native_w4a8_cluster_occupancy_and_fixed_graph_replay(
         def check_cluster():
             assert context.cta_count == remaining_sms // cluster_size * cluster_size
             assert context.effective_kernel_config["cluster_size"] == cluster_size
+            assert context.effective_kernel_config["dynamic_scheduling"] is dynamic
 
         runtime.collective(check_cluster)
         storage = _buffers(runtime, context)

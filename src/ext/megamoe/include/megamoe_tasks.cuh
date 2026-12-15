@@ -159,39 +159,96 @@ MSCCLPP_DEVICE_INLINE bool shouldInterleaveTasks(int nTokenTiles, int nLocalExpe
          (nTokenTiles * TileN > max(InterleaveMinRowsPerExpert * nLocalExperts, 2 * TileLag * TileN));
 }
 
-struct TaskScheduler {
-  int numTokenTiles;
-  int numFc1Tiles;
-  int numFc2Tiles;
-  bool isInterleaved;
+template <class KernelParams, class Storage>
+MSCCLPP_DEVICE_INLINE void initTaskQueue(const KernelParams& params, Storage& storage, int warpIdx) {
+  using Types = typename KernelParams::Collective;
+  if constexpr (Types::DynamicScheduling) {
+    // Routing's resident-grid barrier publishes the reset before any cluster claims work.
+    if (blockIdx.x == 0 && threadIdx.x == 0) params.workspace.control->nextTask = 0;
+    if (warpIdx == Types::WarpSchedule::SchedulerWarp)
+      hal::stageInitPair(storage.dispatch.taskQueue.barriers, 1,
+                         Types::Accumulate::consumerArrivals(Types::EpilogueWarps));
+  }
+}
 
-  template <class KernelParams>
-  MSCCLPP_DEVICE_INLINE Task taskAt(const KernelParams& params, int taskOrdinal, int numTokens = 0) const {
+template <class KernelParams, class Storage>
+MSCCLPP_DEVICE_INLINE void runTaskScheduler(const KernelParams& params, Storage& storage,
+                                            const KernelThreadLocation& loc, int nTasks) {
+  constexpr int ClusterSize = KernelParams::Tiles::ClusterSize;
+  if (loc.ctaIdx != 0 || loc.clusterIdx >= nTasks) return;
+  auto& queue = storage.dispatch.taskQueue;
+  auto state = hal::producerStartState<hal::TaskQueue>();
+  while (true) {
+    hal::stageWait(&queue.barriers.emptyBarrier[state.index()], state.phase());
+    uint32_t ordinal = 0;
+    if (loc.laneIdx == 0)
+      ordinal = atomicFetchAdd<uint32_t, scopeDevice>(&params.workspace.control->nextTask, 1u, memoryOrderRelaxed);
+    ordinal = __shfl_sync(0xffffffff, ordinal, 0);
+    if (loc.laneIdx < ClusterSize) hal::publishTask<ClusterSize>(queue, state.index(), ordinal, loc.laneIdx);
+    __syncwarp();
+    // Publish the first out-of-range ticket so every consumer in the cluster stops.
+    if (ordinal >= uint32_t(nTasks)) break;
+    ++state;
+  }
+}
+
+template <class KernelParams>
+struct TaskScheduler {
+  MSCCLPP_DEVICE_INLINE TaskScheduler(const KernelParams& params, const typename KernelParams::SharedStorage& storage,
+                                      int clusterIdx, int nTasks, int nTokenTiles, int nLocalExperts)
+      : isInterleaved(shouldInterleaveTasks<KernelParams>(nTokenTiles, nLocalExperts)),
+        params(params),
+        storage(storage),
+        numTokenTiles(nTokenTiles),
+        numTasks(nTasks),
+        nextId(clusterIdx) {}
+
+  MSCCLPP_DEVICE_INLINE bool nextTaskId(int& id) {
+    // Clusters with no initial work have no scheduler warp publishing to their queue.
+    if (nextId >= numTasks) return false;
+    if constexpr (KernelParams::Collective::DynamicScheduling) {
+      const auto& queue = storage.dispatch.taskQueue;
+      hal::stageWait(&queue.barriers.fullBarrier[state.index()], state.phase());
+      nextId = queue.ordinals[state.index()];
+      ++state;
+      if (nextId >= numTasks) return false;
+      id = int(nextId);
+    } else {
+      id = int(nextId);
+      nextId += gridDim.x / KernelParams::Tiles::ClusterSize;
+    }
+    return true;
+  }
+
+  MSCCLPP_DEVICE_INLINE Task taskAt(int taskOrdinal, int numTokens = 0) const {
+    const int fc1Tiles = numFc1Tiles<KernelParams>(params.config.intermediate);
+    const int fc2Tiles = numFc2Tiles<KernelParams>(params.config.hidden);
     if constexpr (SupportsInterleavedSchedule<KernelParams>) {
       if (isInterleaved) {
         return resolveScheduledTask<LaggedInterleavedTaskSchedulePolicy<InterleaveTileLag<KernelParams>>>(
-            params, taskOrdinal, numTokenTiles, numFc1Tiles, numFc2Tiles, numTokens);
+            params, taskOrdinal, numTokenTiles, fc1Tiles, fc2Tiles, numTokens);
       }
     }
-    return resolveScheduledTask<SequentialTaskSchedulePolicy>(params, taskOrdinal, numTokenTiles, numFc1Tiles,
-                                                              numFc2Tiles, numTokens);
+    return resolveScheduledTask<SequentialTaskSchedulePolicy>(params, taskOrdinal, numTokenTiles, fc1Tiles, fc2Tiles,
+                                                              numTokens);
   }
+
+  MSCCLPP_DEVICE_INLINE void prefetchNext(Task& next, int numTokens = 0) const {
+    if constexpr (!KernelParams::Collective::DynamicScheduling) {
+      if (nextId < numTasks) next = taskAt(int(nextId), numTokens);
+    }
+  }
+
+  const bool isInterleaved;
+
+ private:
+  const KernelParams& params;
+  const typename KernelParams::SharedStorage& storage;
+  const int numTokenTiles;
+  const uint32_t numTasks;
+  uint32_t nextId;
+  hal::TaskQueue::PipelineState state;
 };
-
-template <class KernelParams>
-MSCCLPP_DEVICE_INLINE TaskScheduler makeTaskScheduler(int numTokenTiles, int numLocalExperts, int hidden,
-                                                      int intermediate) {
-  return TaskScheduler{numTokenTiles, numFc1Tiles<KernelParams>(intermediate), numFc2Tiles<KernelParams>(hidden),
-                       shouldInterleaveTasks<KernelParams>(numTokenTiles, numLocalExperts)};
-}
-
-template <class KernelParams>
-__device__ Task taskAt(const KernelParams& params, int taskOrdinal, int hidden, int intermediate, int numTokens = 0) {
-  const int numTiles = numTaskTokenTiles(params, numTokens);
-  const int numLocalExperts = params.config.numExperts / params.config.worldSize;
-  return makeTaskScheduler<KernelParams>(numTiles, numLocalExperts, hidden, intermediate)
-      .taskAt(params, taskOrdinal, numTokens);
-}
 
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE int numTaskKTiles(const KernelParams&, const Task& task, int hidden, int intermediate) {

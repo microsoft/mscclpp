@@ -39,6 +39,7 @@ _W4A8_OPTIONAL_CONFIG = (
     "offload_output_store",
     "spread_cluster_scheduling",
     "bulk_reduce_combine",
+    "dynamic_scheduling",
 )
 _W8A16_OPTIONAL_CONFIG = (
     "fixed_token_count",
@@ -48,6 +49,7 @@ _W8A16_OPTIONAL_CONFIG = (
     "balanced_token_tiles",
     "balanced_token_alignment",
     "spread_cluster_scheduling",
+    "dynamic_scheduling",
 )
 
 

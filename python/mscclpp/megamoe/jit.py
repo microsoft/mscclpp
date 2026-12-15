@@ -44,6 +44,7 @@ class W4A8KernelConfig:
     and at least four spare warps).
     ``spread_cluster_scheduling`` requests ``cudaClusterSchedulingPolicySpread``
     across GPCs at launch.
+    ``dynamic_scheduling`` lets each cluster claim routed GEMM tasks from a device-local counter.
     ``bulk_reduce_combine`` combines FC2 outputs in-place via BF16 TMA bulk-reduce
     stores using a 2-slot ring buffer instead of a separate FP32 combine pass
     (applies to W4A8 MXFP8 when ``not compute_only``, ``not combine_route_weights``,
@@ -74,6 +75,7 @@ class W4A8KernelConfig:
     spread_cluster_scheduling: bool = False
     bulk_reduce_combine: bool = False
     balanced_token_alignment: int | None = None
+    dynamic_scheduling: bool = False
 
     def __post_init__(self):
         if self.balanced_token_alignment is None:
@@ -112,6 +114,7 @@ class W4A8KernelConfig:
             "offload_output_store",
             "spread_cluster_scheduling",
             "bulk_reduce_combine",
+            "dynamic_scheduling",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be bool")
@@ -150,6 +153,7 @@ class W8A16KernelConfig:
     ``tile_n`` selects the N128 (default), N160, or N192 upper bound with runtime
     sub-tile row sizing. TMEM must satisfy ``accum_stages * tile_n + transform_stages * 64 <= 512``.
     ``balanced_token_alignment`` selects 16 or 32 rows (default 32) when ``balanced_token_tiles`` is enabled.
+    ``dynamic_scheduling`` lets each routed CTA pair claim work from a device-local counter.
     """
 
     tile_n: int = 128
@@ -165,6 +169,7 @@ class W8A16KernelConfig:
     balanced_token_tiles: bool = False
     spread_cluster_scheduling: bool = False
     balanced_token_alignment: int = 32
+    dynamic_scheduling: bool = False
 
     def __post_init__(self):
         allowed = (
@@ -192,6 +197,7 @@ class W8A16KernelConfig:
             "adaptive_cache_weights",
             "balanced_token_tiles",
             "spread_cluster_scheduling",
+            "dynamic_scheduling",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be bool")
@@ -268,6 +274,7 @@ def _compile_definitions(config):
             "offload_output_store": "OFFLOAD_OUTPUT_STORE",
             "spread_cluster_scheduling": "SPREAD_CLUSTER_SCHEDULING",
             "bulk_reduce_combine": "BULK_REDUCE_COMBINE",
+            "dynamic_scheduling": "DYNAMIC_SCHEDULING",
             "cluster_size": "CLUSTER_SIZE",
         }
         return [
@@ -292,6 +299,7 @@ def _compile_definitions(config):
             "balanced_token_tiles": "BALANCED_TOKEN_TILES",
             "balanced_token_alignment": "BALANCED_TOKEN_ALIGNMENT",
             "spread_cluster_scheduling": "SPREAD_CLUSTER_SCHEDULING",
+            "dynamic_scheduling": "DYNAMIC_SCHEDULING",
         }
         return [
             "-DMSCCLPP_MEGAMOE_JIT_W8=1",

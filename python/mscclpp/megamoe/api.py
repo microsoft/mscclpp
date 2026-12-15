@@ -288,6 +288,7 @@ class MegaMoE:
             "balanced_token_alignment": self._native.kernel_balanced_token_alignment,
             "offload_output_store": self._native.kernel_offload_output_store,
             "spread_cluster_scheduling": self._native.kernel_spread_cluster_scheduling,
+            "dynamic_scheduling": self._native.kernel_dynamic_scheduling,
             "bulk_reduce_combine": self._native.kernel_bulk_reduce_combine,
             "cluster_size": self._native.kernel_cluster_size,
         }

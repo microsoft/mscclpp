@@ -174,24 +174,19 @@ MSCCLPP_DEVICE_INLINE void runW8A16MmaRole(const KernelParams& params, int nToke
     auto cState = hal::producerStartState<Accumulate>();
     const uint32_t weightBase = W8A16CollectiveTypesT<Local>::Mainloop::weightTmemBase(accumulators);
     const uint32_t activationBase = static_cast<uint32_t>(__cvta_generic_to_shared(sharedStorage.tensors.smem_B));
-    const auto scheduler = makeTaskScheduler<KernelParams>(nTokenTiles, nLocalExperts, hidden, intermediate);
-    const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
-    if (clusterIdx < nTasks) {
-      Task nextTask = scheduler.taskAt(params, clusterIdx, nTokens);
-      for (int i = clusterIdx; i < nTasks; i += numClusters) {
-        Task task = nextTask;
-        const bool hasNext = (i + numClusters) < nTasks;
-        auto phase = task.isFc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
-        traceKernel(phase, true, i);
-        auto result = mmaW8A16Tiles<Local>(bPipeline, bState, tPipeline, tState, cPipeline, cState, accumulators,
-                                           weightBase, activationBase,
-                                           numTaskKTiles(params, task, hidden, intermediate), task.tokenTile.numTokens);
-        if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters, nTokens);
-        traceKernel(phase, false, i);
-        bState = result.load;
-        tState = result.transform;
-        cState = result.accumulate;
-      }
+    TaskScheduler scheduler(params, sharedStorage, clusterIdx, nTasks, nTokenTiles, nLocalExperts);
+    int i;
+    while (scheduler.nextTaskId(i)) {
+      const Task task = scheduler.taskAt(i, nTokens);
+      auto phase = task.isFc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
+      traceKernel(phase, true, i);
+      auto result = mmaW8A16Tiles<Local>(bPipeline, bState, tPipeline, tState, cPipeline, cState, accumulators,
+                                         weightBase, activationBase, numTaskKTiles(params, task, hidden, intermediate),
+                                         task.tokenTile.numTokens);
+      traceKernel(phase, false, i);
+      bState = result.load;
+      tState = result.transform;
+      cState = result.accumulate;
     }
     cPipeline.producerTail(cState);
   }
@@ -218,25 +213,20 @@ MSCCLPP_DEVICE_INLINE void runMmaRole(const KernelParams& params, Storage& share
             mmaInputs.sharedScaleB, mmaInputs.scaleB, 0);
       }
     }
-    const auto scheduler = makeTaskScheduler<KernelParams>(nTokenTiles, nLocalExperts, hidden, intermediate);
-    const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
-    if (clusterIdx < nTasks) {
-      Task nextTask = scheduler.taskAt(params, clusterIdx);
-      for (int i = clusterIdx; i < nTasks; i += numClusters) {
-        Task task = nextTask;
-        const bool hasNext = (i + numClusters) < nTasks;
-        int kTiles = numTaskKTiles(params, task, hidden, intermediate);
-        const uint32_t accumulator =
-            hal::accumulatorStage<Mainloop::EffectiveTileN>(accumulators, accumulateState.index());
-        auto phase = task.isFc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
-        traceKernel(phase, true, i);
-        loadState = mmaW4A8Tiles<KernelParams>(loadPipeline, loadState, accumulatePipeline, accumulateState,
-                                               accumulator, mmaInputs, kTiles, task.tokenTile.numTokens, task.tileIdx);
-        if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters);
-        traceKernel(phase, false, i);
-        accumulatePipeline.producerCommit(accumulateState);
-        ++accumulateState;
-      }
+    TaskScheduler scheduler(params, sharedStorage, clusterIdx, nTasks, nTokenTiles, nLocalExperts);
+    int i;
+    while (scheduler.nextTaskId(i)) {
+      const Task task = scheduler.taskAt(i);
+      int kTiles = numTaskKTiles(params, task, hidden, intermediate);
+      const uint32_t accumulator =
+          hal::accumulatorStage<Mainloop::EffectiveTileN>(accumulators, accumulateState.index());
+      auto phase = task.isFc1 ? KernelTracePhase::MmaFc1 : KernelTracePhase::MmaFc2;
+      traceKernel(phase, true, i);
+      loadState = mmaW4A8Tiles<KernelParams>(loadPipeline, loadState, accumulatePipeline, accumulateState, accumulator,
+                                             mmaInputs, kTiles, task.tokenTile.numTokens, task.tileIdx);
+      traceKernel(phase, false, i);
+      accumulatePipeline.producerCommit(accumulateState);
+      ++accumulateState;
     }
     accumulatePipeline.producerTail(accumulateState);
   }

@@ -40,6 +40,7 @@ __global__ __launch_bounds__((KernelLaunchConfig<WeightDtype::Mxfp8, LocalMode !
   auto& sharedStorage = *reinterpret_cast<SharedStorage*>(rawSharedStorage);
   auto params = makeKernelView<Hidden, Intermediate, ActivationDtype::Bf16>(parameters);
   const KernelThreadLocation threadLoc = makeKernelThreadLocation<Parameters::Tiles::ClusterSize>();
+  initTaskQueue(params, sharedStorage, threadLoc.warpIdx);
   auto pipelines = initW8A16PipelinesAndStorage<Local>(sharedStorage, threadLoc);
 
   // 2. Exchange routes (or synchronize local-expert tiles).
@@ -53,6 +54,8 @@ __global__ __launch_bounds__((KernelLaunchConfig<WeightDtype::Mxfp8, LocalMode !
         runDispatchRole<Hidden, Types::DispatchChunk, Types::DispatchStages>(params, sharedStorage, threadLoc.warpIdx,
                                                                              nTokens, input, nullptr, scores);
       }
+    } else if constexpr (Role == WarpRole::Scheduler) {
+      runTaskScheduler(params, sharedStorage, threadLoc, computeCtx.numTasks);
     } else if constexpr (Role == WarpRole::LoadA) {
       runW8A16LoadAStage(params, sharedStorage, pipelines.loadA, computeCtx, threadLoc, nTokens);
     } else if constexpr (Role == WarpRole::LoadB) {

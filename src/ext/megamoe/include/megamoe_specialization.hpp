@@ -64,6 +64,9 @@
 #ifndef MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING
 #define MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING 0
 #endif
+#ifndef MSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING
+#define MSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING 0
+#endif
 #ifndef MSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE
 #define MSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE 0
 #endif
@@ -109,6 +112,9 @@
 #ifndef MSCCLPP_MEGAMOE_W8_SPREAD_CLUSTER_SCHEDULING
 #define MSCCLPP_MEGAMOE_W8_SPREAD_CLUSTER_SCHEDULING 0
 #endif
+#ifndef MSCCLPP_MEGAMOE_W8_DYNAMIC_SCHEDULING
+#define MSCCLPP_MEGAMOE_W8_DYNAMIC_SCHEDULING 0
+#endif
 
 namespace mscclpp::megamoe {
 
@@ -125,6 +131,7 @@ constexpr bool W8AdaptiveCacheWeights = MSCCLPP_MEGAMOE_W8_ADAPTIVE_CACHE_WEIGHT
 constexpr bool W8BalancedTokenTiles = MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_TILES != 0;
 constexpr int W8BalancedTokenAlignment = MSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_ALIGNMENT;
 constexpr bool W8SpreadClusterScheduling = MSCCLPP_MEGAMOE_W8_SPREAD_CLUSTER_SCHEDULING != 0;
+constexpr bool W8DynamicScheduling = MSCCLPP_MEGAMOE_W8_DYNAMIC_SCHEDULING != 0;
 
 static_assert(W8TileN == 128 || W8TileN == 160 || W8TileN == 192,
               "MegaMoE W8A16 supports N128, N160, and N192 upper bounds with runtime row sizing");
@@ -136,6 +143,7 @@ static_assert(W8DispatchChunk == 512 || W8DispatchChunk == 1024 || W8DispatchChu
               W8DispatchChunk == 3072 || W8DispatchChunk == 4096);
 static_assert(W8DispatchStages == 1 || W8DispatchStages == 2);
 static_assert(W8BalancedTokenAlignment == 16 || W8BalancedTokenAlignment == 32);
+static_assert(MSCCLPP_MEGAMOE_W8_DYNAMIC_SCHEDULING == 0 || MSCCLPP_MEGAMOE_W8_DYNAMIC_SCHEDULING == 1);
 static_assert(!(W8CacheWeights && W8AdaptiveCacheWeights), "Static and adaptive weight caching are mutually exclusive");
 
 constexpr int W4ClusterSize = MSCCLPP_MEGAMOE_W4_CLUSTER_SIZE;
@@ -160,6 +168,7 @@ constexpr bool W4BalancedTokenTiles = MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES !=
 constexpr int W4BalancedTokenAlignment = MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_ALIGNMENT;
 constexpr bool W4OffloadOutputStore = MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE != 0;
 constexpr bool W4SpreadClusterScheduling = MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING != 0;
+constexpr bool W4DynamicScheduling = MSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING != 0;
 constexpr bool W4BulkReduceCombine = MSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE != 0;
 constexpr int W4TokenStride = W4TileN < 64 ? 64 : W4TileN;
 
@@ -189,6 +198,7 @@ static_assert(MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES == 0 || MSCCLPP_MEGAMOE_W4
 static_assert(W4BalancedTokenAlignment == 16 || (W4BalancedTokenAlignment == 32 && W4TileN != 256));
 static_assert(MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE == 0 || MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE == 1);
 static_assert(MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING == 0 || MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING == 1);
+static_assert(MSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING == 0 || MSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING == 1);
 static_assert(MSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE == 0 || MSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE == 1);
 static_assert(!(W4CacheWeights && W4AdaptiveCacheWeights), "Static and adaptive weight caching are mutually exclusive");
 static_assert(!W4OffloadOutputStore || (W4DispatchWarps >= 4 && W4EpilogueTokens == 32 && W4EpilogueWarps == 4 &&
@@ -214,6 +224,7 @@ enum class WarpRole {
   Load,
   LoadA,
   LoadB,
+  Scheduler,
   Transform,
   Dispatch,
   OutputOffload,
@@ -227,6 +238,7 @@ struct W8A16WarpSchedule {
   static constexpr int MmaWarp = 4;
   static constexpr int LoadAWarp = 5;
   static constexpr int LoadBWarp = 6;
+  static constexpr int SchedulerWarp = 7;
   static constexpr int DispatchBegin = 8;
   static constexpr int DispatchEnd = Local ? 8 : 12;
   static constexpr int TransformBegin = Local ? 8 : 12;
@@ -241,6 +253,7 @@ struct W4A8WarpScheduleT {
   static constexpr int MmaWarp = EpilogueEnd;
   static constexpr int LoadWarp = EpilogueEnd + 1;
   static constexpr int ActivationLoadWarp = EpilogueEnd + 2;
+  static constexpr int SchedulerWarp = EpilogueEnd + 3;
   static constexpr int DispatchBegin = EpilogueEnd + 4;
   static constexpr int DispatchEnd = DispatchBegin + DispatchWarps;
 };

@@ -202,6 +202,7 @@ extern "C" __attribute__((visibility("default"))) uint32_t mscclpp_megamoe_jit_o
            (mscclpp::megamoe::W8AdaptiveCacheWeights ? MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS : 0u) |
            (mscclpp::megamoe::W8BalancedTokenTiles ? MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_TILES : 0u) |
            (mscclpp::megamoe::W8BalancedTokenAlignment == 16 ? MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_ALIGNMENT_16 : 0u) |
+           (mscclpp::megamoe::W8DynamicScheduling ? MSCCLPP_MEGAMOE_JIT_DYNAMIC_SCHEDULING : 0u) |
            (mscclpp::megamoe::W8SpreadClusterScheduling ? MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING : 0u);
   }
   return (mscclpp::megamoe::W4ExpertMajorTasks ? MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS : 0u) |
@@ -211,6 +212,7 @@ extern "C" __attribute__((visibility("default"))) uint32_t mscclpp_megamoe_jit_o
          (mscclpp::megamoe::W4BalancedTokenAlignment == 16 ? MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_ALIGNMENT_16 : 0u) |
          (mscclpp::megamoe::W4OffloadOutputStore ? MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE : 0u) |
          (mscclpp::megamoe::W4SpreadClusterScheduling ? MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING : 0u) |
+         (mscclpp::megamoe::W4DynamicScheduling ? MSCCLPP_MEGAMOE_JIT_DYNAMIC_SCHEDULING : 0u) |
          (mscclpp::megamoe::W4BulkReduceCombine ? MSCCLPP_MEGAMOE_JIT_BULK_REDUCE_COMBINE : 0u);
 }
 

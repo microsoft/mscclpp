@@ -108,6 +108,8 @@ class MegaMoeContext {
   bool kernelOffloadOutputStore() const;
   /// Return whether W4A8 launches request spread cluster scheduling across GPCs.
   bool kernelSpreadClusterScheduling() const;
+  /// Return whether clusters dynamically claim routed GEMM tasks.
+  bool kernelDynamicScheduling() const;
   /// Return whether W4A8 combines FC2 outputs in-place via BF16 bulk-reduce stores.
   bool kernelBulkReduceCombine() const;
 

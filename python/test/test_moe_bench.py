@@ -411,6 +411,7 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
         offload_output_store: bool = False
         spread_cluster_scheduling: bool = False
         bulk_reduce_combine: bool = False
+        dynamic_scheduling: bool = False
 
     assert estimate_w4a8_shared_bytes(_StubW4Config(tile_n=192, load_stages=6, dispatch_chunk=4096)) == 207872
     assert estimate_w4a8_shared_bytes(_StubW4Config(tile_n=192, load_stages=7, dispatch_chunk=2560)) == 232448
@@ -575,6 +576,7 @@ def test_megamoe_w8a16_autotune_candidates_and_search():
         balanced_token_tiles: bool = False
         balanced_token_alignment: int = 32
         spread_cluster_scheduling: bool = False
+        dynamic_scheduling: bool = False
 
     for hidden in (4096, 5120):
         s1 = stage1_w8a16_skeleton_candidates(_StubW8Config, hidden, fixed_token_count=True)
