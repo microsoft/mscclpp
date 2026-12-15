@@ -5,11 +5,14 @@
 
 from __future__ import annotations
 
+import atexit
 from typing import Optional, Tuple, Union
+import weakref
 
 import torch
 
 from mscclpp import CommGroup
+from mscclpp.utils import torch_dtype_to_mscclpp_dtype
 
 from . import _cpp
 from ._cpp import CombineMode, DispatchLayout, MoEMode
@@ -31,6 +34,24 @@ from .utils import (
     tensor_from_pointer,
     verify_active_capacity,
 )
+
+
+_LIVE_COMMUNICATORS: list[weakref.ReferenceType[MoECommunicator]] = []
+
+
+def _close_live_communicators() -> None:
+    """Release native GPU/IPC/MRC resources before Python/CUDA/MPI teardown."""
+    while _LIVE_COMMUNICATORS:
+        ref = _LIVE_COMMUNICATORS.pop()
+        comm = ref()
+        if comm is not None:
+            try:
+                comm.close()
+            except Exception:
+                pass
+
+
+atexit.register(_close_live_communicators)
 
 
 class MoECommunicator:
@@ -60,8 +81,24 @@ class MoECommunicator:
                 num_topk=self.topk,
                 output_layout=self.output_layout,
                 combine_mode=self.combine_mode,
+                qps_per_peer=self._config.qps_per_peer,
+                n_tokens_per_chunk=self._config.n_tokens_per_chunk,
+                combine_inter_domain_dtype=torch_dtype_to_mscclpp_dtype(self._config.combine_inter_domain_dtype),
             )
         self._request_builder = RequestBuilder(self._config, self._runtime)
+        _LIVE_COMMUNICATORS.append(weakref.ref(self))
+
+    def __enter__(self) -> MoECommunicator:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Deterministically release native GPU, IPC, RDMA, and MRC resources."""
+        if self._runtime is not None:
+            self._runtime.close()
+        self._initialized = False
 
     @property
     def comm(self) -> CommGroup:
@@ -166,7 +203,7 @@ class MoECommunicator:
         subsequent operations; a view does not reserve a separate output slot.
         """
         active = verify_active_capacity(runtime_max_tokens_per_rank, self.max_tokens_per_rank)
-        data_type, _, _, _, _ = resolve_dispatch_format(self._config, quant)
+        data_type, _, _, _, _, _ = resolve_dispatch_format(self._config, quant)
         with torch.cuda.device(self.device):
             return tensor_from_pointer(
                 self._runtime.dispatch_output_buffer_ptr(),
@@ -291,7 +328,8 @@ class MoECommunicator:
         inputs must use ``DispatchOutput.combine_input_buffer``.
         Latency RANK_MAJOR input dtype follows ``QuantConfig.combine_format``:
         BF16 by default, or ``FP8_E4M3_STATIC`` with matching static-FP8
-        dispatch. Static E4M3 input is dequantized with the dispatch scale
+        dispatch. Static E4M3 input is dequantized with the combine scale from
+        ``QuantConfig.scale``, defaulting to the dispatch scale. Both scales are
         retained by the handle.
         For latency DIRECT_SEND, set ``apply_router_weights=False`` for
         preweighted expert outputs. By default it is enabled only for

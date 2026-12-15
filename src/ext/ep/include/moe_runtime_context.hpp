@@ -10,7 +10,11 @@
 #include <mscclpp/core.hpp>
 #include <mscclpp/ext/ep/moe_runtime.hpp>
 #include <mscclpp/gpu_utils.hpp>
+#if defined(USE_IBVERBS)
+#include <mscclpp/hybrid_port_channel.hpp>
+#endif
 #include <mscclpp/memory_channel.hpp>
+#include <mscclpp/port_channel.hpp>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -62,7 +66,7 @@ struct DispatchHandle::Impl {
         maxTokensPerRank_(request.maxTokensPerRank),
         dispatchDataType_(request.quant.dispatchDataType),
         combineDataType_(request.quant.combineDataType),
-        dispatchScale_(request.quant.dispatchScale),
+        scale_{request.quant.scale.first, request.quant.scale.second.value_or(request.quant.scale.first)},
         metadata_(
             LatencyMetadata{request.topkIdx, request.topkWeights, request.outputSrcInfo, request.outputLayoutRange}) {}
 
@@ -80,7 +84,7 @@ struct DispatchHandle::Impl {
   int maxTokensPerRank_;
   DispatchDataType dispatchDataType_;
   DispatchDataType combineDataType_ = DispatchDataType::BF16;
-  float dispatchScale_ = 1.0f;
+  std::pair<float, float> scale_ = {1.0f, 1.0f};
   // Latency borrows caller metadata; throughput's inverse routing lives in its workspace.
   std::variant<LatencyMetadata, ThroughputMetadata> metadata_;
 };
@@ -89,18 +93,22 @@ struct DispatchHandle::Impl {
 struct LatencyRuntimeContext {
   LatencyRuntimeContext(mscclpp::Communicator& communicator, int rank, int numRanks, int numRanksPerIpcDomain,
                         int maxTokensPerRank, int hidden, int numExperts, int numTopk, DispatchLayout outputLayout,
-                        CombineMode combineMode);
+                        CombineMode combineMode, int qpsPerPeer = 4, int nTokensPerChunk = 8,
+                        mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32);
   ~LatencyRuntimeContext() noexcept(false);
 
  private:
   friend class MoERuntime;
 
   void initialize();
+  void close();
+  LatencyStorageLayout storageLayout() const;
 
   int rank_;
   int numRanks_;
   int numRanksPerIpcDomain_;
   bool available_ = false;
+  bool closed_ = false;
   int deviceId_;
   int maxTokensPerRank_;
   int hidden_;
@@ -108,6 +116,29 @@ struct LatencyRuntimeContext {
   int numTopk_;
   DispatchLayout outputLayout_;
   CombineMode combineMode_;
+  int qpsPerPeer_ = 4;
+  int nTokensPerChunk_ = 8;
+  mscclpp::DataType combineInterDomainDtype_ = mscclpp::DataType::FLOAT32;
+  bool isHierarchical_ = false;
+  bool mrc_ = false;
+  bool mrcDirectExchange_ = false;
+  bool mrcDirectFused_ = false;
+  bool mrcFused_ = false;
+  bool mrcFinishRdmaBarrier_ = false;
+  bool mrcCombineStream_ = false;
+  bool mrcDispatchStream_ = false;
+  bool mrcDispatchPdl_ = false;
+  int mrcCombineWorkers_ = 0;
+  int mrcCombineSubWaves_ = 0;
+  bool mrcCombineProfile_ = false;
+  bool mrcDispatchCodec_ = false;
+  uint32_t mrcDispatchMinBytesPerQp_ = 65536u;
+  bool mrcCombineCodec_ = false;
+  mscclpp::ReceiveVisibility mrcReceiveVisibility_ = mscclpp::ReceiveVisibility::Explicit;
+  int mrcWindowDepth_ = 1;
+  cudaStream_t mrcStream_ = nullptr;
+  bool mrcStreamBound_ = false;
+  bool mrcDispatchOutstanding_ = false;
   int64_t symmetricBufferBytes_;
   size_t workspaceBytes_;
   uint32_t epoch_ = 1;
@@ -117,9 +148,28 @@ struct LatencyRuntimeContext {
   mscclpp::Communicator& communicator_;
   std::vector<void*> peerMappedBufferBases_;
   std::vector<mscclpp::RegisteredMemory> peerBufferMemories_;
+  mscclpp::RegisteredMemory rdmaLocalMemory_;
   void** peerMappedBufferBasesGpu_ = nullptr;
   std::vector<mscclpp::BaseMemoryChannel> baseMemoryChannels_;
   std::shared_ptr<mscclpp::BaseMemoryChannelDeviceHandle> baseMemoryChannelHandles_;
+  std::vector<mscclpp::PortChannel> portChannels_;
+  std::shared_ptr<PortChannelDeviceHandle> portChannelHandles_;
+  std::shared_ptr<MrcChannelDeviceHandle> mrcChannelHandles_;
+#if defined(USE_IBVERBS)
+  std::vector<mscclpp::HybridPortChannel> mrcHybridChannels_;
+  std::shared_ptr<mscclpp::LL16Packet> mrcHybridScratch_;
+  mscclpp::RegisteredMemory rdmaHybridScratchMemory_;
+  std::shared_ptr<mscclpp::HybridPortChannelDeviceHandle> mrcHybridChannelHandles_;
+#endif
+  std::shared_ptr<uint64_t> mrcCompleted_;
+  std::shared_ptr<ChannelCtx> portChannelCtx_;
+  std::shared_ptr<int> hierarchicalDispatchScratch_;
+  std::shared_ptr<uint64_t> hierarchicalDispatchProfile_;
+  std::shared_ptr<int> hierarchicalCombineMetadata_;
+  std::shared_ptr<HierarchicalCombineRoute> hierarchicalCombineRoutes_;
+  std::shared_ptr<float> hierarchicalCombineLocal_;
+  std::shared_ptr<int> hierarchicalCombineChunkReady_;
+  std::shared_ptr<CombinePhaseProfileRing> hierarchicalCombineProfile_;
 };
 
 struct ThroughputRuntimeContext {
@@ -131,6 +181,7 @@ struct ThroughputRuntimeContext {
   friend class MoERuntime;
 
   void initialize();
+  void close();
   bool fitsReceiveBuffer(int maxTokensPerRank) const;
   ThroughputStorageLayout storageLayout() const;
   void validatePrepareRequest(const PrepareRequest& request) const;
@@ -140,6 +191,7 @@ struct ThroughputRuntimeContext {
   int numRanks_;
   int numRanksPerIpcDomain_;
   bool available_ = false;
+  bool closed_ = false;
   int deviceId_ = -1;
   int maxTokensPerRank_;
   int hidden_;
