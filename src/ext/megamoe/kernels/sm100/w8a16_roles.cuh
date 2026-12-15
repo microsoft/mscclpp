@@ -89,8 +89,7 @@ MSCCLPP_DEVICE_INLINE int runW8A16RoutingStage(const KernelParams& params, int n
   }
 }
 
-// One lane reads one SW128 row. All SMEM reads finish before the stage is released.
-// Each TMEM store covers four consecutive K16 groups.
+// One lane reads one SW128 row. Each TMEM store covers four consecutive K16 groups.
 template <bool Local = false>
 MSCCLPP_DEVICE_INLINE void transformWeights(
     typename W8A16CollectiveTypesT<Local>::LoadA& load,
@@ -110,6 +109,8 @@ MSCCLPP_DEVICE_INLINE void transformWeights(
     uint8_t blockScales[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) blockScales[i] = shared.smem_scale[w8ScaleOffset(stage, lane, i)];
+    // Order every lane's SMEM reads before the leader releases the stage for TMA overwrite.
+    scal::cuda::sm100::fence_async_smem_cta();
     hal::namedBarrierSync(128, hal::TransformBarrierId);
     load.consumerRelease(loadState);
     ++loadState;

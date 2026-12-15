@@ -508,6 +508,51 @@ def test_native_routing_scratch_overflow_graph_reuse(routing_runtime, fixed_toke
                 )
 
 
+@_JIT_ONLY
+def test_native_w8a16_weight_stage_reuse(routing_runtime):
+    from mscclpp.megamoe.jit import W8A16KernelConfig, compile_kernel
+    from .megamoe_helpers import make_weights
+
+    runtime, torch = routing_runtime, routing_runtime.torch
+    if runtime.world != 1:
+        pytest.skip("replays one rank's local expert loads")
+
+    # Skewed loads interleave full N192 tiles with short tails as the weight stages wrap.
+    counts = [100, 48, 44, 111, 392, 186, 274, 644, 268, 179, 165, 77, 535, 68, 224, 102]
+    config = runtime.config(sum(counts), local_experts=len(counts), top_k=1, intermediate=4352, weight_dtype="mxfp8")
+    config = replace(config, compute_only=True, sm_margin=0)
+    policy = W8A16KernelConfig(
+        tile_n=192,
+        transform_stages=2,
+        dispatch_chunk=2048,
+        dispatch_stages=1,
+        fixed_token_count=True,
+        adaptive_cache_weights=True,
+        spread_cluster_scheduling=True,
+    )
+    module = compile_kernel(policy)
+    with _native_case(runtime) as case, torch.cuda.stream(case.stream):
+        with torch.random.fork_rng(devices=[runtime.device]):
+            torch.cuda.manual_seed(9207)
+            context = case.create(config, make_weights(config, runtime.device), module)
+            shape = (config.max_tokens, config.hidden)
+            inputs = torch.randn(shape, device=runtime.device, dtype=torch.bfloat16).mul_(0.125)
+        experts = torch.arange(len(counts), device=runtime.device, dtype=torch.int32)
+        ids = torch.repeat_interleave(experts, torch.tensor(counts, device=runtime.device)).view(-1, 1)
+        scores = torch.ones_like(ids, dtype=torch.float32)
+        expected = context(inputs, ids, scores)
+        output = torch.empty_like(expected)
+        graph = torch.cuda.CUDAGraph()
+        case.graphs.append(graph)
+        with torch.cuda.graph(graph, stream=case.stream):
+            context(inputs, ids, scores, output=output)
+        del context
+        for replay in range(1024):
+            graph.replay()
+            if not torch.equal(output, expected):
+                pytest.fail(f"W8A16 output changed on replay {replay}")
+
+
 @pytest.mark.parametrize("capacity,direct", [(33, False), (129, True), (512, True)])
 @pytest.mark.parametrize("top_k", [1, 2])
 def test_native_w4a8_chunk_readiness_graph_reuse(routing_runtime, capacity, direct, top_k):
