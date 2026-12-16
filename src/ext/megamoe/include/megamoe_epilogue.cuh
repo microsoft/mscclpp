@@ -589,8 +589,8 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
       if (readerGroup * ReadTokens < validRows) {
         const uint32_t address = matrix + tokenOffset + readerGroup * ReadTokens + uint32_t((warpIdx % 4 * 32) << 16);
         hal::loadFc1Accumulators<ReadTokens>(address, values);
+        hal::fenceTmemLoad();
       }
-      hal::fenceTmemLoad();
       if (lastChunk) pipeline.consumerRelease(state);
       traceKernel(KernelTracePhase::ActivationQuantize, true, tokenOffset);
       activateFc1Chunk<EpilogueThreads, ChunkTokens, LocalMode>(params, task, sharedStorage, values, tokenOffset,
@@ -604,11 +604,12 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
     if (readerGroup * ReadTokens < validRows) {
       uint32_t address = matrix + tokenOffset + readerGroup * ReadTokens;
 #pragma unroll
-      for (int half = 0; half < 2; ++half)
+      for (int half = 0; half < 2; ++half) {
         hal::loadFc2Accumulators<ReadTokens / 8>(address + uint32_t((warpIdx % 4 * 32 + half * 16) << 16),
                                                  accumulator[half]);
+      }
+      hal::fenceTmemLoad();
     }
-    hal::fenceTmemLoad();
     if (lastChunk) pipeline.consumerRelease(state);
     if constexpr (OffloadOutput) {
       hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);

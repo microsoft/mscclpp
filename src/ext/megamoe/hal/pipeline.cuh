@@ -125,7 +125,7 @@ MSCCLPP_DEVICE_INLINE void stageWaitCluster(const uint64_t* bar, uint32_t phase)
 }
 
 template <int ClusterSize>
-MSCCLPP_DEVICE_INLINE void stageStore(uint4* dst, uint4 value, const uint64_t* fullBarrier, uint32_t cta) {
+MSCCLPP_DEVICE_INLINE void stageStoreAndSignal(uint4* dst, uint4 value, const uint64_t* fullBarrier, uint32_t cta) {
   if constexpr (ClusterSize == 1) {
     *dst = value;
     stageArriveCta(fullBarrier);

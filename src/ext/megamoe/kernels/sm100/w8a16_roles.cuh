@@ -139,6 +139,7 @@ MSCCLPP_DEVICE_INLINE void transformWeights(
                                                converted[i]);
     }
     scal::cuda::sm100::tmem_wait_store();
+    scal::cuda::sm100::umma_fence_before_sync();
     transformed.producerCommit(transformState);
     ++transformState;
   }

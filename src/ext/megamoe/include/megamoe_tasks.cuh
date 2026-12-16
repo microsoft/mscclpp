@@ -263,7 +263,8 @@ struct TaskScheduler {
 template <int ClusterSize>
 MSCCLPP_DEVICE_INLINE void publishTask(TaskQueueStorage& queue, int slot, uint4 descriptor, int laneIdx) {
   if (laneIdx < ClusterSize)
-    hal::stageStore<ClusterSize>(&queue.descriptors[slot], descriptor, &queue.barriers.fullBarrier[slot], laneIdx);
+    hal::stageStoreAndSignal<ClusterSize>(&queue.descriptors[slot], descriptor, &queue.barriers.fullBarrier[slot],
+                                          laneIdx);
   __syncwarp();
 }
 
