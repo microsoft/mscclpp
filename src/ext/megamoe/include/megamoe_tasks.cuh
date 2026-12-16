@@ -162,9 +162,12 @@ MSCCLPP_DEVICE_INLINE void initTaskQueue(const KernelParams& params, Storage& st
   if constexpr (Types::DynamicScheduling) {
     // Routing's resident-grid barrier publishes the reset before any cluster claims work.
     if (blockIdx.x == 0 && threadIdx.x == 0) params.workspace.control->nextTask = 0;
-    if (warpIdx == Types::WarpSchedule::SchedulerWarp)
-      hal::stageInitPair(storage.dispatch.taskQueue.barriers, 1,
-                         Types::Accumulate::consumerArrivals(Types::EpilogueWarps));
+    if (warpIdx == Types::WarpSchedule::SchedulerWarp) {
+      constexpr int ClusterSize = KernelParams::Tiles::ClusterSize;
+      constexpr int LocalReaders = Types::EpilogueWarps * WARP_SIZE;
+      const bool waitForFollower = ClusterSize == 2 && blockIdx.x % ClusterSize == 0;
+      hal::stageInitPair(storage.dispatch.taskQueue.barriers, 1, LocalReaders + waitForFollower);
+    }
   }
 }
 
@@ -268,14 +271,30 @@ MSCCLPP_DEVICE_INLINE void publishTask(TaskQueueStorage& queue, int slot, uint4 
   __syncwarp();
 }
 
+MSCCLPP_DEVICE_INLINE void forwardTaskReleases(const TaskQueueStorage& queue, uint32_t numTasks) {
+  TaskQueueStorage::PipelineState state;
+  while (true) {
+    const int slot = state.index();
+    hal::stageWait(&queue.barriers.fullBarrier[slot], state.phase());
+    const auto descriptor = mscclpp::bit_cast<TaskDescriptor>(queue.descriptors[slot]);
+    if (descriptor.ordinal >= numTasks) return;  // The stop descriptor has no epilogue.
+    hal::stageArriveCluster(&queue.barriers.emptyBarrier[slot], state.phase(), /*forward=*/true);
+    ++state;
+  }
+}
+
 template <class KernelParams, class Storage>
 MSCCLPP_DEVICE_INLINE void runTaskScheduler(const KernelParams& params, Storage& storage,
                                             const KernelThreadLocation& loc, int nTasks) {
   constexpr int ClusterSize = KernelParams::Tiles::ClusterSize;
-  if (loc.ctaIdx != 0 || loc.clusterIdx >= nTasks) return;
+  if (loc.clusterIdx >= nTasks) return;
+  auto& queue = storage.dispatch.taskQueue;
+  if (loc.ctaIdx != 0) {
+    if (loc.laneIdx == 0) forwardTaskReleases(queue, nTasks);
+    return;
+  }
   const TaskScheduler scheduler(params, storage, loc.clusterIdx, nTasks, params.workspace.control->numTokenTiles,
                                 params.config.numExperts / params.config.worldSize);
-  auto& queue = storage.dispatch.taskQueue;
   auto state = hal::producerStartState<TaskQueueStorage>();
   while (true) {
     hal::stageWaitCluster<ClusterSize>(&queue.barriers.emptyBarrier[state.index()], state.phase());

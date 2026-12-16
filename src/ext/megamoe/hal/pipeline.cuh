@@ -101,15 +101,15 @@ MSCCLPP_DEVICE_INLINE void stageArriveLeader(const uint64_t* bar) {
   scal::cuda::sm100::mbar_arrive_leader_cta2(addr);
 }
 
-template <int ClusterSize>
-MSCCLPP_DEVICE_INLINE void stageArriveCluster(const uint64_t* bar) {
-  if constexpr (ClusterSize == 1) {
+// The forwarding lane waits for the local readers; it is not itself a local arrival.
+MSCCLPP_DEVICE_INLINE void stageArriveCluster(const uint64_t* bar, uint32_t phase, bool forward) {
+  if (!forward) {
     stageArriveCta(bar);
-  } else {
-    static_assert(ClusterSize == 2);
-    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-    scal::cuda::sm100::mbar_arrive_release_cluster(addr, 0);
+    return;
   }
+  stageWait(bar, phase);
+  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
+  scal::cuda::sm100::mbar_arrive_release_cluster(addr, 0);
 }
 
 // The leader must acquire every CTA's reads before overwriting a shared stage.
