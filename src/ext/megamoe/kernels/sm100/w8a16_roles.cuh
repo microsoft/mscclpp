@@ -85,6 +85,7 @@ MSCCLPP_DEVICE_INLINE int runW8A16RoutingStage(const KernelParams& params, int n
       prepareRoutes<FixedTokenCount>(params, nTokens, ids, scores);
     }
     traceKernel(KernelTracePhase::Routing, false);
+    hal::clusterSync();
     return params.workspace.control->numTokenTiles;
   }
 }
