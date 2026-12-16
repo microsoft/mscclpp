@@ -1862,11 +1862,13 @@ TEST(PortChannelOneToOneTest, IbDeviceNoAtomicConcurrentSharedConsistencyWait) {
 
   // 1) Multi-lane same-warp concurrent wait() on shared consistencyQp.
   kernelConcurrentSharedConsistencyWait<<<1, kNumQps>>>(devPtrs.data(), rank, kIters, errors.data());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
   communicator->bootstrap()->barrier();
 
   // 2) Multi-CTA concurrent wait() on shared consistencyQp.
   kernelConcurrentSharedConsistencyWait<<<kNumQps, 1>>>(devPtrs.data(), rank, kIters, errors.data());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
   communicator->bootstrap()->barrier();
 

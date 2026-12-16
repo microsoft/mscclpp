@@ -108,6 +108,7 @@ struct Region {
       check(doca_umem_create(device, cpu, size, DOCA_ACCESS_FLAG_LOCAL_READ_WRITE, umem.out()), "doca_umem_create");
     } else {
       checkCuda(cudaMemset(memory.get(), 0, size), "cudaMemset(queue)");
+      checkCuda(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize(queue)");
       check(doca_umem_gpu_create(gpu, device, memory.get(), size, DOCA_ACCESS_FLAG_LOCAL_READ_WRITE, umem.out()),
             "doca_umem_gpu_create");
     }
@@ -140,6 +141,9 @@ struct Registration {
     size_t capacity = 0;
     checkDriver(cuMemGetAddressRange(&base, &capacity, address), "cuMemGetAddressRange");
     const size_t page = pageSize();
+    if (bytes == 0 || bytes > SIZE_MAX - (page - 1)) {
+      throw std::invalid_argument("Invalid Data Direct region size");
+    }
     const size_t rounded = ((bytes + page - 1) / page) * page;
     if (address % page || address < base || address - base > capacity || rounded > capacity - (address - base)) {
       throw std::invalid_argument("Data Direct region must be page aligned and contained in its CUDA allocation");
@@ -236,6 +240,7 @@ struct SdkQueuePair::Impl {
       entry.op_own = (MLX5_CQE_INVALID << DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT) | MLX5_CQE_OWNER_MASK;
     }
     checkCuda(cudaMemcpy(ring.memory.get(), initial.data(), bytes, cudaMemcpyHostToDevice), "initialize CQ");
+    checkCuda(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize(CQ)");
     Resource<doca_verbs_cq_attr> attr{"doca_verbs_cq_attr_destroy", doca_verbs_cq_attr_destroy};
     check(doca_verbs_cq_attr_create(attr.out()), "doca_verbs_cq_attr_create");
     check(doca_verbs_cq_attr_set_external_datapath_en(attr.get(), 1), "CQ external datapath");
@@ -382,6 +387,7 @@ PacketHandle SdkQueuePair::connect(const PacketPeer& remote) {
       std::all_of(remote.gid.begin(), remote.gid.end(), [](auto byte) { return byte == 0; })) {
     throw std::invalid_argument("Invalid RCX peer or repeated connection");
   }
+  const auto pathMtu = mtuFromBytes(std::min(remote.mtu, p.local.mtu));
   Resource<doca_verbs_ah_attr> ah{"doca_verbs_ah_attr_destroy", doca_verbs_ah_attr_destroy};
   check(doca_verbs_ah_attr_create(p.context.get(), ah.out()), "doca_verbs_ah_attr_create");
   const auto type =
@@ -411,9 +417,9 @@ PacketHandle SdkQueuePair::connect(const PacketPeer& remote) {
   check(doca_verbs_qp_attr_set_next_state(attr.get(), DOCA_VERBS_QP_STATE_RTR), "QP RTR");
   check(doca_verbs_qp_attr_set_dest_qp_num(attr.get(), remote.qpn), "QP destination");
   check(doca_verbs_qp_attr_set_rq_psn(attr.get(), 0), "QP receive PSN");
-  check(doca_verbs_qp_attr_set_path_mtu(attr.get(), mtuFromBytes(std::min(remote.mtu, p.local.mtu))), "QP MTU");
+  check(doca_verbs_qp_attr_set_path_mtu(attr.get(), pathMtu), "QP MTU");
   check(doca_verbs_qp_attr_set_ah_attr(attr.get(), ah.get()), "QP AH");
-  check(doca_verbs_qp_attr_set_min_rnr_timer(attr.get(), 1), "QP RNR timer");
+  check(doca_verbs_qp_attr_set_min_rnr_timer(attr.get(), 12), "QP RNR timer");
   // SDK 3.2 requires nonzero capacity even though INIT disables reads and atomics.
   check(doca_verbs_qp_attr_set_max_dest_rd_atomic(attr.get(), 1), "QP destination read/atomic capacity");
   check(
@@ -426,7 +432,7 @@ PacketHandle SdkQueuePair::connect(const PacketPeer& remote) {
   check(doca_verbs_qp_attr_set_sq_psn(attr.get(), 0), "QP send PSN");
   check(doca_verbs_qp_attr_set_ack_timeout(attr.get(), 14), "QP ACK timeout");
   check(doca_verbs_qp_attr_set_retry_cnt(attr.get(), 7), "QP retries");
-  check(doca_verbs_qp_attr_set_rnr_retry(attr.get(), 1), "QP RNR retries");
+  check(doca_verbs_qp_attr_set_rnr_retry(attr.get(), 7), "QP RNR retries");
   check(doca_verbs_qp_attr_set_max_rd_atomic(attr.get(), 1), "QP initiator read/atomic capacity");
   check(doca_verbs_qp_modify(p.qp.get(), attr.get(),
                              DOCA_VERBS_QP_ATTR_NEXT_STATE | DOCA_VERBS_QP_ATTR_SQ_PSN |

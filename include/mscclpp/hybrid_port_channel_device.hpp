@@ -59,7 +59,7 @@ struct HybridPortChannelDeviceHandle {
 
   /// Number of LL16 packets required to transfer `payloadBytes` (at least 1 for 0-byte synchronization).
   MSCCLPP_HOST_DEVICE_INLINE static uint64_t packetsForPayload(uint64_t payloadBytes) {
-    return payloadBytes == 0 ? 1ULL : ((payloadBytes + 7ULL) >> 3);
+    return payloadBytes == 0 ? 1ULL : ((payloadBytes - 1ULL) >> 3) + 1ULL;
   }
 
   /// Number of LL16 packets per slot for a given maximum LL16 payload capacity.
@@ -85,7 +85,7 @@ struct HybridPortChannelDeviceHandle {
 
   /// Returns true if `size` should use the LL16 path under an explicit per-call threshold override.
   MSCCLPP_HOST_DEVICE_INLINE bool useLl16(uint64_t size, uint64_t thresholdOverride) const {
-    return thresholdOverride > 0 && size <= thresholdOverride && size <= slotPayloadBytes_;
+    return slotPayloadBytes_ > 0 && thresholdOverride > 0 && size <= thresholdOverride && size <= slotPayloadBytes_;
   }
 
 #if defined(MSCCLPP_DEVICE_COMPILE)
@@ -123,7 +123,7 @@ struct HybridPortChannelDeviceHandle {
   /// Uses LL16 inline flag polling + unpack when `size <= thresholdBytes_`, otherwise M6 `wait()`.
   MSCCLPP_DEVICE_INLINE void recv(uint64_t dstOffset, uint64_t size, int64_t maxSpinCount = 100000000) {
     if (recvWithoutFlushWithThreshold(dstOffset, size, thresholdBytes_, maxSpinCount)) {
-      dataChannel_.completeReceiveVisibility();
+      dataChannel_.completeReceiveVisibility(maxSpinCount);
     }
   }
 

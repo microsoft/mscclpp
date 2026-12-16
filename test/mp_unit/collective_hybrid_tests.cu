@@ -139,18 +139,20 @@ __global__ void kernelAlltoAllUniformVerify(mscclpp::HybridPortChannelDeviceHand
 
   for (int it = 0; it < nIters; ++it) {
     const int iter = iterBase + it;
+    const uint64_t iterSrcBase =
+        srcBaseOffset + static_cast<uint64_t>(it & 1) * static_cast<uint64_t>(worldSize) * peerStride;
     const uint64_t iterDstBase =
         dstBaseOffset + static_cast<uint64_t>(it & 1) * static_cast<uint64_t>(worldSize) * peerStride;
 
     for (int dstRank = 0; dstRank < worldSize; ++dstRank) {
-      uint8_t* src = dataBase + srcBaseOffset + static_cast<uint64_t>(dstRank) * peerStride;
+      uint8_t* src = dataBase + iterSrcBase + static_cast<uint64_t>(dstRank) * peerStride;
       for (uint64_t i = threadIdx.x; i < perPeerBytes; i += blockDim.x) {
         src[i] = collPatternByte(rank, dstRank, iter, i);
       }
     }
     __syncthreads();
 
-    mscclpp::hybridAlltoAllUniformWaveBlock<Mode>(peerChans, rank, worldSize, srcBaseOffset, iterDstBase, peerStride,
+    mscclpp::hybridAlltoAllUniformWaveBlock<Mode>(peerChans, rank, worldSize, iterSrcBase, iterDstBase, peerStride,
                                                   perPeerBytes);
 
     int localErr = 0;
@@ -495,6 +497,7 @@ void CollectiveHybridTest::runAlltoAllCurvePerf(CollectiveMode mode) {
       kernelAlltoAllUniformPerf<mscclpp::HybridReceiveMode::CoalescedWave>
           <<<1, blockThreads>>>(group->devHandles.data(), rank, worldSize, kMaxPerPeerBytes, perPeerBytes, iters);
     }
+    MSCCLPP_CUDATHROW(cudaGetLastError());
   };
 
   for (uint64_t perPeerBytes : perPeerSizes) {
@@ -535,6 +538,7 @@ void CollectiveHybridTest::runEpDispatchCombinePerf(CollectiveMode mode) {
   const int rank = communicator->bootstrap()->getRank();
   const int worldSize = communicator->bootstrap()->getNranks();
   const int numPeers = worldSize - 1;
+  if (numPeers > 64) SKIP_TEST() << "EP Dispatch/Combine perf kernel supports up to 64 peers.";
 
   constexpr uint64_t kMaxPerPeerBytes = 1024ULL * 1024ULL;
   const EpLayout layout = makeEpLayout(worldSize, kMaxPerPeerBytes);
@@ -578,6 +582,7 @@ void CollectiveHybridTest::runEpDispatchCombinePerf(CollectiveMode mode) {
           <<<1, blockThreads>>>(group->devHandles.data(), rank, worldSize, layout, devSendSizes.data(),
                                 devRecvSizes.data(), selfBytes, iters);
     }
+    MSCCLPP_CUDATHROW(cudaGetLastError());
   };
 
   for (const auto& c : cases) {
@@ -667,7 +672,8 @@ TEST(CollectiveHybridTest, IbAlltoAllUniformBoundaryAndUnaligned) {
   constexpr uint64_t kMaxSize = 256 * 1024;
   constexpr uint64_t kPeerStride = kMaxSize + 64;
   const uint64_t regionBytes = static_cast<uint64_t>(worldSize) * kPeerStride;
-  const size_t totalBytes = static_cast<size_t>(3ULL * regionBytes + 64);
+  // 4 regions: [0..2)=double-buffered src, [2..4)=double-buffered dst
+  const size_t totalBytes = static_cast<size_t>(4ULL * regionBytes + 64);
 
   const std::vector<uint64_t> sizes = {0, 1, 7, 13, 64, 1024, kThreshold - 1, kThreshold, kThreshold + 1, kMaxSize};
   const int blockThreads = std::max(1, std::min(numPeers, 32)) * 32;
@@ -683,7 +689,7 @@ TEST(CollectiveHybridTest, IbAlltoAllUniformBoundaryAndUnaligned) {
     int iterBase = 0;
     for (bool unaligned : {false, true}) {
       const uint64_t srcBase = unaligned ? 3ULL : 0ULL;
-      const uint64_t dstBase = regionBytes + (unaligned ? 5ULL : 0ULL);
+      const uint64_t dstBase = 2ULL * regionBytes + (unaligned ? 5ULL : 0ULL);
       for (uint64_t sz : sizes) {
         const int nIters = (sz <= kThreshold) ? 8 : 2;
         if (mode == CollectiveMode::BaselinePerPeerWait) {
@@ -695,6 +701,7 @@ TEST(CollectiveHybridTest, IbAlltoAllUniformBoundaryAndUnaligned) {
               <<<1, blockThreads>>>(group->devHandles.data(), rank, worldSize, srcBase, dstBase, kPeerStride, sz,
                                     iterBase, nIters, errors.data());
         }
+        MSCCLPP_CUDATHROW(cudaGetLastError());
         iterBase += nIters;
         MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
         communicator->bootstrap()->barrier();
@@ -715,6 +722,7 @@ TEST(CollectiveHybridTest, IbEpDispatchCombineMetadataSkewedAndBulk) {
   const int rank = communicator->bootstrap()->getRank();
   const int worldSize = communicator->bootstrap()->getNranks();
   const int numPeers = worldSize - 1;
+  if (numPeers > 64) SKIP_TEST() << "EP Dispatch/Combine verify kernel supports up to 64 peers.";
 
   constexpr uint64_t kThreshold = 4096;
   constexpr uint64_t kMaxSize = 256 * 1024;
@@ -771,6 +779,7 @@ TEST(CollectiveHybridTest, IbEpDispatchCombineMetadataSkewedAndBulk) {
             <<<1, blockThreads>>>(group->devHandles.data(), rank, worldSize, layout, devSendSizes.data(),
                                   devRecvSizes.data(), selfBytes, iterBase, nIters, errors.data());
       }
+      MSCCLPP_CUDATHROW(cudaGetLastError());
       iterBase += nIters;
       MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
       communicator->bootstrap()->barrier();

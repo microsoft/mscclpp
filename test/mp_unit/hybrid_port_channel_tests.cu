@@ -180,7 +180,7 @@ __global__ void kernelHybridUnidirectionalStream(mscclpp::HybridPortChannelDevic
 }
 
 __global__ void kernelHybridMultiQpVerify(mscclpp::HybridPortChannelDeviceHandle* chans, int numQps,
-                                          const uint64_t* qpSizes, uint64_t recvOffset, int rank, int nIters,
+                                          const uint64_t* qpSizes, uint64_t sliceStride, int rank, int nIters,
                                           int* errors) {
   const uint32_t warpId = threadIdx.x / 32U;
   const uint32_t lane = threadIdx.x % 32U;
@@ -188,17 +188,19 @@ __global__ void kernelHybridMultiQpVerify(mscclpp::HybridPortChannelDeviceHandle
   auto chan = chans[warpId];
   const uint64_t size = qpSizes[warpId];
   const int peer = 1 - rank;
-  uint8_t* src = chan.localSrcData_;
-  uint8_t* dst = chan.localDstData_ + recvOffset;
 
   for (int it = 0; it < nIters; ++it) {
+    const uint64_t srcOff = static_cast<uint64_t>(it & 1) * sliceStride;
+    const uint64_t dstOff = (2ULL + static_cast<uint64_t>(it & 1)) * sliceStride;
+    uint8_t* src = chan.localSrcData_ + srcOff;
+    uint8_t* dst = chan.localDstData_ + dstOff;
     for (uint64_t i = lane; i < size; i += 32U) {
       src[i] = patternByte(rank, static_cast<int>(warpId), it, i);
     }
     __syncwarp(0xffffffffU);
 
-    chan.putWarp(recvOffset, 0, size, lane, 32U, 0xffffffffU);
-    const bool needsFlush = chan.recvWarpWithoutFlush(recvOffset, size, lane, 32U, 0xffffffffU);
+    chan.putWarp(dstOff, srcOff, size, lane, 32U, 0xffffffffU);
+    const bool needsFlush = chan.recvWarpWithoutFlush(dstOff, size, lane, 32U, 0xffffffffU);
     mscclpp::completeMultiQpReceiveVisibilityBlock(chan, needsFlush, threadIdx.x == 0);
 
     int localErr = 0;
@@ -298,6 +300,7 @@ void HybridPortChannelTest::runHybridCurvePerf(int numQps, bool enableLl16) {
       kernelHybridMultiQpPerf<<<1, blockThreads>>>(group->devHandles.data(), numQps, maxPerQpBytes, perQpBytes,
                                                    warmupIters);
     }
+    MSCCLPP_CUDATHROW(cudaGetLastError());
     MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
     communicator->bootstrap()->barrier();
 
@@ -308,6 +311,7 @@ void HybridPortChannelTest::runHybridCurvePerf(int numQps, bool enableLl16) {
       kernelHybridMultiQpPerf<<<1, blockThreads>>>(group->devHandles.data(), numQps, maxPerQpBytes, perQpBytes,
                                                    measureIters);
     }
+    MSCCLPP_CUDATHROW(cudaGetLastError());
     MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
     const double elapsedUs = timer.elapsed();
     communicator->bootstrap()->barrier();
@@ -365,21 +369,23 @@ TEST(HybridPortChannelTest, ThresholdDefaultsAndScratchSizing) {
 #if defined(MSCCLPP_GPUNETIO_SDK)
 
 __global__ void kernelHybridMultiCtaWaveVerify(mscclpp::HybridPortChannelDeviceHandle* handles, const uint64_t* sizes,
-                                               uint64_t recvOffset, int rank, int nIters, int* errors) {
+                                               uint64_t sliceStride, int rank, int nIters, int* errors) {
   const int q = static_cast<int>(blockIdx.x);
   const uint32_t lane = threadIdx.x;
   const uint64_t sz = sizes[q];
   auto& ch = handles[q];
   const int peer = 1 - rank;
   for (int iter = 0; iter < nIters; ++iter) {
+    const uint64_t srcOff = static_cast<uint64_t>(iter & 1) * sliceStride;
+    const uint64_t dstOff = (2ULL + static_cast<uint64_t>(iter & 1)) * sliceStride;
     for (uint64_t i = lane; i < sz; i += blockDim.x) {
-      ch.localSrcData_[i] = patternByte(rank, q, iter, i);
+      ch.localSrcData_[srcOff + i] = patternByte(rank, q, iter, i);
     }
     __syncthreads();
-    ch.putBlock(recvOffset, 0, sz);
-    ch.recvBlock(recvOffset, sz);
+    ch.putBlock(dstOff, srcOff, sz);
+    ch.recvBlock(dstOff, sz);
     for (uint64_t i = lane; i < sz; i += blockDim.x) {
-      if (ch.localDstData_[recvOffset + i] != patternByte(peer, q, iter, i)) {
+      if (ch.localDstData_[dstOff + i] != patternByte(peer, q, iter, i)) {
         atomicAdd(errors, 1);
       }
     }
@@ -464,6 +470,7 @@ TEST(HybridPortChannelTest, IbSingleQpBoundarySizesAndUnaligned) {
       for (uint64_t sz : sizes) {
         kernelHybridSingleQpVerify<<<1, threads>>>(group->devHandles.data(), dstOff, srcOff, sz, rank, iter++,
                                                    cooperative, errors.data());
+        MSCCLPP_CUDATHROW(cudaGetLastError());
         MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
         communicator->bootstrap()->barrier();
       }
@@ -510,12 +517,14 @@ TEST(HybridPortChannelTest, IbRingWrapAroundEpochWrapAndUnidirectionalCreditSafe
   // Direction 0 -> 1: 64 back-to-back unidirectional messages (16x ring wrap-around + flag wrap-around).
   kernelHybridUnidirectionalStream<<<1, 128>>>(group->devHandles.data(), rank, /*senderRank=*/0, kNumMsgs,
                                                devSizes.data(), errors.data());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
   communicator->bootstrap()->barrier();
 
   // Direction 1 -> 0: another 64 back-to-back unidirectional messages.
   kernelHybridUnidirectionalStream<<<1, 128>>>(group->devHandles.data(), rank, /*senderRank=*/1, kNumMsgs,
                                                devSizes.data(), errors.data());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
   communicator->bootstrap()->barrier();
 
@@ -531,8 +540,9 @@ TEST(HybridPortChannelTest, IbMultiQpHybridSmallBulkAndMixed) {
 
   constexpr int kNumQps = 4;
   constexpr uint64_t kPerQpThreshold = 65536;  // 256 KB aggregate across 4 QPs
-  constexpr uint64_t kRecvOffset = 1024 * 1024;
-  constexpr size_t kBufBytes = 2 * 1024 * 1024;
+  constexpr uint64_t kSliceStride = 1024 * 1024;
+  // 4 slices per QP: [0]=src0, [1]=src1, [2]=dst0, [3]=dst1
+  constexpr size_t kBufBytes = 4 * kSliceStride;
   constexpr int kIters = 16;
 
   auto group = setupHybridChannels(kNumQps, kBufBytes, kPerQpThreshold, /*numSlots=*/4, /*tagBase=*/700);
@@ -549,8 +559,9 @@ TEST(HybridPortChannelTest, IbMultiQpHybridSmallBulkAndMixed) {
   for (const auto& hostSizes : cases) {
     MSCCLPP_CUDATHROW(
         cudaMemcpy(devSizes.data(), hostSizes.data(), kNumQps * sizeof(uint64_t), cudaMemcpyHostToDevice));
-    kernelHybridMultiQpVerify<<<1, kNumQps * 32>>>(group->devHandles.data(), kNumQps, devSizes.data(), kRecvOffset,
+    kernelHybridMultiQpVerify<<<1, kNumQps * 32>>>(group->devHandles.data(), kNumQps, devSizes.data(), kSliceStride,
                                                    rank, kIters, errors.data());
+    MSCCLPP_CUDATHROW(cudaGetLastError());
     MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
     communicator->bootstrap()->barrier();
   }
@@ -567,8 +578,9 @@ TEST(HybridPortChannelTest, IbMultiCtaHybridSharedConsistencyWave) {
 
   constexpr int kNumQps = 4;
   constexpr uint64_t kPerQpThreshold = 16384;
-  constexpr uint64_t kRecvOffset = 256 * 1024;
-  constexpr size_t kBufBytes = 512 * 1024;
+  constexpr uint64_t kSliceStride = 256 * 1024;
+  // 4 slices per QP: [0]=src0, [1]=src1, [2]=dst0, [3]=dst1
+  constexpr size_t kBufBytes = 4 * kSliceStride;
   constexpr int kIters = 16;
 
   auto group = setupHybridChannels(kNumQps, kBufBytes, kPerQpThreshold, /*numSlots=*/4, /*tagBase=*/760);
@@ -584,8 +596,9 @@ TEST(HybridPortChannelTest, IbMultiCtaHybridSharedConsistencyWave) {
   for (const auto& hostSizes : cases) {
     MSCCLPP_CUDATHROW(
         cudaMemcpy(devSizes.data(), hostSizes.data(), kNumQps * sizeof(uint64_t), cudaMemcpyHostToDevice));
-    kernelHybridMultiCtaWaveVerify<<<kNumQps, 32>>>(group->devHandles.data(), devSizes.data(), kRecvOffset, rank,
+    kernelHybridMultiCtaWaveVerify<<<kNumQps, 32>>>(group->devHandles.data(), devSizes.data(), kSliceStride, rank,
                                                     kIters, errors.data());
+    MSCCLPP_CUDATHROW(cudaGetLastError());
     MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
     communicator->bootstrap()->barrier();
   }

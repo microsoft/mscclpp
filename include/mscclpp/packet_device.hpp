@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "device.hpp"
+#include "gpu.hpp"
 
 #if defined(MSCCLPP_DEVICE_COMPILE)
 #include "atomic_device.hpp"

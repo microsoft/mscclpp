@@ -21,11 +21,12 @@ if(MSCCLPP_GPUNETIO_SDK)
     add_library(mscclpp_gpunetio_headers INTERFACE)
     target_include_directories(mscclpp_gpunetio_headers SYSTEM INTERFACE ${MSCCLPP_DOCA_SDK_INCLUDE})
     target_compile_definitions(mscclpp_gpunetio_headers INTERFACE MSCCLPP_GPUNETIO_SDK DOCA_ALLOW_EXPERIMENTAL_API)
+    set(MSCCLPP_DOCA_SDK_LIBRARIES "")
     foreach(component gpunetio verbs common)
         find_library(MSCCLPP_DOCA_${component} NAMES doca_${component}
             HINTS ${MSCCLPP_DOCA_SDK_ROOT}/lib/${CMAKE_LIBRARY_ARCHITECTURE}
                   ${MSCCLPP_DOCA_SDK_ROOT}/lib64 ${MSCCLPP_DOCA_SDK_ROOT}/lib REQUIRED)
-        target_link_libraries(mscclpp_gpunetio_headers INTERFACE ${MSCCLPP_DOCA_${component}})
+        list(APPEND MSCCLPP_DOCA_SDK_LIBRARIES ${MSCCLPP_DOCA_${component}})
     endforeach()
     return()
 endif()

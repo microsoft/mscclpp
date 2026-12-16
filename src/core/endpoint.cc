@@ -35,6 +35,11 @@ Endpoint::Impl::Impl(const EndpointConfig& config, Context::Impl& contextImpl)
 }
 
 Endpoint::Impl::Impl(const std::vector<char>& serialization) {
+  constexpr size_t kMinHeaderSize =
+      detail::endpointModeWireOffset + sizeof(EndpointConfig::Ib::Mode) + sizeof(hostHash_) + sizeof(pidHash_);
+  if (serialization.size() < kMinHeaderSize) {
+    throw Error("Endpoint deserialization failed: truncated buffer", ErrorCode::Aborted);
+  }
   auto it = serialization.begin();
   it = detail::deserialize(it, config_);
   it = detail::deserialize(it, hostHash_);

@@ -159,6 +159,22 @@ struct GpuNetIoImmediateDeviceHandle {
     return static_cast<uint8_t>(value);
   }
 
+  MSCCLPP_DEVICE_INLINE static void fenceAcquireSys() {
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12080 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("fence.acquire.sys;" ::: "memory");
+#else
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+#endif
+  }
+
+  MSCCLPP_DEVICE_INLINE static void fenceReleaseSys() {
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12080 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("fence.release.sys;" ::: "memory");
+#else
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+#endif
+  }
+
   MSCCLPP_DEVICE_INLINE static void publishSendCq(doca_gpu_dev_verbs_qp* q, uint64_t consumed) {
     cuda::atomic_ref<uint32_t, cuda::thread_scope_system> consumer(*q->cq_sq.dbrec);
     consumer.store(doca_gpu_dev_verbs_bswap32(static_cast<uint32_t>(consumed) & DOCA_GPUNETIO_VERBS_CQE_CI_MASK),
@@ -172,7 +188,7 @@ struct GpuNetIoImmediateDeviceHandle {
     const uint64_t prevCi = q->cq_sq.cqe_ci;
     const uint32_t cqeNum = q->cq_sq.cqe_num;
     if (target < prevCi) {
-      doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+      fenceAcquireSys();
       if (forcePublish) publishSendCq(q, prevCi);
       return;
     }
@@ -184,7 +200,7 @@ struct GpuNetIoImmediateDeviceHandle {
     while (true) {
       opOwn = loadAcquireSysGlobal(&entry->op_own);
       if ((opOwn & MLX5_CQE_OWNER_MASK) == expectedOwner) break;
-      immediateRequire(maxSpinCount < 0 || ++spins != maxSpinCount, "Immediate send CQ timeout");
+      immediateRequire(maxSpinCount < 0 || spins++ < maxSpinCount, "Immediate send CQ timeout");
     }
     const uint8_t opcode = opOwn >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
     immediateRequire(opcode != MLX5_CQE_REQ_ERR && opcode != MLX5_CQE_INVALID, "Immediate send CQ error");
@@ -258,7 +274,7 @@ struct GpuNetIoImmediateDeviceHandle {
     const uint64_t prevCi = loadRelaxedGpuGlobal(&cState->cqeCi);
     const uint32_t cqeNum = q->cq_sq.cqe_num;
     if (target < prevCi) {
-      doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+      fenceAcquireSys();
       if (forcePublish) publishSendCq(q, prevCi);
       return;
     }
@@ -270,7 +286,7 @@ struct GpuNetIoImmediateDeviceHandle {
     while (true) {
       opOwn = loadAcquireSysGlobal(&entry->op_own);
       if ((opOwn & MLX5_CQE_OWNER_MASK) == expectedOwner) break;
-      immediateRequire(maxSpinCount < 0 || ++spins != maxSpinCount, "Immediate send CQ timeout");
+      immediateRequire(maxSpinCount < 0 || spins++ < maxSpinCount, "Immediate send CQ timeout");
     }
     const uint8_t opcode = opOwn >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
     immediateRequire(opcode != MLX5_CQE_REQ_ERR && opcode != MLX5_CQE_INVALID, "Immediate send CQ error");
@@ -304,14 +320,15 @@ struct GpuNetIoImmediateDeviceHandle {
       auto* staged = blueFlameWqeSlot(slot);
       doca_gpu_dev_verbs_wqe_prepare_dump(q, staged, static_cast<uint16_t>(index),
                                           DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE, scratch.addr, key(scratch.key), 1);
+      asm volatile("" ::: "memory");
       auto* d = reinterpret_cast<uint64_t*>(globalWqe);
       auto* s = reinterpret_cast<uint64_t*>(staged);
       doca_gpu_dev_verbs_store_wqe_seg(d + 0, s + 0);
       doca_gpu_dev_verbs_store_wqe_seg(d + 2, s + 2);
       asm volatile("" ::: "memory");
-      doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+      fenceReleaseSys();
       doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
-      doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+      fenceReleaseSys();
       bulkFence();
       q->sq_wqe_pi = index + 1;
       bulkStore(q->sq_db, staged, 64);
@@ -322,7 +339,7 @@ struct GpuNetIoImmediateDeviceHandle {
     doca_gpu_dev_verbs_wqe_prepare_dump(q, globalWqe, static_cast<uint16_t>(index),
                                         DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE, scratch.addr, key(scratch.key), 1);
     asm volatile("" ::: "memory");
-    doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+    fenceReleaseSys();
     doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
     doca_gpu_dev_verbs_ring_db<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS,
                                DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_ASYNC_STORE_RELEASE>(q, index + 1);
@@ -358,7 +375,7 @@ struct GpuNetIoImmediateDeviceHandle {
         }
         done = true;
       } else {
-        immediateRequire(maxSpinCount < 0 || ++spins != maxSpinCount, "Immediate consistency lock timeout");
+        immediateRequire(maxSpinCount < 0 || spins++ < maxSpinCount, "Immediate consistency lock timeout");
       }
     }
     return result;
@@ -369,7 +386,7 @@ struct GpuNetIoImmediateDeviceHandle {
     const uint64_t target = ticket - 1;
     const uint32_t cqeNum = q->cq_sq.cqe_num;
     if (target < loadRelaxedGpuGlobal(&cState->cqeCi)) {
-      doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+      fenceAcquireSys();
       return;
     }
     auto* entry = reinterpret_cast<mlx5_cqe64*>(q->cq_sq.cqe_daddr) + (target & q->cq_sq.cqe_mask);
@@ -380,10 +397,10 @@ struct GpuNetIoImmediateDeviceHandle {
       opOwn = loadAcquireSysGlobal(&entry->op_own);
       if ((opOwn & MLX5_CQE_OWNER_MASK) == expectedOwner) break;
       if ((spins & 63) == 63 && target < loadRelaxedGpuGlobal(&cState->cqeCi)) {
-        doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+        fenceAcquireSys();
         return;
       }
-      immediateRequire(maxSpinCount < 0 || ++spins != maxSpinCount, "Immediate send CQ timeout");
+      immediateRequire(maxSpinCount < 0 || spins++ < maxSpinCount, "Immediate send CQ timeout");
     }
     const uint8_t opcode = opOwn >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
     immediateRequire(opcode != MLX5_CQE_REQ_ERR && opcode != MLX5_CQE_INVALID, "Immediate send CQ error");
@@ -397,7 +414,7 @@ struct GpuNetIoImmediateDeviceHandle {
           releaseConsistencyLock(&cState->lock);
           done = true;
         } else {
-          immediateRequire(maxSpinCount < 0 || ++lockSpins != maxSpinCount, "Immediate consistency lock timeout");
+          immediateRequire(maxSpinCount < 0 || lockSpins++ < maxSpinCount, "Immediate consistency lock timeout");
         }
       }
     }
@@ -418,7 +435,7 @@ struct GpuNetIoImmediateDeviceHandle {
         while (true) {
           opOwn = loadAcquireSysGlobal(&entry->op_own);
           if ((opOwn & MLX5_CQE_OWNER_MASK) == expectedOwner) break;
-          immediateRequire(maxSpinCount < 0 || ++spins != maxSpinCount, "Immediate send CQ timeout");
+          immediateRequire(maxSpinCount < 0 || spins++ < maxSpinCount, "Immediate send CQ timeout");
         }
         const uint8_t opcode = opOwn >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
         immediateRequire(opcode != MLX5_CQE_REQ_ERR && opcode != MLX5_CQE_INVALID, "Immediate send CQ error");
@@ -458,13 +475,13 @@ struct GpuNetIoImmediateDeviceHandle {
   }
 
   MSCCLPP_DEVICE_INLINE void ensureReceiveDmaVisible(doca_gpu_dev_verbs_qp* q, uint64_t ticket, ImmediateMailbox* state,
-                                                     bool shouldPublish) {
+                                                     bool shouldPublish, int64_t maxSpinCount = 100000000) {
     const bool needFlush = ticket >= state->dmaVerifiedCi;
     const uint64_t scan = needFlush ? scanArrivedReceiveCqes(q, ticket) : 0;
-    const ReceiveDmaTicket dma = needFlush ? postReceiveDma() : ReceiveDmaTicket{};
+    const ReceiveDmaTicket dma = needFlush ? postReceiveDma(maxSpinCount) : ReceiveDmaTicket{};
     if (__builtin_expect(shouldPublish, 0)) publishReceives(q);
     if (needFlush) {
-      waitReceiveDma(dma);
+      waitReceiveDma(dma, maxSpinCount);
       state->dmaVerifiedCi = scan;
     }
   }
@@ -474,20 +491,23 @@ struct GpuNetIoImmediateDeviceHandle {
     return reinterpret_cast<ImmediateMailbox*>(localControl.addr);
   }
 
-  MSCCLPP_DEVICE_INLINE void sendAcknowledgment(ImmediateMailbox* state) {
+  MSCCLPP_DEVICE_INLINE void sendAcknowledgment(ImmediateMailbox* state, int64_t maxSpinCount = 100000000) {
     write<ControlOwner::Exclusive>(remoteControl, 0, scratch, 0, 0, true,
-                                   acknowledgmentTag | static_cast<uint32_t>(state->received & sequenceMask));
+                                   acknowledgmentTag | static_cast<uint32_t>(state->received & sequenceMask),
+                                   maxSpinCount);
     state->acknowledgmentSent = state->received;
   }
 
-  MSCCLPP_DEVICE_INLINE void acknowledgeReceived(ImmediateMailbox* state) {
-    if (__builtin_expect(state->acknowledgmentSent != state->received, 0)) sendAcknowledgment(state);
+  MSCCLPP_DEVICE_INLINE void acknowledgeReceived(ImmediateMailbox* state, int64_t maxSpinCount = 100000000) {
+    if (__builtin_expect(state->acknowledgmentSent != state->received, 0)) sendAcknowledgment(state, maxSpinCount);
   }
 
-  MSCCLPP_DEVICE_INLINE void acknowledgeReceived() { acknowledgeReceived(mailbox()); }
+  MSCCLPP_DEVICE_INLINE void acknowledgeReceived(int64_t maxSpinCount = 100000000) {
+    acknowledgeReceived(mailbox(), maxSpinCount);
+  }
 
   MSCCLPP_DEVICE_INLINE void applyAccumulation(ImmediateMailbox* state, uint64_t target, uint64_t delta,
-                                               uint64_t sequence) {
+                                               uint64_t sequence, int64_t maxSpinCount = 100000000) {
     // Explicit global-space atomic avoids generic-space atom.add.release.sys PTX that trips
     // compute-sanitizer memcheck on sm_100 when inlined alongside __shared__ TMA staging.
     asm volatile("{\n\t.reg .u64 _unused;\n\tatom.release.sys.global.add.u64 _unused, [%0], %1;\n}"
@@ -497,15 +517,15 @@ struct GpuNetIoImmediateDeviceHandle {
     state->received = sequence;
     if (__builtin_expect(
             shouldAcknowledgeProgress(state->received, state->acknowledgmentSent, deferCompactAcknowledgments), 0)) {
-      sendAcknowledgment(state);
+      sendAcknowledgment(state, maxSpinCount);
     }
   }
 
   MSCCLPP_DEVICE_INLINE void receiveCommand(doca_gpu_dev_verbs_qp* q, uint64_t ticket, uint32_t immediate,
-                                            bool shouldPublish) {
+                                            bool shouldPublish, int64_t maxSpinCount = 100000000) {
     auto* state = mailbox();
     // Command metadata is DMA-written even with Implicit payload visibility; keep its visibility conservative.
-    ensureReceiveDmaVisible(q, ticket, state, shouldPublish);
+    ensureReceiveDmaVisible(q, ticket, state, shouldPublish, maxSpinCount);
     const uint64_t expectedSequence = state->received + 1;
     auto* command = &state->receive[expectedSequence & (commandWindow - 1)];
     const uint64_t sequence = doca_gpu_dev_verbs_load_relaxed_sys_global(&command->sequence);
@@ -526,25 +546,25 @@ struct GpuNetIoImmediateDeviceHandle {
     }
     immediateRequire(allowed, "Immediate accumulation target is not registered");
     if (delta == 1) state->receiveTarget = target;
-    applyAccumulation(state, target, delta, sequence);
+    applyAccumulation(state, target, delta, sequence, maxSpinCount);
   }
 
   MSCCLPP_DEVICE_INLINE void consumeNonSignalCqe(doca_gpu_dev_verbs_qp* q, uint64_t ticket, uint32_t immediate,
-                                                 uint32_t tag, bool shouldPublish) {
+                                                 uint32_t tag, bool shouldPublish, int64_t maxSpinCount = 100000000) {
     auto* state = mailbox();
     if (tag == commandTag) {
-      receiveCommand(q, ticket, immediate, shouldPublish);
+      receiveCommand(q, ticket, immediate, shouldPublish, maxSpinCount);
     } else if (tag == compactTag) {
       const bool hasPayload = (immediate & noPayloadFlag) == 0;
       immediateRequire(state->receiveTarget != 0 && state->received != UINT64_MAX &&
                            (immediate & signalSequenceMask) == ((state->received + 1) & signalSequenceMask),
                        "Immediate compact accumulation sequence/binding mismatch");
       if (!implicitVisibility && hasPayload) {
-        ensureReceiveDmaVisible(q, ticket, state, shouldPublish);
+        ensureReceiveDmaVisible(q, ticket, state, shouldPublish, maxSpinCount);
       } else if (__builtin_expect(shouldPublish, 0)) {
         publishReceives(q);
       }
-      applyAccumulation(state, state->receiveTarget, 1, state->received + 1);
+      applyAccumulation(state, state->receiveTarget, 1, state->received + 1, maxSpinCount);
     } else {
       if (__builtin_expect(shouldPublish, 0)) publishReceives(q);
       immediateRequire(tag == acknowledgmentTag, "Immediate receive sequence mismatch");
@@ -557,7 +577,8 @@ struct GpuNetIoImmediateDeviceHandle {
 
   template <bool FlushVisibility = true>
   MSCCLPP_DEVICE_INLINE bool consumeReceiveCqe(doca_gpu_dev_verbs_qp* q, uint64_t ticket, mlx5_cqe64* entry,
-                                               uint8_t opOwn, bool directConsumeSignal, bool* needsFlushOut = nullptr) {
+                                               uint8_t opOwn, bool directConsumeSignal, bool* needsFlushOut = nullptr,
+                                               int64_t maxSpinCount = 100000000) {
     const auto opcode = opOwn >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
     immediateRequire(opcode == MLX5_CQE_RESP_WR_IMM, "Immediate receive opcode mismatch");
     const auto immediate =
@@ -575,11 +596,11 @@ struct GpuNetIoImmediateDeviceHandle {
         if constexpr (FlushVisibility) {
           const bool needFlush = !implicitVisibility && hasPayload && ticket >= state->dmaVerifiedCi;
           const uint64_t scan = needFlush ? scanArrivedReceiveCqes(q, ticket) : 0;
-          const ReceiveDmaTicket dma = needFlush ? postReceiveDma() : ReceiveDmaTicket{};
+          const ReceiveDmaTicket dma = needFlush ? postReceiveDma(maxSpinCount) : ReceiveDmaTicket{};
           if (__builtin_expect(shouldPublish, 0)) publishReceives(q);
           counters[0] = nextCounter;
           if (needFlush) {
-            waitReceiveDma(dma);
+            waitReceiveDma(dma, maxSpinCount);
             state->dmaVerifiedCi = scan;
           }
         } else {
@@ -599,24 +620,24 @@ struct GpuNetIoImmediateDeviceHandle {
       ++state->pendingSignals;
       return true;
     }
-    consumeNonSignalCqe(q, ticket, immediate, tag, shouldPublish);
+    consumeNonSignalCqe(q, ticket, immediate, tag, shouldPublish, maxSpinCount);
     return false;
   }
 
-  MSCCLPP_DEVICE_INLINE bool progress() {
+  MSCCLPP_DEVICE_INLINE bool progress(int64_t maxSpinCount = 100000000) {
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
     const uint64_t ticket = q->cq_rq.cqe_ci;
     const uint32_t cqeNum = q->cq_rq.cqe_num;
     auto* entry = reinterpret_cast<mlx5_cqe64*>(q->cq_rq.cqe_daddr) + (ticket & q->cq_rq.cqe_mask);
     const uint8_t opOwn = loadAcquireSysGlobal(&entry->op_own);
     if ((opOwn & MLX5_CQE_OWNER_MASK) != static_cast<uint8_t>((ticket & cqeNum) != 0)) {
-      acknowledgeReceived();
+      acknowledgeReceived(maxSpinCount);
       return false;
     }
     const uint8_t opcode = opOwn >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
     immediateRequire(opcode != MLX5_CQE_RESP_ERR && opcode != MLX5_CQE_INVALID, "Immediate receive CQ error");
     q->cq_rq.cqe_ci = ticket + 1;
-    consumeReceiveCqe(q, ticket, entry, opOwn, /*directConsumeSignal=*/false);
+    consumeReceiveCqe(q, ticket, entry, opOwn, /*directConsumeSignal=*/false, nullptr, maxSpinCount);
     return true;
   }
 
@@ -663,7 +684,7 @@ struct GpuNetIoImmediateDeviceHandle {
         return needsFlush;
       }
     }
-    acknowledgeReceived(state);
+    acknowledgeReceived(state, maxSpinCount);
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
     auto* entries = reinterpret_cast<mlx5_cqe64*>(q->cq_rq.cqe_daddr);
     const uint32_t cqeNum = q->cq_rq.cqe_num;
@@ -677,18 +698,18 @@ struct GpuNetIoImmediateDeviceHandle {
       while (true) {
         opOwn = loadAcquireSysGlobal(&entry->op_own);
         if ((opOwn & MLX5_CQE_OWNER_MASK) == expectedOwner) break;
-        immediateRequire(maxSpinCount < 0 || ++spins != maxSpinCount, "Immediate receive timeout");
+        immediateRequire(maxSpinCount < 0 || spins++ < maxSpinCount, "Immediate receive timeout");
       }
       const uint8_t opcode = opOwn >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
       immediateRequire(opcode != MLX5_CQE_RESP_ERR && opcode != MLX5_CQE_INVALID, "Immediate receive CQ error");
       q->cq_rq.cqe_ci = ticket + 1;
       bool needsFlush = false;
       if (__builtin_expect(consumeReceiveCqe<FlushVisibility>(q, ticket, entry, opOwn, /*directConsumeSignal=*/true,
-                                                              FlushVisibility ? nullptr : &needsFlush),
+                                                              FlushVisibility ? nullptr : &needsFlush, maxSpinCount),
                            1)) {
         return needsFlush;
       }
-      acknowledgeReceived(state);
+      acknowledgeReceived(state, maxSpinCount);
     }
   }
 
@@ -733,13 +754,13 @@ struct GpuNetIoImmediateDeviceHandle {
                                            DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE, 0, destination, key(destinationKey),
                                            source, key(sourceKey), bytes);
     }
+    asm volatile("" ::: "memory");
     auto* control = reinterpret_cast<doca_gpu_dev_verbs_wqe_ctrl_seg*>(&wqe->dseg0);
     if (bytes == 0) {
       // A zero-length data segment encodes 2 GiB; an empty notification must omit the segment.
       control->qpn_ds = __ldg(&q->sq_num_shift8_be) | doca_gpu_dev_verbs_bswap32(2U);
     }
     if (notify) {
-      asm volatile("" ::: "memory");
       control->opmod_idx_opcode = doca_gpu_dev_verbs_bswap32(
           (static_cast<uint32_t>(static_cast<uint16_t>(index)) << DOCA_GPUNETIO_VERBS_WQE_IDX_SHIFT) |
           DOCA_GPUNETIO_MLX5_OPCODE_RDMA_WRITE_IMM);
@@ -752,7 +773,13 @@ struct GpuNetIoImmediateDeviceHandle {
                                    const GpuNetIoMemoryDeviceHandle& src, uint64_t srcOffset, uint64_t size,
                                    bool notify, uint32_t controlImmediate = 0, int64_t maxSpinCount = 100000000) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
-    immediateRequire(size <= UINT32_MAX, "Immediate WRITE exceeds one work request");
+#if defined(DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE)
+    constexpr uint64_t maxWriteSize = DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE;
+#else
+    constexpr uint64_t maxWriteSize = 0x40000000ULL;
+#endif
+    static_assert(maxWriteSize < MLX5_INLINE_SEG);
+    immediateRequire(size <= maxWriteSize, "Immediate WRITE exceeds one work request");
     if (!notify && size == 0) return false;
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
     const uint64_t sqLimit = sendSqBackpressureLimit(q->sq_wqe_num, q->cq_sq.cqe_num);
@@ -784,9 +811,9 @@ struct GpuNetIoImmediateDeviceHandle {
         doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
       asm volatile("" ::: "memory");
       doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
-      doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+      fenceReleaseSys();
       doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
-      doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+      fenceReleaseSys();
       bulkFence();
       q->sq_wqe_pi = index + 1;
       bulkStore(q->sq_db, staged, 64);
@@ -816,7 +843,7 @@ struct GpuNetIoImmediateDeviceHandle {
                                            const GpuNetIoMemoryDeviceHandle& src, uint64_t srcOffset, uint64_t size,
                                            bool notify, int64_t maxSpinCount = 100000000) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
-    acknowledgeReceived();
+    acknowledgeReceived(maxSpinCount);
     [[maybe_unused]] const bool bfPending =
         write<Mode, /*WaitBlueFlameSource=*/false>(dst, dstOffset, src, srcOffset, size, notify, 0, maxSpinCount);
     flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
@@ -873,9 +900,9 @@ struct GpuNetIoImmediateDeviceHandle {
       for (int segment = 0; segment < 8; segment += 2) doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
       asm volatile("" ::: "memory");
       doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
-      doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+      fenceReleaseSys();
       doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
-      doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+      fenceReleaseSys();
       bulkFence();
       q->sq_wqe_pi = index + 1;
       bulkStore(q->sq_db, staged, 64);
@@ -900,8 +927,8 @@ struct GpuNetIoImmediateDeviceHandle {
     auto* state = mailbox();
     int64_t spins = 0;
     while (state->transmitted - state->acknowledged >= commandWindow) {
-      progress();
-      immediateRequire(maxSpinCount < 0 || ++spins != maxSpinCount, "Immediate accumulation acknowledgment timeout");
+      progress(maxSpinCount);
+      immediateRequire(maxSpinCount < 0 || spins++ < maxSpinCount, "Immediate accumulation acknowledgment timeout");
     }
     immediateRequire(state->transmitted != UINT64_MAX, "Immediate accumulation sequence exhausted");
   }
@@ -943,17 +970,17 @@ struct GpuNetIoImmediateDeviceHandle {
     auto* state = mailbox();
     int64_t spins = 0;
     while (state->acknowledged != state->transmitted) {
-      progress();
-      immediateRequire(maxSpinCount < 0 || ++spins != maxSpinCount, "Immediate accumulation acknowledgment timeout");
+      progress(maxSpinCount);
+      immediateRequire(maxSpinCount < 0 || spins++ < maxSpinCount, "Immediate accumulation acknowledgment timeout");
     }
-    acknowledgeReceived();
+    acknowledgeReceived(maxSpinCount);
     flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
   }
 
   template <auto Mode>
   MSCCLPP_DEVICE_INLINE void flush(int64_t maxSpinCount = 100000000) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
-    acknowledgeReceived();
+    acknowledgeReceived(maxSpinCount);
     flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
   }
 #else
@@ -977,7 +1004,7 @@ struct GpuNetIoImmediateDeviceHandle {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
     return false;
   }
-  MSCCLPP_DEVICE_INLINE bool progress() {
+  MSCCLPP_DEVICE_INLINE bool progress(int64_t = 100000000) {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
     return false;
   }

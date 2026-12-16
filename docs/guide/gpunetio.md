@@ -63,8 +63,10 @@ including signal-only and unaligned byte transfers up to one 32-bit-length work 
 Concurrent posting is not supported. Both peers must negotiate immediate protocol version 3;
 mixed host/atomic peers and invalid protocol records are rejected before kernels run.
 
-Each notification validates the receive opcode and the low 30 bits of the next sequence, including wrap.
-The remaining immediate bits distinguish ordinary notifications, general/compact accumulation and acknowledgments.
+Each notification validates the receive opcode and sequence number, including wrap: general commands and
+acknowledgments validate the low 30 bits, while ordinary notifications and compact accumulations reserve bit 29 as a
+no-payload flag and validate the low 29 bits. The top two immediate bits distinguish ordinary notifications,
+general/compact accumulation and acknowledgments.
 Send completion, BlueFlame shared-source lifetime, receive credits and error/timeout checks remain enforced in Release.
 `ReceiveVisibility::Explicit` defaults to a one-byte DUMP on a separate self-connected QP before publishing receive completion.
 `ReceiveVisibility::Implicit` selects hardware/allocation-qualified visibility; a receive CQ alone is
@@ -72,8 +74,8 @@ not a general payload-publication guarantee. Qualify correctness and stress on t
 before using Implicit visibility. There is no guarantee that standalone prototype latency survives integration.
 
 `accumulate(offset, delta)` and `putWithAccumulate(dstOffset, srcOffset, bytes, accOffset, delta)` support
-aligned 64-bit destination words with signed modulo-2^64 addition. General updates send a full-width command to a
-single-slot registered mailbox; the receiving GPU validates its sequence, address, key and logical registration
+aligned 64-bit destination words with signed modulo-2^64 addition. General updates send a 28-byte inline wire command
+to a 64-slot registered mailbox ring; the receiving GPU validates its sequence, address, key and logical registration
 bounds, then applies a local system-scope GPU atomic addition. No NIC atomics are used. Command metadata always
 uses the conservative DUMP visibility path, including with Implicit visibility. Payload writes preceding the command on
 the same QP become visible before its release addition. A zero delta remains a command, not a semaphore signal.
@@ -95,8 +97,8 @@ remain pending for those calls. Register all target memory before extracting GPU
 alive during use, and extract new handles after adding registrations. Handles retain immutable registration
 snapshots; old handles do not gain access to newly registered targets.
 
-An accumulation may return before peer application. Reusing the single general-command slot waits for both peer
-application acknowledgment and local send completion; both peers must remain able to progress. `flush()` and
+An accumulation may return before peer application. When the 64-slot command credit window is full, posting waits for
+peer application acknowledgments while progressing incoming receives; both peers must remain able to progress. `flush()` and
 `putWithSignalAndFlush()` retain local-only completion semantics. Explicit `flushAccumulates()` waits for peer
 application of this owner's posted commands and drains local sends, but does not mean the peer application
 has consumed payload storage. Use a separate application handshake before overwriting unread destinations,
@@ -114,8 +116,9 @@ updates, not payload or wire bandwidth. The default tests use the compact cached
 `AccumulateGeneralThroughputPerfIbDeviceNoAtomicImplicitVisibility` tests disable compact sending for same-build
 comparisons using the identical kernels. `AccumulateImmediateAckPingPongPerfIbDeviceNoAtomicImplicitVisibility` and
 `AccumulateImmediateAckThroughputPerfIbDeviceNoAtomicImplicitVisibility` retain compact commands but ACK each update
-immediately, isolating acknowledgment scheduling. General updates use a 64-byte command plus acknowledgment and
-metadata DUMP; compact updates use an immediate plus acknowledgment. These benchmarks do not characterize fan-in.
+immediately, isolating acknowledgment scheduling. General updates use a 28-byte inline wire command into the 64-slot
+mailbox ring plus acknowledgment and metadata DUMP; compact updates use an immediate plus acknowledgment. These
+benchmarks do not characterize fan-in.
 
 The `PingPongIbDeviceNoAtomic*` and `PingPongPerfIbDeviceNoAtomic*` tests run the unchanged stock GPU loop through
 the real library. Additional tests cover byte transfers, signal-only operations, sequence wrap, duplicate bindings,

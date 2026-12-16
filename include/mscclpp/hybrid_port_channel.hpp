@@ -71,12 +71,11 @@ class HybridPortChannel {
   /// @return Shared pointer to the zero-initialized GPU scratch buffer (null if `maxLl16Bytes == 0`).
   static std::shared_ptr<LL16Packet> allocateScratchBuffer(uint64_t maxLl16Bytes,
                                                            uint32_t numSlots = kDefaultLl16RingSlots) {
+    if (maxLl16Bytes == 0 || numSlots == 0) return nullptr;
+    validateScratchSizing(maxLl16Bytes, numSlots);
     const size_t bytes = scratchBufferBytes(maxLl16Bytes, numSlots);
-    if (bytes == 0) return nullptr;
     const size_t count = bytes / sizeof(LL16Packet);
-    auto buf = GpuBuffer<LL16Packet>(count).memory();
-    MSCCLPP_CUDATHROW(cudaMemset(buf.get(), 0, bytes));
-    return buf;
+    return GpuBuffer<LL16Packet>(count).memory();
   }
 
   /// Construct an unassigned channel.
@@ -107,17 +106,18 @@ class HybridPortChannel {
         throw Error("HybridPortChannel requires at least 2 LL16 ring slots when thresholdBytes > 0",
                     ErrorCode::InvalidUsage);
       }
+      const uint64_t sp = validateScratchSizing(thresholdBytes_, numSlots_);
       const size_t reqBytes = scratchBufferBytes(thresholdBytes_, numSlots_);
       if (localScratchMem.size() < reqBytes || remoteScratchMem.size() < reqBytes) {
         throw Error("HybridPortChannel LL16 scratch RegisteredMemory is smaller than required ring size",
                     ErrorCode::InvalidUsage);
       }
+      if (reinterpret_cast<uintptr_t>(localScratchMem.data()) % alignof(LL16Packet) != 0) {
+        throw Error("HybridPortChannel LL16 scratch RegisteredMemory must be aligned to alignof(LL16Packet)",
+                    ErrorCode::InvalidUsage);
+      }
       localSendScratch_ = static_cast<LL16Packet*>(localScratchMem.data());
       scratchChannel_ = PortChannel(std::move(semaphore), std::move(remoteScratchMem), std::move(localScratchMem));
-      const uint64_t sp = HybridPortChannelDeviceHandle::slotPacketsForCapacity(thresholdBytes_);
-      if (sp > std::numeric_limits<uint32_t>::max()) {
-        throw Error("HybridPortChannel LL16 slot packet count exceeds uint32_t capacity", ErrorCode::InvalidUsage);
-      }
       slotPackets_ = static_cast<uint32_t>(sp);
       slotPayloadBytes_ = sp * sizeof(uint64_t);
       halfRingPackets_ = HybridPortChannelDeviceHandle::halfRingPackets(thresholdBytes_, numSlots_);
@@ -132,7 +132,7 @@ class HybridPortChannel {
       initState.recvFlag = 1U;
       initState.ackFlag = 1U;
       initState.reserved = 0U;
-      MSCCLPP_CUDATHROW(cudaMemcpy(state_.get(), &initState, sizeof(initState), cudaMemcpyHostToDevice));
+      mscclpp::gpuMemcpy(state_.get(), &initState, 1, cudaMemcpyHostToDevice);
     }
   }
 
@@ -169,6 +169,20 @@ class HybridPortChannel {
   HybridPortChannelState* statePtr() const { return state_.get(); }
 
  private:
+  static uint64_t validateScratchSizing(uint64_t maxLl16Bytes, uint32_t numSlots) {
+    const uint64_t sp = HybridPortChannelDeviceHandle::slotPacketsForCapacity(maxLl16Bytes);
+    constexpr uint64_t kMaxSlotPackets = 0x7fffffffULL / sizeof(LL16Packet);
+    if (sp == 0 || sp > kMaxSlotPackets) {
+      throw Error("HybridPortChannel LL16 slot packet count exceeds single-WR capacity", ErrorCode::InvalidUsage);
+    }
+    const uint64_t maxSlots =
+        (static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / (2ULL * sizeof(LL16Packet)) - 1ULL) / sp;
+    if (static_cast<uint64_t>(numSlots) > maxSlots) {
+      throw Error("HybridPortChannel LL16 scratch ring size overflows size_t", ErrorCode::InvalidUsage);
+    }
+    return sp;
+  }
+
   PortChannel dataChannel_;
   PortChannel scratchChannel_;
   std::shared_ptr<HybridPortChannelState> state_;

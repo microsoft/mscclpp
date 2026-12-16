@@ -656,16 +656,19 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void put(const DeviceMemoryHandle& dst, uint64_t dstOffset, const DeviceMemoryHandle& src,
                                  uint64_t srcOffset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     immediate_.write<Mode>(dst, dstOffset, src, srcOffset, size, false);
   }
   /// Send a signal without a payload.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void signal() {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     immediate_.write<Mode>(signalTarget_, 0, immediate_.scratch, 0, 0, true);
   }
   /// Wait for strict local completion of all posted sends.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void flush(int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     immediate_.flush<Mode>(maxSpinCount);
   }
   /// Progress one receive completion without consuming a semaphore notification.
@@ -675,6 +678,7 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
   /// Unlike flush(), this requires continued progress by the peer's QP owner.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void flushAccumulates(int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     immediate_.flushAccumulates<Mode>(maxSpinCount);
   }
   /// Consume one validated peer notification, if available.
@@ -743,35 +747,41 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
   /// Put bytes without signaling. Offsets and byte counts need not be word aligned.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void put(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     validate(dstOffset, srcOffset, size);
     immediate_.write<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, false);
   }
   /// Put bytes at the same offset in each region.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void put(uint64_t offset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     put<Mode>(offset, offset, size);
   }
   /// Put bytes and send an ordered peer notification.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void putWithSignal(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     validate(dstOffset, srcOffset, size);
     immediate_.write<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, true);
   }
   /// Put and signal using the same offset in each region.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void putWithSignal(uint64_t offset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     putWithSignal<Mode>(offset, offset, size);
   }
   /// Put, signal and wait for strict local send completion.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void putWithSignalAndFlush(uint64_t dstOffset, uint64_t srcOffset, uint64_t size,
                                                    int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     validate(dstOffset, srcOffset, size);
     immediate_.writeAndFlush<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, true, maxSpinCount);
   }
   /// Put, signal and flush using the same offset in each region.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void putWithSignalAndFlush(uint64_t offset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     putWithSignalAndFlush<Mode>(offset, offset, size);
   }
   /// Add a signed delta modulo 2^64 to an aligned remote word using receiver-local GPU atomics.
@@ -779,6 +789,7 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
   /// Local flush() alone does not establish peer application. Keep both QP owners progressing.
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void accumulate(uint64_t dstOffset, int64_t value) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     validateAccumulate(dstOffset);
     immediate_.reserveAccumulate(dstMemory_, dstOffset, value);
     immediate_.submitCommand<Mode>(dstMemory_, dstOffset, value);
@@ -788,6 +799,7 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
   template <Concurrency Mode = Concurrency::Exclusive>
   MSCCLPP_DEVICE_INLINE void putWithAccumulate(uint64_t dstOffset, uint64_t srcOffset, uint64_t size,
                                                uint64_t accOffset, int64_t value) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     validate(dstOffset, srcOffset, size);
     validateAccumulate(accOffset);
     immediate_.reserveAccumulate(dstMemory_, accOffset, value);
