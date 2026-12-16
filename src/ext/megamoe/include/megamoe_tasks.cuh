@@ -138,7 +138,8 @@ MSCCLPP_DEVICE_INLINE Task resolveScheduledTask(const KernelParams& params, int 
 }
 
 template <class KernelParams>
-constexpr bool SupportsInterleavedSchedule = !KernelParams::LocalExpert && KernelParams::Collective::DispatchWarps >= 4;
+constexpr bool SupportsInterleavedSchedule =
+    !KernelParams::LocalExpert && KernelParams::WeightMxfp4 && (KernelParams::Collective::DispatchWarps >= 4);
 
 // Use a 4096-row prologue except for N256, which uses a shorter eight-tile lag.
 constexpr int InterleavePrologueRows = DefaultInterleaveTileLag * 128;
