@@ -266,4 +266,51 @@ template __global__ void deviceCapabilities<C::Block, 32>(DeviceBase, DeviceHand
                                                           mscclpp::DeviceMemoryHandle);
 template __global__ void deviceCapabilities<C::Device, 1024>(DeviceBase, DeviceHandle, mscclpp::DeviceMemoryHandle,
                                                              mscclpp::DeviceMemoryHandle);
+
+using NoAtomicHandle = mscclpp::PortChannelDeviceHandle<Backend::DeviceNoAtomic>;
+using NoAtomicBase = mscclpp::BasePortChannelDeviceHandle<Backend::DeviceNoAtomic>;
+
+static_assert(NoAtomicBase::packetsForPayload<mscclpp::LL16Packet>(0) == 1);
+static_assert(NoAtomicBase::packetsForPayload<mscclpp::LL16Packet>(1) == 1);
+static_assert(NoAtomicBase::packetsForPayload<mscclpp::LL16Packet>(8) == 1);
+static_assert(NoAtomicBase::packetsForPayload<mscclpp::LL16Packet>(9) == 2);
+static_assert(NoAtomicBase::packetsForPayload<mscclpp::LL16Packet>(33) == 5);
+static_assert(NoAtomicBase::packetsForPayload<mscclpp::LL8Packet>(0) == 1);
+static_assert(NoAtomicBase::packetsForPayload<mscclpp::LL8Packet>(1) == 1);
+static_assert(NoAtomicBase::packetsForPayload<mscclpp::LL8Packet>(4) == 1);
+static_assert(NoAtomicBase::packetsForPayload<mscclpp::LL8Packet>(5) == 2);
+static_assert(NoAtomicBase::nextPacketFlag(1U) == 2U);
+static_assert(NoAtomicBase::nextPacketFlag(0xfffffffeU) == 0xffffffffU);
+static_assert(NoAtomicBase::nextPacketFlag(0xffffffffU) == 1U);
+
+template <typename PacketType>
+__global__ void deviceNoAtomicPacketCapabilities(NoAtomicBase base, NoAtomicHandle bound,
+                                                 mscclpp::DeviceMemoryHandle dst, mscclpp::DeviceMemoryHandle src,
+                                                 void* srcPktPtr, const void* recvPktPtr, const void* originPtr,
+                                                 void* dstPtr) {
+  auto sync = []() { __syncthreads(); };
+  base.putPackets<PacketType>(dst, 0, src, srcPktPtr, 0, originPtr, 33, threadIdx.x, blockDim.x, 1U, sync);
+  if (threadIdx.x == 0) {
+    base.putPackets<PacketType>(dst, 0, src, srcPktPtr, 0, originPtr, 33, 1U);
+    typename PacketType::Payload payload{};
+    base.putInlinePacket<PacketType>(dst, 0, payload, 1U);
+    bound.putPackets<PacketType>(0, 0, originPtr, 33, 1U);
+    bound.putPackets<PacketType>(0, srcPktPtr, 0, originPtr, 33, 1U);
+    bound.putInlinePacket<PacketType>(0, payload, 1U);
+    auto hdr = base.unpackPacket<PacketType>(recvPktPtr, 0, 1U);
+    (void)hdr;
+    base.unpackPackets<PacketType>(recvPktPtr, 0, dstPtr, 33, 1U);
+  }
+  bound.putPackets<PacketType>(0, 0, originPtr, 33, threadIdx.x, blockDim.x, 1U, sync);
+  bound.putPackets<PacketType>(0, srcPktPtr, 0, originPtr, 33, threadIdx.x, blockDim.x, 1U, sync);
+  base.unpackPackets<PacketType>(recvPktPtr, 0, dstPtr, 33, threadIdx.x, blockDim.x, 1U);
+}
+template __global__ void deviceNoAtomicPacketCapabilities<mscclpp::LL16Packet>(NoAtomicBase, NoAtomicHandle,
+                                                                               mscclpp::DeviceMemoryHandle,
+                                                                               mscclpp::DeviceMemoryHandle, void*,
+                                                                               const void*, const void*, void*);
+template __global__ void deviceNoAtomicPacketCapabilities<mscclpp::LL8Packet>(NoAtomicBase, NoAtomicHandle,
+                                                                              mscclpp::DeviceMemoryHandle,
+                                                                              mscclpp::DeviceMemoryHandle, void*,
+                                                                              const void*, const void*, void*);
 }  // namespace port_channel_compile_test

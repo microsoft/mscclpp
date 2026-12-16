@@ -1019,6 +1019,64 @@ struct GpuNetIoImmediateDeviceHandle {
     return false;
   }
 
+  template <uint32_t NumWords>
+  MSCCLPP_DEVICE_INLINE static void prepareInlineWords(doca_gpu_dev_verbs_qp* q, doca_gpu_dev_verbs_wqe* wqe,
+                                                       uint64_t index, uint64_t destination, uint32_t destinationKey,
+                                                       const uint32_t (&words)[NumWords]) {
+    static_assert(NumWords >= 1 && NumWords <= 4, "Inline packet write supports 4 to 16 bytes");
+    constexpr uint32_t bytes = NumWords * sizeof(uint32_t);
+    doca_gpu_dev_verbs_prepare_inl_rdma_write_wqe_header(q, wqe, static_cast<uint16_t>(index),
+                                                         DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE, destination,
+                                                         key(destinationKey), bytes);
+    auto* data = reinterpret_cast<uint32_t*>(wqe) + 8;
+    data[0] = doca_gpu_dev_verbs_bswap32(bytes | MLX5_INLINE_SEG);
+    for (uint32_t i = 0; i < NumWords; ++i) data[1 + i] = words[i];
+    asm volatile("" ::: "memory");
+  }
+
+  template <auto Mode, uint32_t NumWords>
+  MSCCLPP_DEVICE_INLINE void writeInlineWords(const GpuNetIoMemoryDeviceHandle& dst, uint64_t dstOffset,
+                                              const uint32_t (&words)[NumWords], int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
+    static_assert(NumWords >= 1 && NumWords <= 4, "Inline packet write supports 4 to 16 bytes");
+    auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
+    const uint64_t sqLimit = sendSqBackpressureLimit(q->sq_wqe_num, q->cq_sq.cqe_num);
+    if (q->sq_rsvd_index - q->cq_sq.cqe_ci >= sqLimit) flushQp(q, maxSpinCount, /*forcePublish=*/true);
+    mailbox()->payloadSinceNotify = 1;
+    const auto index = doca_gpu_dev_verbs_reserve_wq_slots<sharing, DOCA_GPUNETIO_VERBS_QP_SQ, false>(q, 1);
+    auto* globalWqe = doca_gpu_dev_verbs_get_wqe_ptr(q, index);
+#if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
+    const uint32_t slot = blueFlameSlot();
+    if (useBlueFlame(NumWords * sizeof(uint32_t), slot)) {
+      auto* staged = blueFlameWqeSlot(slot);
+      prepareInlineWords<NumWords>(q, staged, index, dst.addr + dstOffset, dst.key, words);
+      auto* d = reinterpret_cast<uint64_t*>(globalWqe);
+      auto* s = reinterpret_cast<uint64_t*>(staged);
+      for (int segment = 0; segment < 8; segment += 2) doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
+      asm volatile("" ::: "memory");
+      doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
+      fenceReleaseSys();
+      doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
+      fenceReleaseSys();
+      bulkFence();
+      q->sq_wqe_pi = index + 1;
+      bulkStore(q->sq_db, staged, 64);
+      bulkStoreCommit();
+      bulkStoreWaitSource();
+      return;
+    }
+#endif
+    alignas(16) doca_gpu_dev_verbs_wqe localWqe;
+    prepareInlineWords<NumWords>(q, &localWqe, index, dst.addr + dstOffset, dst.key, words);
+    auto* d = reinterpret_cast<uint64_t*>(globalWqe);
+    auto* s = reinterpret_cast<uint64_t*>(&localWqe);
+    for (int segment = 0; segment < 8; segment += 2) doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
+    asm volatile("" ::: "memory");
+    doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
+    doca_gpu_dev_verbs_submit_db<sharing, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT,
+                                 DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
+  }
+
   template <auto Mode>
   MSCCLPP_DEVICE_INLINE void writeAndFlush(const GpuNetIoMemoryDeviceHandle& dst, uint64_t dstOffset,
                                            const GpuNetIoMemoryDeviceHandle& src, uint64_t srcOffset, uint64_t size,
@@ -1175,6 +1233,11 @@ struct GpuNetIoImmediateDeviceHandle {
                                    uint64_t, uint64_t, bool, uint32_t = 0, int64_t = 100000000) {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
     return false;
+  }
+  template <auto Mode, uint32_t NumWords>
+  MSCCLPP_DEVICE_INLINE void writeInlineWords(const GpuNetIoMemoryDeviceHandle&, uint64_t, const uint32_t (&)[NumWords],
+                                              int64_t = 100000000) {
+    immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
   }
   template <auto Mode>
   MSCCLPP_DEVICE_INLINE void writeAndFlush(const GpuNetIoMemoryDeviceHandle&, uint64_t,

@@ -2049,6 +2049,306 @@ TEST(PortChannelOneToOneTest, IbDeviceNoAtomicConcurrentSharedConsistencyWait) {
   for (auto& m : localMems) registeredMemories.push_back(m);
   for (auto& m : remoteMems) registeredMemories.push_back(m);
 }
+
+template <typename PacketType, bool Cooperative>
+__global__ void kernelDeviceNoAtomicPacketRoundTrip(uint8_t* srcData, uint8_t* dstData, void* recvPktBuf, int rank,
+                                                    uint64_t payloadBytes, uint32_t unalignedOffset, uint32_t startFlag,
+                                                    int nIters, int* errors) {
+  auto channel = getPortChannel<mscclpp::PortChannelBackend::DeviceNoAtomic>(gChannelOneToOneTestConstPortChans).chan;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t nWorkers = Cooperative ? blockDim.x : 1U;
+  if (!Cooperative && tid != 0U) return;
+
+  constexpr uint8_t kSentinel = 0xA5;
+  constexpr uint32_t kGuardBytes = 16U;
+  uint8_t* src = srcData + kGuardBytes + unalignedOffset;
+  uint8_t* dst = dstData + kGuardBytes + unalignedOffset;
+  const int peer = 1 - rank;
+  auto sync = []() { __syncthreads(); };
+
+  uint32_t flag = startFlag;
+  for (int iter = 0; iter < nIters; ++iter) {
+    const uint8_t sendBase = static_cast<uint8_t>((rank * 53 + iter * 17 + 1) & 0xff);
+    const uint8_t expectBase = static_cast<uint8_t>((peer * 53 + iter * 17 + 1) & 0xff);
+
+    for (uint64_t i = tid; i < payloadBytes; i += nWorkers) {
+      src[i] = static_cast<uint8_t>((sendBase + i * 7ULL) & 0xff);
+      dst[i] = static_cast<uint8_t>(~expectBase);
+    }
+    if (tid == 0U) {
+      for (uint32_t g = 0; g < kGuardBytes; ++g) {
+        dstData[kGuardBytes + unalignedOffset - 1U - g] = kSentinel;
+        dst[payloadBytes + g] = kSentinel;
+      }
+    }
+    if constexpr (Cooperative) __syncthreads();
+
+    const void* originPtr = payloadBytes == 0 ? nullptr : static_cast<const void*>(src);
+    void* outPtr = payloadBytes == 0 ? nullptr : static_cast<void*>(dst);
+
+    if (rank == 0) {
+      if constexpr (Cooperative) {
+        channel.putPackets<PacketType>(0, 0, originPtr, payloadBytes, tid, nWorkers, flag, sync);
+        channel.unpackPackets<PacketType>(recvPktBuf, 0, outPtr, payloadBytes, tid, nWorkers, flag);
+      } else {
+        channel.putPackets<PacketType>(0, 0, originPtr, payloadBytes, flag);
+        channel.unpackPackets<PacketType>(recvPktBuf, 0, outPtr, payloadBytes, flag);
+      }
+    } else {
+      if constexpr (Cooperative) {
+        channel.unpackPackets<PacketType>(recvPktBuf, 0, outPtr, payloadBytes, tid, nWorkers, flag);
+        __syncthreads();
+        channel.putPackets<PacketType>(0, 0, originPtr, payloadBytes, tid, nWorkers, flag, sync);
+      } else {
+        channel.unpackPackets<PacketType>(recvPktBuf, 0, outPtr, payloadBytes, flag);
+        channel.putPackets<PacketType>(0, 0, originPtr, payloadBytes, flag);
+      }
+    }
+    if constexpr (Cooperative) __syncthreads();
+
+    for (uint64_t i = tid; i < payloadBytes; i += nWorkers) {
+      const uint8_t expected = static_cast<uint8_t>((expectBase + i * 7ULL) & 0xff);
+      if (dst[i] != expected) {
+        atomicAdd(errors, 1);
+        break;
+      }
+    }
+    if (tid == 0U) {
+      for (uint32_t g = 0; g < kGuardBytes; ++g) {
+        if (dstData[kGuardBytes + unalignedOffset - 1U - g] != kSentinel || dst[payloadBytes + g] != kSentinel) {
+          atomicAdd(errors, 1);
+          break;
+        }
+      }
+    }
+    if constexpr (Cooperative) __syncthreads();
+    flag = mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::nextPacketFlag(flag);
+  }
+  if (tid == 0U) channel.flush();
+}
+
+template <typename PacketType>
+__global__ void kernelDeviceNoAtomicHeaderPeekAndInline(uint8_t* srcMsg, uint8_t* dstPayload, void* recvPktBuf,
+                                                        int rank, uint32_t startFlag, int nIters, int* errors) {
+  auto channel = getPortChannel<mscclpp::PortChannelBackend::DeviceNoAtomic>(gChannelOneToOneTestConstPortChans).chan;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t nWorkers = blockDim.x;
+  constexpr uint32_t kHeaderBytes = sizeof(typename PacketType::Payload);
+  auto sync = []() { __syncthreads(); };
+
+  uint32_t flag = startFlag;
+  for (int iter = 0; iter < nIters; ++iter) {
+    const uint32_t payloadBytes = static_cast<uint32_t>(13U + (iter % 5) * 19U);
+    const uint32_t magic = 0x13570000U + static_cast<uint32_t>(iter);
+
+    if (rank == 0) {
+      if (tid == 0U) {
+        if constexpr (std::is_same<PacketType, mscclpp::LL16Packet>::value) {
+          *reinterpret_cast<uint2*>(srcMsg) = make_uint2(payloadBytes, magic);
+        } else {
+          *reinterpret_cast<uint32_t*>(srcMsg) = payloadBytes;
+        }
+      }
+      for (uint32_t i = tid; i < payloadBytes; i += nWorkers) {
+        srcMsg[kHeaderBytes + i] = static_cast<uint8_t>((iter * 29U + i * 3U) & 0xffU);
+      }
+      __syncthreads();
+      channel.putPackets<PacketType>(0, 0, srcMsg, kHeaderBytes + payloadBytes, tid, nWorkers, flag, sync);
+      if (tid == 0U) {
+        const auto ack = channel.unpackPacket<PacketType>(recvPktBuf, 0, flag);
+        if constexpr (std::is_same<PacketType, mscclpp::LL16Packet>::value) {
+          if (ack.x != payloadBytes || ack.y != (magic ^ 0x5a5a5a5aU)) atomicAdd(errors, 1);
+        } else {
+          if (ack != (payloadBytes ^ 0x5a5a5a5aU)) atomicAdd(errors, 1);
+        }
+      }
+      __syncthreads();
+    } else {
+      const auto hdr = channel.unpackPacket<PacketType>(recvPktBuf, 0, flag);
+      uint32_t rxBytes = 0U;
+      if constexpr (std::is_same<PacketType, mscclpp::LL16Packet>::value) {
+        rxBytes = hdr.x;
+        if (tid == 0U && hdr.y != magic) atomicAdd(errors, 1);
+      } else {
+        rxBytes = hdr;
+      }
+      channel.unpackPackets<PacketType>(recvPktBuf, sizeof(PacketType), dstPayload, rxBytes, tid, nWorkers, flag);
+      __syncthreads();
+      for (uint32_t i = tid; i < rxBytes; i += nWorkers) {
+        const uint8_t expected = static_cast<uint8_t>((iter * 29U + i * 3U) & 0xffU);
+        if (dstPayload[i] != expected) {
+          atomicAdd(errors, 1);
+          break;
+        }
+      }
+      __syncthreads();
+      if (tid == 0U) {
+        if constexpr (std::is_same<PacketType, mscclpp::LL16Packet>::value) {
+          channel.putInlinePacket<PacketType>(0, make_uint2(rxBytes, magic ^ 0x5a5a5a5aU), flag);
+        } else {
+          channel.putInlinePacket<PacketType>(0, rxBytes ^ 0x5a5a5a5aU, flag);
+        }
+      }
+      __syncthreads();
+    }
+    flag = mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::nextPacketFlag(flag);
+  }
+  if (tid == 0U) channel.flush();
+}
+
+TEST(PortChannelOneToOneTest, IbDeviceNoAtomicPutUnpackPacketsLL16) {
+  REQUIRE_GPUNETIO_SDK;
+  if (gEnv->rank >= numRanksToUse) return;
+
+  constexpr uint64_t kMaxPayloadBytes = 24 * 1024;
+  constexpr uint64_t kGuardPadding = 64;
+  constexpr uint64_t kMaxPackets = mscclpp::BasePortChannelDeviceHandle<
+      mscclpp::PortChannelBackend::DeviceNoAtomic>::packetsForPayload<mscclpp::LL16Packet>(kMaxPayloadBytes);
+  constexpr uint64_t kPktBufBytes = kMaxPackets * sizeof(mscclpp::LL16Packet);
+
+  auto sendPktBuf = mscclpp::GpuBuffer<mscclpp::LL16Packet>(kMaxPackets).memory();
+  auto recvPktBuf = mscclpp::GpuBuffer<mscclpp::LL16Packet>(kMaxPackets).memory();
+  auto srcData = mscclpp::GpuBuffer<uint8_t>(kMaxPayloadBytes + kGuardPadding).memory();
+  auto dstData = mscclpp::GpuBuffer<uint8_t>(kMaxPayloadBytes + kGuardPadding).memory();
+  MSCCLPP_CUDATHROW(cudaMemset(sendPktBuf.get(), 0, kPktBufBytes));
+  MSCCLPP_CUDATHROW(cudaMemset(recvPktBuf.get(), 0, kPktBufBytes));
+
+  std::vector<TestPortChannel> portChannels;
+  setupMeshConnections(portChannels, /*useCudaIpc=*/false, /*useIb=*/true, /*useEthernet=*/false, sendPktBuf.get(),
+                       kPktBufBytes, recvPktBuf.get(), kPktBufBytes, IbMode::DeviceNoAtomic,
+                       ReceiveVisibility::Explicit);
+  ASSERT_EQ(portChannels.size(), 1);
+  copyChannelToSymbol(portChannels[0], IbMode::DeviceNoAtomic);
+
+  mscclpp::GpuBuffer<int> errors(1);
+  MSCCLPP_CUDATHROW(cudaMemset(errors.data(), 0, sizeof(int)));
+
+  uint32_t flag = 0xfffffffdU;
+  constexpr int kIters = 6;  // Crosses 0xffffffff -> 1 wraparound.
+  for (uint64_t size : {0ULL, 1ULL, 7ULL, 13ULL, 33ULL, 8192ULL, 24576ULL}) {
+    for (uint32_t unaligned : {0U, 3U}) {
+      // Single-thread round-trip.
+      kernelDeviceNoAtomicPacketRoundTrip<mscclpp::LL16Packet, false><<<1, 1>>>(
+          srcData.get(), dstData.get(), recvPktBuf.get(), gEnv->rank, size, unaligned, flag, kIters, errors.data());
+      MSCCLPP_CUDATHROW(cudaGetLastError());
+      MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+      communicator->bootstrap()->barrier();
+      for (int i = 0; i < kIters; ++i) {
+        flag = mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::nextPacketFlag(flag);
+      }
+
+      // Cooperative multi-thread round-trip.
+      kernelDeviceNoAtomicPacketRoundTrip<mscclpp::LL16Packet, true><<<1, 64>>>(
+          srcData.get(), dstData.get(), recvPktBuf.get(), gEnv->rank, size, unaligned, flag, kIters, errors.data());
+      MSCCLPP_CUDATHROW(cudaGetLastError());
+      MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+      communicator->bootstrap()->barrier();
+      for (int i = 0; i < kIters; ++i) {
+        flag = mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::nextPacketFlag(flag);
+      }
+    }
+  }
+
+  int hostErrors = 0;
+  MSCCLPP_CUDATHROW(cudaMemcpy(&hostErrors, errors.data(), sizeof(int), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(hostErrors, 0);
+}
+
+TEST(PortChannelOneToOneTest, IbDeviceNoAtomicPacketHeaderPeekAndInline) {
+  REQUIRE_GPUNETIO_SDK;
+  if (gEnv->rank >= numRanksToUse) return;
+
+  constexpr uint64_t kMaxPackets = 64;
+  constexpr uint64_t kPktBufBytes = kMaxPackets * sizeof(mscclpp::LL16Packet);
+  auto sendPktBuf = mscclpp::GpuBuffer<mscclpp::LL16Packet>(kMaxPackets).memory();
+  auto recvPktBuf = mscclpp::GpuBuffer<mscclpp::LL16Packet>(kMaxPackets).memory();
+  auto srcMsg = mscclpp::GpuBuffer<uint8_t>(256).memory();
+  auto dstPayload = mscclpp::GpuBuffer<uint8_t>(256).memory();
+  MSCCLPP_CUDATHROW(cudaMemset(sendPktBuf.get(), 0, kPktBufBytes));
+  MSCCLPP_CUDATHROW(cudaMemset(recvPktBuf.get(), 0, kPktBufBytes));
+
+  std::vector<TestPortChannel> portChannels;
+  setupMeshConnections(portChannels, /*useCudaIpc=*/false, /*useIb=*/true, /*useEthernet=*/false, sendPktBuf.get(),
+                       kPktBufBytes, recvPktBuf.get(), kPktBufBytes, IbMode::DeviceNoAtomic,
+                       ReceiveVisibility::Explicit);
+  ASSERT_EQ(portChannels.size(), 1);
+  copyChannelToSymbol(portChannels[0], IbMode::DeviceNoAtomic);
+
+  mscclpp::GpuBuffer<int> errors(1);
+  MSCCLPP_CUDATHROW(cudaMemset(errors.data(), 0, sizeof(int)));
+
+  // Start near 0xffffffff to verify wraparound across unpackPacket + unpackPackets + putInlinePacket.
+  kernelDeviceNoAtomicHeaderPeekAndInline<mscclpp::LL16Packet>
+      <<<1, 32>>>(srcMsg.get(), dstPayload.get(), recvPktBuf.get(), gEnv->rank, 0xfffffffeU, 8, errors.data());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  communicator->bootstrap()->barrier();
+
+  int hostErrors = 0;
+  MSCCLPP_CUDATHROW(cudaMemcpy(&hostErrors, errors.data(), sizeof(int), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(hostErrors, 0);
+}
+
+TEST(PortChannelOneToOneTest, IbDeviceNoAtomicPutUnpackPacketsLL8) {
+  REQUIRE_GPUNETIO_SDK;
+  if (gEnv->rank >= numRanksToUse) return;
+
+  constexpr uint64_t kMaxPayloadBytes = 8 * 1024;
+  constexpr uint64_t kGuardPadding = 64;
+  constexpr uint64_t kMaxPackets = mscclpp::BasePortChannelDeviceHandle<
+      mscclpp::PortChannelBackend::DeviceNoAtomic>::packetsForPayload<mscclpp::LL8Packet>(kMaxPayloadBytes);
+  constexpr uint64_t kPktBufBytes = kMaxPackets * sizeof(mscclpp::LL8Packet);
+
+  auto sendPktBuf = mscclpp::GpuBuffer<mscclpp::LL8Packet>(kMaxPackets).memory();
+  auto recvPktBuf = mscclpp::GpuBuffer<mscclpp::LL8Packet>(kMaxPackets).memory();
+  auto srcData = mscclpp::GpuBuffer<uint8_t>(kMaxPayloadBytes + kGuardPadding).memory();
+  auto dstData = mscclpp::GpuBuffer<uint8_t>(kMaxPayloadBytes + kGuardPadding).memory();
+  MSCCLPP_CUDATHROW(cudaMemset(sendPktBuf.get(), 0, kPktBufBytes));
+  MSCCLPP_CUDATHROW(cudaMemset(recvPktBuf.get(), 0, kPktBufBytes));
+
+  std::vector<TestPortChannel> portChannels;
+  setupMeshConnections(portChannels, /*useCudaIpc=*/false, /*useIb=*/true, /*useEthernet=*/false, sendPktBuf.get(),
+                       kPktBufBytes, recvPktBuf.get(), kPktBufBytes, IbMode::DeviceNoAtomic,
+                       ReceiveVisibility::Explicit);
+  ASSERT_EQ(portChannels.size(), 1);
+  copyChannelToSymbol(portChannels[0], IbMode::DeviceNoAtomic);
+
+  mscclpp::GpuBuffer<int> errors(1);
+  MSCCLPP_CUDATHROW(cudaMemset(errors.data(), 0, sizeof(int)));
+
+  uint32_t flag = 0xfffffffeU;
+  constexpr int kIters = 5;
+  for (uint64_t size : {0ULL, 1ULL, 3ULL, 5ULL, 13ULL, 33ULL, 8192ULL}) {
+    kernelDeviceNoAtomicPacketRoundTrip<mscclpp::LL8Packet, false>
+        <<<1, 1>>>(srcData.get(), dstData.get(), recvPktBuf.get(), gEnv->rank, size, 1U, flag, kIters, errors.data());
+    MSCCLPP_CUDATHROW(cudaGetLastError());
+    MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+    communicator->bootstrap()->barrier();
+    for (int i = 0; i < kIters; ++i) {
+      flag = mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::nextPacketFlag(flag);
+    }
+
+    kernelDeviceNoAtomicPacketRoundTrip<mscclpp::LL8Packet, true>
+        <<<1, 32>>>(srcData.get(), dstData.get(), recvPktBuf.get(), gEnv->rank, size, 0U, flag, kIters, errors.data());
+    MSCCLPP_CUDATHROW(cudaGetLastError());
+    MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+    communicator->bootstrap()->barrier();
+    for (int i = 0; i < kIters; ++i) {
+      flag = mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::nextPacketFlag(flag);
+    }
+  }
+
+  // Also test LL8Packet header peek + putInlinePacket<LL8Packet>.
+  kernelDeviceNoAtomicHeaderPeekAndInline<mscclpp::LL8Packet>
+      <<<1, 32>>>(srcData.get(), dstData.get(), recvPktBuf.get(), gEnv->rank, flag, 4, errors.data());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  communicator->bootstrap()->barrier();
+
+  int hostErrors = 0;
+  MSCCLPP_CUDATHROW(cudaMemcpy(&hostErrors, errors.data(), sizeof(int), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(hostErrors, 0);
+}
 #endif
 
 // Same-channel concurrent-flush kernel: N GPU threads on the same PortChannel each call

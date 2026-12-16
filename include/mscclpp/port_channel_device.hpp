@@ -4,9 +4,13 @@
 #ifndef MSCCLPP_PORT_CHANNEL_DEVICE_HPP_
 #define MSCCLPP_PORT_CHANNEL_DEVICE_HPP_
 
+#include <type_traits>
+#include <utility>
+
 #include "fifo_device.hpp"
 #include "gpunetio_device.hpp"
 #include "gpunetio_immediate_device.hpp"
+#include "packet_device.hpp"
 #include "semaphore_device.hpp"
 
 namespace mscclpp {
@@ -634,6 +638,276 @@ template <typename Handle>
 MSCCLPP_HOST_DEVICE_INLINE GpuNetIoImmediateDeviceHandle& immediateHandle(Handle& handle);
 template <typename Handle>
 MSCCLPP_HOST_DEVICE_INLINE const GpuNetIoImmediateDeviceHandle& immediateHandle(const Handle& handle);
+
+#if defined(MSCCLPP_DEVICE_COMPILE)
+MSCCLPP_DEVICE_INLINE void packetFenceAcquireSys() {
+#if defined(MSCCLPP_DEVICE_CUDA)
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12080 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("fence.acquire.sys;" ::: "memory");
+#else
+  asm volatile("fence.acq_rel.sys;" ::: "memory");
+#endif
+#else
+  __threadfence_system();
+  asm volatile("" ::: "memory");
+#endif
+}
+
+template <typename PacketType>
+MSCCLPP_DEVICE_INLINE uint64_t packetWireBytes(uint64_t originBytes) {
+  static_assert(std::is_same<PacketType, LL16Packet>::value || std::is_same<PacketType, LL8Packet>::value,
+                "Unsupported packet type");
+  constexpr uint64_t kPayloadBytes = sizeof(typename PacketType::Payload);
+  const uint64_t numPackets = originBytes == 0 ? 1ULL : ((originBytes - 1ULL) / kPayloadBytes) + 1ULL;
+  immediateRequire(numPackets <= UINT64_MAX / sizeof(PacketType), "Packet transfer size overflow");
+  return numPackets * sizeof(PacketType);
+}
+
+MSCCLPP_DEVICE_INLINE void storeLl16PacketRelaxed(LL16Packet* dst, uint32_t v1, uint32_t v2, uint32_t flag) {
+  *reinterpret_cast<uint4*>(dst) = make_uint4(v1, flag, v2, flag);
+}
+
+MSCCLPP_DEVICE_INLINE void storeLl8PacketRelaxed(LL8Packet* dst, uint32_t v, uint32_t flag) {
+  *reinterpret_cast<uint2*>(dst) = make_uint2(v, flag);
+}
+
+template <typename PacketType>
+MSCCLPP_DEVICE_INLINE void packPortPackets(PacketType* dstPkts, const void* originPtr, uint64_t originBytes,
+                                           uint32_t workerId, uint32_t numWorkers, uint32_t flag) {
+  static_assert(std::is_same<PacketType, LL16Packet>::value || std::is_same<PacketType, LL8Packet>::value,
+                "Unsupported packet type");
+  if constexpr (std::is_same<PacketType, LL16Packet>::value) {
+    if (originBytes == 0) {
+      if (workerId == 0) storeLl16PacketRelaxed(&dstPkts[0], 0U, 0U, flag);
+      return;
+    }
+    const uint8_t* srcBytes = reinterpret_cast<const uint8_t*>(originPtr);
+    const uint64_t fullPackets = originBytes >> 3;
+    const bool aligned8 = (reinterpret_cast<uintptr_t>(srcBytes) & 7ULL) == 0;
+    if (aligned8) {
+      const uint2* srcU2 = reinterpret_cast<const uint2*>(srcBytes);
+      const uint64_t stride = numWorkers;
+      const uint64_t stride4 = stride * 4ULL;
+      const uint64_t unrollLimit = fullPackets > stride * 3ULL ? fullPackets - stride * 3ULL : 0ULL;
+      uint64_t p = workerId;
+      for (; p < unrollLimit; p += stride4) {
+        const uint2 v0 = srcU2[p];
+        const uint2 v1 = srcU2[p + stride];
+        const uint2 v2 = srcU2[p + stride * 2ULL];
+        const uint2 v3 = srcU2[p + stride * 3ULL];
+        storeLl16PacketRelaxed(&dstPkts[p], v0.x, v0.y, flag);
+        storeLl16PacketRelaxed(&dstPkts[p + stride], v1.x, v1.y, flag);
+        storeLl16PacketRelaxed(&dstPkts[p + stride * 2ULL], v2.x, v2.y, flag);
+        storeLl16PacketRelaxed(&dstPkts[p + stride * 3ULL], v3.x, v3.y, flag);
+      }
+      for (; p < fullPackets; p += stride) {
+        const uint2 val = srcU2[p];
+        storeLl16PacketRelaxed(&dstPkts[p], val.x, val.y, flag);
+      }
+    } else {
+      for (uint64_t p = workerId; p < fullPackets; p += numWorkers) {
+        const uint8_t* s = srcBytes + p * 8ULL;
+        const uint32_t v1 = static_cast<uint32_t>(s[0]) | (static_cast<uint32_t>(s[1]) << 8) |
+                            (static_cast<uint32_t>(s[2]) << 16) | (static_cast<uint32_t>(s[3]) << 24);
+        const uint32_t v2 = static_cast<uint32_t>(s[4]) | (static_cast<uint32_t>(s[5]) << 8) |
+                            (static_cast<uint32_t>(s[6]) << 16) | (static_cast<uint32_t>(s[7]) << 24);
+        storeLl16PacketRelaxed(&dstPkts[p], v1, v2, flag);
+      }
+    }
+    const uint32_t tailBytes = static_cast<uint32_t>(originBytes & 7ULL);
+    if (tailBytes != 0U && workerId == 0) {
+      const uint8_t* s = srcBytes + fullPackets * 8ULL;
+      uint32_t v1 = 0;
+      uint32_t v2 = 0;
+      for (uint32_t b = 0; b < tailBytes; ++b) {
+        if (b < 4U) {
+          v1 |= static_cast<uint32_t>(s[b]) << (b * 8U);
+        } else {
+          v2 |= static_cast<uint32_t>(s[b]) << ((b - 4U) * 8U);
+        }
+      }
+      storeLl16PacketRelaxed(&dstPkts[fullPackets], v1, v2, flag);
+    }
+  } else {
+    if (originBytes == 0) {
+      if (workerId == 0) storeLl8PacketRelaxed(&dstPkts[0], 0U, flag);
+      return;
+    }
+    const uint8_t* srcBytes = reinterpret_cast<const uint8_t*>(originPtr);
+    const uint64_t fullPackets = originBytes >> 2;
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(srcBytes) & 3ULL) == 0;
+    if (aligned4) {
+      const uint32_t* srcU32 = reinterpret_cast<const uint32_t*>(srcBytes);
+      const uint64_t stride = numWorkers;
+      const uint64_t stride4 = stride * 4ULL;
+      const uint64_t unrollLimit = fullPackets > stride * 3ULL ? fullPackets - stride * 3ULL : 0ULL;
+      uint64_t p = workerId;
+      for (; p < unrollLimit; p += stride4) {
+        const uint32_t v0 = srcU32[p];
+        const uint32_t v1 = srcU32[p + stride];
+        const uint32_t v2 = srcU32[p + stride * 2ULL];
+        const uint32_t v3 = srcU32[p + stride * 3ULL];
+        storeLl8PacketRelaxed(&dstPkts[p], v0, flag);
+        storeLl8PacketRelaxed(&dstPkts[p + stride], v1, flag);
+        storeLl8PacketRelaxed(&dstPkts[p + stride * 2ULL], v2, flag);
+        storeLl8PacketRelaxed(&dstPkts[p + stride * 3ULL], v3, flag);
+      }
+      for (; p < fullPackets; p += stride) {
+        storeLl8PacketRelaxed(&dstPkts[p], srcU32[p], flag);
+      }
+    } else {
+      for (uint64_t p = workerId; p < fullPackets; p += numWorkers) {
+        const uint8_t* s = srcBytes + p * 4ULL;
+        const uint32_t v = static_cast<uint32_t>(s[0]) | (static_cast<uint32_t>(s[1]) << 8) |
+                           (static_cast<uint32_t>(s[2]) << 16) | (static_cast<uint32_t>(s[3]) << 24);
+        storeLl8PacketRelaxed(&dstPkts[p], v, flag);
+      }
+    }
+    const uint32_t tailBytes = static_cast<uint32_t>(originBytes & 3ULL);
+    if (tailBytes != 0U && workerId == 0) {
+      const uint8_t* s = srcBytes + fullPackets * 4ULL;
+      uint32_t v = 0;
+      for (uint32_t b = 0; b < tailBytes; ++b) {
+        v |= static_cast<uint32_t>(s[b]) << (b * 8U);
+      }
+      storeLl8PacketRelaxed(&dstPkts[fullPackets], v, flag);
+    }
+  }
+}
+
+template <typename PacketType>
+MSCCLPP_DEVICE_INLINE void unpackPortPackets(const PacketType* srcPkts, void* dstPtr, uint64_t originBytes,
+                                             uint32_t workerId, uint32_t numWorkers, uint32_t flag,
+                                             int64_t maxSpinCount) {
+  static_assert(std::is_same<PacketType, LL16Packet>::value || std::is_same<PacketType, LL8Packet>::value,
+                "Unsupported packet type");
+  if constexpr (std::is_same<PacketType, LL16Packet>::value) {
+    if (originBytes == 0) {
+      if (workerId == 0) {
+        (void)srcPkts[0].read(flag, maxSpinCount);
+        packetFenceAcquireSys();
+      }
+      return;
+    }
+    uint8_t* dstBytes = reinterpret_cast<uint8_t*>(dstPtr);
+    const uint64_t fullPackets = originBytes >> 3;
+    const bool aligned8 = (reinterpret_cast<uintptr_t>(dstBytes) & 7ULL) == 0;
+    if (aligned8) {
+      uint2* dstU2 = reinterpret_cast<uint2*>(dstBytes);
+      const uint64_t stride = numWorkers;
+      const uint64_t stride4 = stride * 4ULL;
+      const uint64_t unrollLimit = fullPackets > stride * 3ULL ? fullPackets - stride * 3ULL : 0ULL;
+      uint64_t p = workerId;
+      for (; p < unrollLimit; p += stride4) {
+        const uint64_t p0 = p;
+        const uint64_t p1 = p + stride;
+        const uint64_t p2 = p + stride * 2ULL;
+        const uint64_t p3 = p + stride * 3ULL;
+        uint2 v0, v1, v2, v3;
+        const bool miss0 = srcPkts[p0].readOnce(flag, v0);
+        const bool miss1 = srcPkts[p1].readOnce(flag, v1);
+        const bool miss2 = srcPkts[p2].readOnce(flag, v2);
+        const bool miss3 = srcPkts[p3].readOnce(flag, v3);
+        if (miss0) v0 = srcPkts[p0].read(flag, maxSpinCount);
+        if (miss1) v1 = srcPkts[p1].read(flag, maxSpinCount);
+        if (miss2) v2 = srcPkts[p2].read(flag, maxSpinCount);
+        if (miss3) v3 = srcPkts[p3].read(flag, maxSpinCount);
+        dstU2[p0] = v0;
+        dstU2[p1] = v1;
+        dstU2[p2] = v2;
+        dstU2[p3] = v3;
+      }
+      for (; p < fullPackets; p += stride) {
+        dstU2[p] = srcPkts[p].read(flag, maxSpinCount);
+      }
+    } else {
+      for (uint64_t p = workerId; p < fullPackets; p += numWorkers) {
+        const uint2 val = srcPkts[p].read(flag, maxSpinCount);
+        uint8_t* d = dstBytes + p * 8ULL;
+        d[0] = static_cast<uint8_t>(val.x);
+        d[1] = static_cast<uint8_t>(val.x >> 8);
+        d[2] = static_cast<uint8_t>(val.x >> 16);
+        d[3] = static_cast<uint8_t>(val.x >> 24);
+        d[4] = static_cast<uint8_t>(val.y);
+        d[5] = static_cast<uint8_t>(val.y >> 8);
+        d[6] = static_cast<uint8_t>(val.y >> 16);
+        d[7] = static_cast<uint8_t>(val.y >> 24);
+      }
+    }
+    const uint32_t tailBytes = static_cast<uint32_t>(originBytes & 7ULL);
+    if (tailBytes != 0U && workerId == 0) {
+      const uint2 val = srcPkts[fullPackets].read(flag, maxSpinCount);
+      uint8_t* d = dstBytes + fullPackets * 8ULL;
+      for (uint32_t b = 0; b < tailBytes; ++b) {
+        if (b < 4U) {
+          d[b] = static_cast<uint8_t>(val.x >> (b * 8U));
+        } else {
+          d[b] = static_cast<uint8_t>(val.y >> ((b - 4U) * 8U));
+        }
+      }
+    }
+    packetFenceAcquireSys();
+  } else {
+    if (originBytes == 0) {
+      if (workerId == 0) {
+        (void)srcPkts[0].read(flag, maxSpinCount);
+        packetFenceAcquireSys();
+      }
+      return;
+    }
+    uint8_t* dstBytes = reinterpret_cast<uint8_t*>(dstPtr);
+    const uint64_t fullPackets = originBytes >> 2;
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(dstBytes) & 3ULL) == 0;
+    if (aligned4) {
+      uint32_t* dstU32 = reinterpret_cast<uint32_t*>(dstBytes);
+      const uint64_t stride = numWorkers;
+      const uint64_t stride4 = stride * 4ULL;
+      const uint64_t unrollLimit = fullPackets > stride * 3ULL ? fullPackets - stride * 3ULL : 0ULL;
+      uint64_t p = workerId;
+      for (; p < unrollLimit; p += stride4) {
+        const uint64_t p0 = p;
+        const uint64_t p1 = p + stride;
+        const uint64_t p2 = p + stride * 2ULL;
+        const uint64_t p3 = p + stride * 3ULL;
+        uint32_t v0, v1, v2, v3;
+        const bool miss0 = srcPkts[p0].readOnce(flag, v0);
+        const bool miss1 = srcPkts[p1].readOnce(flag, v1);
+        const bool miss2 = srcPkts[p2].readOnce(flag, v2);
+        const bool miss3 = srcPkts[p3].readOnce(flag, v3);
+        if (miss0) v0 = srcPkts[p0].read(flag, maxSpinCount);
+        if (miss1) v1 = srcPkts[p1].read(flag, maxSpinCount);
+        if (miss2) v2 = srcPkts[p2].read(flag, maxSpinCount);
+        if (miss3) v3 = srcPkts[p3].read(flag, maxSpinCount);
+        dstU32[p0] = v0;
+        dstU32[p1] = v1;
+        dstU32[p2] = v2;
+        dstU32[p3] = v3;
+      }
+      for (; p < fullPackets; p += stride) {
+        dstU32[p] = srcPkts[p].read(flag, maxSpinCount);
+      }
+    } else {
+      for (uint64_t p = workerId; p < fullPackets; p += numWorkers) {
+        const uint32_t val = srcPkts[p].read(flag, maxSpinCount);
+        uint8_t* d = dstBytes + p * 4ULL;
+        d[0] = static_cast<uint8_t>(val);
+        d[1] = static_cast<uint8_t>(val >> 8);
+        d[2] = static_cast<uint8_t>(val >> 16);
+        d[3] = static_cast<uint8_t>(val >> 24);
+      }
+    }
+    const uint32_t tailBytes = static_cast<uint32_t>(originBytes & 3ULL);
+    if (tailBytes != 0U && workerId == 0) {
+      const uint32_t val = srcPkts[fullPackets].read(flag, maxSpinCount);
+      uint8_t* d = dstBytes + fullPackets * 4ULL;
+      for (uint32_t b = 0; b < tailBytes; ++b) {
+        d[b] = static_cast<uint8_t>(val >> (b * 8U));
+      }
+    }
+    packetFenceAcquireSys();
+  }
+}
+#endif  // defined(MSCCLPP_DEVICE_COMPILE)
 }  // namespace detail
 
 /// Device-backend base handle without NIC atomics. Concurrent QP ownership is unsupported.
@@ -653,6 +927,26 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
   /// @return Opaque consistency-domain pointer, or `nullptr` under `ReceiveVisibility::Implicit`.
   MSCCLPP_HOST_DEVICE_INLINE const void* consistencyDomain() const {
     return immediate_.implicitVisibility ? nullptr : immediate_.consistencyQp;
+  }
+
+  /// Number of packets required to carry `payloadBytes` (at least 1 packet for 0-byte synchronization).
+  /// @tparam PacketType The packet type (`LL16Packet` or `LL8Packet`).
+  /// @param payloadBytes Number of payload bytes.
+  /// @return Number of packets required.
+  template <typename PacketType = LL16Packet>
+  MSCCLPP_HOST_DEVICE_INLINE static constexpr uint64_t packetsForPayload(uint64_t payloadBytes) {
+    static_assert(std::is_same<PacketType, LL16Packet>::value || std::is_same<PacketType, LL8Packet>::value,
+                  "Unsupported packet type");
+    constexpr uint64_t kPayloadBytes = sizeof(typename PacketType::Payload);
+    return payloadBytes == 0 ? 1ULL : ((payloadBytes - 1ULL) / kPayloadBytes) + 1ULL;
+  }
+
+  /// Advance a non-zero 32-bit packet epoch flag, wrapping `0xffffffff` to `1` (never returning `0`).
+  /// @param flag Current epoch flag.
+  /// @return Next non-zero epoch flag.
+  MSCCLPP_HOST_DEVICE_INLINE static constexpr uint32_t nextPacketFlag(uint32_t flag) {
+    const uint32_t next = flag + 1U;
+    return next == 0U ? 1U : next;
   }
 
 #if defined(MSCCLPP_DEVICE_COMPILE)
@@ -734,6 +1028,156 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
                                                    uint64_t offset, uint64_t size, int64_t maxSpinCount = 100000000) {
     static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     putWithSignalAndFlush<Mode>(dst, offset, src, offset, size, maxSpinCount);
+  }
+  /// Cooperatively pack `originBytes` from `originPtr` into `srcPacketPtr + srcPacketOffset` using `PacketType`
+  /// with non-zero epoch `flag`, synchronize workers via `sync()`, and post a plain RDMA WRITE from worker 0.
+  /// Supports 0-byte synchronization packets and arbitrary unaligned pointers or tail byte counts without OOB access.
+  /// @tparam PacketType The packet type (`LL16Packet` or `LL8Packet`).
+  /// @tparam Mode Caller concurrency scope; only `Concurrency::Exclusive` is supported.
+  /// @tparam SyncFn Callable barrier invoked by all participating workers before worker 0 posts.
+  /// @param dstPacketMem Remote registered destination packet memory handle.
+  /// @param dstPacketOffset Byte offset into `dstPacketMem` (must be aligned to `alignof(PacketType)`).
+  /// @param srcPacketMem Local registered source packet memory handle.
+  /// @param srcPacketPtr Local GPU pointer corresponding to `srcPacketMem`.
+  /// @param srcPacketOffset Byte offset into `srcPacketMem` / `srcPacketPtr` (must be aligned to
+  /// `alignof(PacketType)`).
+  /// @param originPtr Source payload pointer (may be `nullptr` when `originBytes == 0`).
+  /// @param originBytes Number of payload bytes to pack and send.
+  /// @param workerId Zero-based index of this worker among participating workers (`workerId == 0` posts).
+  /// @param numWorkers Total number of participating workers.
+  /// @param flag Non-zero 32-bit epoch flag written into every packet.
+  /// @param sync Barrier synchronizing all workers' writes to `srcPacketPtr` before worker 0 posts.
+  template <typename PacketType = LL16Packet, Concurrency Mode = Concurrency::Exclusive, typename SyncFn>
+  MSCCLPP_DEVICE_INLINE void putPackets(const DeviceMemoryHandle& dstPacketMem, uint64_t dstPacketOffset,
+                                        const DeviceMemoryHandle& srcPacketMem, void* srcPacketPtr,
+                                        uint64_t srcPacketOffset, const void* originPtr, uint64_t originBytes,
+                                        uint32_t workerId, uint32_t numWorkers, uint32_t flag, SyncFn&& sync) {
+    static_assert(std::is_same<PacketType, LL16Packet>::value || std::is_same<PacketType, LL8Packet>::value,
+                  "Unsupported packet type");
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    detail::immediateRequire(flag != 0U, "Packet flag must be non-zero");
+    detail::immediateRequire(numWorkers > 0U && workerId < numWorkers, "Invalid packet worker index");
+    detail::immediateRequire(srcPacketPtr != nullptr && (originBytes == 0 || originPtr != nullptr),
+                             "Packet source buffer is null");
+    detail::immediateRequire(((reinterpret_cast<uintptr_t>(srcPacketPtr) + srcPacketOffset) % alignof(PacketType)) == 0,
+                             "Source packet offset must be aligned to packet alignment");
+    detail::immediateRequire(((dstPacketMem.addr + dstPacketOffset) % alignof(PacketType)) == 0,
+                             "Destination packet offset must be aligned to packet alignment");
+    auto* dstPkts = reinterpret_cast<PacketType*>(reinterpret_cast<uint8_t*>(srcPacketPtr) + srcPacketOffset);
+    detail::packPortPackets<PacketType>(dstPkts, originPtr, originBytes, workerId, numWorkers, flag);
+    sync();
+    if (workerId == 0U) {
+      const uint64_t wireBytes = detail::packetWireBytes<PacketType>(originBytes);
+      put<Mode>(dstPacketMem, dstPacketOffset, srcPacketMem, srcPacketOffset, wireBytes);
+    }
+  }
+  /// Single-thread overload of `putPackets()` (`workerId = 0`, `numWorkers = 1`, no barrier).
+  /// @tparam PacketType The packet type (`LL16Packet` or `LL8Packet`).
+  /// @tparam Mode Caller concurrency scope; only `Concurrency::Exclusive` is supported.
+  /// @param dstPacketMem Remote registered destination packet memory handle.
+  /// @param dstPacketOffset Byte offset into `dstPacketMem` (must be aligned to `alignof(PacketType)`).
+  /// @param srcPacketMem Local registered source packet memory handle.
+  /// @param srcPacketPtr Local GPU pointer corresponding to `srcPacketMem`.
+  /// @param srcPacketOffset Byte offset into `srcPacketMem` / `srcPacketPtr` (must be aligned to
+  /// `alignof(PacketType)`).
+  /// @param originPtr Source payload pointer (may be `nullptr` when `originBytes == 0`).
+  /// @param originBytes Number of payload bytes to pack and send.
+  /// @param flag Non-zero 32-bit epoch flag written into every packet.
+  template <typename PacketType = LL16Packet, Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putPackets(const DeviceMemoryHandle& dstPacketMem, uint64_t dstPacketOffset,
+                                        const DeviceMemoryHandle& srcPacketMem, void* srcPacketPtr,
+                                        uint64_t srcPacketOffset, const void* originPtr, uint64_t originBytes,
+                                        uint32_t flag) {
+    putPackets<PacketType, Mode>(dstPacketMem, dstPacketOffset, srcPacketMem, srcPacketPtr, srcPacketOffset, originPtr,
+                                 originBytes, /*workerId=*/0U, /*numWorkers=*/1U, flag, []() {});
+  }
+  /// Send a single packet directly from registers via an inline RDMA WRITE without requiring a local source buffer.
+  /// Useful for 16-byte BlueFlame credit/control packets.
+  /// @tparam PacketType The packet type (`LL16Packet` or `LL8Packet`).
+  /// @tparam Mode Caller concurrency scope; only `Concurrency::Exclusive` is supported.
+  /// @param dstPacketMem Remote registered destination packet memory handle.
+  /// @param dstPacketOffset Byte offset into `dstPacketMem` (must be aligned to `alignof(PacketType)`).
+  /// @param payload Packet payload (`uint2` for `LL16Packet`, `uint32_t` for `LL8Packet`).
+  /// @param flag Non-zero 32-bit epoch flag.
+  template <typename PacketType = LL16Packet, Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putInlinePacket(const DeviceMemoryHandle& dstPacketMem, uint64_t dstPacketOffset,
+                                             typename PacketType::Payload payload, uint32_t flag) {
+    static_assert(std::is_same<PacketType, LL16Packet>::value || std::is_same<PacketType, LL8Packet>::value,
+                  "Unsupported packet type");
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    detail::immediateRequire(flag != 0U, "Packet flag must be non-zero");
+    detail::immediateRequire(((dstPacketMem.addr + dstPacketOffset) % alignof(PacketType)) == 0,
+                             "Destination packet offset must be aligned to packet alignment");
+    if constexpr (std::is_same<PacketType, LL16Packet>::value) {
+      const uint32_t words[4] = {payload.x, flag, payload.y, flag};
+      immediate_.writeInlineWords<Mode>(dstPacketMem, dstPacketOffset, words);
+    } else {
+      const uint32_t words[2] = {payload, flag};
+      immediate_.writeInlineWords<Mode>(dstPacketMem, dstPacketOffset, words);
+    }
+  }
+  /// Poll and unpack a single packet at `packetIndex` in `recvPacketPtr`.
+  /// Useful for peeking at an in-band header packet before unpacking the remaining payload.
+  /// @tparam PacketType The packet type (`LL16Packet` or `LL8Packet`).
+  /// @param recvPacketPtr Base pointer to the local receive packet buffer (aligned to `alignof(PacketType)`).
+  /// @param packetIndex Packet index (byte offset is `packetIndex * sizeof(PacketType)`).
+  /// @param flag Non-zero 32-bit epoch flag to match.
+  /// @param maxSpinCount Maximum spin iterations before asserting; negative spins indefinitely.
+  /// @return Unpacked payload (`uint2` for `LL16Packet`, `uint32_t` for `LL8Packet`).
+  template <typename PacketType = LL16Packet>
+  MSCCLPP_DEVICE_INLINE typename PacketType::Payload unpackPacket(const void* recvPacketPtr, uint64_t packetIndex,
+                                                                  uint32_t flag, int64_t maxSpinCount = -1) {
+    static_assert(std::is_same<PacketType, LL16Packet>::value || std::is_same<PacketType, LL8Packet>::value,
+                  "Unsupported packet type");
+    detail::immediateRequire(flag != 0U, "Packet flag must be non-zero");
+    detail::immediateRequire(
+        recvPacketPtr != nullptr && (reinterpret_cast<uintptr_t>(recvPacketPtr) % alignof(PacketType)) == 0,
+        "Receive packet buffer must be non-null and aligned");
+    const auto payload = reinterpret_cast<const PacketType*>(recvPacketPtr)[packetIndex].read(flag, maxSpinCount);
+    detail::packetFenceAcquireSys();
+    return payload;
+  }
+  /// Cooperatively poll and unpack `originBytes` from `recvPacketPtr + recvPacketOffset` into `dstPtr`.
+  /// Supports 0-byte synchronization packets and arbitrary unaligned pointers or tail byte counts without OOB access.
+  /// @tparam PacketType The packet type (`LL16Packet` or `LL8Packet`).
+  /// @param recvPacketPtr Base pointer to the local receive packet buffer.
+  /// @param recvPacketOffset Byte offset into `recvPacketPtr` (must be aligned to `alignof(PacketType)`).
+  /// @param dstPtr Destination payload pointer (may be `nullptr` when `originBytes == 0`).
+  /// @param originBytes Number of payload bytes to unpack.
+  /// @param workerId Zero-based index of this worker among participating workers.
+  /// @param numWorkers Total number of participating workers.
+  /// @param flag Non-zero 32-bit epoch flag to match.
+  /// @param maxSpinCount Maximum spin iterations before asserting; negative spins indefinitely.
+  template <typename PacketType = LL16Packet>
+  MSCCLPP_DEVICE_INLINE void unpackPackets(const void* recvPacketPtr, uint64_t recvPacketOffset, void* dstPtr,
+                                           uint64_t originBytes, uint32_t workerId, uint32_t numWorkers, uint32_t flag,
+                                           int64_t maxSpinCount = -1) {
+    static_assert(std::is_same<PacketType, LL16Packet>::value || std::is_same<PacketType, LL8Packet>::value,
+                  "Unsupported packet type");
+    detail::immediateRequire(flag != 0U, "Packet flag must be non-zero");
+    detail::immediateRequire(numWorkers > 0U && workerId < numWorkers, "Invalid packet worker index");
+    detail::immediateRequire(recvPacketPtr != nullptr && (originBytes == 0 || dstPtr != nullptr),
+                             "Packet receive buffer is null");
+    detail::immediateRequire(
+        ((reinterpret_cast<uintptr_t>(recvPacketPtr) + recvPacketOffset) % alignof(PacketType)) == 0,
+        "Receive packet offset must be aligned to packet alignment");
+    const auto* srcPkts =
+        reinterpret_cast<const PacketType*>(reinterpret_cast<const uint8_t*>(recvPacketPtr) + recvPacketOffset);
+    detail::unpackPortPackets<PacketType>(srcPkts, dstPtr, originBytes, workerId, numWorkers, flag, maxSpinCount);
+  }
+  /// Single-thread overload of `unpackPackets()` (`workerId = 0`, `numWorkers = 1`).
+  /// @tparam PacketType The packet type (`LL16Packet` or `LL8Packet`).
+  /// @param recvPacketPtr Base pointer to the local receive packet buffer.
+  /// @param recvPacketOffset Byte offset into `recvPacketPtr` (must be aligned to `alignof(PacketType)`).
+  /// @param dstPtr Destination payload pointer (may be `nullptr` when `originBytes == 0`).
+  /// @param originBytes Number of payload bytes to unpack.
+  /// @param flag Non-zero 32-bit epoch flag to match.
+  /// @param maxSpinCount Maximum spin iterations before asserting; negative spins indefinitely.
+  template <typename PacketType = LL16Packet>
+  MSCCLPP_DEVICE_INLINE void unpackPackets(const void* recvPacketPtr, uint64_t recvPacketOffset, void* dstPtr,
+                                           uint64_t originBytes, uint32_t flag, int64_t maxSpinCount = -1) {
+    unpackPackets<PacketType>(recvPacketPtr, recvPacketOffset, dstPtr, originBytes, /*workerId=*/0U, /*numWorkers=*/1U,
+                              flag, maxSpinCount);
   }
   /// Send a signal without a payload.
   /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
@@ -887,6 +1331,8 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
   using BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::putWithSignalAndFlush;
   using BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::accumulate;
   using BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::putWithAccumulate;
+  using BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::putPackets;
+  using BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::putInlinePacket;
   /// Put bytes without signaling. Offsets and byte counts need not be word aligned; transfers must be <= 1 GiB.
   /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
   /// @param dstOffset The offset into the destination memory region.
@@ -906,6 +1352,93 @@ struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
   MSCCLPP_DEVICE_INLINE void put(uint64_t offset, uint64_t size) {
     static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
     put<Mode>(offset, offset, size);
+  }
+  /// Cooperatively pack and send packets using the channel's bound `dstMemory_` and `srcMemory_` handles.
+  /// @tparam PacketType The packet type (`LL16Packet` or `LL8Packet`).
+  /// @tparam Mode Caller concurrency scope; only `Concurrency::Exclusive` is supported.
+  /// @tparam SyncFn Callable barrier invoked by all participating workers before worker 0 posts.
+  /// @param dstPacketOffset Byte offset into bound `dstMemory_` (aligned to `alignof(PacketType)`).
+  /// @param srcPacketOffset Byte offset into bound `srcMemory_` (aligned to `alignof(PacketType)`).
+  /// @param originPtr Source payload pointer (may be `nullptr` when `originBytes == 0`).
+  /// @param originBytes Number of payload bytes to pack and send.
+  /// @param workerId Zero-based index of this worker among participating workers (`workerId == 0` posts).
+  /// @param numWorkers Total number of participating workers.
+  /// @param flag Non-zero 32-bit epoch flag written into every packet.
+  /// @param sync Barrier synchronizing all workers' writes before worker 0 posts.
+  template <typename PacketType = LL16Packet, Concurrency Mode = Concurrency::Exclusive, typename SyncFn>
+  MSCCLPP_DEVICE_INLINE void putPackets(uint64_t dstPacketOffset, uint64_t srcPacketOffset, const void* originPtr,
+                                        uint64_t originBytes, uint32_t workerId, uint32_t numWorkers, uint32_t flag,
+                                        SyncFn&& sync) {
+    putPackets<PacketType, Mode>(dstPacketOffset, reinterpret_cast<void*>(srcMemory_.addr), srcPacketOffset, originPtr,
+                                 originBytes, workerId, numWorkers, flag, std::forward<SyncFn>(sync));
+  }
+  /// Cooperatively pack and send packets using bound `dstMemory_` / `srcMemory_` with an explicit `srcPacketPtr`.
+  /// @tparam PacketType The packet type (`LL16Packet` or `LL8Packet`).
+  /// @tparam Mode Caller concurrency scope; only `Concurrency::Exclusive` is supported.
+  /// @tparam SyncFn Callable barrier invoked by all participating workers before worker 0 posts.
+  /// @param dstPacketOffset Byte offset into bound `dstMemory_` (aligned to `alignof(PacketType)`).
+  /// @param srcPacketPtr Local GPU pointer corresponding to bound `srcMemory_`.
+  /// @param srcPacketOffset Byte offset into bound `srcMemory_` / `srcPacketPtr` (aligned to `alignof(PacketType)`).
+  /// @param originPtr Source payload pointer (may be `nullptr` when `originBytes == 0`).
+  /// @param originBytes Number of payload bytes to pack and send.
+  /// @param workerId Zero-based index of this worker among participating workers (`workerId == 0` posts).
+  /// @param numWorkers Total number of participating workers.
+  /// @param flag Non-zero 32-bit epoch flag written into every packet.
+  /// @param sync Barrier synchronizing all workers' writes before worker 0 posts.
+  template <typename PacketType = LL16Packet, Concurrency Mode = Concurrency::Exclusive, typename SyncFn>
+  MSCCLPP_DEVICE_INLINE void putPackets(uint64_t dstPacketOffset, void* srcPacketPtr, uint64_t srcPacketOffset,
+                                        const void* originPtr, uint64_t originBytes, uint32_t workerId,
+                                        uint32_t numWorkers, uint32_t flag, SyncFn&& sync) {
+    const uint64_t wireBytes = detail::packetWireBytes<PacketType>(originBytes);
+    validate(dstPacketOffset, srcPacketOffset, wireBytes);
+    BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::putPackets<PacketType, Mode>(
+        dstMemory_, dstPacketOffset, srcMemory_, srcPacketPtr, srcPacketOffset, originPtr, originBytes, workerId,
+        numWorkers, flag, std::forward<SyncFn>(sync));
+  }
+  /// Single-thread overload of `putPackets()` using bound `dstMemory_` and `srcMemory_`.
+  /// @tparam PacketType The packet type (`LL16Packet` or `LL8Packet`).
+  /// @tparam Mode Caller concurrency scope; only `Concurrency::Exclusive` is supported.
+  /// @param dstPacketOffset Byte offset into bound `dstMemory_` (aligned to `alignof(PacketType)`).
+  /// @param srcPacketOffset Byte offset into bound `srcMemory_` (aligned to `alignof(PacketType)`).
+  /// @param originPtr Source payload pointer (may be `nullptr` when `originBytes == 0`).
+  /// @param originBytes Number of payload bytes to pack and send.
+  /// @param flag Non-zero 32-bit epoch flag written into every packet.
+  template <typename PacketType = LL16Packet, Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putPackets(uint64_t dstPacketOffset, uint64_t srcPacketOffset, const void* originPtr,
+                                        uint64_t originBytes, uint32_t flag) {
+    putPackets<PacketType, Mode>(dstPacketOffset, reinterpret_cast<void*>(srcMemory_.addr), srcPacketOffset, originPtr,
+                                 originBytes, flag);
+  }
+  /// Single-thread overload of `putPackets()` using bound `dstMemory_` / `srcMemory_` with an explicit `srcPacketPtr`.
+  /// @tparam PacketType The packet type (`LL16Packet` or `LL8Packet`).
+  /// @tparam Mode Caller concurrency scope; only `Concurrency::Exclusive` is supported.
+  /// @param dstPacketOffset Byte offset into bound `dstMemory_` (aligned to `alignof(PacketType)`).
+  /// @param srcPacketPtr Local GPU pointer corresponding to bound `srcMemory_`.
+  /// @param srcPacketOffset Byte offset into bound `srcMemory_` / `srcPacketPtr` (aligned to `alignof(PacketType)`).
+  /// @param originPtr Source payload pointer (may be `nullptr` when `originBytes == 0`).
+  /// @param originBytes Number of payload bytes to pack and send.
+  /// @param flag Non-zero 32-bit epoch flag written into every packet.
+  template <typename PacketType = LL16Packet, Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putPackets(uint64_t dstPacketOffset, void* srcPacketPtr, uint64_t srcPacketOffset,
+                                        const void* originPtr, uint64_t originBytes, uint32_t flag) {
+    const uint64_t wireBytes = detail::packetWireBytes<PacketType>(originBytes);
+    validate(dstPacketOffset, srcPacketOffset, wireBytes);
+    BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::putPackets<PacketType, Mode>(
+        dstMemory_, dstPacketOffset, srcMemory_, srcPacketPtr, srcPacketOffset, originPtr, originBytes, flag);
+  }
+  /// Send a single packet directly from registers into bound `dstMemory_` via an inline RDMA WRITE.
+  /// @tparam PacketType The packet type (`LL16Packet` or `LL8Packet`).
+  /// @tparam Mode Caller concurrency scope; only `Concurrency::Exclusive` is supported.
+  /// @param dstPacketOffset Byte offset into bound `dstMemory_` (aligned to `alignof(PacketType)`).
+  /// @param payload Packet payload (`uint2` for `LL16Packet`, `uint32_t` for `LL8Packet`).
+  /// @param flag Non-zero 32-bit epoch flag.
+  template <typename PacketType = LL16Packet, Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putInlinePacket(uint64_t dstPacketOffset, typename PacketType::Payload payload,
+                                             uint32_t flag) {
+    detail::immediateRequire(dstPacketOffset <= dstBytes_ && sizeof(PacketType) <= dstBytes_ - dstPacketOffset,
+                             "Immediate WRITE out of bounds");
+    BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::putInlinePacket<PacketType, Mode>(
+        dstMemory_, dstPacketOffset, payload, flag);
   }
   /// Put bytes and send an ordered peer notification.
   /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).

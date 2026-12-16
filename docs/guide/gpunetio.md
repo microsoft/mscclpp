@@ -117,6 +117,27 @@ coalesced multi-QP receive visibility, BlueFlame fallback, concurrent shared-con
 `accumulate`/`putWithAccumulate` RTT and throughput, packet ping-pong, and single/multi-QP bandwidth and flush
 stress under both `Explicit` and `Implicit` receive visibility.
 
+#### Stateless packet primitives (`LL16Packet` / `LL8Packet`)
+
+`BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>` and
+`PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>` expose stateless low-latency packet primitives
+mirroring `MemoryChannelDeviceHandle`:
+
+- `packetsForPayload<PacketType = LL16Packet>(payloadBytes)` computes the packet count (at least `1` for 0-byte
+  synchronization packets).
+- `nextPacketFlag(flag)` advances a non-zero 32-bit epoch flag, wrapping `0xffffffff` to `1`.
+- `putPackets<PacketType = LL16Packet>(...)` cooperatively (with a caller-supplied `sync()` barrier) or from a single
+  thread packs `originBytes` (including 0-byte and arbitrary unaligned pointers or tail byte counts without out-of-bounds
+  access) into a registered packet buffer and posts a plain RDMA `WRITE` from worker `0` (no RQ CQE, no `DUMP`,
+  MRC out-of-order and PCIe Relaxed Ordering safe). `PortChannelDeviceHandle<DeviceNoAtomic>` provides convenience
+  overloads using its bound `dstMemory_` / `srcMemory_` handles.
+- `putInlinePacket<PacketType = LL16Packet>(...)` sends a single 16-byte (`LL16Packet`) or 8-byte (`LL8Packet`) packet
+  directly from registers via an inline RDMA `WRITE` without needing a local source buffer.
+- `unpackPacket<PacketType = LL16Packet>(recvPacketPtr, packetIndex, flag, maxSpinCount = -1)` polls a single packet
+  (for example, to peek an in-band header before unpacking a variable-length payload).
+- `unpackPackets<PacketType = LL16Packet>(recvPacketPtr, recvPacketOffset, dstPtr, originBytes, ...)` cooperatively or
+  from a single thread polls and unpacks `originBytes` into `dstPtr` without out-of-bounds writes.
+
 ## Requirements
 
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR
