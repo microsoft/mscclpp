@@ -195,6 +195,7 @@ def test_autotune_save_moe_profile_entry_supports_w4a8_and_w8a16_in_same_file(tm
         adaptive_cache_weights=True,
         balanced_token_tiles=True,
         balanced_token_alignment=16,
+        dynamic_scheduling=True,
     )
     kcfg_w8 = W8A16KernelConfig(
         tile_n=192,
@@ -208,6 +209,7 @@ def test_autotune_save_moe_profile_entry_supports_w4a8_and_w8a16_in_same_file(tm
         balanced_token_alignment=16,
         adaptive_cache_weights=True,
         expert_major_tasks=True,
+        dynamic_scheduling=True,
     )
 
     for mm_cfg, kcfg in (
@@ -233,10 +235,12 @@ def test_autotune_save_moe_profile_entry_supports_w4a8_and_w8a16_in_same_file(tm
 
     for entry in loaded["GB200"]["entries"]:
         del entry["config"]["balanced_token_alignment"]
+        del entry["config"]["dynamic_scheduling"]
     path.write_text(json.dumps(loaded))
     for config, alignment in ((cfg_w4_128, 32), (cfg_w4_512, 16), (cfg_w8_128, 32)):
         policy = resolve_moe_kernel_config(config, profile_path=path, device_name="GB200")
         assert policy.balanced_token_alignment == alignment
+        assert policy.dynamic_scheduling is False
 
 
 def test_legacy_w4a8_profile_kind_and_omitted_weight_dtype_still_load(tmp_path):

@@ -131,6 +131,14 @@ multi-tile expert. The default is 32 rows, except for W4A8 N256, whose 240-row
 cap requires 16. Stage 2 of autotuning compares greedy tiling with each valid
 balanced alignment and saves the selected alignment in the profile JSON.
 
+Set `dynamic_scheduling=True` in `W4A8KernelConfig` or `W8A16KernelConfig` to
+let each cluster claim routed GEMM tasks from a GPU-local counter. A dedicated
+warp resolves each task once and shares its 16-byte descriptor with the
+consumer warps through a two-slot queue. The default is static grid-stride
+scheduling. With either scheduler, routed W4A8 and W8A16 interleave FC1 and
+FC2 tasks for sufficiently large batches with at least four dispatch warps.
+Smaller batches and local/shared experts keep sequential task ordering.
+
 JIT environment variables:
 
 - `MSCCLPP_MEGAMOE_NVCC`: path to `nvcc` (>=13.0); defaults to `$CUDA_HOME/bin/nvcc`.

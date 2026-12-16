@@ -38,7 +38,10 @@ MSCCLPP_DEVICE_INLINE bool electOneSync() { return scal::cuda::sm100::warp_elect
 
 MSCCLPP_DEVICE_INLINE void fenceBarrierInit() { scal::cuda::sm100::fence_mbar_init_cluster(); }
 
-MSCCLPP_DEVICE_INLINE void fenceTmemLoad() { scal::cuda::sm100::tmem_wait_load(); }
+MSCCLPP_DEVICE_INLINE void fenceTmemLoad() {
+  scal::cuda::sm100::tmem_wait_load();
+  scal::cuda::sm100::umma_fence_before_sync();
+}
 
 template <uint32_t RegCount>
 MSCCLPP_DEVICE_INLINE void regAlloc() {

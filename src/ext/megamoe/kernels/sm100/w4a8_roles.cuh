@@ -50,84 +50,69 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
   fc1.prefetch();
   fc2.prefetch();
   auto& shared = sharedStorage.tensors;
-  const auto scheduler = makeTaskScheduler<KernelParams>(nTokenTiles, nLocalExperts, hidden, intermediate);
+  TaskScheduler scheduler(params, sharedStorage, clusterIdx, nTasks, nTokenTiles, nLocalExperts);
   const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
-  if (clusterIdx < nTasks) {
-    Task nextTask = scheduler.taskAt(params, clusterIdx);
-    for (int i = clusterIdx; i < nTasks; i += numClusters) {
-      Task task = nextTask;
-      const bool hasNext = (i + numClusters) < nTasks;
-      const bool weightEvictNormal =
-          (Types::LoadWarps == 1 || warpIdx == Schedule::LoadWarp) && task.tokenTile.weightEvictNormal();
-      if (!task.isFc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
-        traceKernel(KernelTracePhase::TokenReady, true, int(task.isFc1));
-        if (laneIdx == 0)
-          hal::waitAtLeast(params.workspace.hiddenReadyFlags + size_t(task.tileIdx) * ReadyFlagStride,
-                           numFc1Completions<KernelParams>(intermediate));
-        __syncwarp();
-        traceKernel(KernelTracePhase::TokenReady, false, int(task.isFc1));
-      }
-      auto coord = taskCoord(params, task, ctaIdx);
-      int kTiles = numTaskKTiles(params, task, hidden, intermediate);
-      auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
-      traceKernel(phase, true, i);
-      auto loadTiles = [&](int first, int count) {
-        constexpr ActivationDtype ActDtype = KernelParams::Activation;
-        auto run = [&](auto& loop) {
-          if constexpr (Types::LoadWarps == 2) {
-            if (warpIdx == Schedule::LoadWarp)
-              return loop.template load<1, ActDtype>(loadPipeline, state, shared, coord, first, count,
-                                                     task.tokenTile.numTokens, weightEvictNormal);
-            return loop.template load<2, ActDtype>(loadPipeline, state, shared, coord, first, count,
-                                                   task.tokenTile.numTokens, weightEvictNormal);
-          } else {
-            return loop.template load<0, ActDtype>(loadPipeline, state, shared, coord, first, count,
-                                                   task.tokenTile.numTokens, weightEvictNormal);
-          }
-        };
-        state = task.isFc1 ? run(fc1) : run(fc2);
-      };
-      if (task.isFc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
-        constexpr int TilesPerChunk = Types::DispatchChunk / KernelParams::Tiles::K;
-        for (int first = 0; first < kTiles; first += TilesPerChunk) {
-          traceKernel(KernelTracePhase::TokenReady, true, first / TilesPerChunk);
-          if (laneIdx == 0)
-            hal::waitAtLeast(inputChunkReadyFlag<Types>(params.workspace, hidden, task.tileIdx, first / TilesPerChunk),
-                             task.tokenTile.numTokens);
-          __syncwarp();
-          traceKernel(KernelTracePhase::TokenReady, false, first / TilesPerChunk);
-          int count = min(TilesPerChunk, kTiles - first);
-          if constexpr (Types::DispatchChunk >= 4096) {
-            if (first == 0 && hasNext && count > 1) {
-              loadTiles(0, 1);
-              nextTask = scheduler.taskAt(params, i + numClusters);
-              loadTiles(1, count - 1);
-            } else {
-              loadTiles(first, count);
-              if (first == 0 && hasNext) nextTask = scheduler.taskAt(params, i + numClusters);
-            }
-          } else {
-            loadTiles(first, count);
-            if (first == 0 && hasNext) nextTask = scheduler.taskAt(params, i + numClusters);
-          }
-        }
-      } else {
-        if constexpr (Types::DispatchChunk >= 4096) {
-          if (hasNext && kTiles > 1) {
-            loadTiles(0, 1);
-            nextTask = scheduler.taskAt(params, i + numClusters);
-            loadTiles(1, kTiles - 1);
-          } else {
-            loadTiles(0, kTiles);
-            if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters);
-          }
-        } else {
-          loadTiles(0, kTiles);
-          if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters);
-        }
-      }
-      traceKernel(phase, false, i);
+  int taskId;
+  Task task;
+  while (scheduler.nextTask(taskId, task)) {
+    const bool weightEvictNormal =
+        (Types::LoadWarps == 1 || warpIdx == Schedule::LoadWarp) && task.tokenTile.weightEvictNormal();
+    if (!task.isFc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
+      traceKernel(KernelTracePhase::TokenReady, true, int(task.isFc1));
+      if (laneIdx == 0)
+        hal::waitAtLeast(params.workspace.hiddenReadyFlags + size_t(task.tileIdx) * ReadyFlagStride,
+                         numFc1Completions<KernelParams>(intermediate));
+      __syncwarp();
+      traceKernel(KernelTracePhase::TokenReady, false, int(task.isFc1));
     }
+    auto coord = taskCoord(params, task, ctaIdx);
+    int kTiles = numTaskKTiles(params, task, hidden, intermediate);
+    auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
+    traceKernel(phase, true, taskId);
+    auto loadTiles = [&](int first, int count) {
+      constexpr ActivationDtype ActDtype = KernelParams::Activation;
+      auto run = [&](auto& loop) {
+        if constexpr (Types::LoadWarps == 2) {
+          if (warpIdx == Schedule::LoadWarp)
+            return loop.template load<1, ActDtype>(loadPipeline, state, shared, coord, first, count,
+                                                   task.tokenTile.numTokens, weightEvictNormal);
+          return loop.template load<2, ActDtype>(loadPipeline, state, shared, coord, first, count,
+                                                 task.tokenTile.numTokens, weightEvictNormal);
+        } else {
+          return loop.template load<0, ActDtype>(loadPipeline, state, shared, coord, first, count,
+                                                 task.tokenTile.numTokens, weightEvictNormal);
+        }
+      };
+      state = task.isFc1 ? run(fc1) : run(fc2);
+    };
+    auto loadChunk = [&](int first, int count) {
+      if constexpr (!Types::DynamicScheduling) {
+        if (first == 0 && taskId + numClusters < nTasks) {
+          // Overlap static task lookup with the first TMA transfer.
+          const int initial = Types::DispatchChunk >= 4096 ? 1 : count;
+          loadTiles(0, initial);
+          scheduler.prefetch();
+          if (initial < count) loadTiles(initial, count - initial);
+          return;
+        }
+      }
+      loadTiles(first, count);
+    };
+    if (task.isFc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
+      constexpr int TilesPerChunk = Types::DispatchChunk / KernelParams::Tiles::K;
+      for (int first = 0; first < kTiles; first += TilesPerChunk) {
+        traceKernel(KernelTracePhase::TokenReady, true, first / TilesPerChunk);
+        if (laneIdx == 0)
+          hal::waitAtLeast(inputChunkReadyFlag<Types>(params.workspace, hidden, task.tileIdx, first / TilesPerChunk),
+                           task.tokenTile.numTokens);
+        __syncwarp();
+        traceKernel(KernelTracePhase::TokenReady, false, first / TilesPerChunk);
+        loadChunk(first, min(TilesPerChunk, kTiles - first));
+      }
+    } else {
+      loadChunk(0, kTiles);
+    }
+    traceKernel(phase, false, taskId);
   }
   fc1.loadTail(loadPipeline, state);
 }
@@ -182,11 +167,11 @@ MSCCLPP_DEVICE_INLINE void initW4A8StaticScaleStage(Storage& sharedStorage) {
       sfbStage0[i] = 0x7f7f7f7fU;
     // Publish each CTA's scale writes before the leader can issue tcgen05.cp.
     scal::cuda::sm100::fence_async_smem_cta();
-    if constexpr (Types::Tiles::ClusterSize > 1) {
-      hal::clusterSync();
-    } else {
-      __syncthreads();
-    }
+  }
+  if constexpr (Types::Tiles::ClusterSize > 1 && (ActDtype == ActivationDtype::Fp8Static || Types::DynamicScheduling)) {
+    hal::clusterSync();
+  } else if constexpr (ActDtype == ActivationDtype::Fp8Static) {
+    __syncthreads();
   }
 }
 
@@ -253,6 +238,8 @@ MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, RoleFn&& runRole) {
       runRole.template operator()<WarpRole::Epilogue>();
     } else if (warpIdx == Schedule::MmaWarp) {
       runRole.template operator()<WarpRole::Mma>();
+    } else if constexpr (Types::DynamicScheduling) {
+      if (warpIdx == Schedule::SchedulerWarp) runRole.template operator()<WarpRole::Scheduler>();
     }
   } else {
     // Donate only the registers needed to fund epilogue growth; retain the remaining CTA budget on dispatch/offload

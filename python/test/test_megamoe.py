@@ -438,8 +438,8 @@ def test_native_compute_only_graph(weight_dtype):
     del graph, context
 
 
-@pytest.mark.parametrize("alignment", [16, 32])
-def test_native_w4a8_jit_tile_n192(tmp_path, alignment):
+@pytest.mark.parametrize("alignment,dynamic", [(16, False), (32, False), (16, True)])
+def test_native_w4a8_jit_tile_n192(tmp_path, alignment, dynamic):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
@@ -460,6 +460,7 @@ def test_native_w4a8_jit_tile_n192(tmp_path, alignment):
         balanced_token_alignment=alignment,
         offload_output_store=True,
         spread_cluster_scheduling=True,
+        dynamic_scheduling=dynamic,
     )
     try:
         kernel = compile_kernel(policy, cache_dir=tmp_path)
@@ -490,6 +491,7 @@ def test_native_w4a8_jit_tile_n192(tmp_path, alignment):
     assert context.effective_kernel_config["balanced_token_alignment"] == alignment
     assert context.effective_kernel_config["offload_output_store"] is True
     assert context.effective_kernel_config["spread_cluster_scheduling"] is True
+    assert context.effective_kernel_config["dynamic_scheduling"] is dynamic
     inputs = torch.randn((400, 5120), device=device, dtype=torch.bfloat16).mul_(0.125)
     ids = torch.arange(8, device=device, dtype=torch.int32).unsqueeze(0).expand(400, 8).contiguous()
     scores = torch.rand((400, 8), device=device, dtype=torch.float32)
@@ -579,8 +581,10 @@ def test_native_w4a8_tile_n256_and_bulk_reduce_combine_option(tmp_path, bulk_red
     del context
 
 
-@pytest.mark.parametrize("tile_n,transform_stages,alignment", [(160, 3, 32), (192, 2, 16)])
-def test_native_w8a16_jit_wide_tile_n_and_topk7(tmp_path, tile_n, transform_stages, alignment):
+@pytest.mark.parametrize(
+    "tile_n,transform_stages,alignment,dynamic", [(160, 3, 32, False), (192, 2, 16, False), (192, 2, 16, True)]
+)
+def test_native_w8a16_jit_wide_tile_n_and_topk7(tmp_path, tile_n, transform_stages, alignment, dynamic):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
     from mscclpp.megamoe.jit import W8A16KernelConfig, compile_kernel
@@ -605,6 +609,7 @@ def test_native_w8a16_jit_wide_tile_n_and_topk7(tmp_path, tile_n, transform_stag
         spread_cluster_scheduling=True,
         adaptive_cache_weights=True,
         expert_major_tasks=True,
+        dynamic_scheduling=dynamic,
     )
     try:
         kernel = compile_kernel(policy, cache_dir=tmp_path)
@@ -636,6 +641,7 @@ def test_native_w8a16_jit_wide_tile_n_and_topk7(tmp_path, tile_n, transform_stag
     )
     assert eff["balanced_token_tiles"] is True and eff["spread_cluster_scheduling"] is True
     assert eff["balanced_token_alignment"] == alignment
+    assert eff["dynamic_scheduling"] is dynamic
     assert eff["adaptive_cache_weights"] is True and eff["expert_major_tasks"] is True
     inputs = torch.randn((220, 4096), device=device, dtype=torch.bfloat16).mul_(0.125)
     base_ids = torch.arange(220, device=device, dtype=torch.int32).unsqueeze(1)
@@ -649,6 +655,21 @@ def test_native_w8a16_jit_wide_tile_n_and_topk7(tmp_path, tile_n, transform_stag
         if tokens > 0:
             expected = _reference(config, inputs[:tokens], ids[:tokens], scores[:tokens], weights)
             torch.testing.assert_close(output[:tokens], expected, rtol=0.05, atol=0.02)
+    if dynamic:
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.graph(graph, stream=stream):
+            context(inputs, ids, scores, output=output, stream=stream)
+        with torch.cuda.stream(stream):
+            original_ids = ids.clone()
+            for active in (220, 0, 1, 220):
+                ids[:active].copy_(original_ids[:active])
+                ids[active:] = -1
+                graph.replay()
+                expected = _reference(config, inputs, ids, scores, weights)
+                torch.testing.assert_close(output, expected, rtol=0.05, atol=0.02)
+        del graph
     del context
 
 

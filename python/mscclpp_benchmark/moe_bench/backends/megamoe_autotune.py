@@ -337,6 +337,8 @@ def format_kernel_label(config: Any) -> str:
         parts.append("off")
     if config.spread_cluster_scheduling:
         parts.append("spr")
+    if config.dynamic_scheduling:
+        parts.append("dyn")
     if config.cache_weights:
         parts.append("cache")
     elif config.adaptive_cache_weights:

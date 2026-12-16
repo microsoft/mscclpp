@@ -574,6 +574,11 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
   const uint32_t matrix = hal::accumulatorStage<KernelParams::Collective::EffectiveTileN>(accumulators, state.index());
   traceKernel(KernelTracePhase::EpilogueReady, true, int(task.isFc1));
   pipeline.consumerWait(state);
+  if constexpr (KernelParams::Collective::DynamicScheduling) {
+    // MMA completion implies all upstream roles have read this task. Only epilogue lanes return the slot.
+    const int slot = state.completed % TaskQueueStorage::Stages;
+    hal::stageArriveCluster<Tiles::ClusterSize>(&sharedStorage.dispatch.taskQueue.barriers.emptyBarrier[slot]);
+  }
   traceKernel(KernelTracePhase::EpilogueReady, false, int(task.isFc1));
   for (int tokenOffset = 0; tokenOffset < task.tokenTile.numTokens; tokenOffset += ChunkTokens) {
     int validRows = min(int(ChunkTokens), task.tokenTile.numTokens - tokenOffset);
@@ -584,8 +589,8 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
       if (readerGroup * ReadTokens < validRows) {
         const uint32_t address = matrix + tokenOffset + readerGroup * ReadTokens + uint32_t((warpIdx % 4 * 32) << 16);
         hal::loadFc1Accumulators<ReadTokens>(address, values);
+        hal::fenceTmemLoad();
       }
-      hal::fenceTmemLoad();
       if (lastChunk) pipeline.consumerRelease(state);
       traceKernel(KernelTracePhase::ActivationQuantize, true, tokenOffset);
       activateFc1Chunk<EpilogueThreads, ChunkTokens, LocalMode>(params, task, sharedStorage, values, tokenOffset,
@@ -599,11 +604,12 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
     if (readerGroup * ReadTokens < validRows) {
       uint32_t address = matrix + tokenOffset + readerGroup * ReadTokens;
 #pragma unroll
-      for (int half = 0; half < 2; ++half)
+      for (int half = 0; half < 2; ++half) {
         hal::loadFc2Accumulators<ReadTokens / 8>(address + uint32_t((warpIdx % 4 * 32 + half * 16) << 16),
                                                  accumulator[half]);
+      }
+      hal::fenceTmemLoad();
     }
-    hal::fenceTmemLoad();
     if (lastChunk) pipeline.consumerRelease(state);
     if constexpr (OffloadOutput) {
       hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
@@ -644,27 +650,24 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
   typename Accumulate::PipelineState state;
   const int numTokenTiles = numTaskTokenTiles(params, nTokens);
   const int numLocalExperts = params.config.numExperts / params.config.worldSize;
-  const auto scheduler = makeTaskScheduler<KernelParams>(numTokenTiles, numLocalExperts, hidden, intermediate);
-  const int nClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
+  TaskScheduler scheduler(params, sharedStorage, clusterIdx, nTasks, numTokenTiles, numLocalExperts);
   const bool interleaved = scheduler.isInterleaved;
   constexpr bool OffloadOutput = UseOutputOffload<Schedule, LocalMode, KernelParams>;
   bool prevWasFc2 = false;
-  if (clusterIdx < nTasks) {
-    Task nextTask = scheduler.taskAt(params, clusterIdx, nTokens);
-    for (int i = clusterIdx; i < nTasks; i += nClusters) {
-      Task task = nextTask;
-      if (i + nClusters < nTasks) nextTask = scheduler.taskAt(params, i + nClusters, nTokens);
-      if constexpr (OffloadOutput) {
-        if (task.isFc1 && interleaved && prevWasFc2) {
-          hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
-          if (threadIdx.x == 0) sharedStorage.outputOffloadTask = OutputOffloadTask::makeNoop();
-          hal::namedBarrierArrive(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
-        }
+  int taskId;
+  Task task;
+  while (scheduler.nextTask(taskId, task, nTokens)) {
+    scheduler.prefetch(nTokens);
+    if constexpr (OffloadOutput) {
+      if (task.isFc1 && interleaved && prevWasFc2) {
+        hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
+        if (threadIdx.x == 0) sharedStorage.outputOffloadTask = OutputOffloadTask::makeNoop();
+        hal::namedBarrierArrive(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
       }
-      epilogue<Schedule, LocalMode>(params, task, sharedStorage, pipeline, state, accumulators, hidden, intermediate,
-                                    finalOutput, nTokens, interleaved);
-      prevWasFc2 = !task.isFc1;
     }
+    epilogue<Schedule, LocalMode>(params, task, sharedStorage, pipeline, state, accumulators, hidden, intermediate,
+                                  finalOutput, nTokens, interleaved);
+    prevWasFc2 = !task.isFc1;
   }
 #if MSCCLPP_BULK_AVAILABLE
   if constexpr (OffloadOutput) {

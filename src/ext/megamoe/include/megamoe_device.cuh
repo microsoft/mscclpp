@@ -13,6 +13,7 @@
 #include <mscclpp/packet_device.hpp>
 #include <type_traits>
 
+#include "hal/pipeline.cuh"
 #include "hal/primitives.cuh"
 #include "hal/tcgen05.cuh"
 #include "megamoe_kernel.hpp"
@@ -63,6 +64,7 @@ struct Control {
   int numTokenTiles;
   uint32_t residentGridSyncState;
   int slotDirtyTokens[BulkReduceRingDepth];
+  uint32_t nextTask;
 };
 
 // Routing exchanges a rank's routes in chunks of one route per kernel thread; even an empty batch has one chunk.
@@ -207,6 +209,13 @@ struct Task {
   TokenTile tokenTile;
 };
 
+struct TaskQueueStorage {
+  static constexpr int Stages = 2;
+  using PipelineState = hal::StageState<Stages>;
+  hal::StageStorage<Stages> barriers;
+  uint4 descriptors[Stages];
+};
+
 struct Workspace {
   Control* control;
   int* routingCountsPerExpert;
@@ -269,6 +278,9 @@ struct DispatchStorage {
   BulkBarrier barriers[Types::DispatchWarps][NumStages];
   alignas(128) uint8_t scales[Types::DispatchWarps][NumStages][ScaleStageBytes];
   uint32_t liveRows[2][Types::DispatchWarps];
+  // Fit the task queue in the existing tail padding of the dispatch workspace.
+  static_assert(sizeof(scales) % 128 == 0 && sizeof(liveRows) + sizeof(TaskQueueStorage) <= 128);
+  TaskQueueStorage taskQueue;
 };
 
 struct EmptyStorage {};

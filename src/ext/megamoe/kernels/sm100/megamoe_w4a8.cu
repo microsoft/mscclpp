@@ -44,6 +44,7 @@ __global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
 
   // 1. Signal kernel entry and initialize pipelines, TMEM, and dispatch barriers.
   signalKernelEntry(kernelEntrySignal);
+  initTaskQueue(params, sharedStorage, threadLoc.warpIdx);
   auto pipelines = initW4A8PipelinesAndStorage<Types>(sharedStorage, threadLoc);
 
   // 2. Exchange routes and initialize static FP8 activation scales when required.
@@ -58,6 +59,9 @@ __global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
     } else if constexpr (Role == WarpRole::OutputOffload) {
       runOutputStoreOffloadRole<Schedule>(params, sharedStorage, threadLoc.warpIdx, threadLoc.laneIdx, Hidden, output,
                                           nTokens);
+    } else if constexpr (Role == WarpRole::Scheduler) {
+      const auto computeCtx = makeW4A8ComputeContext(params, threadLoc.ctaIdx);
+      runTaskScheduler(params, sharedStorage, threadLoc, computeCtx.numTasks);
     } else if constexpr (Role == WarpRole::Load) {
       runW4A8LoadStage(params, sharedStorage, pipelines, threadLoc);
     } else if constexpr (Role == WarpRole::Mma) {

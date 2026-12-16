@@ -46,6 +46,7 @@ from mscclpp.megamoe import jit
         {"offload_output_store": True, "num_warps": 12},
         {"offload_output_store": True, "epilogue_warps": 8, "transfer_registers": 64, "epilogue_registers": 208},
         {"spread_cluster_scheduling": 1},
+        {"dynamic_scheduling": 1},
         {"bulk_reduce_combine": 1},
         {"cluster_size": 0},
         {"cluster_size": 3},
@@ -174,6 +175,7 @@ def test_compile_is_cached_and_uses_every_policy_flag(compiler_fixture):
         "-DMSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_ALIGNMENT=32",
         "-DMSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE=0",
         "-DMSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING=0",
+        "-DMSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING=0",
         "-DMSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE=0",
         "-DMSCCLPP_MEGAMOE_W4_CLUSTER_SIZE=2",
     }
@@ -202,6 +204,7 @@ def test_tile_n192_jit_compile_definitions(compiler_fixture):
         offload_output_store=True,
         spread_cluster_scheduling=True,
         bulk_reduce_combine=True,
+        dynamic_scheduling=True,
     )
     compiled = jit.compile_kernel(config, cache_dir=cache)
     assert compiled.key != "builtin" and not compiled.cache_hit
@@ -213,6 +216,7 @@ def test_tile_n192_jit_compile_definitions(compiler_fixture):
         "-DMSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_ALIGNMENT=16",
         "-DMSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE=1",
         "-DMSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING=1",
+        "-DMSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING=1",
         "-DMSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE=1",
     }
     for command in commands[:-1]:
@@ -271,6 +275,7 @@ def test_cache_policies_have_distinct_keys_and_preserve_task_order(compiler_fixt
         {"tile_n": 128, "transform_stages": 3, "accum_stages": 3},
         {"balanced_token_alignment": 64},
         {"balanced_token_alignment": 32.0},
+        {"dynamic_scheduling": 1},
         {"cache_weights": True, "adaptive_cache_weights": True},
     ],
 )
@@ -297,6 +302,7 @@ def test_w8a16_jit_compile_definitions_and_cache(compiler_fixture):
         spread_cluster_scheduling=True,
         adaptive_cache_weights=True,
         expert_major_tasks=True,
+        dynamic_scheduling=True,
     )
     compiled = jit.compile_kernel(config, cache_dir=cache)
     assert compiled.key != "builtin" and not compiled.cache_hit and len(commands) == 4
@@ -317,6 +323,7 @@ def test_w8a16_jit_compile_definitions_and_cache(compiler_fixture):
         "-DMSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_TILES=1",
         "-DMSCCLPP_MEGAMOE_W8_BALANCED_TOKEN_ALIGNMENT=16",
         "-DMSCCLPP_MEGAMOE_W8_SPREAD_CLUSTER_SCHEDULING=1",
+        "-DMSCCLPP_MEGAMOE_W8_DYNAMIC_SCHEDULING=1",
         "-DMSCCLPP_MEGAMOE_W8_ADAPTIVE_CACHE_WEIGHTS=1",
         "-DMSCCLPP_MEGAMOE_W8_EXPERT_MAJOR_TASKS=1",
     }

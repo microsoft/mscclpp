@@ -187,7 +187,8 @@ struct JitModule {
     constexpr uint32_t W8OptimizationFlags =
         MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS | MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS |
         MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS | MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_TILES |
-        MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_ALIGNMENT_16 | MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING;
+        MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_ALIGNMENT_16 | MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING |
+        MSCCLPP_MEGAMOE_JIT_DYNAMIC_SCHEDULING;
     constexpr uint32_t W4OptimizationFlags =
         W8OptimizationFlags | MSCCLPP_MEGAMOE_JIT_OFFLOAD_OUTPUT_STORE | MSCCLPP_MEGAMOE_JIT_BULK_REDUCE_COMBINE;
     if (optimizationFlags & ~(isW8 ? W8OptimizationFlags : W4OptimizationFlags))
@@ -235,7 +236,7 @@ size_t product(std::initializer_list<size_t> factors) {
 
 struct RankInfo {
   std::array<int, 11> config;
-  std::array<int, 22> specialization;
+  std::array<int, 23> specialization;
   char kernelId[MSCCLPP_MEGAMOE_JIT_ID_CAPACITY]{};
   size_t symmetricBytes = 0;
   size_t privateBytes = 0;
@@ -459,6 +460,7 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
                            kernelBalancedTokenTiles() ? kernelBalancedTokenAlignment() : 0,
                            int(kernelOffloadOutputStore()),
                            int(kernelSpreadClusterScheduling()),
+                           int(kernelDynamicScheduling()),
                            int(kernelBulkReduceCombine()),
                            kernelClusterSize()};
     std::memcpy(info.kernelId, p.kernelId.c_str(), p.kernelId.size() + 1);
@@ -648,6 +650,10 @@ bool MegaMoeContext::kernelOffloadOutputStore() const {
 bool MegaMoeContext::kernelSpreadClusterScheduling() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_SPREAD_CLUSTER_SCHEDULING) != 0;
   return config().weightDtype == WeightDtype::Mxfp4 ? W4SpreadClusterScheduling : W8SpreadClusterScheduling;
+}
+bool MegaMoeContext::kernelDynamicScheduling() const {
+  if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_DYNAMIC_SCHEDULING) != 0;
+  return useDynamicScheduling(config().weightDtype);
 }
 bool MegaMoeContext::kernelBulkReduceCombine() const {
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_BULK_REDUCE_COMBINE) != 0;

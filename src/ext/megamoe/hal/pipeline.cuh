@@ -91,14 +91,60 @@ MSCCLPP_DEVICE_INLINE bool stageTryWait(const uint64_t* bar, uint32_t phase) {
   return scal::cuda::sm100::mbar_try_wait_parity_cta(addr, phase);
 }
 
-MSCCLPP_DEVICE_INLINE void stageArriveCluster(const uint64_t* bar, uint32_t target, uint32_t pred) {
+MSCCLPP_DEVICE_INLINE void stageArriveCta(const uint64_t* bar) {
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-  if (pred) scal::cuda::sm100::mbar_arrive_peer(addr, target);
+  scal::cuda::sm100::mbar_arrive_cta(addr);
 }
 
 MSCCLPP_DEVICE_INLINE void stageArriveLeader(const uint64_t* bar) {
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
   scal::cuda::sm100::mbar_arrive_leader_cta2(addr);
+}
+
+template <int ClusterSize>
+MSCCLPP_DEVICE_INLINE void stageArriveCluster(const uint64_t* bar) {
+  if constexpr (ClusterSize == 1) {
+    stageArriveCta(bar);
+  } else {
+    static_assert(ClusterSize == 2);
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
+    scal::cuda::sm100::mbar_arrive_release_cluster(addr, 0);
+  }
+}
+
+// The leader must acquire every CTA's reads before overwriting a shared stage.
+template <int ClusterSize>
+MSCCLPP_DEVICE_INLINE void stageWaitCluster(const uint64_t* bar, uint32_t phase) {
+  if constexpr (ClusterSize == 1) {
+    stageWait(bar, phase);
+  } else {
+    static_assert(ClusterSize == 2);
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
+    scal::cuda::sm100::mbar_wait_parity_acquire_cluster(addr, phase);
+  }
+}
+
+template <int ClusterSize>
+MSCCLPP_DEVICE_INLINE void stageStoreAndSignal(uint4* dst, uint4 value, const uint64_t* fullBarrier, uint32_t cta) {
+  if constexpr (ClusterSize == 1) {
+    *dst = value;
+    stageArriveCta(fullBarrier);
+  } else {
+    static_assert(ClusterSize == 2);
+    const uint32_t bar = static_cast<uint32_t>(__cvta_generic_to_shared(fullBarrier));
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+    scal::cuda::sm100::mbar_arrive_tx_peer(bar, cta, sizeof(value), 1u);
+    asm volatile(
+        "{\n\t"
+        ".reg .b32 remote_dst, remote_bar;\n\t"
+        "mapa.shared::cluster.u32 remote_dst, %0, %2;\n\t"
+        "mapa.shared::cluster.u32 remote_bar, %1, %2;\n\t"
+        "st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [remote_dst], {%3,%4,%5,%6}, "
+        "[remote_bar];\n\t"
+        "}" ::"r"(addr),
+        "r"(bar), "r"(cta), "r"(value.x), "r"(value.y), "r"(value.z), "r"(value.w)
+        : "memory");
+  }
 }
 
 template <int ClusterSize>
@@ -128,7 +174,6 @@ struct AccumulatorPipeline {
     ThreadCategory role = ThreadCategory::NonParticipant;
     uint32_t producerArvCount = 1;
     uint32_t consumerArvCount = 1;
-    uint32_t dstBlockId = scal::cuda::sm100::cluster_rank();
     int initializingWarp = 0;
   };
 
@@ -183,7 +228,7 @@ struct AccumulatorPipeline {
     if constexpr (ClusterSize == 2)
       stageArriveLeader(&empty_[state.index()]);
     else
-      stageArriveCluster(&empty_[state.index()], params_.dstBlockId, 1u);
+      stageArriveCta(&empty_[state.index()]);
   }
 
  private:
@@ -302,14 +347,13 @@ struct W8WeightPipeline {
 
   __host__ __device__ static constexpr uint32_t signals(uint32_t warp, uint32_t thread, uint32_t cta) {
     const uint32_t dst = arrivalTarget(warp, thread);
-    return uint32_t((thread % 8 == 0) && (dst < 2) && (dst % 2 == cta));
+    return uint32_t((thread % 8 == 0) && (dst < 2) && (dst == cta));
   }
 
   MSCCLPP_DEVICE_INLINE void initMasks(dim3 block) {
     if (role_ == Role::Consumer) {
       const int warp = stageWarp();
       const int thread = threadIdx.x % 128;
-      target_ = arrivalTarget(warp, thread);
       signaling_ = signals(warp, thread, block.x);
     }
   }
@@ -346,7 +390,7 @@ struct W8WeightPipeline {
 
   MSCCLPP_DEVICE_INLINE void consumerRelease(PipelineState s) {
     stageCheckRole(role_, Role::Consumer);
-    stageArriveCluster(&empty_[s.index()], target_, signaling_);
+    if (signaling_) stageArriveCta(&empty_[s.index()]);
   }
 
  private:
@@ -355,7 +399,6 @@ struct W8WeightPipeline {
   Role role_;
   uint32_t leader_;
   uint32_t bytes_;
-  uint32_t target_ = 0;
   uint32_t signaling_ = 0;
 };
 

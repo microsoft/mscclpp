@@ -139,6 +139,7 @@ MSCCLPP_DEVICE_INLINE void transformWeights(
                                                converted[i]);
     }
     scal::cuda::sm100::tmem_wait_store();
+    scal::cuda::sm100::umma_fence_before_sync();
     transformed.producerCommit(transformState);
     ++transformState;
   }
@@ -153,20 +154,15 @@ MSCCLPP_DEVICE_INLINE void runW8A16TransformRole(const KernelParams& params, int
   typename LoadA::PipelineState loadState;
   auto transformState = hal::producerStartState<Transform>();
   const uint32_t weightBase = W8A16CollectiveTypesT<Local>::Mainloop::weightTmemBase(accumulators);
-  const auto scheduler = makeTaskScheduler<KernelParams>(nTokenTiles, nLocalExperts, hidden, intermediate);
-  const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
-  if (clusterIdx < nTasks) {
-    Task nextTask = scheduler.taskAt(params, clusterIdx, nTokens);
-    for (int i = clusterIdx; i < nTasks; i += numClusters) {
-      Task task = nextTask;
-      const bool hasNext = (i + numClusters) < nTasks;
-      auto phase = task.isFc1 ? KernelTracePhase::TransformFc1 : KernelTracePhase::TransformFc2;
-      traceKernel(phase, true, i);
-      transformWeights<Local>(loadPipeline, loadState, transformPipeline, transformState, sharedStorage.tensors,
-                              weightBase, numTaskKTiles(params, task, hidden, intermediate));
-      if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters, nTokens);
-      traceKernel(phase, false, i);
-    }
+  TaskScheduler scheduler(params, sharedStorage, clusterIdx, nTasks, nTokenTiles, nLocalExperts);
+  int i;
+  Task task;
+  while (scheduler.nextTask(i, task, nTokens)) {
+    auto phase = task.isFc1 ? KernelTracePhase::TransformFc1 : KernelTracePhase::TransformFc2;
+    traceKernel(phase, true, i);
+    transformWeights<Local>(loadPipeline, loadState, transformPipeline, transformState, sharedStorage.tensors,
+                            weightBase, numTaskKTiles(params, task, hidden, intermediate));
+    traceKernel(phase, false, i);
   }
   transformPipeline.producerTail(transformState);
 }
@@ -235,29 +231,23 @@ MSCCLPP_DEVICE_INLINE void runW8A16LoadAStage(const KernelParams& params, Storag
   using Mainloop = typename KernelParams::Collective::Mainloop;
   Mainloop::prefetch(params.fc1);
   Mainloop::prefetch(params.fc2);
-  const auto scheduler =
-      makeTaskScheduler<KernelParams>(computeCtx.numTokenTiles, computeCtx.numLocalExperts, hidden, intermediate);
-  const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
-  if (threadLoc.clusterIdx < computeCtx.numTasks) {
-    Task nextTask = scheduler.taskAt(params, threadLoc.clusterIdx, nTokens);
-    for (int i = threadLoc.clusterIdx; i < computeCtx.numTasks; i += numClusters) {
-      Task task = nextTask;
-      const bool hasNext = (i + numClusters) < computeCtx.numTasks;
-      auto coord = taskCoord(params, task, threadLoc.ctaIdx);
-      int kTiles = numTaskKTiles(params, task, hidden, intermediate);
-      const bool weightEvictNormal =
-          KernelParams::LocalExpert
-              ? (nTokens > KernelParams::Tiles::N)
-              : (W8CacheWeights || (W8AdaptiveCacheWeights && task.tokenTile.weightEvictNormal()));
-      auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
-      traceKernel(phase, true, i);
-      state = task.isFc1 ? computeCtx.fc1.load_A(params.fc1, aPipeline, state, sharedStorage.tensors, coord, 0, kTiles,
-                                                 weightEvictNormal)
-                         : computeCtx.fc2.load_A(params.fc2, aPipeline, state, sharedStorage.tensors, coord, 0, kTiles,
-                                                 weightEvictNormal);
-      if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters, nTokens);
-      traceKernel(phase, false, i);
-    }
+  TaskScheduler scheduler(params, sharedStorage, threadLoc.clusterIdx, computeCtx.numTasks, computeCtx.numTokenTiles,
+                          computeCtx.numLocalExperts);
+  int i;
+  Task task;
+  while (scheduler.nextTask(i, task, nTokens)) {
+    auto coord = taskCoord(params, task, threadLoc.ctaIdx);
+    int kTiles = numTaskKTiles(params, task, hidden, intermediate);
+    const bool weightEvictNormal =
+        KernelParams::LocalExpert ? (nTokens > KernelParams::Tiles::N)
+                                  : (W8CacheWeights || (W8AdaptiveCacheWeights && task.tokenTile.weightEvictNormal()));
+    auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
+    traceKernel(phase, true, i);
+    state = task.isFc1 ? computeCtx.fc1.load_A(params.fc1, aPipeline, state, sharedStorage.tensors, coord, 0, kTiles,
+                                               weightEvictNormal)
+                       : computeCtx.fc2.load_A(params.fc2, aPipeline, state, sharedStorage.tensors, coord, 0, kTiles,
+                                               weightEvictNormal);
+    traceKernel(phase, false, i);
   }
   aPipeline.producerTail(state);
 }
@@ -273,27 +263,22 @@ MSCCLPP_DEVICE_INLINE void runW8A16LoadBStage(const KernelParams& params, Storag
   auto state = hal::producerStartState<LoadB>();
   Mainloop::prefetch(params.fc1);
   Mainloop::prefetch(params.fc2);
-  const auto scheduler =
-      makeTaskScheduler<KernelParams>(computeCtx.numTokenTiles, computeCtx.numLocalExperts, hidden, intermediate);
-  const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
-  if (threadLoc.clusterIdx < computeCtx.numTasks) {
-    Task nextTask = scheduler.taskAt(params, threadLoc.clusterIdx, nTokens);
-    for (int i = threadLoc.clusterIdx; i < computeCtx.numTasks; i += numClusters) {
-      Task task = nextTask;
-      const bool hasNext = (i + numClusters) < computeCtx.numTasks;
-      auto coord = taskCoord(params, task, threadLoc.ctaIdx);
-      int kTiles = numTaskKTiles(params, task, hidden, intermediate);
-      auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
-      traceKernel(phase, true, i);
-      loadW8A16ActivationTiles<Local>(params, task, hidden, intermediate, kTiles, [&](int first, int count) {
-        state = task.isFc1 ? computeCtx.fc1.load_B(params.fc1, bPipeline, state, sharedStorage.tensors, coord, first,
-                                                   count, task.tokenTile.numTokens)
-                           : computeCtx.fc2.load_B(params.fc2, bPipeline, state, sharedStorage.tensors, coord, first,
-                                                   count, task.tokenTile.numTokens);
-      });
-      if (hasNext) nextTask = scheduler.taskAt(params, i + numClusters, nTokens);
-      traceKernel(phase, false, i);
-    }
+  TaskScheduler scheduler(params, sharedStorage, threadLoc.clusterIdx, computeCtx.numTasks, computeCtx.numTokenTiles,
+                          computeCtx.numLocalExperts);
+  int i;
+  Task task;
+  while (scheduler.nextTask(i, task, nTokens)) {
+    auto coord = taskCoord(params, task, threadLoc.ctaIdx);
+    int kTiles = numTaskKTiles(params, task, hidden, intermediate);
+    auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
+    traceKernel(phase, true, i);
+    loadW8A16ActivationTiles<Local>(params, task, hidden, intermediate, kTiles, [&](int first, int count) {
+      state = task.isFc1 ? computeCtx.fc1.load_B(params.fc1, bPipeline, state, sharedStorage.tensors, coord, first,
+                                                 count, task.tokenTile.numTokens)
+                         : computeCtx.fc2.load_B(params.fc2, bPipeline, state, sharedStorage.tensors, coord, first,
+                                                 count, task.tokenTile.numTokens);
+    });
+    traceKernel(phase, false, i);
   }
   bPipeline.producerTail(state);
 }
@@ -353,6 +338,8 @@ MSCCLPP_DEVICE_INLINE void dispatchW8A16WarpRole(int warpIdx, RoleFn&& runRole) 
       runRole.template operator()<WarpRole::LoadB>();
     } else if (warpIdx == Schedule::MmaWarp) {
       runRole.template operator()<WarpRole::Mma>();
+    } else if constexpr (Types::DynamicScheduling) {
+      if (warpIdx == Schedule::SchedulerWarp) runRole.template operator()<WarpRole::Scheduler>();
     }
   } else {
     hal::regDealloc<MinTransferRegisters>();

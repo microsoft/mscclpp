@@ -44,6 +44,7 @@ class W4A8KernelConfig:
     and at least four spare warps).
     ``spread_cluster_scheduling`` requests ``cudaClusterSchedulingPolicySpread``
     across GPCs at launch.
+    ``dynamic_scheduling`` lets each cluster claim routed GEMM tasks from a device-local counter.
     ``bulk_reduce_combine`` combines FC2 outputs in-place via BF16 TMA bulk-reduce
     stores using a 2-slot ring buffer instead of a separate FP32 combine pass
     (applies to W4A8 MXFP8 when ``not compute_only``, ``not combine_route_weights``,
@@ -74,6 +75,7 @@ class W4A8KernelConfig:
     spread_cluster_scheduling: bool = False
     bulk_reduce_combine: bool = False
     balanced_token_alignment: int | None = None
+    dynamic_scheduling: bool = False
 
     def __post_init__(self):
         if self.balanced_token_alignment is None:
@@ -112,6 +114,7 @@ class W4A8KernelConfig:
             "offload_output_store",
             "spread_cluster_scheduling",
             "bulk_reduce_combine",
+            "dynamic_scheduling",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be bool")
@@ -150,6 +153,7 @@ class W8A16KernelConfig:
     ``tile_n`` selects the N128 (default), N160, or N192 upper bound with runtime
     sub-tile row sizing. TMEM must satisfy ``accum_stages * tile_n + transform_stages * 64 <= 512``.
     ``balanced_token_alignment`` selects 16 or 32 rows (default 32) when ``balanced_token_tiles`` is enabled.
+    ``dynamic_scheduling`` lets each routed CTA pair claim work from a device-local counter.
     """
 
     tile_n: int = 128
@@ -165,6 +169,7 @@ class W8A16KernelConfig:
     balanced_token_tiles: bool = False
     spread_cluster_scheduling: bool = False
     balanced_token_alignment: int = 32
+    dynamic_scheduling: bool = False
 
     def __post_init__(self):
         allowed = (
@@ -192,6 +197,7 @@ class W8A16KernelConfig:
             "adaptive_cache_weights",
             "balanced_token_tiles",
             "spread_cluster_scheduling",
+            "dynamic_scheduling",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be bool")
@@ -244,63 +250,12 @@ def _config_from_build(build):
 
 
 def _compile_definitions(config):
-    if isinstance(config, W4A8KernelConfig):
-        values = asdict(config)
-        names = {
-            "tile_n": "TILE_N",
-            "tile_k": "TILE_K",
-            "load_stages": "LOAD_STAGES",
-            "num_warps": "NUM_WARPS",
-            "transfer_registers": "TRANSFER_REGISTERS",
-            "load_warps": "LOAD_WARPS",
-            "epilogue_tokens": "EPILOGUE_TOKENS",
-            "epilogue_warps": "EPILOGUE_WARPS",
-            "epilogue_registers": "EPILOGUE_REGISTERS",
-            "dispatch_chunk": "DISPATCH_CHUNK",
-            "dispatch_warps": "DISPATCH_WARPS",
-            "dispatch_stages": "DISPATCH_STAGES",
-            "fixed_token_count": "FIXED_TOKEN_COUNT",
-            "expert_major_tasks": "EXPERT_MAJOR_TASKS",
-            "cache_weights": "CACHE_WEIGHTS",
-            "adaptive_cache_weights": "ADAPTIVE_CACHE_WEIGHTS",
-            "balanced_token_tiles": "BALANCED_TOKEN_TILES",
-            "balanced_token_alignment": "BALANCED_TOKEN_ALIGNMENT",
-            "offload_output_store": "OFFLOAD_OUTPUT_STORE",
-            "spread_cluster_scheduling": "SPREAD_CLUSTER_SCHEDULING",
-            "bulk_reduce_combine": "BULK_REDUCE_COMBINE",
-            "cluster_size": "CLUSTER_SIZE",
-        }
-        return [
-            *[
-                f"-DMSCCLPP_MEGAMOE_W4_{names[name]}={int(value) if isinstance(value, bool) else value}"
-                for name, value in values.items()
-            ],
-        ]
-    if isinstance(config, W8A16KernelConfig):
-        values = asdict(config)
-        names = {
-            "tile_n": "TILE_N",
-            "load_stages": "LOAD_STAGES",
-            "transform_stages": "TRANSFORM_STAGES",
-            "accum_stages": "ACCUM_STAGES",
-            "dispatch_chunk": "DISPATCH_CHUNK",
-            "dispatch_stages": "DISPATCH_STAGES",
-            "fixed_token_count": "FIXED_TOKEN_COUNT",
-            "expert_major_tasks": "EXPERT_MAJOR_TASKS",
-            "cache_weights": "CACHE_WEIGHTS",
-            "adaptive_cache_weights": "ADAPTIVE_CACHE_WEIGHTS",
-            "balanced_token_tiles": "BALANCED_TOKEN_TILES",
-            "balanced_token_alignment": "BALANCED_TOKEN_ALIGNMENT",
-            "spread_cluster_scheduling": "SPREAD_CLUSTER_SCHEDULING",
-        }
-        return [
-            "-DMSCCLPP_MEGAMOE_JIT_W8=1",
-            *[
-                f"-DMSCCLPP_MEGAMOE_W8_{names[name]}={int(value) if isinstance(value, bool) else value}"
-                for name, value in values.items()
-            ],
-        ]
-    raise TypeError("config must be W4A8KernelConfig or W8A16KernelConfig")
+    is_w8 = _config_kind(config) == "w8a16"
+    prefix = "W8" if is_w8 else "W4"
+    definitions = ["-DMSCCLPP_MEGAMOE_JIT_W8=1"] if is_w8 else []
+    for name, value in asdict(config).items():
+        definitions.append(f"-DMSCCLPP_MEGAMOE_{prefix}_{name.upper()}={int(value)}")
+    return definitions
 
 
 def _digest(value):
