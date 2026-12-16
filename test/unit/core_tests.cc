@@ -90,8 +90,8 @@ TEST(GpuImmediateProtocolTest, SignalImmediateMetaEncodingAndCompat) {
   using Handle = mscclpp::detail::GpuNetIoImmediateDeviceHandle;
   for (uint32_t meta = 0; meta <= Handle::signalMetaValueMask; ++meta) {
     for (bool hasPayload : {false, true}) {
-      for (uint64_t seq : {0ULL, 1ULL, 42ULL, static_cast<uint64_t>(Handle::signalSequenceMask),
-                           static_cast<uint64_t>(Handle::signalSequenceMask) + 1ULL}) {
+      for (uint64_t seq : {uint64_t{0}, uint64_t{1}, uint64_t{42}, static_cast<uint64_t>(Handle::signalSequenceMask),
+                           static_cast<uint64_t>(Handle::signalSequenceMask) + uint64_t{1}}) {
         const uint32_t imm = Handle::encodeSignalImmediate(seq, hasPayload, meta);
         EXPECT_EQ(imm & Handle::tagMask, 0U);
         EXPECT_EQ((imm & Handle::noPayloadFlag) == 0, hasPayload);
