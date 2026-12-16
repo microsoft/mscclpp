@@ -134,9 +134,10 @@ balanced alignment and saves the selected alignment in the profile JSON.
 Set `dynamic_scheduling=True` in `W4A8KernelConfig` or `W8A16KernelConfig` to
 let each cluster claim routed GEMM tasks from a GPU-local counter. A dedicated
 warp resolves each task once and shares its 16-byte descriptor with the
-consumer warps through a two-slot queue. W4A8 supports both cluster sizes
-and retains its FC1/FC2 interleaving policy. The default is static grid-stride
-scheduling. Dispatch and local/shared experts are unchanged.
+consumer warps through a two-slot queue. The default is static grid-stride
+scheduling. With either scheduler, routed W4A8 and W8A16 interleave FC1 and
+FC2 tasks for sufficiently large batches with at least four dispatch warps.
+Smaller batches and local/shared experts keep sequential task ordering.
 
 JIT environment variables:
 

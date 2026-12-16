@@ -148,8 +148,8 @@ __device__ __forceinline__ void mbar_arrive_tx_cta(uint32_t mbar_smem_addr, uint
                : "memory");
 }
 
-// Remote-CTA cluster arrival on a peer CTA's mbarrier via mapa.shared::cluster.
-__device__ __forceinline__ void mbar_arrive_peer(uint32_t mbar_smem_addr, uint32_t target_cta_rank) {
+// Release to the target CTA's mbarrier with cluster scope.
+__device__ __forceinline__ void mbar_arrive_release_cluster(uint32_t mbar_smem_addr, uint32_t target_cta_rank) {
   SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
   SCAL_EXPECT(target_cta_rank < 16u);
   SCAL_PERTURB_POINT();
@@ -157,7 +157,7 @@ __device__ __forceinline__ void mbar_arrive_peer(uint32_t mbar_smem_addr, uint32
       "{\n\t"
       ".reg .b32 rem_addr;\n\t"
       "mapa.shared::cluster.u32 rem_addr, %0, %1;\n\t"
-      "mbarrier.arrive.shared::cluster.b64 _, [rem_addr];\n\t"
+      "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [rem_addr];\n\t"
       "}" ::"r"(mbar_smem_addr),
       "r"(target_cta_rank)
       : "memory");
@@ -230,6 +230,22 @@ __device__ __forceinline__ void mbar_wait_parity_cta(uint32_t mbar_smem_addr, ui
       "@p bra DONE;\n\t"
       "bra LAB_WAIT;\n\t"
       "DONE:\n\t"
+      "}" ::"r"(mbar_smem_addr),
+      "r"(phase), "r"(kTimeoutNs)
+      : "memory");
+}
+
+// Wait on the local mbarrier and acquire releases from all CTAs in the cluster.
+__device__ __forceinline__ void mbar_wait_parity_acquire_cluster(uint32_t mbar_smem_addr, uint32_t phase) {
+  SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
+  SCAL_EXPECT((phase & ~1u) == 0u);
+  constexpr uint32_t kTimeoutNs = 0x989680u;  // 10,000,000 ns suspend hint
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "LAB_WAIT:\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, %2;\n\t"
+      "@!p bra LAB_WAIT;\n\t"
       "}" ::"r"(mbar_smem_addr),
       "r"(phase), "r"(kTimeoutNs)
       : "memory");

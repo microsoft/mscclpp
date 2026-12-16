@@ -138,18 +138,15 @@ MSCCLPP_DEVICE_INLINE Task resolveScheduledTask(const KernelParams& params, int 
 }
 
 template <class KernelParams>
-constexpr bool SupportsInterleavedSchedule =
-    !KernelParams::LocalExpert && KernelParams::WeightMxfp4 && (KernelParams::Collective::DispatchWarps >= 4);
+constexpr bool SupportsInterleavedSchedule = !KernelParams::LocalExpert && KernelParams::Collective::DispatchWarps >= 4;
 
-// Interleaving thresholds expressed in token-row budgets so they scale uniformly across TileN:
-// 4096 prologue rows (32 tiles at N128, 22 at N192, 16 at N256) and 256 tile-slot rows per local expert.
+// Use a 4096-row prologue except for N256, which uses a shorter eight-tile lag.
 constexpr int InterleavePrologueRows = DefaultInterleaveTileLag * 128;
 constexpr int InterleaveMinRowsPerExpert = 2 * 128;
 
 template <class KernelParams>
-constexpr int InterleaveTileLag = (KernelParams::WeightMxfp4 && KernelParams::Tiles::N == 256)
-                                      ? 8
-                                      : (InterleavePrologueRows + KernelParams::Tiles::N - 1) / KernelParams::Tiles::N;
+constexpr int InterleaveTileLag =
+    KernelParams::Tiles::N == 256 ? 8 : (InterleavePrologueRows + KernelParams::Tiles::N - 1) / KernelParams::Tiles::N;
 
 template <class KernelParams>
 MSCCLPP_DEVICE_INLINE bool shouldInterleaveTasks(int nTokenTiles, int nLocalExperts) {
@@ -280,7 +277,7 @@ MSCCLPP_DEVICE_INLINE void runTaskScheduler(const KernelParams& params, Storage&
   auto& queue = storage.dispatch.taskQueue;
   auto state = hal::producerStartState<TaskQueueStorage>();
   while (true) {
-    hal::stageWait(&queue.barriers.emptyBarrier[state.index()], state.phase());
+    hal::stageWaitCluster<ClusterSize>(&queue.barriers.emptyBarrier[state.index()], state.phase());
     uint32_t ordinal = 0;
     if (loc.laneIdx == 0)
       ordinal = atomicFetchAdd<uint32_t, scopeDevice>(&params.workspace.control->nextTask, 1u, memoryOrderRelaxed);

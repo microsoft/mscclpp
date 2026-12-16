@@ -509,6 +509,44 @@ def test_native_routing_scratch_overflow_graph_reuse(routing_runtime, fixed_toke
 
 
 @_JIT_ONLY
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_native_w8a16_interleaving_threshold(routing_runtime, monkeypatch, dynamic):
+    from mscclpp.megamoe.jit import W8A16KernelConfig, compile_kernel
+    from mscclpp.megamoe.trace import TraceRecorder, to_perfetto_events
+    from .megamoe_helpers import make_weights, reference_output
+
+    runtime, torch = routing_runtime, routing_runtime.torch
+    if runtime.world != 1:
+        pytest.skip("one cluster must see the full task sequence")
+
+    monkeypatch.setenv("NVCC_APPEND_FLAGS", "-DMSCCLPP_MEGAMOE_TRACE=2")
+    policy = W8A16KernelConfig(
+        tile_n=192, transform_stages=2, dispatch_chunk=2048, dispatch_stages=1, dynamic_scheduling=dynamic
+    )
+    module = compile_kernel(policy)
+    # Two experts with 22 tiles each are at the N192 threshold. One more row adds a tail tile to each.
+    boundary = 22 * policy.tile_n
+    config = runtime.config(boundary + 1, local_experts=2, top_k=2, intermediate=4352, weight_dtype="mxfp8")
+    sms = torch.cuda.get_device_properties(runtime.device).multi_processor_count
+    config = replace(config, sm_margin=sms - 2)
+    with _native_case(runtime) as case, torch.cuda.stream(case.stream):
+        weights = make_weights(config, runtime.device)
+        context = case.create(config, weights, module)
+        recorder = TraceRecorder(module.path, kernel_kind="w8")
+        for tokens, interleaved in ((boundary, False), (boundary + 1, True)):
+            inputs, ids, scores = (t.to(runtime.device) for t in _sample(config, tokens, "sweep"))
+            recorder.reset()
+            output = context(inputs, ids, scores)
+            case.stream.synchronize()
+            events = to_perfetto_events(*recorder.read(), kernel_kind="w8")
+            phases = [e["name"] for e in events if e["name"] in ("MmaFc1", "MmaFc2")]
+            assert phases[0] == "MmaFc1" and phases[-1] == "MmaFc2"
+            assert ("MmaFc1" in phases[phases.index("MmaFc2") :]) == interleaved
+            expected = reference_output(config, inputs, ids, scores, weights)
+            torch.testing.assert_close(output, expected, rtol=0.05, atol=0.02)
+
+
+@_JIT_ONLY
 def test_native_w8a16_weight_stage_reuse(routing_runtime):
     from mscclpp.megamoe.jit import W8A16KernelConfig, compile_kernel
     from .megamoe_helpers import make_weights
