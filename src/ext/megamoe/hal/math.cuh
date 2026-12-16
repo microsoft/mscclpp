@@ -13,7 +13,6 @@
 
 namespace mscclpp::megamoe::hal {
 
-template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE float2 swigluPair(float2 gate, float2 up) {
   float2 product = __fmul2_rn(gate, up);
   float2 exponent = __fmul2_rn(gate, make_float2(-1.4426950408889634f, -1.4426950408889634f));
@@ -23,6 +22,33 @@ MSCCLPP_DEVICE_INLINE float2 swigluPair(float2 gate, float2 up) {
   float2 inverse = make_float2(scal::cuda::sm100::math_rcp_f32_approx(denominator.x),
                                scal::cuda::sm100::math_rcp_f32_approx(denominator.y));
   return __fmul2_rn(product, inverse);
+}
+
+MSCCLPP_DEVICE_INLINE float2 roundToBf16Pair(float2 values) {
+  uint32_t packed = scal::cuda::sm100::cvt_f32x2_to_bf16x2(values.x, values.y);
+  float lo, hi;
+  asm("{ .reg .b16 b0, b1; mov.b32 {b0, b1}, %2; cvt.f32.bf16 %0, b0; cvt.f32.bf16 %1, b1; }"
+      : "=f"(lo), "=f"(hi)
+      : "r"(packed));
+  return make_float2(lo, hi);
+}
+
+MSCCLPP_DEVICE_INLINE float rcpApproxNoFtz(float value) {
+  float out;
+  asm("rcp.approx.f32 %0, %1;" : "=f"(out) : "f"(value));
+  return out;
+}
+
+MSCCLPP_DEVICE_INLINE float2 swigluPairBf16Round(float2 gate, float2 up) {
+  gate = roundToBf16Pair(gate);
+  up = roundToBf16Pair(up);
+  float2 exponent = __fmul2_rn(gate, make_float2(-1.4426950408889634f, -1.4426950408889634f));
+  float2 denominator = make_float2(scal::cuda::sm100::math_ex2_f32_approx(exponent.x),
+                                   scal::cuda::sm100::math_ex2_f32_approx(exponent.y));
+  denominator = __fadd2_rn(denominator, make_float2(1.0f, 1.0f));
+  float2 sigmoid = make_float2(rcpApproxNoFtz(denominator.x), rcpApproxNoFtz(denominator.y));
+  float2 silu = __fmul2_rn(gate, sigmoid);
+  return roundToBf16Pair(__fmul2_rn(up, silu));
 }
 
 // Exchanges half of the gate (lanes 0..15) and up (lanes 16..31) values intra-warp across WARP_SIZE / 2 so each

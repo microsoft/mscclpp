@@ -37,6 +37,8 @@ class MegaMoEConfig:
     activation_scale: float | None = None
     combine_route_weights: bool = False
     compute_only: bool = False
+    swiglu_bf16_round: bool = False
+    mxfp8_fast_math: bool = False
 
     def __post_init__(self):
         for name in (
@@ -70,6 +72,10 @@ class MegaMoEConfig:
             raise ValueError("combine_route_weights must be a bool")
         if not isinstance(self.compute_only, bool):
             raise ValueError("compute_only must be a bool")
+        if not isinstance(self.swiglu_bf16_round, bool):
+            raise ValueError("swiglu_bf16_round must be a bool")
+        if not isinstance(self.mxfp8_fast_math, bool):
+            raise ValueError("mxfp8_fast_math must be a bool")
         if not isinstance(self.weight_dtype, str) or self.weight_dtype not in ("mxfp4", "mxfp8"):
             raise ValueError("weight_dtype must be 'mxfp4' or 'mxfp8'")
         if not isinstance(self.activation_dtype, str) or self.activation_dtype not in (
@@ -100,6 +106,8 @@ class MegaMoEConfig:
                 object.__setattr__(self, "activation_dtype", "fp8_static")
         elif self.activation_dtype == "fp8_static":
             object.__setattr__(self, "activation_scale", 1.0)
+        if self.mxfp8_fast_math and self.activation_dtype != "mxfp8":
+            raise ValueError("mxfp8_fast_math requires activation_dtype='mxfp8'")
 
     @property
     def is_w8a16(self) -> bool:
@@ -232,6 +240,8 @@ class MegaMoE:
             "gate_up_clamp",
             "combine_route_weights",
             "compute_only",
+            "swiglu_bf16_round",
+            "mxfp8_fast_math",
         ):
             setattr(native_config, name, getattr(config, name))
         native_config.weight_dtype = (

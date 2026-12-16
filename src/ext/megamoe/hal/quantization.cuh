@@ -16,7 +16,24 @@
 
 namespace mscclpp::megamoe::hal {
 
+template <bool FastMath = false>
 MSCCLPP_DEVICE_INLINE uint8_t quantizeE8M0Scale(float maximum) {
+  if constexpr (FastMath) {
+    uint32_t code;
+    asm("{\n"
+        "  .reg .f32 scale;\n"
+        "  mul.ftz.f32 scale, %1, 0f3b124925;\n"
+        "  lg2.approx.ftz.f32 scale, scale;\n"
+        "  cvt.rpi.f32.f32 scale, scale;\n"
+        "  max.ftz.f32 scale, scale, 0fc2fe0000;\n"
+        "  min.ftz.f32 scale, scale, 0f42fe0000;\n"
+        "  add.f32 scale, scale, 0f42fe0000;\n"
+        "  cvt.rzi.u32.f32 %0, scale;\n"
+        "}\n"
+        : "=r"(code)
+        : "f"(maximum));
+    return uint8_t(code);
+  }
   if (maximum == 0.0f) return 127;
   uint32_t bits = mscclpp::bit_cast<uint32_t>(maximum);
   uint32_t exponent = (bits >> 23) & 0xff;
@@ -26,12 +43,25 @@ MSCCLPP_DEVICE_INLINE uint8_t quantizeE8M0Scale(float maximum) {
   return uint8_t(max(1, min(scale, 254)));
 }
 
+template <bool FastMath = false>
 MSCCLPP_DEVICE_INLINE float inverseE8M0Scale(uint8_t scale) {
+  if constexpr (FastMath) {
+    return __uint_as_float(uint32_t(254 - scale) << 23);
+  }
   // The reciprocal of 2^127 is a representable FP32 subnormal, not zero.
   return __uint_as_float(scale == 254 ? 0x00400000u : uint32_t(254 - scale) << 23);
 }
 
-template <class Values>
+MSCCLPP_DEVICE_INLINE float2 mulF32x2Ftz(float2 a, float2 b) {
+  float2 out;
+  asm("{ .reg .b64 ra, rb, rd; mov.b64 ra, {%2, %3}; mov.b64 rb, {%4, %5}; "
+      "mul.rn.ftz.f32x2 rd, ra, rb; mov.b64 {%0, %1}, rd; }"
+      : "=f"(out.x), "=f"(out.y)
+      : "f"(a.x), "f"(a.y), "f"(b.x), "f"(b.y));
+  return out;
+}
+
+template <bool FastMath = false, class Values>
 MSCCLPP_DEVICE_INLINE auto quantizeE4M3(const Values& values, float inverse) {
   constexpr int N = Values::Size;
   static_assert(std::is_same_v<typename Values::ElementType, float> && N % 4 == 0);
@@ -39,8 +69,15 @@ MSCCLPP_DEVICE_INLINE auto quantizeE4M3(const Values& values, float inverse) {
 #pragma unroll
   for (int i = 0; i < N; i += 4) {
     // Assemble whole words; byte-wise vector assembly costs extra permutes per pair.
-    float2 low = __fmul2_rn(make_float2(values[i], values[i + 1]), make_float2(inverse, inverse));
-    float2 high = __fmul2_rn(make_float2(values[i + 2], values[i + 3]), make_float2(inverse, inverse));
+    float2 low;
+    float2 high;
+    if constexpr (FastMath) {
+      low = mulF32x2Ftz(make_float2(values[i], values[i + 1]), make_float2(inverse, inverse));
+      high = mulF32x2Ftz(make_float2(values[i + 2], values[i + 3]), make_float2(inverse, inverse));
+    } else {
+      low = __fmul2_rn(make_float2(values[i], values[i + 1]), make_float2(inverse, inverse));
+      high = __fmul2_rn(make_float2(values[i + 2], values[i + 3]), make_float2(inverse, inverse));
+    }
     quantized.words[i / 4] = uint32_t(scal::cuda::sm100::cvt_f32x2_to_e4m3x2(low.x, low.y)) |
                              (uint32_t(scal::cuda::sm100::cvt_f32x2_to_e4m3x2(high.x, high.y)) << 16);
   }

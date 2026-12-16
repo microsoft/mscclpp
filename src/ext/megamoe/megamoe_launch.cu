@@ -197,6 +197,7 @@ __global__ void packW4A8WeightsKernel(Config c, Weights src, Weights dst, W4Scal
   }
 }
 
+template <bool FastMath>
 __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedInput, uint8_t* quantizedInputScale,
                                     int tokens, int hidden) {
   constexpr int ValuesPerThread = 8;
@@ -215,8 +216,8 @@ __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedI
     mscclpp::f32x8 decoded = mscclpp::to<mscclpp::f32x8>(packedValues);
 
     float maximum = hal::warpSubgroupMaxAbs<ThreadsPerBlockScale>(decoded);
-    uint8_t scale = hal::quantizeE8M0Scale(maximum);
-    auto quantized = hal::quantizeE4M3(decoded, hal::inverseE8M0Scale(scale));
+    uint8_t scale = hal::quantizeE8M0Scale<FastMath>(maximum);
+    auto quantized = hal::quantizeE4M3<FastMath>(decoded, hal::inverseE8M0Scale<FastMath>(scale));
     auto output = quantizedInput + size_t(token) * hidden + block * 32 + lane * ValuesPerThread;
     *reinterpret_cast<uint2*>(output) = quantized.storage;
     if (lane == 0) quantizedInputScale[size_t(token) * scaleStride + block] = scale;
@@ -354,6 +355,8 @@ void validateConfig(const Config& c) {
     if (c.worldSize == 1 && c.numExperts == 1 && c.topK == 1)
       throw std::invalid_argument("MegaMoE W4A8 supports routed experts only");
   }
+  if (c.mxfp8FastMath && c.activationDtype != ActivationDtype::Mxfp8)
+    throw std::invalid_argument("MegaMoE mxfp8FastMath requires activationDtype=Mxfp8");
   if (size_t(c.worldSize) * c.maxTokens * c.topK > size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument("MegaMoE routing capacity exceeds 32-bit indexing");
   if (!isLocalExpert(c)) {
@@ -608,8 +611,9 @@ void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, cons
                                            at<uint8_t>(params.local, params.symmetric.quantizedInput),
                                            params.config.activationScale, tokens, params.config.hidden));
     } else {
+      auto quantizeKernel = params.config.mxfp8FastMath ? quantizeInputKernel<true> : quantizeInputKernel<false>;
       MSCCLPP_CUDATHROW(cudaLaunchKernelEx(
-          &quantizeLaunch, quantizeInputKernel, source, at<uint8_t>(params.local, params.symmetric.quantizedInput),
+          &quantizeLaunch, quantizeKernel, source, at<uint8_t>(params.local, params.symmetric.quantizedInput),
           at<uint8_t>(params.local, params.symmetric.quantizedInputScale), tokens, params.config.hidden));
     }
   }

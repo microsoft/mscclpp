@@ -46,6 +46,8 @@ typedef struct MegaMoeJitConfigV1 {
   float activationScale;
   int32_t combineRouteWeights;
   int32_t computeOnly;
+  int32_t swigluBf16Round;
+  int32_t mxfp8FastMath;
 } MegaMoeJitConfigV1;
 
 typedef struct MegaMoeJitWeightsV1 {

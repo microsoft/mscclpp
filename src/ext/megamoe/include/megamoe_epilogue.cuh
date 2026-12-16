@@ -53,7 +53,17 @@ MSCCLPP_DEVICE_INLINE void clampGateUpArray(float (&gate)[HalfTokens], float (&u
 
 template <int CtaFc1M, int HalfTokens>
 MSCCLPP_DEVICE_INLINE void writeSwigluPairsToScratch(float* scratch, int baseToken, int outFeature,
-                                                     const float (&gate)[HalfTokens], const float (&up)[HalfTokens]) {
+                                                     const float (&gate)[HalfTokens], const float (&up)[HalfTokens],
+                                                     bool bf16Round) {
+  if (bf16Round) {
+#pragma unroll
+    for (int i = 0; i < HalfTokens; i += 2) {
+      float2 pair = hal::swigluPairBf16Round(make_float2(gate[i], gate[i + 1]), make_float2(up[i], up[i + 1]));
+      scratch[fc1ScratchIdx<CtaFc1M>(baseToken + i, outFeature)] = pair.x;
+      scratch[fc1ScratchIdx<CtaFc1M>(baseToken + i + 1, outFeature)] = pair.y;
+    }
+    return;
+  }
 #pragma unroll
   for (int i = 0; i < HalfTokens; i += 2) {
     float2 pair = hal::swigluPair(make_float2(gate[i], gate[i + 1]), make_float2(up[i], up[i + 1]));
@@ -163,8 +173,15 @@ struct Fc1Activation<ActivationDtype::Mxfp8> {
                                                            int tokenInChunk, int featureOffset, int validRows,
                                                            int intermediate) {
     const float maxAbs = hal::warpSubgroupMaxAbs<ThreadsPerScale>(activated);
-    const uint8_t scale = hal::quantizeE8M0Scale(maxAbs);
-    auto quantized = hal::quantizeE4M3(activated, hal::inverseE8M0Scale(scale));
+    uint8_t scale;
+    mscclpp::VectorType<__fp8_e4m3, Activations::Size> quantized;
+    if (params.config.mxfp8FastMath) {
+      scale = hal::quantizeE8M0Scale<true>(maxAbs);
+      quantized = hal::quantizeE4M3<true>(activated, hal::inverseE8M0Scale<true>(scale));
+    } else {
+      scale = hal::quantizeE8M0Scale<false>(maxAbs);
+      quantized = hal::quantizeE4M3<false>(activated, hal::inverseE8M0Scale<false>(scale));
+    }
     if (tokenInChunk < validRows) {
       using Tiles = typename KernelParams::Tiles;
       int storageRow = 0;
@@ -215,7 +232,8 @@ MSCCLPP_DEVICE_INLINE void activateFc1Chunk(const KernelParams& params, const Ta
   // 2. Evaluate SwiGLU in registers and stage into swizzled shared scratch.
   syncBeforeFc1ScratchWrite<EpilogueThreads>(tokenOffset, interleaved);
   if (baseToken < validRows) {
-    writeSwigluPairsToScratch<CtaFc1M, HalfTokens>(sharedStorage.epilogue.scratch, baseToken, outFeature, gate, up);
+    writeSwigluPairsToScratch<CtaFc1M, HalfTokens>(sharedStorage.epilogue.scratch, baseToken, outFeature, gate, up,
+                                                   params.config.swigluBf16Round);
   }
   hal::namedBarrierSync(EpilogueThreads, hal::EpilogueBarrierId);
 
