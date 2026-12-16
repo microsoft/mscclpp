@@ -654,12 +654,10 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
   const bool interleaved = scheduler.isInterleaved;
   constexpr bool OffloadOutput = UseOutputOffload<Schedule, LocalMode, KernelParams>;
   bool prevWasFc2 = false;
-  Task nextTask;
-  scheduler.prefetchNext(nextTask, nTokens);
-  int i;
-  while (scheduler.nextPrefetchedTask(i, nextTask)) {
-    const Task task = nextTask;
-    scheduler.prefetchNext(nextTask, nTokens);
+  int taskId;
+  Task task;
+  while (scheduler.nextTask(taskId, task, nTokens)) {
+    scheduler.prefetch(nTokens);
     if constexpr (OffloadOutput) {
       if (task.isFc1 && interleaved && prevWasFc2) {
         hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);

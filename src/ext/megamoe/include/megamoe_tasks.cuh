@@ -208,7 +208,7 @@ struct TaskScheduler {
         numTasks(nTasks),
         nextId(clusterIdx) {}
 
-  MSCCLPP_DEVICE_INLINE bool nextPrefetchedTask(int& id, Task& task) {
+  MSCCLPP_DEVICE_INLINE bool nextTask(int& id, Task& task, int numTokens = 0) {
     // Clusters with no initial work have no scheduler warp publishing to their queue.
     if (nextId >= numTasks) return false;
     if constexpr (KernelParams::Collective::DynamicScheduling) {
@@ -221,15 +221,20 @@ struct TaskScheduler {
       task = descriptor.task();
     } else {
       id = int(nextId);
+      task = hasPrefetchedTask ? prefetchedTask : taskAt(id, numTokens);
+      hasPrefetchedTask = false;
       nextId += gridDim.x / KernelParams::Tiles::ClusterSize;
     }
     return true;
   }
 
-  MSCCLPP_DEVICE_INLINE bool nextTask(int& id, Task& task, int numTokens = 0) {
-    if (!nextPrefetchedTask(id, task)) return false;
-    if constexpr (!KernelParams::Collective::DynamicScheduling) task = taskAt(id, numTokens);
-    return true;
+  // Resolve the next static task without advancing. The scheduler warp handles dynamic lookahead.
+  MSCCLPP_DEVICE_INLINE void prefetch(int numTokens = 0) {
+    if constexpr (!KernelParams::Collective::DynamicScheduling) {
+      if (nextId >= numTasks) return;
+      prefetchedTask = taskAt(int(nextId), numTokens);
+      hasPrefetchedTask = true;
+    }
   }
 
   MSCCLPP_DEVICE_INLINE Task taskAt(int taskOrdinal, int numTokens = 0) const {
@@ -245,12 +250,6 @@ struct TaskScheduler {
                                                               numTokens);
   }
 
-  MSCCLPP_DEVICE_INLINE void prefetchNext(Task& next, int numTokens = 0) const {
-    if constexpr (!KernelParams::Collective::DynamicScheduling) {
-      if (nextId < numTasks) next = taskAt(int(nextId), numTokens);
-    }
-  }
-
   const bool isInterleaved;
 
  private:
@@ -259,6 +258,8 @@ struct TaskScheduler {
   const int numTokenTiles;
   const uint32_t numTasks;
   uint32_t nextId;
+  Task prefetchedTask;
+  bool hasPrefetchedTask = false;
   TaskQueueStorage::PipelineState state;
 };
 

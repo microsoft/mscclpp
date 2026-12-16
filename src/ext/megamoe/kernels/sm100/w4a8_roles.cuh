@@ -52,11 +52,9 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
   auto& shared = sharedStorage.tensors;
   TaskScheduler scheduler(params, sharedStorage, clusterIdx, nTasks, nTokenTiles, nLocalExperts);
   const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
-  Task nextTask;
-  scheduler.prefetchNext(nextTask);
-  int i;
-  while (scheduler.nextPrefetchedTask(i, nextTask)) {
-    const Task task = nextTask;
+  int taskId;
+  Task task;
+  while (scheduler.nextTask(taskId, task)) {
     const bool weightEvictNormal =
         (Types::LoadWarps == 1 || warpIdx == Schedule::LoadWarp) && task.tokenTile.weightEvictNormal();
     if (!task.isFc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
@@ -70,7 +68,7 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
     auto coord = taskCoord(params, task, ctaIdx);
     int kTiles = numTaskKTiles(params, task, hidden, intermediate);
     auto phase = task.isFc1 ? KernelTracePhase::LoadFc1 : KernelTracePhase::LoadFc2;
-    traceKernel(phase, true, i);
+    traceKernel(phase, true, taskId);
     auto loadTiles = [&](int first, int count) {
       constexpr ActivationDtype ActDtype = KernelParams::Activation;
       auto run = [&](auto& loop) {
@@ -89,11 +87,11 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
     };
     auto loadChunk = [&](int first, int count) {
       if constexpr (!Types::DynamicScheduling) {
-        if (first == 0 && i + numClusters < nTasks) {
+        if (first == 0 && taskId + numClusters < nTasks) {
           // Overlap static task lookup with the first TMA transfer.
           const int initial = Types::DispatchChunk >= 4096 ? 1 : count;
           loadTiles(0, initial);
-          scheduler.prefetchNext(nextTask);
+          scheduler.prefetch();
           if (initial < count) loadTiles(initial, count - initial);
           return;
         }
@@ -114,7 +112,7 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
     } else {
       loadChunk(0, kTiles);
     }
-    traceKernel(phase, false, i);
+    traceKernel(phase, false, taskId);
   }
   fc1.loadTail(loadPipeline, state);
 }
