@@ -3,6 +3,7 @@
 
 #include "algorithm_selector.hpp"
 
+#include <cstdint>
 #include <mscclpp/env.hpp>
 #include <mscclpp/utils.hpp>
 
@@ -35,6 +36,27 @@ static bool isNvlsSupportedForDataType(const AlgorithmSelectorConfig& config, Da
 #endif
 }
 
+// The allpair packet allreduce kernel moves whole 4-byte words, the NVLS packet kernel gives every rank the same whole
+// number of 4-byte words, and the packet kernel gives every rank the same whole number of 8-byte packets. For any other
+// size they do not reduce exactly: a tail of the message is skipped, or read and written past the end of the buffers.
+// Such requests are not sent to these kernels. The checks use only the message size and the number of ranks, which are
+// the same on every rank, so every rank gets the same answer. The buffer addresses can differ between ranks, so they
+// are not used.
+static bool isAllpairPacketAllreduceLayout(const CollectiveRequest& request) {
+  constexpr size_t wordBytes = sizeof(uint32_t);
+  return request.messageSize % wordBytes == 0;
+}
+
+static bool isNvlsPacketAllreduceLayout(const CollectiveRequest& request) {
+  constexpr size_t wordBytes = sizeof(uint32_t);
+  return request.messageSize % (wordBytes * static_cast<size_t>(request.worldSize)) == 0;
+}
+
+static bool isPacketAllreduceLayout(const CollectiveRequest& request) {
+  constexpr size_t packetBytes = sizeof(uint64_t);
+  return request.messageSize % (packetBytes * static_cast<size_t>(request.worldSize)) == 0;
+}
+
 bool matchExecutionPlan(std::shared_ptr<DslAlgorithm> algo, const CollectiveRequest& request) {
   // DSL execution plans don't support FP8 on either CUDA or ROCm, so leave these requests to the native algorithms.
   if (collective::isFp8DataType(request.dtype)) {
@@ -60,14 +82,14 @@ static std::shared_ptr<Algorithm> selectSingleNodeAllreduceBlackwell(
 
   const bool nvlsSupported = isNvlsSupportedForDataType(config, request.dtype);
 
-  // Small messages always use NVLS packet algorithm
-  if (messageSize <= (1 << 15)) {  // <= 32KB
+  // Small messages use NVLS packet algorithm
+  if (messageSize <= (1 << 15) && isNvlsPacketAllreduceLayout(request)) {  // <= 32KB
     return algoMap.at("default_allreduce_nvls_packet");
   }
 
   if (!config.symmetricMemory) {
     if (messageSize <= (1 << 21)) {  // <= 2MB
-      return algoMap.at("default_allreduce_packet");
+      return isPacketAllreduceLayout(request) ? algoMap.at("default_allreduce_packet") : nullptr;
     }
     if (config.inCaptureMode) {
       // CUDA graph mode: setup new connections each time (zero-copy for graph)
@@ -83,7 +105,7 @@ static std::shared_ptr<Algorithm> selectSingleNodeAllreduceBlackwell(
   // Symmetric memory path: can use cached memory handles
   const bool useNvlsWithZeroCopy = nvlsSupported && config.isCuMemMapAllocated;
   if (messageSize <= (1 << 16) || (messageSize <= (1 << 20) && !useNvlsWithZeroCopy)) {  // <= 64KB or <= 1MB
-    return algoMap.at("default_allreduce_packet");
+    return isPacketAllreduceLayout(request) ? algoMap.at("default_allreduce_packet") : nullptr;
   }
   if (useNvlsWithZeroCopy) {
     return algoMap.at("default_allreduce_nvls_zero_copy");
@@ -109,15 +131,15 @@ std::shared_ptr<Algorithm> selectSingleNodeAllreduce(
 
   // Very small messages: use allpair packet algorithm
   if (messageSize <= (1 << 14)) {  // <= 16KB
-    return algoMap.at("default_allreduce_allpair_packet");
+    return isAllpairPacketAllreduceLayout(request) ? algoMap.at("default_allreduce_allpair_packet") : nullptr;
   }
   // Small messages with NVLS support
-  if (messageSize <= (1 << 15) && nvlsSupported) {  // <= 32KB
+  if (messageSize <= (1 << 15) && nvlsSupported && isNvlsPacketAllreduceLayout(request)) {  // <= 32KB
     return algoMap.at("default_allreduce_nvls_packet");
   }
   // Medium messages: use packet algorithm
   if (messageSize <= (1 << 16) || (messageSize <= (1 << 20) && !useNvlsWithZeroCopy)) {  // <= 64KB or <= 1MB
-    return algoMap.at("default_allreduce_packet");
+    return isPacketAllreduceLayout(request) ? algoMap.at("default_allreduce_packet") : nullptr;
   }
   // Large messages with NVLS zero-copy support
   if (nvlsSupported && useNvlsWithZeroCopy) {
