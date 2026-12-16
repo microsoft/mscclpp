@@ -77,7 +77,7 @@ GpuNetIoDevice& IbCtx::gpuNetIoDevice() {
   return *gpuNetIoDevice_;
 }
 
-GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
+GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex, bool)
     : gpuId_(gpuId), gidIndex_(gidIndex < 0 ? 0 : gidIndex) {
   if (!ibCtx.supportsRdmaAtomics()) {
     THROW(NET, Error, ErrorCode::InvalidUsage, "IB Device mode requires RDMA atomics, which device ",
@@ -190,7 +190,7 @@ GpuNetIoDevice::GpuNetIoDevice(IbCtx&) {}
 
 GpuNetIoDevice::~GpuNetIoDevice() = default;
 
-GpuNetIoQp::GpuNetIoQp(IbCtx&, int, int, int) {
+GpuNetIoQp::GpuNetIoQp(IbCtx&, int, int, int, bool) {
   THROW(NET, Error, ErrorCode::InvalidUsage,
         "IB Device mode is unavailable: MSCCL++ was built without GPUNetIO (requires CUDA and InfiniBand)");
 }

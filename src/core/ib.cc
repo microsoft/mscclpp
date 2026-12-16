@@ -926,7 +926,8 @@ IbEndpoint::IbEndpoint(std::shared_ptr<RdmaProvider> provider, IbCtx& context, E
     if (config.ib.gidIndex < 0) {
       config.ib.gidIndex = env()->ibGidIndex;
     }
-    gpuNetIoQp_ = std::make_shared<GpuNetIoQp>(context, config.device.id, config.ib.port, config.ib.gidIndex);
+    gpuNetIoQp_ = std::make_shared<GpuNetIoQp>(context, config.device.id, config.ib.port, config.ib.gidIndex,
+                                               config.ib.dedicatedConsistencyQp);
     noAtomic_ = immediate_;
     std::memcpy(&info_, &gpuNetIoQp_->info(), sizeof(info_));
     return;

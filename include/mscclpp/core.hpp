@@ -440,6 +440,10 @@ struct EndpointConfig {
     Mode mode;
     /// Payload visibility policy for DeviceNoAtomic. Implicit is rejected for other modes/transports.
     ReceiveVisibility receiveVisibility;
+    /// Allocate a dedicated unshared consistency QP for DeviceNoAtomic instead of sharing one per
+    /// (protection domain, GPU, port, GID index). Only safe when a single GPU thread owns receive
+    /// visibility operations on this endpoint. Ignored for other modes/transports.
+    bool dedicatedConsistencyQp;
 
     /// Constructor.
     /// @param deviceIndex Device index.
@@ -452,10 +456,12 @@ struct EndpointConfig {
     /// @param maxWrPerSend Maximum work requests per send operation.
     /// @param mode Signaling mode (Default uses MSCCLPP_IBV_MODE env variable).
     /// @param receiveVisibility DeviceNoAtomic payload visibility policy (Explicit by default).
+    /// @param dedicatedConsistencyQp Allocate a dedicated unshared consistency QP for DeviceNoAtomic (false by
+    /// default).
     Ib(int deviceIndex = -1, int port = DefaultPort, int gidIndex = DefaultGidIndex, int maxCqSize = DefaultMaxCqSize,
        int maxCqPollNum = DefaultMaxCqPollNum, int maxSendWr = DefaultMaxSendWr, int maxRecvWr = DefaultMaxRecvWr,
        int maxWrPerSend = DefaultMaxWrPerSend, Mode mode = Mode::Default,
-       ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit)
+       ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit, bool dedicatedConsistencyQp = false)
         : deviceIndex(deviceIndex),
           port(port),
           gidIndex(gidIndex),
@@ -465,7 +471,8 @@ struct EndpointConfig {
           maxRecvWr(maxRecvWr),
           maxWrPerSend(maxWrPerSend),
           mode(mode),
-          receiveVisibility(receiveVisibility) {}
+          receiveVisibility(receiveVisibility),
+          dedicatedConsistencyQp(dedicatedConsistencyQp) {}
   };
 
   /// Communication transport type (e.g., CudaIpc, RDMA0-RDMA7, Ethernet).

@@ -82,6 +82,17 @@ struct SharedConsistencyQp {
   }
 };
 
+std::shared_ptr<SharedConsistencyQp> createConsistencyQp(ibv_pd* pd, int gpuId, int port, int gidIndex) {
+  auto qp = std::make_shared<SharedConsistencyQp>();
+  qp->gpuId = gpuId;
+  qp->state = detail::gpuCallocShared<detail::ImmediateConsistencyState>();
+  sdkCall([&] {
+    qp->sdkQp = std::make_unique<detail::SdkQueuePair>(pd, gpuId, port, gidIndex);
+    qp->deviceQp = qp->sdkQp->connect(qp->sdkQp->peer()).qp;
+  });
+  return qp;
+}
+
 // Note: ImmediateConsistencyState::shared transitions monotonically 0 -> 1 at host setup time;
 // all QPs sharing a (pd, gpuId, port, gidIndex) must be constructed before launching kernels on them.
 std::shared_ptr<SharedConsistencyQp> getOrCreateSharedConsistencyQp(ibv_pd* pd, int gpuId, int port, int gidIndex) {
@@ -108,13 +119,7 @@ std::shared_ptr<SharedConsistencyQp> getOrCreateSharedConsistencyQp(ibv_pd* pd, 
       ++it;
     }
   }
-  auto shared = std::make_shared<SharedConsistencyQp>();
-  shared->gpuId = gpuId;
-  shared->state = detail::gpuCallocShared<detail::ImmediateConsistencyState>();
-  sdkCall([&] {
-    shared->sdkQp = std::make_unique<detail::SdkQueuePair>(pd, gpuId, port, gidIndex);
-    shared->deviceQp = shared->sdkQp->connect(shared->sdkQp->peer()).qp;
-  });
+  auto shared = createConsistencyQp(pd, gpuId, port, gidIndex);
   cache[key] = shared;
   return shared;
 }
@@ -127,7 +132,7 @@ GpuNetIoDevice& IbCtx::gpuNetIoDevice() {
   THROW(NET, Error, ErrorCode::InvalidUsage, "OSS GPUNetIO device handles are unavailable in the SDK-provider build");
 }
 
-GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
+GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex, bool dedicatedConsistencyQp)
     : gpuId_(gpuId), gidIndex_(gidIndex < 0 ? 0 : gidIndex) {
   if (!ibCtx.isDataDirect() || !ibCtx.isMlx5()) {
     THROW(NET, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires an mlx5 Data Direct protection domain");
@@ -140,11 +145,12 @@ GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
   CudaDeviceGuard guard(gpuId_);
   std::unique_ptr<detail::SdkQueuePair> sdkQp;
   sdkCall([&] { sdkQp = std::make_unique<detail::SdkQueuePair>(ibCtx.getPd(), gpuId_, port_, gidIndex_); });
-  auto sharedConsistency = getOrCreateSharedConsistencyQp(ibCtx.getPd(), gpuId_, port_, gidIndex_);
+  auto consistency = dedicatedConsistencyQp ? createConsistencyQp(ibCtx.getPd(), gpuId_, port_, gidIndex_)
+                                            : getOrCreateSharedConsistencyQp(ibCtx.getPd(), gpuId_, port_, gidIndex_);
   sdkQp_ = std::move(sdkQp);
-  consistencyQp_ = sharedConsistency->deviceQp;
-  consistencyState_ = sharedConsistency->state.get();
-  sdkConsistencyQp_ = std::move(sharedConsistency);
+  consistencyQp_ = consistency->deviceQp;
+  consistencyState_ = consistency->state.get();
+  sdkConsistencyQp_ = std::move(consistency);
   const auto local = sdkQp_->peer();
   info_.qpn = local.qpn;
   std::memcpy(&info_.spn, local.gid.data(), sizeof(info_.spn));

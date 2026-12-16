@@ -32,6 +32,21 @@ MSCCLPP_DEVICE_INLINE void immediateRequire(bool condition, const char* message)
 }
 #endif
 
+// BlueFlame TMA WQE staging slots per CTA:
+// - Warp 0 lanes 0..31 map to slots 0..31 (preserving single-warp multi-lane callers).
+// - Warps 1..32 lane 0 map to slots 32..63 (enabling multi-warp parallel QP posting without SIMT serialization).
+// - All other threads return kGpuNetIoBlueFlameSlotCount and fall back to submit_db.
+inline constexpr uint32_t kGpuNetIoBlueFlameSlotCount = 64u;
+
+MSCCLPP_HOST_DEVICE_INLINE constexpr uint32_t gpuNetIoBlueFlameSlot(uint32_t linearTid) {
+  if (linearTid < 32u) return linearTid;
+  if ((linearTid & 31u) == 0u) {
+    const uint32_t warpIdx = linearTid >> 5u;
+    if (warpIdx <= 32u) return 31u + warpIdx;
+  }
+  return kGpuNetIoBlueFlameSlotCount;
+}
+
 struct alignas(32) ImmediateCommand {
   uint64_t sequence;
   uint64_t target;
@@ -103,10 +118,27 @@ struct GpuNetIoImmediateDeviceHandle {
   static constexpr uint32_t compactTag = 0xc0000000;
   static constexpr uint32_t tagMask = 0xc0000000;
   static constexpr uint32_t noPayloadFlag = 0x20000000;
-  static constexpr uint32_t signalSequenceMask = 0x1fffffff;
+  static constexpr uint32_t signalMetaShift = 27;
+  static constexpr uint32_t signalMetaValueMask = 0x3u;
+  static constexpr uint32_t signalMetaMask = signalMetaValueMask << signalMetaShift;
+  static constexpr uint32_t signalSequenceMask = 0x07ffffff;
+  static_assert((tagMask & noPayloadFlag) == 0);
+  static_assert(((tagMask | noPayloadFlag) & signalMetaMask) == 0);
+  static_assert(((tagMask | noPayloadFlag | signalMetaMask) & signalSequenceMask) == 0);
+  static_assert((tagMask | noPayloadFlag | signalMetaMask | signalSequenceMask) == 0xffffffffu);
   static constexpr uint64_t compactWindow = ImmediateMailbox::commandWindow;
   static constexpr uint64_t commandWindow = ImmediateMailbox::commandWindow;
   static constexpr uint64_t acknowledgmentCreditBatch = commandWindow / 2;
+
+  MSCCLPP_HOST_DEVICE_INLINE static constexpr uint32_t encodeSignalImmediate(uint64_t sequence, bool hasPayload,
+                                                                             uint32_t meta = 0) {
+    return static_cast<uint32_t>(sequence & signalSequenceMask) | ((meta & signalMetaValueMask) << signalMetaShift) |
+           (hasPayload ? 0U : noPayloadFlag);
+  }
+
+  MSCCLPP_HOST_DEVICE_INLINE static constexpr uint32_t decodeSignalMeta(uint32_t immediate) {
+    return (immediate & signalMetaMask) >> signalMetaShift;
+  }
 
   MSCCLPP_HOST_DEVICE_INLINE static bool shouldAcknowledgeProgress(uint64_t received, uint64_t acknowledgmentSent) {
     return received != acknowledgmentSent && received - acknowledgmentSent >= acknowledgmentCreditBatch;
@@ -147,6 +179,11 @@ struct GpuNetIoImmediateDeviceHandle {
   MSCCLPP_HOST_DEVICE_INLINE bool useBlueFlame(uint64_t size, uint32_t slot) const {
     return blueFlameLimit > 0 && slot < blueFlameSlotCount && size <= blueFlameLimit;
   }
+
+  struct ReceiveDmaTicket {
+    uint64_t ticket = 0;
+    bool bfPending = false;
+  };
 
 #if defined(MSCCLPP_DEVICE_COMPILE)
 #if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && defined(MSCCLPP_GPUNETIO_SDK)
@@ -247,11 +284,6 @@ struct GpuNetIoImmediateDeviceHandle {
     publishReceives(q);
   }
 
-  struct ReceiveDmaTicket {
-    uint64_t ticket = 0;
-    bool bfPending = false;
-  };
-
   MSCCLPP_DEVICE_INLINE static bool tryAcquireConsistencyLock(uint32_t* lock) {
     uint32_t old;
     asm volatile("atom.acquire.gpu.global.cas.b32 %0, [%1], 0, 1;" : "=r"(old) : "l"(lock) : "memory");
@@ -312,12 +344,7 @@ struct GpuNetIoImmediateDeviceHandle {
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
   MSCCLPP_DEVICE_INLINE static uint32_t blueFlameSlot() {
     const uint32_t tid = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
-    if (tid < 32U) return tid;
-    if ((tid & 31U) == 0U) {
-      const uint32_t warpIdx = tid >> 5;
-      if (warpIdx <= 32U) return 31U + warpIdx;
-    }
-    return blueFlameSlotCount;
+    return detail::gpuNetIoBlueFlameSlot(tid);
   }
 
   MSCCLPP_DEVICE_INLINE static doca_gpu_dev_verbs_wqe* blueFlameWqeSlot(uint32_t slot) {
@@ -623,7 +650,7 @@ struct GpuNetIoImmediateDeviceHandle {
   template <bool FlushVisibility = true>
   MSCCLPP_DEVICE_INLINE bool consumeReceiveCqe(doca_gpu_dev_verbs_qp* q, uint64_t ticket, mlx5_cqe64* entry,
                                                uint8_t opOwn, bool directConsumeSignal, bool* needsFlushOut = nullptr,
-                                               int64_t maxSpinCount = 100000000) {
+                                               int64_t maxSpinCount = 100000000, uint32_t* metaOut = nullptr) {
     const auto opcode = opOwn >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
     immediateRequire(opcode == MLX5_CQE_RESP_WR_IMM, "Immediate receive opcode mismatch");
     const auto immediate =
@@ -638,6 +665,7 @@ struct GpuNetIoImmediateDeviceHandle {
         const uint64_t nextCounter = counters[0] + 1;
         immediateRequire((immediate & signalSequenceMask) == (nextCounter & signalSequenceMask),
                          "Immediate receive sequence mismatch");
+        if (metaOut != nullptr) *metaOut = decodeSignalMeta(immediate);
         if constexpr (FlushVisibility) {
           const bool needFlush = !implicitVisibility && hasPayload && ticket >= state->dmaVerifiedCi;
           const uint64_t scan = needFlush ? scanArrivedReceiveCqes(q, ticket) : 0;
@@ -717,9 +745,10 @@ struct GpuNetIoImmediateDeviceHandle {
   }
 
   template <bool FlushVisibility>
-  MSCCLPP_DEVICE_INLINE bool waitImpl(int64_t maxSpinCount) {
+  MSCCLPP_DEVICE_INLINE bool waitImpl(int64_t maxSpinCount, uint32_t* metaOut = nullptr) {
     auto* state = mailbox();
     if (__builtin_expect(state->pendingSignals != 0, 0)) {
+      if (metaOut != nullptr) *metaOut = 0u;
       const bool needFlush = state->pendingVisibilityFlush != 0;
       if constexpr (FlushVisibility) {
         const ReceiveDmaTicket dmaTicket = needFlush ? postReceiveDma(maxSpinCount) : ReceiveDmaTicket{};
@@ -878,9 +907,10 @@ struct GpuNetIoImmediateDeviceHandle {
       }
       q->cq_rq.cqe_ci = ticket + 1;
       bool needsFlush = false;
-      if (__builtin_expect(consumeReceiveCqe<FlushVisibility>(q, ticket, entry, opOwn, /*directConsumeSignal=*/true,
-                                                              FlushVisibility ? nullptr : &needsFlush, maxSpinCount),
-                           1)) {
+      if (__builtin_expect(
+              consumeReceiveCqe<FlushVisibility>(q, ticket, entry, opOwn, /*directConsumeSignal=*/true,
+                                                 FlushVisibility ? nullptr : &needsFlush, maxSpinCount, metaOut),
+              1)) {
         acknowledgeReceived(state, maxSpinCount);
         return needsFlush;
       }
@@ -893,8 +923,21 @@ struct GpuNetIoImmediateDeviceHandle {
     return waitImpl<false>(maxSpinCount);
   }
 
+  MSCCLPP_DEVICE_INLINE bool waitWithoutFlushWithMeta(uint32_t* metaOut, int64_t maxSpinCount = 100000000) {
+    return waitImpl<false>(maxSpinCount, metaOut);
+  }
+
   MSCCLPP_DEVICE_INLINE void completeReceiveVisibility(int64_t maxSpinCount = 100000000) {
     if (!implicitVisibility) completeReceiveDma(maxSpinCount);
+  }
+
+  MSCCLPP_DEVICE_INLINE ReceiveDmaTicket postReceiveVisibility(int64_t maxSpinCount = 100000000) {
+    if (implicitVisibility) return {0, false};
+    return {postReceiveDma(maxSpinCount), false};
+  }
+
+  MSCCLPP_DEVICE_INLINE void waitReceiveVisibility(const ReceiveDmaTicket& dma, int64_t maxSpinCount = 100000000) {
+    if (!implicitVisibility) waitReceiveDma(dma.ticket, maxSpinCount);
   }
 
   MSCCLPP_DEVICE_INLINE static void prepare(doca_gpu_dev_verbs_qp* q, doca_gpu_dev_verbs_wqe* wqe, uint64_t index,
@@ -946,7 +989,8 @@ struct GpuNetIoImmediateDeviceHandle {
   template <auto Mode, bool WaitBlueFlameSource = true>
   MSCCLPP_DEVICE_INLINE bool write(const GpuNetIoMemoryDeviceHandle& dst, uint64_t dstOffset,
                                    const GpuNetIoMemoryDeviceHandle& src, uint64_t srcOffset, uint64_t size,
-                                   bool notify, uint32_t controlImmediate = 0, int64_t maxSpinCount = 100000000) {
+                                   bool notify, uint32_t controlImmediate = 0, uint32_t signalMeta = 0,
+                                   int64_t maxSpinCount = 100000000) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
 #if defined(DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE)
     constexpr uint64_t maxWriteSize = DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE;
@@ -965,7 +1009,7 @@ struct GpuNetIoImmediateDeviceHandle {
         auto* state = mailbox();
         const bool hasPayload = (size > 0) || (state->payloadSinceNotify != 0);
         if (hasPayload) state->payloadSinceNotify = 0;
-        sequence = static_cast<uint32_t>(++counters[1] & signalSequenceMask) | (hasPayload ? 0U : noPayloadFlag);
+        sequence = encodeSignalImmediate(++counters[1], hasPayload, signalMeta);
       } else {
         mailbox()->payloadSinceNotify = 1;
       }
@@ -1093,7 +1137,7 @@ struct GpuNetIoImmediateDeviceHandle {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
     acknowledgeReceived(maxSpinCount);
     [[maybe_unused]] const bool bfPending =
-        write<Mode, /*WaitBlueFlameSource=*/false>(dst, dstOffset, src, srcOffset, size, notify, 0, maxSpinCount);
+        write<Mode, /*WaitBlueFlameSource=*/false>(dst, dstOffset, src, srcOffset, size, notify, 0, 0, maxSpinCount);
     flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
     if (bfPending) bulkStoreWaitSource();
@@ -1192,7 +1236,7 @@ struct GpuNetIoImmediateDeviceHandle {
     const auto sequence = ++state->transmitted;
     write<Mode>(dst, dstOffset, src, srcOffset, size, true,
                 compactTag | (hasPayload ? 0U : noPayloadFlag) | static_cast<uint32_t>(sequence & signalSequenceMask),
-                maxSpinCount);
+                0, maxSpinCount);
   }
 
   template <auto Mode>
@@ -1230,6 +1274,13 @@ struct GpuNetIoImmediateDeviceHandle {
     flushQp(static_cast<doca_gpu_dev_verbs_qp*>(qp), maxSpinCount);
   }
 
+  MSCCLPP_DEVICE_INLINE bool pollAccumulates() {
+    while (progress()) {
+    }
+    const auto* state = mailbox();
+    return state->acknowledged == state->transmitted;
+  }
+
   template <auto Mode>
   MSCCLPP_DEVICE_INLINE void flush(int64_t maxSpinCount = 100000000) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
@@ -1239,7 +1290,7 @@ struct GpuNetIoImmediateDeviceHandle {
 #else
   template <auto Mode, bool WaitBlueFlameSource = true>
   MSCCLPP_DEVICE_INLINE bool write(const GpuNetIoMemoryDeviceHandle&, uint64_t, const GpuNetIoMemoryDeviceHandle&,
-                                   uint64_t, uint64_t, bool, uint32_t = 0, int64_t = 100000000) {
+                                   uint64_t, uint64_t, bool, uint32_t = 0, uint32_t = 0, int64_t = 100000000) {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
     return false;
   }
@@ -1263,6 +1314,10 @@ struct GpuNetIoImmediateDeviceHandle {
     return false;
   }
   MSCCLPP_DEVICE_INLINE bool progress(int64_t = 100000000) {
+    immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
+    return false;
+  }
+  MSCCLPP_DEVICE_INLINE bool pollAccumulates() {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
     return false;
   }
@@ -1290,7 +1345,19 @@ struct GpuNetIoImmediateDeviceHandle {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
     return false;
   }
+  MSCCLPP_DEVICE_INLINE bool waitWithoutFlushWithMeta(uint32_t* metaOut, int64_t = 100000000) {
+    if (metaOut != nullptr) *metaOut = 0u;
+    immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
+    return false;
+  }
   MSCCLPP_DEVICE_INLINE void completeReceiveVisibility(int64_t = 100000000) {
+    immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
+  }
+  MSCCLPP_DEVICE_INLINE ReceiveDmaTicket postReceiveVisibility(int64_t = 100000000) {
+    immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
+    return {0, false};
+  }
+  MSCCLPP_DEVICE_INLINE void waitReceiveVisibility(const ReceiveDmaTicket&, int64_t = 100000000) {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
   }
 #endif

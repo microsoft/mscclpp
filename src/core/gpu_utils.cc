@@ -27,9 +27,21 @@ AvoidCudaGraphCaptureGuard::~AvoidCudaGraphCaptureGuard() {
 
 CudaDeviceGuard::CudaDeviceGuard(int deviceId) : deviceId_(deviceId), origDeviceId_(-1) {
   if (deviceId_ >= 0) {
-    MSCCLPP_CUDATHROW(cudaGetDevice(&origDeviceId_));
+    cudaError_t err = cudaGetDevice(&origDeviceId_);
+    if (isCudaTeardownError(err)) {
+      (void)cudaGetLastError();
+      origDeviceId_ = -1;
+      return;
+    }
+    MSCCLPP_CUDATHROW(err);
     if (origDeviceId_ != deviceId_) {
-      MSCCLPP_CUDATHROW(cudaSetDevice(deviceId_));
+      err = cudaSetDevice(deviceId_);
+      if (isCudaTeardownError(err)) {
+        (void)cudaGetLastError();
+        origDeviceId_ = -1;
+        return;
+      }
+      MSCCLPP_CUDATHROW(err);
     }
   }
 }
@@ -259,15 +271,20 @@ void gpuFreeHost(void* ptr) {
 
 #if (CUDA_NVLS_API_AVAILABLE)
 void gpuFreePhysical(void* ptr) {
+  if (ptr == nullptr) return;
   AvoidCudaGraphCaptureGuard cgcGuard;
-  CUmemGenericAllocationHandle handle;
+  CUmemGenericAllocationHandle handle{};
   size_t size = 0;
-  MSCCLPP_CUTHROW_IGNORE_TEARDOWN(cuMemRetainAllocationHandle(&handle, ptr));
+  CUresult retainRes = cuMemRetainAllocationHandle(&handle, ptr);
+  if (isCuTeardownError(retainRes)) return;
+  MSCCLPP_CUTHROW(retainRes);
   MSCCLPP_CUTHROW_IGNORE_TEARDOWN(cuMemRelease(handle));
-  MSCCLPP_CUTHROW_IGNORE_TEARDOWN(cuMemGetAddressRange(NULL, &size, (CUdeviceptr)ptr));
-  MSCCLPP_CUTHROW_IGNORE(cuMemUnmap((CUdeviceptr)ptr, size));
+  CUresult rangeRes = cuMemGetAddressRange(NULL, &size, (CUdeviceptr)ptr);
+  if (isCuTeardownError(rangeRes)) return;
+  MSCCLPP_CUTHROW(rangeRes);
+  MSCCLPP_CUTHROW_IGNORE_TEARDOWN(cuMemUnmap((CUdeviceptr)ptr, size));
   MSCCLPP_CUTHROW_IGNORE_TEARDOWN(cuMemRelease(handle));
-  MSCCLPP_CUTHROW_IGNORE(cuMemAddressFree((CUdeviceptr)ptr, size));
+  MSCCLPP_CUTHROW_IGNORE_TEARDOWN(cuMemAddressFree((CUdeviceptr)ptr, size));
 }
 #endif  // CUDA_NVLS_API_AVAILABLE
 
