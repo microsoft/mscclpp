@@ -3,6 +3,7 @@
 #ifndef MSCCLPP_EP_COMBINE_COMMON_CUH_
 #define MSCCLPP_EP_COMBINE_COMMON_CUH_
 
+#include <cstdlib>
 #include <mscclpp/bulk_device.hpp>
 #include <mscclpp/gpu_data_types.hpp>
 
@@ -10,7 +11,9 @@
 #include "common/latency.cuh"
 #include "common/quantization.cuh"
 #include "exception.hpp"
+#include "gateway_workers.hpp"
 #include "kernels.hpp"
+#include "mrc_settings.hpp"
 
 namespace mscclpp {
 namespace ep {
@@ -19,6 +22,12 @@ constexpr int CombineNWarps = 32;
 constexpr int CombineNThreads = CombineNWarps * WARP_SIZE;
 constexpr int CombineNStages = 8;
 constexpr int DirectSendMaxNWorkers = WARP_SIZE;
+constexpr int HierarchicalCombineNWarpGroups = 2;
+constexpr int HierarchicalCombineGroupWarps = CombineNWarps / HierarchicalCombineNWarpGroups;
+constexpr int HierarchicalCombineGroupThreads = HierarchicalCombineGroupWarps * WARP_SIZE;
+constexpr int CombineSingleGroupNWarps = HierarchicalCombineGroupWarps;
+constexpr int CombineSingleGroupNThreads = HierarchicalCombineGroupThreads;
+static_assert(CombineNWarps % HierarchicalCombineNWarpGroups == 0);
 
 MSCCLPP_HOST_DEVICE_INLINE size_t directSendControlBytes(int nLocalExperts) {
   return configAlign<size_t>(static_cast<size_t>(nLocalExperts + 1) * sizeof(int), 128);
@@ -47,6 +56,73 @@ struct alignas(128) RankMajorCombineStage {
   float routeWeights[NSlots];
 };
 
+inline constexpr int HierarchicalCombineMaxPendingTokens = 64;
+
+// Hierarchical combine per-warp-group shared-memory control state, placed after each group's compacted stage slots.
+template <int NSlots>
+struct alignas(16) HierarchicalCombineGroupControl {
+  mscclpp::BulkBarrier barrier;
+  float routeWeights[NSlots];
+  int pendingTokens[HierarchicalCombineMaxPendingTokens];
+  int nPendingTokens;
+  int nRoutes;
+  bool interDomainTokenReady;
+};
+
+template <int Hidden, DispatchDataType DispatchType, int NSlots>
+MSCCLPP_HOST_DEVICE_INLINE constexpr size_t hierarchicalCombineGroupSharedBytesForSlots() {
+  constexpr size_t TokensBytes = static_cast<size_t>(NSlots) * Hidden * sizeof(DispatchElementType<DispatchType>);
+  return configAlign<size_t>(TokensBytes + sizeof(HierarchicalCombineGroupControl<NSlots>), BufferAlignmentBytes);
+}
+
+template <int Hidden, DispatchDataType DispatchType, int MaxNTopk>
+MSCCLPP_HOST_DEVICE_INLINE constexpr int hierarchicalCombineGroupStageSlots() {
+  static_assert(MaxNTopk == 8 || MaxNTopk == MaxNumTopk);
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  // SDK signaling also reserves static WQE staging outside the dynamic token tiles.
+  constexpr size_t StaticSharedHeadroomBytes = 8 * 1024;
+#else
+  constexpr size_t StaticSharedHeadroomBytes = 0;
+#endif
+  constexpr size_t MaxGroupBytes =
+      (OptimizedDynamicSharedMemoryBytes - StaticSharedHeadroomBytes) / HierarchicalCombineNWarpGroups;
+  int nSlots = MaxNTopk;
+  while (nSlots > 1 &&
+         configAlign<size_t>(static_cast<size_t>(nSlots) * Hidden * sizeof(DispatchElementType<DispatchType>) +
+                                 sizeof(HierarchicalCombineGroupControl<MaxNTopk>),
+                             BufferAlignmentBytes) > MaxGroupBytes) {
+    --nSlots;
+  }
+  return nSlots;
+}
+
+template <int Hidden, DispatchDataType DispatchType, int MaxNTopk>
+MSCCLPP_HOST_DEVICE_INLINE constexpr int hierarchicalCombineSingleGroupStageSlots() {
+  static_assert(MaxNTopk == 8 || MaxNTopk == MaxNumTopk);
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  constexpr size_t StaticSharedHeadroomBytes = 8 * 1024;
+#else
+  constexpr size_t StaticSharedHeadroomBytes = 0;
+#endif
+  constexpr size_t MaxGroupBytes = OptimizedDynamicSharedMemoryBytes - StaticSharedHeadroomBytes;
+  int nSlots = MaxNTopk;
+  while (nSlots > 1 &&
+         configAlign<size_t>(static_cast<size_t>(nSlots) * Hidden * sizeof(DispatchElementType<DispatchType>) +
+                                 sizeof(HierarchicalCombineGroupControl<MaxNTopk>),
+                             BufferAlignmentBytes) > MaxGroupBytes) {
+    --nSlots;
+  }
+  return nSlots;
+}
+
+template <int Hidden, DispatchDataType DispatchType, int MaxNTopk>
+MSCCLPP_HOST_DEVICE_INLINE constexpr size_t combineSingleGroupSharedBytes() {
+  constexpr int StageSlots = hierarchicalCombineSingleGroupStageSlots<Hidden, DispatchType, MaxNTopk>();
+  constexpr size_t SharedBytes = hierarchicalCombineGroupSharedBytesForSlots<Hidden, DispatchType, StageSlots>();
+  static_assert(SharedBytes <= OptimizedDynamicSharedMemoryBytes);
+  return SharedBytes;
+}
+
 template <int Hidden, DispatchDataType DispatchType, int MaxNTopk>
 MSCCLPP_HOST_DEVICE_INLINE constexpr int rankMajorCombineStageSlots() {
   static_assert(MaxNTopk == 8 || MaxNTopk == MaxNumTopk);
@@ -57,9 +133,17 @@ MSCCLPP_HOST_DEVICE_INLINE constexpr int rankMajorCombineStageSlots() {
   return 8;
 }
 
-template <int Hidden, CombineMode Mode, DispatchDataType DispatchType, DispatchLayout Layout, int MaxNTopk>
+template <int Hidden, CombineMode Mode, DispatchDataType DispatchType, DispatchLayout Layout, int MaxNTopk,
+          bool Hierarchical = false>
 MSCCLPP_HOST_DEVICE_INLINE size_t combineSharedBytes(int nLocalExperts) {
   if constexpr (Layout == DispatchLayout::RANK_MAJOR) {
+    if constexpr (Hierarchical) {
+      constexpr int StageSlots = hierarchicalCombineGroupStageSlots<Hidden, DispatchType, MaxNTopk>();
+      constexpr size_t SharedBytes = HierarchicalCombineNWarpGroups *
+                                     hierarchicalCombineGroupSharedBytesForSlots<Hidden, DispatchType, StageSlots>();
+      static_assert(SharedBytes <= OptimizedDynamicSharedMemoryBytes);
+      return SharedBytes;
+    }
     constexpr int StageSlots = rankMajorCombineStageSlots<Hidden, DispatchType, MaxNTopk>();
     constexpr size_t SharedBytes = sizeof(RankMajorCombineStage<Hidden, DispatchType, StageSlots>);
     static_assert(SharedBytes <= OptimizedDynamicSharedMemoryBytes);
@@ -165,8 +249,8 @@ MSCCLPP_DEVICE_INLINE void combineRankMajorTokens(void* output, const void* expe
   const int nExperts = workload.numExperts_;
   const int nLocalExperts = nExperts / nRanks;
   const int maxTokensPerRank = workload.maxTokensPerRank_;
-  const bool useWeights = topkWeights != nullptr;
-  const float dequantScale = DispatchType == DispatchDataType::FP8_E4M3_STATIC ? 1.0f / workload.dispatchScale_ : 1.0f;
+  const bool useWeights = workload.applyRouterWeights_ && topkWeights != nullptr;
+  const float dequantScale = DispatchType == DispatchDataType::FP8_E4M3_STATIC ? 1.0f / workload.combineScale_ : 1.0f;
   auto& stage = *reinterpret_cast<RankMajorCombineStage<Hidden, DispatchType, StageSlots>*>(sharedMemory);
   auto* barriers = stage.barriers;
 
@@ -221,8 +305,8 @@ MSCCLPP_DEVICE_INLINE void combineRankMajorTokens(void* output, const void* expe
 
         bool pending = active;
         while (__any_sync(0xffffffff, pending)) {
-          if (pending && mscclpp::atomicLoad<uint32_t, mscclpp::scopeDevice>(workspace.combineRankReadyFlags_ + peerIdx,
-                                                                             mscclpp::memoryOrderRelaxed) == flag) {
+          if (pending && pollEqual<mscclpp::scopeDevice, mscclpp::memoryOrderRelaxed>(
+                             workspace.combineRankReadyFlags_ + peerIdx, flag)) {
             const auto* peerOutput =
                 static_cast<const uint8_t*>(transport.mappedBuffer(const_cast<void*>(expertOutput), peerIdx));
             const size_t srcTokenIdx = static_cast<size_t>(transport.rank_) * maxTokensPerRank + slotIdx;
@@ -264,8 +348,11 @@ MSCCLPP_DEVICE_INLINE void combineRankMajorTokens(void* output, const void* expe
 
 #endif  // MSCCLPP_BULK_AVAILABLE
 
+inline constexpr int GatewayStageCombineStreamWaveSplitsShift = 8;
+inline constexpr int GatewayStageCombineStreamWaveSplitsMask = 0x3 << GatewayStageCombineStreamWaveSplitsShift;
+
 template <CombineMode Mode, int Hidden, DispatchDataType DispatchType, int ScaleBlockSize, DispatchLayout Layout,
-          int MaxNTopk, typename KernelSelector>
+          int MaxNTopk, typename KernelSelector, bool Hierarchical = false>
 inline void combineHiddenMode(void* output, const void* expertOutput, const int64_t* topkIndices,
                               const float* topkWeights, const int* srcInfo, const int64_t* layoutRange,
                               const Workload& workload, void* recvBuffer, void* dispatchRecvBuffer,
@@ -279,91 +366,198 @@ inline void combineHiddenMode(void* output, const void* expertOutput, const int6
   }
 
   auto combineFunc = KernelSelector::template get<Hidden, DispatchType, ScaleBlockSize, Layout, MaxNTopk>();
-  const size_t sharedBytes = combineSharedBytes<Hidden, Mode, DispatchType, Layout, MaxNTopk>(nLocalExperts);
+  const size_t sharedBytes =
+      combineSharedBytes<Hidden, Mode, DispatchType, Layout, MaxNTopk, Hierarchical>(nLocalExperts);
   EP_HOST_ASSERT(Layout != DispatchLayout::RANK_MAJOR || numBlocks > 1);
   static thread_local KernelConfigCache kernelConfig;
   const int residentBlocks = configureKernel(combineFunc, CombineNThreads, sharedBytes, context, kernelConfig);
-  EP_HOST_ASSERT(residentBlocks >= numBlocks);
+  const bool staged = Hierarchical && context.hierarchicalCtx_.mrc_;
+  const int blockLimit = staged ? parseMrcWorkerBlocks(std::getenv("MSCCLPP_EP_MRC_WORKER_BLOCKS")) : 0;
+  if (blockLimit < 0) EP_THROW("MSCCLPP_EP_MRC_WORKER_BLOCKS must be an integer in [1,128]");
+  EP_HOST_ASSERT(residentBlocks > 0 && (staged || residentBlocks >= numBlocks));
+  if constexpr (Hierarchical) {
+    if (staged && context.hierarchicalCtx_.mrcFused_) {
+      const size_t singleGroupSharedBytes = combineSingleGroupSharedBytes<Hidden, DispatchType, MaxNTopk>();
+      if (context.hierarchicalCtx_.mrcCombineStream_) {
+        auto streamFunc = KernelSelector::template getStream<Hidden, DispatchType, ScaleBlockSize, Layout, MaxNTopk>();
+        static thread_local KernelConfigCache streamConfig;
+        const int streamResidentBlocks =
+            configureKernel(streamFunc, CombineSingleGroupNThreads, singleGroupSharedBytes, context, streamConfig);
+        const int streamWork = std::max(workload.numTokens_, workload.maxTokensPerRank_);
+        const int nGatewayBlocks = fusedCombineStreamGatewayBlocks(context.hierarchicalCtx_.mrcCombineCodec_,
+                                                                   context.hierarchicalCtx_.mrcNumQpsPerPeer_,
+                                                                   streamResidentBlocks, context.numSms_);
+        const int streamWorkers = fusedCombineCoResidentWorkersForGateways(
+            streamWork, numBlocks, streamResidentBlocks, context.numSms_, blockLimit,
+            context.hierarchicalCtx_.mrcCombineWorkers_, nGatewayBlocks);
+        if (streamWorkers > 0) {
+          const int waveSplits = parseMrcCombineWaveSplits(std::getenv("MSCCLPP_EP_MRC_COMBINE_WAVE_SPLITS"));
+          if (waveSplits < 0) EP_THROW("MSCCLPP_EP_MRC_COMBINE_WAVE_SPLITS must be 0, 1, or 2");
+          auto streamWorkload = workload;
+          streamWorkload.gatewayStage_ =
+              (GatewayStageCombineStream + (nGatewayBlocks - 1)) |
+              ((waveSplits << GatewayStageCombineStreamWaveSplitsShift) & GatewayStageCombineStreamWaveSplitsMask);
+          streamFunc<<<dim3(streamWorkers + nGatewayBlocks), dim3(CombineSingleGroupNThreads), singleGroupSharedBytes,
+                       stream>>>(output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, streamWorkload,
+                                 recvBuffer, dispatchRecvBuffer, context.devicePtr_);
+          MSCCLPP_CUDATHROW(cudaGetLastError());
+          return;
+        }
+      }
+      auto singleGroupFunc =
+          KernelSelector::template getSingleGroup<Hidden, DispatchType, ScaleBlockSize, Layout, MaxNTopk>();
+      static thread_local KernelConfigCache singleGroupConfig;
+      const int singleResidentBlocks = configureKernel(singleGroupFunc, CombineSingleGroupNThreads,
+                                                       singleGroupSharedBytes, context, singleGroupConfig);
+      // Stage A: fused control + 1-group/CTA remote_reduce (8 stage slots = 1 TMA round, up to 128 worker SMs).
+      const int remoteBlocks = fusedCombineControlRemoteBlocks(workload.maxTokensPerRank_, 1, numBlocks + 1,
+                                                               singleResidentBlocks, context.numSms_, blockLimit);
+      auto remoteWorkload = workload;
+      remoteWorkload.gatewayStage_ = GatewayStageCombineControlRemoteReduce;
+      singleGroupFunc<<<dim3(remoteBlocks), dim3(CombineSingleGroupNThreads), singleGroupSharedBytes, stream>>>(
+          output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, remoteWorkload, recvBuffer,
+          dispatchRecvBuffer, context.devicePtr_);
+      MSCCLPP_CUDATHROW(cudaGetLastError());
 
-  combineFunc<<<dim3(numBlocks), dim3(CombineNThreads), sharedBytes, stream>>>(
-      output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer, dispatchRecvBuffer,
-      context.devicePtr_);
-  MSCCLPP_CUDATHROW(cudaGetLastError());
+      // Stage B/C: either co-resident direct-fused (CTA 0 RDMA exchange + CTAs 1..coResidentLocalBlocks local_finish)
+      // or separate uncontended RDMA exchange followed by local_finish.
+      const int coResidentLocalBlocks =
+          context.hierarchicalCtx_.mrcDirectFused_
+              ? fusedCombineCoResidentWorkers(workload.numTokens_, numBlocks, singleResidentBlocks, context.numSms_,
+                                              blockLimit, context.hierarchicalCtx_.mrcCombineWorkers_)
+              : 0;
+      if (coResidentLocalBlocks > 0) {
+        auto fusedWorkload = workload;
+        fusedWorkload.gatewayStage_ = GatewayStageCombineExchangeLocalFinish;
+        const int launchBlocks = coResidentLocalBlocks + 1;
+        singleGroupFunc<<<dim3(launchBlocks), dim3(CombineSingleGroupNThreads), singleGroupSharedBytes, stream>>>(
+            output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, fusedWorkload, recvBuffer,
+            dispatchRecvBuffer, context.devicePtr_);
+        MSCCLPP_CUDATHROW(cudaGetLastError());
+      } else {
+        const int localBlocks = fusedCombineFinalizeBlocks(workload.numTokens_, numBlocks, singleResidentBlocks,
+                                                           context.numSms_, blockLimit);
+        launchMrcGatewayExchange(context, false, stream);
+        auto localWorkload = workload;
+        localWorkload.gatewayStage_ = GatewayStageCombineLocalFinish;
+        singleGroupFunc<<<dim3(localBlocks), dim3(CombineSingleGroupNThreads), singleGroupSharedBytes, stream>>>(
+            output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, localWorkload, recvBuffer,
+            dispatchRecvBuffer, context.devicePtr_);
+        MSCCLPP_CUDATHROW(cudaGetLastError());
+      }
+      return;
+    }
+  }
+  const bool fuseExchangeAndLocal = staged && context.hierarchicalCtx_.mrcDirectFused_ && residentBlocks > 1;
+  for (int stage = 0; stage < (staged ? 5 : 1); ++stage) {
+    if (staged && stage == 2 && !fuseExchangeAndLocal) {
+      launchMrcGatewayExchange(context, false, stream);
+      continue;
+    }
+    if (staged && stage == 3 && fuseExchangeAndLocal) {
+      continue;
+    }
+    if (staged && stage == 4) {
+      launchMrcGatewayFinish(context, stream);
+      continue;
+    }
+    auto launchWorkload = workload;
+    if (staged) launchWorkload.gatewayStage_ = stage;
+    int launchBlocks = staged ? stagedGatewayBlocks(false, stage == 2 ? 3 : stage, workload.numTokens_,
+                                                    workload.maxTokensPerRank_, HierarchicalCombineNWarpGroups,
+                                                    numBlocks, residentBlocks, context.numSms_, blockLimit)
+                              : numBlocks;
+    if (staged && stage == 2 && fuseExchangeAndLocal) {
+      // Reserve CTA 0 for RDMA exchange and cap local CTAs to residentBlocks - 1 so all CTAs are co-resident.
+      int localBlocks = std::min(launchBlocks, residentBlocks - 1);
+      if (context.hierarchicalCtx_.mrcCombineWorkers_ > 0) {
+        localBlocks = std::min(localBlocks, context.hierarchicalCtx_.mrcCombineWorkers_);
+      }
+      launchBlocks = localBlocks + 1;
+    }
+    combineFunc<<<dim3(launchBlocks), dim3(CombineNThreads), sharedBytes, stream>>>(
+        output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, launchWorkload, recvBuffer,
+        dispatchRecvBuffer, context.devicePtr_);
+    MSCCLPP_CUDATHROW(cudaGetLastError());
+  }
 }
 
 template <CombineMode Mode, int Hidden, DispatchDataType DispatchType, int ScaleBlockSize, DispatchLayout Layout,
-          typename KernelSelector>
+          typename KernelSelector, bool Hierarchical = false>
 inline void combineHiddenMode(void* output, const void* expertOutput, const int64_t* topkIndices,
                               const float* topkWeights, const int* srcInfo, const int64_t* layoutRange,
                               const Workload& workload, void* recvBuffer, void* dispatchRecvBuffer,
                               const DeviceContext& context, int numBlocks, cudaStream_t stream) {
   if (workload.numTopk_ <= 8) {
-    return combineHiddenMode<Mode, Hidden, DispatchType, ScaleBlockSize, Layout, 8, KernelSelector>(
+    return combineHiddenMode<Mode, Hidden, DispatchType, ScaleBlockSize, Layout, 8, KernelSelector, Hierarchical>(
         output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer, dispatchRecvBuffer,
         context, numBlocks, stream);
   }
-  return combineHiddenMode<Mode, Hidden, DispatchType, ScaleBlockSize, Layout, MaxNumTopk, KernelSelector>(
-      output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer, dispatchRecvBuffer,
-      context, numBlocks, stream);
+  return combineHiddenMode<Mode, Hidden, DispatchType, ScaleBlockSize, Layout, MaxNumTopk, KernelSelector,
+                           Hierarchical>(output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload,
+                                         recvBuffer, dispatchRecvBuffer, context, numBlocks, stream);
 }
 
-template <CombineMode Mode, int Hidden, typename KernelSelector>
+template <CombineMode Mode, int Hidden, typename KernelSelector, bool Hierarchical = false>
 inline void combineHidden(void* output, const void* expertOutput, const int64_t* topkIndices, const float* topkWeights,
                           const int* srcInfo, const int64_t* layoutRange, const Workload& workload, void* recvBuffer,
                           void* dispatchRecvBuffer, const DeviceContext& context, int numBlocks, cudaStream_t stream) {
   if (workload.outputLayout_ == DispatchLayout::RANK_MAJOR) {
     switch (workload.combineDataType_) {
       case DispatchDataType::BF16:
-        return combineHiddenMode<Mode, Hidden, DispatchDataType::BF16, 0, DispatchLayout::RANK_MAJOR, KernelSelector>(
-            output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer,
-            dispatchRecvBuffer, context, numBlocks, stream);
+        return combineHiddenMode<Mode, Hidden, DispatchDataType::BF16, 0, DispatchLayout::RANK_MAJOR, KernelSelector,
+                                 Hierarchical>(output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange,
+                                               workload, recvBuffer, dispatchRecvBuffer, context, numBlocks, stream);
       case DispatchDataType::FP8_E4M3:
       case DispatchDataType::MXFP8_E4M3:
         break;
       case DispatchDataType::FP8_E4M3_STATIC:
         return combineHiddenMode<Mode, Hidden, DispatchDataType::FP8_E4M3_STATIC, 0, DispatchLayout::RANK_MAJOR,
-                                 KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange,
-                                                 workload, recvBuffer, dispatchRecvBuffer, context, numBlocks, stream);
+                                 KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights, srcInfo,
+                                                               layoutRange, workload, recvBuffer, dispatchRecvBuffer,
+                                                               context, numBlocks, stream);
     }
     EP_HOST_ASSERT(false && "unsupported rank-major combine data type");
   }
-  if constexpr (Mode == CombineMode::RANK_LOCAL_REDUCE) {
-    switch (workload.dispatchDataType_) {
-      case DispatchDataType::BF16:
-        return combineHiddenMode<CombineMode::RANK_LOCAL_REDUCE, Hidden, DispatchDataType::BF16, 0,
-                                 DispatchLayout::EXPERT_MAJOR, KernelSelector>(
-            output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer,
-            dispatchRecvBuffer, context, numBlocks, stream);
-      case DispatchDataType::FP8_E4M3:
-        return combineHiddenMode<CombineMode::RANK_LOCAL_REDUCE, Hidden, DispatchDataType::FP8_E4M3, 128,
-                                 DispatchLayout::EXPERT_MAJOR, KernelSelector>(
-            output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer,
-            dispatchRecvBuffer, context, numBlocks, stream);
-      case DispatchDataType::MXFP8_E4M3:
-      case DispatchDataType::FP8_E4M3_STATIC:
-        break;
+  if constexpr (!Hierarchical) {
+    if constexpr (Mode == CombineMode::RANK_LOCAL_REDUCE) {
+      switch (workload.dispatchDataType_) {
+        case DispatchDataType::BF16:
+          return combineHiddenMode<CombineMode::RANK_LOCAL_REDUCE, Hidden, DispatchDataType::BF16, 0,
+                                   DispatchLayout::EXPERT_MAJOR, KernelSelector>(
+              output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer,
+              dispatchRecvBuffer, context, numBlocks, stream);
+        case DispatchDataType::FP8_E4M3:
+          return combineHiddenMode<CombineMode::RANK_LOCAL_REDUCE, Hidden, DispatchDataType::FP8_E4M3, 128,
+                                   DispatchLayout::EXPERT_MAJOR, KernelSelector>(
+              output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer,
+              dispatchRecvBuffer, context, numBlocks, stream);
+        case DispatchDataType::MXFP8_E4M3:
+        case DispatchDataType::FP8_E4M3_STATIC:
+          break;
+      }
+    } else {
+      switch (workload.dispatchDataType_) {
+        case DispatchDataType::BF16:
+          return combineHiddenMode<CombineMode::DIRECT_SEND, Hidden, DispatchDataType::BF16, 0,
+                                   DispatchLayout::EXPERT_MAJOR, KernelSelector>(
+              output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer,
+              dispatchRecvBuffer, context, numBlocks, stream);
+        case DispatchDataType::FP8_E4M3:
+          return combineHiddenMode<CombineMode::DIRECT_SEND, Hidden, DispatchDataType::FP8_E4M3, 128,
+                                   DispatchLayout::EXPERT_MAJOR, KernelSelector>(
+              output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer,
+              dispatchRecvBuffer, context, numBlocks, stream);
+        case DispatchDataType::MXFP8_E4M3:
+        case DispatchDataType::FP8_E4M3_STATIC:
+          break;
+      }
     }
-  } else {
-    switch (workload.dispatchDataType_) {
-      case DispatchDataType::BF16:
-        return combineHiddenMode<CombineMode::DIRECT_SEND, Hidden, DispatchDataType::BF16, 0,
-                                 DispatchLayout::EXPERT_MAJOR, KernelSelector>(
-            output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer,
-            dispatchRecvBuffer, context, numBlocks, stream);
-      case DispatchDataType::FP8_E4M3:
-        return combineHiddenMode<CombineMode::DIRECT_SEND, Hidden, DispatchDataType::FP8_E4M3, 128,
-                                 DispatchLayout::EXPERT_MAJOR, KernelSelector>(
-            output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, workload, recvBuffer,
-            dispatchRecvBuffer, context, numBlocks, stream);
-      case DispatchDataType::MXFP8_E4M3:
-      case DispatchDataType::FP8_E4M3_STATIC:
-        break;
-    }
+    EP_HOST_ASSERT(false && "unsupported dispatch data type");
   }
-  EP_HOST_ASSERT(false && "unsupported dispatch data type");
 }
 
-template <CombineMode Mode, typename KernelSelector>
+template <CombineMode Mode, typename KernelSelector, bool Hierarchical = false>
 inline void combineAlgorithm(void* output, const void* expertOutput, const int64_t* topkIndices,
                              const float* topkWeights, const int* srcInfo, const int64_t* layoutRange,
                              const Workload& workload, void* recvBuffer, void* dispatchRecvBuffer,
@@ -382,7 +576,7 @@ inline void combineAlgorithm(void* output, const void* expertOutput, const int64
   EP_HOST_ASSERT(context.channels_ != nullptr);
   EP_HOST_ASSERT(context.workspace_ != nullptr);
   EP_HOST_ASSERT(context.devicePtr_ != nullptr);
-  EP_HOST_ASSERT(isSupportedRanks(nRanks));
+  EP_HOST_ASSERT(isSupportedRanks(nRanks, Hierarchical));
   EP_HOST_ASSERT(nExperts > 0 && nExperts % nRanks == 0);
   EP_HOST_ASSERT(rank >= 0 && rank < nRanks);
   EP_HOST_ASSERT(workload.numTokens_ >= 0 && workload.numTokens_ <= workload.maxTokensPerRank_);
@@ -404,77 +598,77 @@ inline void combineAlgorithm(void* output, const void* expertOutput, const int64
 
   switch (workload.hidden_) {
     case 256:
-      return combineHidden<Mode, 256, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                      layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                      numBlocks, stream);
+      return combineHidden<Mode, 256, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                    srcInfo, layoutRange, workload, recvBuffer,
+                                                                    dispatchRecvBuffer, context, numBlocks, stream);
     case 512:
-      return combineHidden<Mode, 512, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                      layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                      numBlocks, stream);
+      return combineHidden<Mode, 512, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                    srcInfo, layoutRange, workload, recvBuffer,
+                                                                    dispatchRecvBuffer, context, numBlocks, stream);
     case 768:
-      return combineHidden<Mode, 768, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                      layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                      numBlocks, stream);
+      return combineHidden<Mode, 768, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                    srcInfo, layoutRange, workload, recvBuffer,
+                                                                    dispatchRecvBuffer, context, numBlocks, stream);
     case 1024:
-      return combineHidden<Mode, 1024, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 1024, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 1280:
-      return combineHidden<Mode, 1280, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 1280, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 1536:
-      return combineHidden<Mode, 1536, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 1536, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 1792:
-      return combineHidden<Mode, 1792, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 1792, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 2048:
-      return combineHidden<Mode, 2048, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 2048, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 2560:
-      return combineHidden<Mode, 2560, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 2560, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 4096:
-      return combineHidden<Mode, 4096, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 4096, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 4352:
-      return combineHidden<Mode, 4352, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 4352, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 5120:
-      return combineHidden<Mode, 5120, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 5120, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 5376:
-      return combineHidden<Mode, 5376, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 5376, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 6656:
-      return combineHidden<Mode, 6656, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 6656, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 7168:
-      return combineHidden<Mode, 7168, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 7168, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 8192:
-      return combineHidden<Mode, 8192, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 8192, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 8704:
-      return combineHidden<Mode, 8704, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 8704, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     case 9216:
-      return combineHidden<Mode, 9216, KernelSelector>(output, expertOutput, topkIndices, topkWeights, srcInfo,
-                                                       layoutRange, workload, recvBuffer, dispatchRecvBuffer, context,
-                                                       numBlocks, stream);
+      return combineHidden<Mode, 9216, KernelSelector, Hierarchical>(output, expertOutput, topkIndices, topkWeights,
+                                                                     srcInfo, layoutRange, workload, recvBuffer,
+                                                                     dispatchRecvBuffer, context, numBlocks, stream);
     default:
       EP_HOST_ASSERT(false && "unsupported latency combine hidden size");
   }

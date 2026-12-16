@@ -46,16 +46,29 @@ ThroughputRuntimeContext::ThroughputRuntimeContext(mscclpp::Communicator& commun
   workspaceBytes_ = throughputWorkspaceSize(maxTokensPerRank_, numRanks_, numExperts_, numTopk_);
 }
 
-ThroughputRuntimeContext::~ThroughputRuntimeContext() noexcept(false) {
-  CudaDeviceGuard deviceGuard(deviceId_);
-  if (deviceContext_.devicePtr_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(deviceContext_.devicePtr_));
-  if (peerMappedBufferBasesGpu_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(peerMappedBufferBasesGpu_));
-  if (workspace_ != nullptr) MSCCLPP_CUDATHROW(cudaFree(workspace_));
+ThroughputRuntimeContext::~ThroughputRuntimeContext() noexcept(false) { close(); }
 
+void ThroughputRuntimeContext::close() {
+  if (closed_) return;
+  closed_ = true;
+  CudaDeviceGuard deviceGuard(deviceId_);
+  DeviceContext* devicePtr = deviceContext_.devicePtr_;
+  deviceContext_ = {};
   baseMemoryChannelHandles_.reset();
   baseMemoryChannels_.clear();
   peerBufferMemories_.clear();
+  peerMappedBufferBases_.clear();
+  if (devicePtr != nullptr) mscclpp::detail::gpuFree(devicePtr);
+  if (peerMappedBufferBasesGpu_ != nullptr) {
+    mscclpp::detail::gpuFree(peerMappedBufferBasesGpu_);
+    peerMappedBufferBasesGpu_ = nullptr;
+  }
+  if (workspace_ != nullptr) {
+    mscclpp::detail::gpuFree(workspace_);
+    workspace_ = nullptr;
+  }
   symmetricBuffer_.reset();
+  available_ = false;
 }
 
 void ThroughputRuntimeContext::initialize() {

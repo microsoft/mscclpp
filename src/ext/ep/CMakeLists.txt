@@ -49,7 +49,10 @@ set(MSCCLPP_EP_SOURCES
     dispatch/rank_major_dispatch.cu
     dispatch/throughput_dispatch.cu
     dispatch/throughput_prepare.cu
+    combine/hierarchical_combine.cu
+    dispatch/hierarchical_dispatch.cu
     latency.cc
+    mrc.cu
     moe_runtime.cc
     throughput.cc
 )
