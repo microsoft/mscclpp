@@ -23,6 +23,38 @@
 #define REQUIRE_IBVERBS SKIP_TEST() << "This test requires IBVerbs that the current build does not support."
 #endif
 
+// Skip the current test if CUDA GPUNetIO SDK, IB devices, SM90+, or mlx5 Data Direct are unavailable on any rank.
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && defined(MSCCLPP_GPUNETIO_SDK)
+inline void requireGpuNetIoSdkCapable(mscclpp::Transport ibTransport) {
+  int localSupport = 0;
+  try {
+    if (mscclpp::getIBDeviceCount() > 0) {
+      int gpuId = 0;
+      int major = 0;
+      MSCCLPP_CUDATHROW(cudaGetDevice(&gpuId));
+      MSCCLPP_CUDATHROW(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, gpuId));
+      if (major >= 9) {
+        std::string devName = mscclpp::getIBDeviceName(ibTransport);
+        mscclpp::IbCtx ibCtx(devName);
+        localSupport = (ibCtx.isMlx5() && ibCtx.isDataDirect()) ? 1 : 0;
+      }
+    }
+  } catch (...) {
+  }
+  int allSupport = 0;
+  MPI_Allreduce(&localSupport, &allSupport, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (!allSupport) {
+    SKIP_TEST() << "GPUNetIO SDK requires IB devices, SM90+ GPUs, and mlx5 Data Direct on every rank";
+  }
+}
+
+#define REQUIRE_GPUNETIO_SDK \
+  REQUIRE_IBVERBS;           \
+  requireGpuNetIoSdkCapable(ibTransport)
+#else
+#define REQUIRE_GPUNETIO_SDK SKIP_TEST() << "This test requires CUDA, IBVerbs, and MSCCLPP_GPUNETIO_SDK=ON"
+#endif
+
 class MultiProcessTestEnv : public ::mscclpp::test::Environment {
  public:
   MultiProcessTestEnv(int argc, const char** argv);
@@ -141,6 +173,7 @@ template <class T>
 using DeviceHandle = mscclpp::DeviceHandle<T>;
 
 using IbMode = mscclpp::EndpointConfig::Ib::Mode;
+using ReceiveVisibility = mscclpp::ReceiveVisibility;
 using Concurrency = mscclpp::PortChannelDeviceHandle<>::Concurrency;
 using TestPortChannel = mscclpp::PortChannel;
 
@@ -170,6 +203,7 @@ class PortChannelOneToOneTest : public CommunicatorTestBase {
     IbMode ibMode;
     // Concurrency scope of callers accessing device-mode queue pairs.
     Concurrency concurrency = Concurrency::Exclusive;
+    ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit;
   };
 
   void SetUp() override;
@@ -177,15 +211,20 @@ class PortChannelOneToOneTest : public CommunicatorTestBase {
 
   void setupMeshConnections(std::vector<TestPortChannel>& portChannels, bool useIPC, bool useIb, bool useEthernet,
                             void* sendBuff, size_t sendBuffBytes, void* recvBuff = nullptr, size_t recvBuffBytes = 0,
-                            IbMode ibMode = IbMode::Default);
-  void testPingPong(PingPongTestParams params);
+                            IbMode ibMode = IbMode::Default,
+                            ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit);
+  void testPingPong(PingPongTestParams params, int nTries = 1000, bool smallOnly = false);
   void testPingPongPerf(PingPongTestParams params);
   void testPacketPingPong(bool useIbOnly, IbMode ibMode = IbMode::Default,
-                          Concurrency concurrency = Concurrency::Exclusive);
+                          Concurrency concurrency = Concurrency::Exclusive,
+                          ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit);
   void testPacketPingPongPerf(bool useIbOnly, IbMode ibMode = IbMode::Default,
-                              Concurrency concurrency = Concurrency::Exclusive);
+                              Concurrency concurrency = Concurrency::Exclusive,
+                              ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit);
   void testAccumulate(bool useIPC, bool useIb, bool useEthernet, IbMode ibMode = IbMode::Default,
                       Concurrency concurrency = Concurrency::Exclusive);
+  void testImmediateAccumulate(ReceiveVisibility receiveVisibility);
+  void testImmediateAccumulatePerf(bool pingPong);
   void testAccumulateRejected(mscclpp::Transport transport, IbMode ibMode, int tag, const char* backendMessage,
                               bool checkHugeOffset);
   void testBandwidth(PingPongTestParams params);
@@ -193,11 +232,12 @@ class PortChannelOneToOneTest : public CommunicatorTestBase {
                             std::vector<std::shared_ptr<int>>& sendBuffs,
                             std::vector<mscclpp::RegisteredMemory>& localMems,
                             std::vector<mscclpp::RegisteredMemory>& remoteMems,
-                            std::vector<TestPortChannel>& portChannels);
+                            std::vector<TestPortChannel>& portChannels,
+                            ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit);
   void testMultiQpBandwidth(IbMode ibMode, int numQps, Concurrency concurrency = Concurrency::Exclusive,
-                            int threadsPerQp = 1);
+                            int threadsPerQp = 1, ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit);
   void testMultiQpFlushStress(IbMode ibMode, int numQps, Concurrency concurrency = Concurrency::Exclusive,
-                              int threadsPerQp = 1);
+                              int threadsPerQp = 1, ReceiveVisibility receiveVisibility = ReceiveVisibility::Explicit);
   void testSameChanConcurrentFlush(IbMode ibMode, Concurrency concurrency = Concurrency::Device);
 
   std::shared_ptr<mscclpp::ProxyService> proxyService;

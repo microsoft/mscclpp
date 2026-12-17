@@ -105,12 +105,18 @@ Owner exerciseOwnerMoves(Owner source) {
 // Metadata-only connection. Counters use real GPU allocations; no transport success is simulated.
 class MetadataConnection : public mscclpp::BaseConnection {
  public:
-  MetadataConnection(std::shared_ptr<mscclpp::Context> context, const mscclpp::Endpoint& endpoint, bool device)
-      : BaseConnection(std::move(context), endpoint), device_(device) {}
+  MetadataConnection(std::shared_ptr<mscclpp::Context> context, const mscclpp::Endpoint& endpoint, bool device,
+                     bool immediate = false)
+      : BaseConnection(std::move(context), endpoint), device_(device), immediate_(immediate) {}
   bool isDeviceBackend() const override { return device_; }
+  bool isImmediateBackend() const override { return immediate_; }
+  mscclpp::detail::GpuNetIoImmediateDeviceHandle getImmediateBackendInfo() const override {
+    if (!immediate_) fail();
+    return {};
+  }
   mscclpp::DeviceMemoryHandle getDeviceMemoryInfo(const mscclpp::RegisteredMemory& memory) const override {
     BaseConnection::getImpl(memory);  // Exercise the real empty-registration check.
-    return {0x1000, 17};
+    return {0x1000, 17, 0};
   }
   mscclpp::Transport transport() const override { return mscclpp::Transport::Ethernet; }
   mscclpp::Transport remoteTransport() const override { return transport(); }
@@ -124,6 +130,7 @@ class MetadataConnection : public mscclpp::BaseConnection {
     THROW(mscclpp::CONN, mscclpp::Error, mscclpp::ErrorCode::InvalidUsage, "metadata-only connection");
   }
   bool device_;
+  bool immediate_;
 };
 }  // namespace
 
@@ -133,13 +140,14 @@ class SemaphoreValidationTest : public mscclpp::test::TestCase {
     MSCCLPP_CUDATHROW(cudaSetDevice(0));
     context = mscclpp::Context::create();
   }
-  mscclpp::Semaphore makeSemaphore(mscclpp::Device device, bool deviceMode) {
+  mscclpp::Semaphore makeSemaphore(mscclpp::Device device, bool deviceMode, bool immediateMode = false) {
     mscclpp::EndpointConfig config;
     config.transport = mscclpp::Transport::Unknown;
     config.device = device;
     auto endpoint = context->createEndpoint(config);
     mscclpp::Connection connection;
-    mscclpp::BaseConnection::getImpl(connection) = std::make_shared<MetadataConnection>(context, endpoint, deviceMode);
+    mscclpp::BaseConnection::getImpl(connection) =
+        std::make_shared<MetadataConnection>(context, endpoint, deviceMode, immediateMode);
     mscclpp::SemaphoreStub stub(connection);
     return mscclpp::Semaphore(stub, stub);
   }
@@ -299,4 +307,26 @@ TEST(SemaphoreValidationTest, EndpointAllocationRestoresCaller) {
   MSCCLPP_CUTHROW(cuPointerGetAttribute(&allocated, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
                                         reinterpret_cast<CUdeviceptr>(port.deviceHandle().expectedInboundToken)));
   EXPECT_EQ(allocated, 0);
+}
+
+TEST(SemaphoreValidationTest, DeviceNoAtomicRejectsLegacySemaphoreHandles) {
+  auto rawImmediate = makeSemaphore({mscclpp::DeviceType::GPU, 0}, /*deviceMode=*/true, /*immediateMode=*/true);
+  EXPECT_TRUE(rejectsInvalidUsage([&] { mscclpp::Host2DeviceSemaphore invalid(rawImmediate); }));
+  EXPECT_TRUE(rejectsInvalidUsage([&] { mscclpp::MemoryDevice2DeviceSemaphore invalid(rawImmediate); }));
+  auto owner = std::make_shared<PortSemaphore>(rawImmediate);
+  EXPECT_TRUE(rejectsInvalidUsage([&] { owner->deviceHandle(); }));
+  Base base(owner);
+  EXPECT_TRUE(mscclpp::detail::immediateHandle(base.deviceHandle<Backend::DeviceNoAtomic>()).counters != nullptr);
+  EXPECT_TRUE(rejectsInvalidUsage([&] { base.deviceHandle<Backend::Device>(); }));
+  EXPECT_TRUE(rejectsInvalidUsage([&] { base.deviceHandle<Backend::Host>(); }));
+  Channel channel(owner, rawImmediate.remoteMemory(), rawImmediate.localMemory());
+  EXPECT_TRUE(mscclpp::detail::immediateHandle(channel.deviceHandle<Backend::DeviceNoAtomic>()).counters != nullptr);
+  EXPECT_TRUE(rejectsInvalidUsage([&] { channel.deviceHandle<Backend::Device>(); }));
+  EXPECT_TRUE(rejectsInvalidUsage([&] { channel.deviceHandle<Backend::Host>(); }));
+  auto movedOwner = std::move(*owner);
+  EXPECT_TRUE(rejectsInvalidUsage([&] { Base invalid(owner); }));
+  EXPECT_TRUE(rejectsInvalidUsage([&] { base.deviceHandle<Backend::DeviceNoAtomic>(); }));
+  EXPECT_TRUE(rejectsInvalidUsage([&] { channel.deviceHandle<Backend::DeviceNoAtomic>(); }));
+  Base movedBase(std::make_shared<PortSemaphore>(std::move(movedOwner)));
+  EXPECT_TRUE(mscclpp::detail::immediateHandle(movedBase.deviceHandle<Backend::DeviceNoAtomic>()).counters != nullptr);
 }

@@ -6,14 +6,16 @@
 
 #include "fifo_device.hpp"
 #include "gpunetio_device.hpp"
+#include "gpunetio_immediate_device.hpp"
 #include "semaphore_device.hpp"
 
 namespace mscclpp {
 
 /// Backend that services a PortChannel's device-side operations.
 enum class PortChannelBackend : uint8_t {
-  Host = 0,    ///< The device pushes triggers to a FIFO that a host proxy thread consumes.
-  Device = 1,  ///< The device posts RDMA work requests to the connection's queue pair directly.
+  Host = 0,            ///< The device pushes triggers to a FIFO that a host proxy thread consumes.
+  Device = 1,          ///< The device posts RDMA work requests to the connection's queue pair directly.
+  DeviceNoAtomic = 2,  ///< SDK GPU-initiated WRITE_WITH_IMM with a single exclusive owner per QP.
 };
 
 /// Numeric ID of Semaphore. ProxyService has an internal array indexed by these handles mapping to the
@@ -623,6 +625,381 @@ struct PortChannelDeviceHandle<PortChannelBackend::Device>
         dstMemory_, dstOffset, srcMemory_, srcOffset, size, dstMemory_, accOffset, value, slotIdx);
   }
 #endif  // defined(MSCCLPP_DEVICE_COMPILE)
+};
+
+struct BasePortChannel;
+
+namespace detail {
+template <typename Handle>
+MSCCLPP_HOST_DEVICE_INLINE GpuNetIoImmediateDeviceHandle& immediateHandle(Handle& handle);
+template <typename Handle>
+MSCCLPP_HOST_DEVICE_INLINE const GpuNetIoImmediateDeviceHandle& immediateHandle(const Handle& handle);
+}  // namespace detail
+
+/// Device-backend base handle without NIC atomics. Concurrent QP ownership is unsupported.
+template <>
+struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
+  /// Caller concurrency scope; only Exclusive is supported.
+  using Concurrency = BasePortChannelDeviceHandle<PortChannelBackend::Host>::Concurrency;
+
+  /// Default constructor producing an unassigned handle.
+  MSCCLPP_HOST_DEVICE_INLINE BasePortChannelDeviceHandle() = default;
+
+  /// Returns an opaque identifier for this channel's receive-visibility consistency domain,
+  /// or `nullptr` if receive visibility is implicit and requires no explicit `DUMP`.
+  /// Coalescing `completeReceiveVisibility()` across channels sharing a domain is supported
+  /// within a single CTA (threads synchronized via `__syncwarp()` or `__syncthreads()`);
+  /// consumers in other CTAs/SMs must perform their own system-scope acquire before reading payloads.
+  /// @return Opaque consistency-domain pointer, or `nullptr` under `ReceiveVisibility::Implicit`.
+  MSCCLPP_HOST_DEVICE_INLINE const void* consistencyDomain() const {
+    return immediate_.implicitVisibility ? nullptr : immediate_.consistencyQp;
+  }
+
+#if defined(MSCCLPP_DEVICE_COMPILE)
+  /// Put bytes between arbitrary registered memory handles without signaling.
+  /// Transfers must fit in a single work request (up to 1 GiB).
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dst The destination memory region.
+  /// @param dstOffset The offset into the destination memory region.
+  /// @param src The source memory region.
+  /// @param srcOffset The offset into the source memory region.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void put(const DeviceMemoryHandle& dst, uint64_t dstOffset, const DeviceMemoryHandle& src,
+                                 uint64_t srcOffset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    immediate_.write<Mode>(dst, dstOffset, src, srcOffset, size, false);
+  }
+  /// Put bytes between arbitrary registered memory handles at a common offset without signaling.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dst The destination memory region.
+  /// @param src The source memory region.
+  /// @param offset The common offset into the destination and source memory regions.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void put(const DeviceMemoryHandle& dst, const DeviceMemoryHandle& src, uint64_t offset,
+                                 uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    put<Mode>(dst, offset, src, offset, size);
+  }
+  /// Put bytes between arbitrary registered memory handles and send an ordered peer notification.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dst The destination memory region.
+  /// @param dstOffset The offset into the destination memory region.
+  /// @param src The source memory region.
+  /// @param srcOffset The offset into the source memory region.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignal(const DeviceMemoryHandle& dst, uint64_t dstOffset,
+                                           const DeviceMemoryHandle& src, uint64_t srcOffset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    immediate_.write<Mode>(dst, dstOffset, src, srcOffset, size, true);
+  }
+  /// Put bytes at a common offset and send an ordered peer notification.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dst The destination memory region.
+  /// @param src The source memory region.
+  /// @param offset The common offset into the destination and source memory regions.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignal(const DeviceMemoryHandle& dst, const DeviceMemoryHandle& src,
+                                           uint64_t offset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    putWithSignal<Mode>(dst, offset, src, offset, size);
+  }
+  /// Put bytes, send an ordered peer notification, and wait for strict local send completion.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dst The destination memory region.
+  /// @param dstOffset The offset into the destination memory region.
+  /// @param src The source memory region.
+  /// @param srcOffset The offset into the source memory region.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignalAndFlush(const DeviceMemoryHandle& dst, uint64_t dstOffset,
+                                                   const DeviceMemoryHandle& src, uint64_t srcOffset, uint64_t size,
+                                                   int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    immediate_.writeAndFlush<Mode>(dst, dstOffset, src, srcOffset, size, true, maxSpinCount);
+  }
+  /// Put bytes at a common offset, signal, and wait for strict local send completion.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dst The destination memory region.
+  /// @param src The source memory region.
+  /// @param offset The common offset into the destination and source memory regions.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignalAndFlush(const DeviceMemoryHandle& dst, const DeviceMemoryHandle& src,
+                                                   uint64_t offset, uint64_t size, int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    putWithSignalAndFlush<Mode>(dst, offset, src, offset, size, maxSpinCount);
+  }
+  /// Send a signal without a payload.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void signal() {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    immediate_.write<Mode>(immediate_.remoteControl, 0, immediate_.scratch, 0, 0, true);
+  }
+  /// Wait for strict local completion of all posted sends.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void flush(int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    immediate_.flush<Mode>(maxSpinCount);
+  }
+  /// Progress one receive completion without consuming a semaphore notification.
+  /// Accumulation requires the receiving QP owner to call progress(), poll() or wait().
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  /// @return true if a receive completion was processed.
+  MSCCLPP_DEVICE_INLINE bool progress(int64_t maxSpinCount = 100000000) { return immediate_.progress(maxSpinCount); }
+  /// Add a signed delta modulo 2^64 to an aligned remote word using receiver-local GPU atomics.
+  /// General and compact commands share a bounded credit window with cumulative peer acknowledgments.
+  /// Local flush() alone does not establish peer application. Keep both QP owners progressing.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dst The destination memory region.
+  /// @param dstOffset The 8-byte-aligned offset into the destination memory region.
+  /// @param value The signed 64-bit delta to add.
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void accumulate(const DeviceMemoryHandle& dst, uint64_t dstOffset, int64_t value,
+                                        int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    detail::immediateRequire((dst.addr + dstOffset) % sizeof(uint64_t) == 0,
+                             "Immediate accumulation destination alignment error");
+    immediate_.reserveAccumulate(maxSpinCount);
+    immediate_.submitCommand<Mode>(dst, dstOffset, value, maxSpinCount);
+  }
+  /// Put bytes between registered memory handles followed by a receiver-applied addition.
+  /// The receiver establishes payload visibility before release-publishing the addition.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dst The destination memory region.
+  /// @param dstOffset The offset into the destination memory region.
+  /// @param src The source memory region.
+  /// @param srcOffset The offset into the source memory region.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  /// @param acc The memory region of the accumulated word.
+  /// @param accOffset The 8-byte-aligned offset of the accumulated word in `acc`.
+  /// @param value The signed 64-bit delta to add.
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithAccumulate(const DeviceMemoryHandle& dst, uint64_t dstOffset,
+                                               const DeviceMemoryHandle& src, uint64_t srcOffset, uint64_t size,
+                                               const DeviceMemoryHandle& acc, uint64_t accOffset, int64_t value,
+                                               int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    detail::immediateRequire((acc.addr + accOffset) % sizeof(uint64_t) == 0,
+                             "Immediate accumulation destination alignment error");
+    immediate_.reserveAccumulate(maxSpinCount);
+    if (immediate_.useCompact(acc, accOffset, value)) {
+      immediate_.submitCompact<Mode>(dst, dstOffset, src, srcOffset, size, maxSpinCount);
+    } else {
+      put<Mode>(dst, dstOffset, src, srcOffset, size);
+      immediate_.submitCommand<Mode>(acc, accOffset, value, maxSpinCount);
+    }
+  }
+  /// Wait for peer application of posted accumulations, then drain local sends.
+  /// Unlike flush(), this requires continued progress by the peer's QP owner.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void flushAccumulates(int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    immediate_.flushAccumulates<Mode>(maxSpinCount);
+  }
+  /// Consume one validated peer notification, if available.
+  /// @return true if a peer notification was consumed.
+  MSCCLPP_DEVICE_INLINE bool poll() { return immediate_.poll(); }
+  /// Wait for a validated peer notification and payload visibility.
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  MSCCLPP_DEVICE_INLINE void wait(int64_t maxSpinCount = 100000000) { immediate_.wait(maxSpinCount); }
+  /// Wait for a validated peer notification without flushing payload visibility.
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  /// @return true if the caller must invoke completeReceiveVisibility() before reading received payloads.
+  MSCCLPP_DEVICE_INLINE bool waitWithoutFlush(int64_t maxSpinCount = 100000000) {
+    return immediate_.waitWithoutFlush(maxSpinCount);
+  }
+  /// Flush receive DMA visibility for payloads whose notifications were consumed with waitWithoutFlush().
+  /// Coalesced calls across channels sharing a consistencyDomain() are valid within a single CTA.
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  MSCCLPP_DEVICE_INLINE void completeReceiveVisibility(int64_t maxSpinCount = 100000000) {
+    immediate_.completeReceiveVisibility(maxSpinCount);
+  }
+#endif
+
+ private:
+  detail::GpuNetIoImmediateDeviceHandle immediate_{};
+
+  friend struct BasePortChannel;
+  friend struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>;
+  template <typename Handle>
+  friend MSCCLPP_HOST_DEVICE_INLINE detail::GpuNetIoImmediateDeviceHandle& detail::immediateHandle(Handle& handle);
+  template <typename Handle>
+  friend MSCCLPP_HOST_DEVICE_INLINE const detail::GpuNetIoImmediateDeviceHandle& detail::immediateHandle(
+      const Handle& handle);
+
+  MSCCLPP_HOST_DEVICE_INLINE explicit BasePortChannelDeviceHandle(detail::GpuNetIoImmediateDeviceHandle immediate)
+      : immediate_(immediate) {}
+};
+
+namespace detail {
+template <typename Handle>
+MSCCLPP_HOST_DEVICE_INLINE GpuNetIoImmediateDeviceHandle& immediateHandle(Handle& handle) {
+  return handle.immediate_;
+}
+template <typename Handle>
+MSCCLPP_HOST_DEVICE_INLINE const GpuNetIoImmediateDeviceHandle& immediateHandle(const Handle& handle) {
+  return handle.immediate_;
+}
+}  // namespace detail
+
+/// Atomic-free channel handle with registered-memory bindings.
+template <>
+struct PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>
+    : BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
+  DeviceMemoryHandle dstMemory_{};  ///< Bound remote region.
+  DeviceMemoryHandle srcMemory_{};  ///< Bound local region.
+  uint64_t dstBytes_ = 0;           ///< Destination capacity in bytes.
+  uint64_t srcBytes_ = 0;           ///< Source capacity in bytes.
+
+  /// Default constructor producing an unassigned handle.
+  MSCCLPP_HOST_DEVICE_INLINE PortChannelDeviceHandle() = default;
+  /// Construct a bound handle from a base handle and registered-memory metadata.
+  /// @param base The base atomic-free channel handle.
+  /// @param dstMemory The bound remote destination memory handle.
+  /// @param srcMemory The bound local source memory handle.
+  /// @param dstBytes The destination capacity in bytes.
+  /// @param srcBytes The source capacity in bytes.
+  MSCCLPP_HOST_DEVICE_INLINE PortChannelDeviceHandle(
+      BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> base, DeviceMemoryHandle dstMemory,
+      DeviceMemoryHandle srcMemory, uint64_t dstBytes, uint64_t srcBytes)
+      : BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>(base),
+        dstMemory_(dstMemory),
+        srcMemory_(srcMemory),
+        dstBytes_(dstBytes),
+        srcBytes_(srcBytes) {}
+
+#if defined(MSCCLPP_DEVICE_COMPILE)
+  using BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::put;
+  using BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::putWithSignal;
+  using BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::putWithSignalAndFlush;
+  using BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::accumulate;
+  using BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>::putWithAccumulate;
+  /// Put bytes without signaling. Offsets and byte counts need not be word aligned; transfers must be <= 1 GiB.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dstOffset The offset into the destination memory region.
+  /// @param srcOffset The offset into the source memory region.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void put(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    validate(dstOffset, srcOffset, size);
+    immediate_.write<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, false);
+  }
+  /// Put bytes at the same offset in each region.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param offset The common offset into the destination and source memory regions.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void put(uint64_t offset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    put<Mode>(offset, offset, size);
+  }
+  /// Put bytes and send an ordered peer notification.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dstOffset The offset into the destination memory region.
+  /// @param srcOffset The offset into the source memory region.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignal(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    validate(dstOffset, srcOffset, size);
+    immediate_.write<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, true);
+  }
+  /// Put and signal using the same offset in each region.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param offset The common offset into the destination and source memory regions.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignal(uint64_t offset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    putWithSignal<Mode>(offset, offset, size);
+  }
+  /// Put, signal and wait for strict local send completion.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dstOffset The offset into the destination memory region.
+  /// @param srcOffset The offset into the source memory region.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignalAndFlush(uint64_t dstOffset, uint64_t srcOffset, uint64_t size,
+                                                   int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    validate(dstOffset, srcOffset, size);
+    immediate_.writeAndFlush<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, true, maxSpinCount);
+  }
+  /// Put, signal and flush using the same offset in each region.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param offset The common offset into the destination and source memory regions.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithSignalAndFlush(uint64_t offset, uint64_t size) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    putWithSignalAndFlush<Mode>(offset, offset, size);
+  }
+  /// Add a signed delta modulo 2^64 to an aligned remote word using receiver-local GPU atomics.
+  /// General and compact commands share a bounded credit window with cumulative peer acknowledgments.
+  /// Local flush() alone does not establish peer application. Keep both QP owners progressing.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dstOffset The 8-byte-aligned offset into the destination memory region.
+  /// @param value The signed 64-bit delta to add.
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void accumulate(uint64_t dstOffset, int64_t value, int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    validateAccumulate(dstOffset);
+    immediate_.reserveAccumulate(maxSpinCount);
+    immediate_.submitCommand<Mode>(dstMemory_, dstOffset, value, maxSpinCount);
+  }
+  /// Put bytes followed by a receiver-applied addition to the bound destination region.
+  /// The receiver establishes payload visibility before release-publishing the addition.
+  /// @tparam Mode Caller concurrency scope (must be Concurrency::Exclusive).
+  /// @param dstOffset The offset into the destination memory region.
+  /// @param srcOffset The offset into the source memory region.
+  /// @param size The size of the transfer in bytes (up to 1 GiB).
+  /// @param accOffset The 8-byte-aligned destination offset for the accumulation.
+  /// @param value The signed 64-bit delta to add.
+  /// @param maxSpinCount Maximum spin iterations before trapping; negative disables timeout.
+  template <Concurrency Mode = Concurrency::Exclusive>
+  MSCCLPP_DEVICE_INLINE void putWithAccumulate(uint64_t dstOffset, uint64_t srcOffset, uint64_t size,
+                                               uint64_t accOffset, int64_t value, int64_t maxSpinCount = 100000000) {
+    static_assert(Mode == Concurrency::Exclusive, "DeviceNoAtomic requires Concurrency::Exclusive");
+    validate(dstOffset, srcOffset, size);
+    validateAccumulate(accOffset);
+    immediate_.reserveAccumulate(maxSpinCount);
+    if (immediate_.useCompact(dstMemory_, accOffset, value)) {
+      immediate_.submitCompact<Mode>(dstMemory_, dstOffset, srcMemory_, srcOffset, size, maxSpinCount);
+    } else {
+      put<Mode>(dstOffset, srcOffset, size);
+      immediate_.submitCommand<Mode>(dstMemory_, accOffset, value, maxSpinCount);
+    }
+  }
+
+ private:
+  MSCCLPP_DEVICE_INLINE void validateAccumulate(uint64_t offset) {
+    detail::immediateRequire(offset <= dstBytes_ && sizeof(uint64_t) <= dstBytes_ - offset &&
+                                 (dstMemory_.addr + offset) % sizeof(uint64_t) == 0,
+                             "Immediate accumulation destination bounds/alignment error");
+  }
+
+  MSCCLPP_DEVICE_INLINE void validate(uint64_t dstOffset, uint64_t srcOffset, uint64_t size) {
+    detail::immediateRequire(dstOffset <= dstBytes_ && size <= dstBytes_ - dstOffset && srcOffset <= srcBytes_ &&
+                                 size <= srcBytes_ - srcOffset,
+                             "Immediate WRITE out of bounds");
+  }
+#endif
 };
 
 }  // namespace mscclpp

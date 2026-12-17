@@ -127,7 +127,7 @@ struct BasePortChannel {
   BasePortChannel(SemaphoreId semaphoreId, std::shared_ptr<Host2DeviceSemaphore> semaphore,
                   std::shared_ptr<Proxy> proxy);
 
-  /// Constructor for a channel in device mode (PortChannelBackend::Device).
+  /// Constructor for a channel in device mode (PortChannelBackend::Device or PortChannelBackend::DeviceNoAtomic).
   /// @param semaphore The semaphore of a PortChannel device-mode connection.
   /// @throws Error with InvalidUsage if semaphore is null or moved from.
   explicit BasePortChannel(std::shared_ptr<PortDevice2DeviceSemaphore> semaphore);
@@ -155,17 +155,21 @@ struct BasePortChannel {
   BasePortChannel& operator=(BasePortChannel&& other) noexcept = default;
 
   /// Device-side handle for BasePortChannel.
-  /// @tparam Backend PortChannelBackend::Host or PortChannelBackend::Device.
+  /// @tparam Backend PortChannelBackend::Host, PortChannelBackend::Device, or PortChannelBackend::DeviceNoAtomic.
   template <PortChannelBackend Backend>
   using DeviceHandle = BasePortChannelDeviceHandle<Backend>;
 
   /// Returns the device-side handle for the explicitly selected Backend.
   /// Keep the channel and application buffers alive while using the returned handle.
+  /// For PortChannelBackend::DeviceNoAtomic, any RegisteredMemory targeted by remote software
+  /// accumulate() or putWithAccumulate() must be registered before calling deviceHandle(), as live
+  /// GPU memory regions are snapshotted at handle extraction time.
   /// @return The device-side handle.
   /// @throws Error with InvalidUsage for unassigned, mismatched or moved semaphore state.
   template <PortChannelBackend Backend>
   DeviceHandle<Backend> deviceHandle() const
-    requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device);
+    requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device ||
+             Backend == PortChannelBackend::DeviceNoAtomic);
 };
 
 /// Port channel.
@@ -197,7 +201,7 @@ struct PortChannel : public BasePortChannel {
   PortChannel(SemaphoreId semaphoreId, std::shared_ptr<Host2DeviceSemaphore> semaphore, std::shared_ptr<Proxy> proxy,
               MemoryId dst, MemoryId src);
 
-  /// Constructor for a channel in device mode (PortChannelBackend::Device).
+  /// Constructor for a channel in device mode (PortChannelBackend::Device or PortChannelBackend::DeviceNoAtomic).
   /// See BasePortChannel for semaphore requirements.
   /// @param semaphore The semaphore of a PortChannel device-mode connection.
   /// @param dst The destination registered memory.
@@ -230,7 +234,7 @@ struct PortChannel : public BasePortChannel {
   PortChannel& operator=(PortChannel&& other) noexcept = default;
 
   /// Device-side handle for PortChannel.
-  /// @tparam Backend PortChannelBackend::Host or PortChannelBackend::Device.
+  /// @tparam Backend PortChannelBackend::Host, PortChannelBackend::Device, or PortChannelBackend::DeviceNoAtomic.
   template <PortChannelBackend Backend>
   using DeviceHandle = PortChannelDeviceHandle<Backend>;
 
@@ -242,7 +246,8 @@ struct PortChannel : public BasePortChannel {
   /// or unassigned, mismatched or moved semaphore state.
   template <PortChannelBackend Backend>
   DeviceHandle<Backend> deviceHandle() const
-    requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device);
+    requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device ||
+             Backend == PortChannelBackend::DeviceNoAtomic);
 };
 
 /// @deprecated Use BasePortChannel instead.

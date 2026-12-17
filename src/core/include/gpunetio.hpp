@@ -4,6 +4,7 @@
 #ifndef MSCCLPP_GPUNETIO_HPP_
 #define MSCCLPP_GPUNETIO_HPP_
 
+#include <atomic>
 #include <memory>
 #include <mscclpp/core.hpp>
 #include <mscclpp/semaphore.hpp>
@@ -14,8 +15,11 @@
 #include "connection.hpp"
 #include "context.hpp"
 #include "ib.hpp"
+#if defined(MSCCLPP_GPUNETIO_SDK)
+#include "sdk_queue_pair.hpp"
+#endif
 
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
 extern "C" {
 #include "host/doca_gpunetio.h"
 #include "host/doca_gpunetio_high_level.h"
@@ -31,7 +35,7 @@ struct GpuNetIoDevice {
   explicit GpuNetIoDevice(IbCtx& ibCtx);
   ~GpuNetIoDevice();
 
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
   doca_gpu_t* gpu(int gpuId);
 
   std::mutex mutex_;
@@ -56,13 +60,20 @@ class GpuNetIoQp {
 
   /// The GPU-resident QP (`doca_gpu_dev_verbs_qp*`) used by device code.
   void* deviceQp() const { return deviceQp_; }
+  void* consistencyQp() const { return consistencyQp_; }
+  detail::ImmediateConsistencyState* consistencyState() const { return consistencyState_; }
 
  private:
   GpuNetIoDevice* device_ = nullptr;
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  std::unique_ptr<detail::SdkQueuePair> sdkQp_;
+  std::shared_ptr<void> sdkConsistencyQp_;
+#elif defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
   doca_gpu_verbs_qp_hl* qp_ = nullptr;
 #endif
   void* deviceQp_ = nullptr;
+  void* consistencyQp_ = nullptr;
+  detail::ImmediateConsistencyState* consistencyState_ = nullptr;
   int gpuId_ = 0;
   int port_ = 0;
   int gidIndex_ = 0;
@@ -81,6 +92,9 @@ class GpuNetIoConnection : public BaseConnection {
   Transport remoteTransport() const override { return remoteTransport_; }
 
   bool isDeviceBackend() const override { return true; }
+  bool isImmediateBackend() const override { return immediate_; }
+  void bindDeviceSemaphore() override;
+  detail::GpuNetIoImmediateDeviceHandle getImmediateBackendInfo() const override;
 
   DeviceBackendHandle getDeviceBackendInfo() const override;
 
@@ -98,6 +112,18 @@ class GpuNetIoConnection : public BaseConnection {
   std::shared_ptr<GpuNetIoQp> qp_;
   std::shared_ptr<uint64_t> atomicFetchBuff_;
   RegisteredMemory atomicFetchMem_;
+  bool immediate_ = false;
+  bool implicitVisibility_ = false;
+  std::atomic<bool> semaphoreBound_{false};
+#if defined(MSCCLPP_GPUNETIO_SDK)
+  struct ImmediateRegistry {
+    std::vector<detail::ImmediateRegion> regions;
+    std::shared_ptr<detail::ImmediateRegion> deviceRegions;
+  };
+  mutable std::mutex immediateRegistryMutex_;
+  // Device handles borrow these immutable GPU region tables without pinning IbMemory lifetimes.
+  mutable std::vector<ImmediateRegistry> immediateRegistries_;
+#endif
 };
 
 }  // namespace mscclpp
