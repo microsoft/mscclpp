@@ -98,7 +98,9 @@ void register_megamoe(nb::module_& m) {
       .def_rw("activation_dtype", &Config::activationDtype)
       .def_rw("activation_scale", &Config::activationScale)
       .def_rw("combine_route_weights", &Config::combineRouteWeights)
-      .def_rw("compute_only", &Config::computeOnly);
+      .def_rw("compute_only", &Config::computeOnly)
+      .def_rw("swiglu_bf16_round", &Config::swigluBf16Round)
+      .def_rw("mxfp8_fast_math", &Config::mxfp8FastMath);
   nb::class_<MegaMoeContext>(m, "CppMegaMoeContext")
       .def_static(
           "create",

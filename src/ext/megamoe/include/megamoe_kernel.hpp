@@ -46,6 +46,8 @@ struct Config {
   float activationScale = 1.0f;
   bool combineRouteWeights = false;
   bool computeOnly = false;
+  bool swigluBf16Round = false;
+  bool mxfp8FastMath = false;
 };
 
 struct SymmetricLayout {

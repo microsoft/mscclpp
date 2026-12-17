@@ -85,7 +85,9 @@ MegaMoeJitConfigV1 jitConfig(const Config& c) {
                             static_cast<int32_t>(c.activationDtype),
                             c.activationScale,
                             int32_t(c.combineRouteWeights),
-                            int32_t(c.computeOnly)};
+                            int32_t(c.computeOnly),
+                            int32_t(c.swigluBf16Round),
+                            int32_t(c.mxfp8FastMath)};
 }
 
 MegaMoeJitWeightsV1 jitWeights(const Weights& weights) {
@@ -235,7 +237,7 @@ size_t product(std::initializer_list<size_t> factors) {
 }
 
 struct RankInfo {
-  std::array<int, 11> config;
+  std::array<int, 13> config;
   std::array<int, 23> specialization;
   char kernelId[MSCCLPP_MEGAMOE_JIT_ID_CAPACITY]{};
   size_t symmetricBytes = 0;
@@ -259,7 +261,9 @@ RankInfo rankInfo(const Config& c, int device) {
                  int(c.weightDtype),
                  int(c.activationDtype),
                  int(c.combineRouteWeights),
-                 int(c.computeOnly)};
+                 int(c.computeOnly),
+                 int(c.swigluBf16Round),
+                 int(c.mxfp8FastMath)};
   info.gateUpClamp = c.gateUpClamp;
   if (c.worldSize == 1) return info;
   if (nvmlInit_v2() != NVML_SUCCESS)
