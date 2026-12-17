@@ -388,7 +388,17 @@ MSCCLPP_DEVICE_INLINE void combineGatewayToken(void* dst, const void* expertOutp
       if (localVecIdx < activeVecCount) {
         const int globalVecIdx = baseVec + localVecIdx;
         if (bf16InterDomain) {
-          static_cast<mscclpp::bf16x8*>(dst)[globalVecIdx] = mscclpp::to<mscclpp::bf16x8>(tokenSum[stepIdx]);
+          const mscclpp::bf16x8 packed = mscclpp::to<mscclpp::bf16x8>(tokenSum[stepIdx]);
+#if defined(MSCCLPP_DEVICE_CUDA)
+          const uint4 raw = *reinterpret_cast<const uint4*>(&packed);
+          asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+                       :
+                       : "l"(static_cast<mscclpp::bf16x8*>(dst) + globalVecIdx), "r"(raw.x), "r"(raw.y), "r"(raw.z),
+                         "r"(raw.w)
+                       : "memory");
+#else
+          static_cast<mscclpp::bf16x8*>(dst)[globalVecIdx] = packed;
+#endif
         } else {
           static_cast<mscclpp::f32x8*>(dst)[globalVecIdx] = tokenSum[stepIdx];
         }
