@@ -176,17 +176,11 @@ MSCCLPP_DEVICE_INLINE void issueTma(const CUtensorMap* desc, const uint64_t* bar
   }
 }
 
-MSCCLPP_DEVICE_INLINE void issueBulkLoad1D(const uint64_t* barrier, void* smem, int offsetBytes, const void* globalSrc,
-                                           uint32_t bytes, TmaCacheHint hint) {
+MSCCLPP_DEVICE_INLINE void issueTma(const void* globalSrc, const uint64_t* barrier, void* smem, int offsetBytes,
+                                    uint32_t bytes, TmaCacheHint hint) {
   const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(static_cast<uint8_t*>(smem) + offsetBytes));
   const uint32_t mbar = static_cast<uint32_t>(__cvta_generic_to_shared(barrier));
-  const uint64_t src = reinterpret_cast<uint64_t>(globalSrc);
-  const uint64_t cache = static_cast<uint64_t>(hint);
-  asm volatile(
-      "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n"
-      :
-      : "r"(dst), "l"(src), "r"(bytes), "r"(mbar), "l"(cache)
-      : "memory");
+  scal::cuda::sm100::tma_load_1d_cta(dst, globalSrc, bytes, mbar, static_cast<uint64_t>(hint));
 }
 
 #endif  // defined(__CUDACC__)

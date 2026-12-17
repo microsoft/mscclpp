@@ -165,8 +165,8 @@ struct W8A16MainloopT {
       auto* barrier = pipe.producerGetBarrier(state);
       ++state;
       ready = pipe.producerTryAcquire(state, kTiles <= 1);
-      hal::issueBulkLoad1D(barrier, shared.smem_A, stage * 16384, ptrA, 16384u, hint);
-      hal::issueBulkLoad1D(barrier, shared.smem_scale, stage * 512, ptrS, 512u, hint);
+      hal::issueTma(ptrA, barrier, shared.smem_A, stage * 16384, 16384u, hint);
+      hal::issueTma(ptrS, barrier, shared.smem_scale, stage * 512, 512u, hint);
     }
     return state;
   }
