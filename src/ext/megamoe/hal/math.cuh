@@ -33,7 +33,7 @@ MSCCLPP_DEVICE_INLINE float2 roundToBf16Pair(float2 values) {
   return make_float2(lo, hi);
 }
 
-MSCCLPP_DEVICE_INLINE float rcpApproxNoFtz(float value) {
+MSCCLPP_DEVICE_INLINE float approxReciprocalNoFtz(float value) {
   float out;
   asm("rcp.approx.f32 %0, %1;" : "=f"(out) : "f"(value));
   return out;
@@ -46,7 +46,7 @@ MSCCLPP_DEVICE_INLINE float2 swigluPairBf16Round(float2 gate, float2 up) {
   float2 denominator = make_float2(scal::cuda::sm100::math_ex2_f32_approx(exponent.x),
                                    scal::cuda::sm100::math_ex2_f32_approx(exponent.y));
   denominator = __fadd2_rn(denominator, make_float2(1.0f, 1.0f));
-  float2 sigmoid = make_float2(rcpApproxNoFtz(denominator.x), rcpApproxNoFtz(denominator.y));
+  float2 sigmoid = make_float2(approxReciprocalNoFtz(denominator.x), approxReciprocalNoFtz(denominator.y));
   float2 silu = __fmul2_rn(gate, sigmoid);
   return roundToBf16Pair(__fmul2_rn(up, silu));
 }
