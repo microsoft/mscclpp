@@ -355,8 +355,8 @@ void validateConfig(const Config& c) {
     if (c.worldSize == 1 && c.numExperts == 1 && c.topK == 1)
       throw std::invalid_argument("MegaMoE W4A8 supports routed experts only");
   }
-  if (c.mxfp8FastMath && c.activationDtype != ActivationDtype::Mxfp8)
-    throw std::invalid_argument("MegaMoE mxfp8FastMath requires activationDtype=Mxfp8");
+  if (c.mxfp8QuantFastMath && c.activationDtype != ActivationDtype::Mxfp8)
+    throw std::invalid_argument("MegaMoE mxfp8QuantFastMath requires activationDtype=Mxfp8");
   if (size_t(c.worldSize) * c.maxTokens * c.topK > size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument("MegaMoE routing capacity exceeds 32-bit indexing");
   if (!isLocalExpert(c)) {
@@ -611,7 +611,7 @@ void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, cons
                                            at<uint8_t>(params.local, params.symmetric.quantizedInput),
                                            params.config.activationScale, tokens, params.config.hidden));
     } else {
-      auto quantizeKernel = params.config.mxfp8FastMath ? quantizeInputKernel<true> : quantizeInputKernel<false>;
+      auto quantizeKernel = params.config.mxfp8QuantFastMath ? quantizeInputKernel<true> : quantizeInputKernel<false>;
       MSCCLPP_CUDATHROW(cudaLaunchKernelEx(
           &quantizeLaunch, quantizeKernel, source, at<uint8_t>(params.local, params.symmetric.quantizedInput),
           at<uint8_t>(params.local, params.symmetric.quantizedInputScale), tokens, params.config.hidden));

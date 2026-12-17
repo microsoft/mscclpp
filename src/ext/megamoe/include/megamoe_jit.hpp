@@ -47,7 +47,7 @@ typedef struct MegaMoeJitConfigV1 {
   int32_t combineRouteWeights;
   int32_t computeOnly;
   int32_t swigluBf16Round;
-  int32_t mxfp8FastMath;
+  int32_t mxfp8QuantFastMath;
 } MegaMoeJitConfigV1;
 
 typedef struct MegaMoeJitWeightsV1 {

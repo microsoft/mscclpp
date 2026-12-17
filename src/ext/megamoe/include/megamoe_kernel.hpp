@@ -47,7 +47,7 @@ struct Config {
   bool combineRouteWeights = false;
   bool computeOnly = false;
   bool swigluBf16Round = false;
-  bool mxfp8FastMath = false;
+  bool mxfp8QuantFastMath = false;
 };
 
 struct SymmetricLayout {

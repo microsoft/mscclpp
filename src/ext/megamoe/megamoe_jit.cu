@@ -69,8 +69,8 @@ Config makeConfig(const MegaMoeJitConfigV1* c) {
   if (c->computeOnly != 0 && c->computeOnly != 1) throw std::invalid_argument("Invalid MegaMoE JIT computeOnly flag");
   if (c->swigluBf16Round != 0 && c->swigluBf16Round != 1)
     throw std::invalid_argument("Invalid MegaMoE JIT swigluBf16Round flag");
-  if (c->mxfp8FastMath != 0 && c->mxfp8FastMath != 1)
-    throw std::invalid_argument("Invalid MegaMoE JIT mxfp8FastMath flag");
+  if (c->mxfp8QuantFastMath != 0 && c->mxfp8QuantFastMath != 1)
+    throw std::invalid_argument("Invalid MegaMoE JIT mxfp8QuantFastMath flag");
   return Config{c->rank,
                 c->worldSize,
                 c->maxTokens,
@@ -86,7 +86,7 @@ Config makeConfig(const MegaMoeJitConfigV1* c) {
                 bool(c->combineRouteWeights),
                 bool(c->computeOnly),
                 bool(c->swigluBf16Round),
-                bool(c->mxfp8FastMath)};
+                bool(c->mxfp8QuantFastMath)};
 }
 
 Weights makeWeights(const MegaMoeJitWeightsV1* weights) {

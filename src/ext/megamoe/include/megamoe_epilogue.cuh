@@ -175,7 +175,7 @@ struct Fc1Activation<ActivationDtype::Mxfp8> {
     const float maxAbs = hal::warpSubgroupMaxAbs<ThreadsPerScale>(activated);
     uint8_t scale;
     mscclpp::VectorType<__fp8_e4m3, Activations::Size> quantized;
-    if (params.config.mxfp8FastMath) {
+    if (params.config.mxfp8QuantFastMath) {
       scale = hal::quantizeE8M0Scale<true>(maxAbs);
       quantized = hal::quantizeE4M3<true>(activated, hal::inverseE8M0Scale<true>(scale));
     } else {

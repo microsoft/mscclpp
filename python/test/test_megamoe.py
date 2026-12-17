@@ -72,9 +72,9 @@ def test_config_preserves_positional_gate_clamp():
         {"combine_route_weights": 1},
         {"compute_only": 1},
         {"swiglu_bf16_round": 1},
-        {"mxfp8_fast_math": 1},
-        {"weight_dtype": "mxfp8", "mxfp8_fast_math": True},
-        {"activation_dtype": "fp8_static", "mxfp8_fast_math": True},
+        {"mxfp8_quant_fast_math": 1},
+        {"weight_dtype": "mxfp8", "mxfp8_quant_fast_math": True},
+        {"activation_dtype": "fp8_static", "mxfp8_quant_fast_math": True},
     ],
 )
 def test_config_rejects_invalid(override):
@@ -824,7 +824,7 @@ def test_native_weight_views_in_place_migration_and_cuda_graph(weight_dtype):
     _ = int(slice_ref[:16].sum().item())
 
 
-def test_native_w4a8_swiglu_bf16_round_and_mxfp8_fast_math(tmp_path):
+def test_native_w4a8_swiglu_bf16_round_and_mxfp8_quant_fast_math(tmp_path):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
@@ -860,7 +860,7 @@ def test_native_w4a8_swiglu_bf16_round_and_mxfp8_fast_math(tmp_path):
     ids = torch.tensor([[0, 1]] * 8, dtype=torch.int32, device=device)
     scores = torch.full((8, 2), 0.5, dtype=torch.float32, device=device)
 
-    # 1. Scale-254 +Inf -> NaN (inverse=0) under mxfp8_fast_math=True vs non-NaN under exact.
+    # 1. Scale-254 +Inf -> NaN (inverse=0) under mxfp8_quant_fast_math=True vs non-NaN under exact.
     fc1_unit = torch.zeros((experts, 2 * intermediate, hidden // 2), dtype=torch.uint8, device=device)
     fc1_sunit = torch.full((experts, 2 * intermediate, hidden // 32), 127, dtype=torch.uint8, device=device)
     fc2_unit = torch.zeros((experts, hidden, intermediate // 2), dtype=torch.uint8, device=device)
@@ -869,10 +869,10 @@ def test_native_w4a8_swiglu_bf16_round_and_mxfp8_fast_math(tmp_path):
     fc1_unit[:, intermediate, 0] = 0x02
     fc2_unit[:, 0, 0] = 0x02
     ctx_fast = MegaMoE(
-        make_cfg(swiglu_bf16_round=True, mxfp8_fast_math=True), comm, fc1_unit, fc1_sunit, fc2_unit, fc2_sunit
+        make_cfg(swiglu_bf16_round=True, mxfp8_quant_fast_math=True), comm, fc1_unit, fc1_sunit, fc2_unit, fc2_sunit
     )
     ctx_exact = MegaMoE(
-        make_cfg(swiglu_bf16_round=False, mxfp8_fast_math=False), comm, fc1_unit, fc1_sunit, fc2_unit, fc2_sunit
+        make_cfg(swiglu_bf16_round=False, mxfp8_quant_fast_math=False), comm, fc1_unit, fc1_sunit, fc2_unit, fc2_sunit
     )
     x_inf = torch.zeros((8, hidden), dtype=torch.bfloat16, device=device)
     x_inf[:, 0] = float("inf")
@@ -883,7 +883,7 @@ def test_native_w4a8_swiglu_bf16_round_and_mxfp8_fast_math(tmp_path):
     assert not torch.isnan(out_exact_inf[:, 0]).any()
     del ctx_fast, ctx_exact
 
-    # 2. Subnormal FTZ: 2^-133 is flushed to 0 under mxfp8_fast_math=True while 2^-126 survives.
+    # 2. Subnormal FTZ: 2^-133 is flushed to 0 under mxfp8_quant_fast_math=True while 2^-126 survives.
     fc1_sub = torch.zeros_like(fc1_unit)
     fc1_ssub = torch.full_like(fc1_sunit, 254)
     fc1_sub[:, 0, 0] = 0x02  # gate[0] reads col 0 (2^-133)
@@ -894,10 +894,10 @@ def test_native_w4a8_swiglu_bf16_round_and_mxfp8_fast_math(tmp_path):
     fc2_sub[:, 0, 0] = 0x02
     fc2_sub[:, 1, 0] = 0x20
     ctx_fast = MegaMoE(
-        make_cfg(swiglu_bf16_round=True, mxfp8_fast_math=True), comm, fc1_sub, fc1_ssub, fc2_sub, fc2_sunit
+        make_cfg(swiglu_bf16_round=True, mxfp8_quant_fast_math=True), comm, fc1_sub, fc1_ssub, fc2_sub, fc2_sunit
     )
     ctx_exact = MegaMoE(
-        make_cfg(swiglu_bf16_round=True, mxfp8_fast_math=False), comm, fc1_sub, fc1_ssub, fc2_sub, fc2_sunit
+        make_cfg(swiglu_bf16_round=True, mxfp8_quant_fast_math=False), comm, fc1_sub, fc1_ssub, fc2_sub, fc2_sunit
     )
     x_sub = torch.zeros((8, hidden), dtype=torch.bfloat16, device=device)
     x_sub[:, 0] = 2.0**-133
@@ -914,10 +914,10 @@ def test_native_w4a8_swiglu_bf16_round_and_mxfp8_fast_math(tmp_path):
     fc1_rcp[:, 0, 0] = 0x02  # gate[0] reads col 0 (-88.5)
     fc1_rcp[:, intermediate, 16] = 0x02  # up[0] reads col 32 (2^120)
     ctx_round = MegaMoE(
-        make_cfg(swiglu_bf16_round=True, mxfp8_fast_math=True), comm, fc1_rcp, fc1_sunit, fc2_unit, fc2_sunit
+        make_cfg(swiglu_bf16_round=True, mxfp8_quant_fast_math=True), comm, fc1_rcp, fc1_sunit, fc2_unit, fc2_sunit
     )
     ctx_ftz = MegaMoE(
-        make_cfg(swiglu_bf16_round=False, mxfp8_fast_math=True), comm, fc1_rcp, fc1_sunit, fc2_unit, fc2_sunit
+        make_cfg(swiglu_bf16_round=False, mxfp8_quant_fast_math=True), comm, fc1_rcp, fc1_sunit, fc2_unit, fc2_sunit
     )
     x_rcp = torch.zeros((8, hidden), dtype=torch.bfloat16, device=device)
     x_rcp[:, 0] = -88.5
@@ -930,7 +930,7 @@ def test_native_w4a8_swiglu_bf16_round_and_mxfp8_fast_math(tmp_path):
     del ctx_round, ctx_ftz
 
     # 4. Normal workload + CUDA Graph + JIT module ABI parity with both flags enabled.
-    cfg_jit = make_cfg(swiglu_bf16_round=True, mxfp8_fast_math=True)
+    cfg_jit = make_cfg(swiglu_bf16_round=True, mxfp8_quant_fast_math=True)
     torch.manual_seed(9101)
     weights = _weights(cfg_jit, device)
     x = torch.randn((16, hidden), device=device, dtype=torch.bfloat16).mul_(0.125)

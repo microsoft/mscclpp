@@ -87,7 +87,7 @@ MegaMoeJitConfigV1 jitConfig(const Config& c) {
                             int32_t(c.combineRouteWeights),
                             int32_t(c.computeOnly),
                             int32_t(c.swigluBf16Round),
-                            int32_t(c.mxfp8FastMath)};
+                            int32_t(c.mxfp8QuantFastMath)};
 }
 
 MegaMoeJitWeightsV1 jitWeights(const Weights& weights) {
@@ -263,7 +263,7 @@ RankInfo rankInfo(const Config& c, int device) {
                  int(c.combineRouteWeights),
                  int(c.computeOnly),
                  int(c.swigluBf16Round),
-                 int(c.mxfp8FastMath)};
+                 int(c.mxfp8QuantFastMath)};
   info.gateUpClamp = c.gateUpClamp;
   if (c.worldSize == 1) return info;
   if (nvmlInit_v2() != NVML_SUCCESS)
