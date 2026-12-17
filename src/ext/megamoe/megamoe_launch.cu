@@ -154,26 +154,62 @@ MSCCLPP_DEVICE_INLINE void packWeightValues(const Config& c, const Weights& src,
   }
 }
 
+template <bool CanonicalFc1>
+MSCCLPP_DEVICE_INLINE void packW8SwizzledWeights(const uint8_t* srcBytes, uint8_t* dstBytes, int experts, int rows,
+                                                 int cols, int intermediate, size_t idx, size_t stride) {
+  const int mBlocks = rows / 128;
+  const int kTiles = cols / 128;
+  const int kVecs = cols / 16;
+  const size_t totalVecs = size_t(experts) * rows * kVecs;
+  const auto* src = reinterpret_cast<const uint4*>(srcBytes);
+  auto* dst = reinterpret_cast<uint4*>(dstBytes);
+  // Pre-apply SWIZZLE_128B within each contiguous [128, 128] K-tile: kSrcVec = kDstVec ^ (mLocal & 7).
+  for (size_t i = idx; i < totalVecs; i += stride) {
+    const int kDstVec = int(i & 7);
+    const int mLocal = int((i >> 3) & 127);
+    const size_t plane = i >> 10;
+    const int kTile = int(plane % kTiles);
+    const size_t planeM = plane / kTiles;
+    const int mBlock = int(planeM % mBlocks);
+    const size_t expert = planeM / mBlocks;
+    const int m = mBlock * 128 + mLocal;
+    const int srcRow = CanonicalFc1 ? canonicalFc1Row(m, intermediate) : m;
+    const int kSrcVec = kTile * 8 + (kDstVec ^ (mLocal & 7));
+    dst[i] = src[(expert * rows + srcRow) * kVecs + kSrcVec];
+  }
+}
+
+template <bool CanonicalFc1>
+MSCCLPP_DEVICE_INLINE void packW8ContiguousScales(const uint8_t* src, uint8_t* dst, int experts, int rows, int cols,
+                                                  int intermediate, size_t idx, size_t stride) {
+  const int mBlocks = rows / 128;
+  const int kTiles = cols / 128;
+  const int kScales = cols / 32;
+  const size_t totalScales = size_t(experts) * rows * kScales;
+  for (size_t i = idx; i < totalScales; i += stride) {
+    const int mLocal = int(i & 127);
+    const int kLocal = int((i >> 7) & 3);
+    const size_t plane = i >> 9;
+    const int kTile = int(plane % kTiles);
+    const size_t planeM = plane / kTiles;
+    const int mBlock = int(planeM % mBlocks);
+    const size_t expert = planeM / mBlocks;
+    const int m = mBlock * 128 + mLocal;
+    const int srcRow = CanonicalFc1 ? canonicalFc1Row(m, intermediate) : m;
+    dst[i] = src[(expert * rows + srcRow) * kScales + kTile * 4 + kLocal];
+  }
+}
+
 __global__ void packWeightsKernel(Config c, Weights src, Weights dst) {
-  size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  size_t stride = size_t(gridDim.x) * blockDim.x;
-  int experts = c.numExperts / c.worldSize;
-  size_t fc1Size = size_t(experts) * 2 * c.intermediate * c.hidden;
-  size_t fc2Size = size_t(experts) * c.hidden * c.intermediate;
-  packWeightValues<1>(c, src, dst, idx, stride);
-  for (size_t i = idx; i < fc1Size / 32; i += stride) {
-    int m = i % (2 * c.intermediate);
-    int k = i / (2 * c.intermediate) % (c.hidden / 32);
-    size_t expert = i / (size_t(2) * c.intermediate * (c.hidden / 32));
-    int canonical = canonicalFc1Row(m, c.intermediate);
-    dst.fc1Scale[i] = src.fc1Scale[(expert * 2 * c.intermediate + canonical) * (c.hidden / 32) + k];
-  }
-  for (size_t i = idx; i < fc2Size / 32; i += stride) {
-    int m = i % c.hidden;
-    int k = i / c.hidden % (c.intermediate / 32);
-    size_t expert = i / (size_t(c.hidden) * (c.intermediate / 32));
-    dst.fc2Scale[i] = src.fc2Scale[(expert * c.hidden + m) * (c.intermediate / 32) + k];
-  }
+  const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = size_t(gridDim.x) * blockDim.x;
+  const int experts = c.numExperts / c.worldSize;
+  const int fc1Rows = 2 * c.intermediate;
+  packW8SwizzledWeights<true>(src.fc1, dst.fc1, experts, fc1Rows, c.hidden, c.intermediate, idx, stride);
+  packW8SwizzledWeights<false>(src.fc2, dst.fc2, experts, c.hidden, c.intermediate, c.intermediate, idx, stride);
+  packW8ContiguousScales<true>(src.fc1Scale, dst.fc1Scale, experts, fc1Rows, c.hidden, c.intermediate, idx, stride);
+  packW8ContiguousScales<false>(src.fc2Scale, dst.fc2Scale, experts, c.hidden, c.intermediate, c.intermediate, idx,
+                                stride);
 }
 
 __global__ void packW4A8WeightsKernel(Config c, Weights src, Weights dst, W4ScaleLayout fc1ScaleLayout,

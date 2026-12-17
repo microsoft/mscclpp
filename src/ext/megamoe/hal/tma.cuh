@@ -79,11 +79,12 @@ CUtensorMap makeDataMap(const void* input, int rows, int width, int experts,
 }
 
 template <int ElementBytes, int ClusterSize, int SubtileRows>
-CUtensorMap makeActivationSubtileMap(const void* input, int rows, int width, int experts) {
+CUtensorMap makeActivationSubtileMap(const void* input, int rows, int width, int experts,
+                                     CUtensorMapL2promotion l2Promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
   static_assert(ElementBytes == 1 || ElementBytes == 2);
   static_assert(ClusterSize == 1 || ClusterSize == 2);
   static_assert(SubtileRows >= 32 && SubtileRows <= 256 && SubtileRows % 32 == 0);
-  return makeDataMap<ElementBytes * 8, false, SubtileRows / ClusterSize>(input, rows, width, experts);
+  return makeDataMap<ElementBytes * 8, false, SubtileRows / ClusterSize>(input, rows, width, experts, l2Promotion);
 }
 
 // W4 stores 512 bytes for each 128-row by 128-K block, K blocks first. The descriptor groups these as UINT16 pairs;
@@ -114,16 +115,6 @@ CUtensorMap makeW4ScaleMap(const void* input, int rows, int width, int experts,
     return encodeTensorMap(input, CU_TENSOR_MAP_DATA_TYPE_UINT16, extent, stride, box, CU_TENSOR_MAP_SWIZZLE_NONE,
                            planeBytes, Weight ? experts : 1, l2Promotion);
   }
-}
-
-inline CUtensorMap makeW8ScaleMap(const void* input, int rows, int width, int experts) {
-  assert(width % 32 == 0);
-  const cuuint64_t extent[] = {cuuint64_t(rows), cuuint64_t(width / 32), cuuint64_t(experts)};
-  const cuuint64_t planeBytes = extent[0] * extent[1];
-  const cuuint64_t stride[] = {extent[0], planeBytes};
-  constexpr cuuint32_t box[] = {128u, 4u, 1u};
-  return encodeTensorMap(input, CU_TENSOR_MAP_DATA_TYPE_UINT8, extent, stride, box, CU_TENSOR_MAP_SWIZZLE_NONE,
-                         planeBytes, experts);
 }
 
 // Data maps are (K, row, expert). A 128-byte K box occupies consecutive per-CTA rows; the box's extent is 64 elements
@@ -161,10 +152,6 @@ __host__ __device__ constexpr int activationTmaRow(int tile, int cta, int validR
   return tile * TileN + cta * (((validRows + 15) / 16) * 16) / ClusterSize;
 }
 
-__host__ __device__ constexpr TmaTile3 w8ScaleTmaTile(int stage, int row, int kTile, int expert) {
-  return {stage * 512, row, kTile * 4, expert};
-}
-
 #if defined(__CUDACC__)
 
 MSCCLPP_DEVICE_INLINE void prefetchTmaDescriptor(const CUtensorMap* desc) { scal::cuda::sm100::tma_prefetch(desc); }
@@ -187,6 +174,19 @@ MSCCLPP_DEVICE_INLINE void issueTma(const CUtensorMap* desc, const uint64_t* bar
       scal::cuda::sm100::tma_load_4d<Group, false>(dst, desc, mbar, tile.c0, tile.c1, tile.c2, tile.c3, cache);
     }
   }
+}
+
+MSCCLPP_DEVICE_INLINE void issueBulkLoad1D(const uint64_t* barrier, void* smem, int offsetBytes, const void* globalSrc,
+                                           uint32_t bytes, TmaCacheHint hint) {
+  const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(static_cast<uint8_t*>(smem) + offsetBytes));
+  const uint32_t mbar = static_cast<uint32_t>(__cvta_generic_to_shared(barrier));
+  const uint64_t src = reinterpret_cast<uint64_t>(globalSrc);
+  const uint64_t cache = static_cast<uint64_t>(hint);
+  asm volatile(
+      "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n"
+      :
+      : "r"(dst), "l"(src), "r"(bytes), "r"(mbar), "l"(cache)
+      : "memory");
 }
 
 #endif  // defined(__CUDACC__)
