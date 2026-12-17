@@ -1031,6 +1031,7 @@ struct GpuNetIoImmediateDeviceHandle {
     auto* data = reinterpret_cast<uint32_t*>(wqe) + 8;
     data[0] = doca_gpu_dev_verbs_bswap32(bytes | MLX5_INLINE_SEG);
     for (uint32_t i = 0; i < NumWords; ++i) data[1 + i] = words[i];
+    for (uint32_t i = NumWords; i < 7; ++i) data[1 + i] = 0U;
     asm volatile("" ::: "memory");
   }
 
@@ -1039,6 +1040,7 @@ struct GpuNetIoImmediateDeviceHandle {
                                               const uint32_t (&words)[NumWords], int64_t maxSpinCount = 100000000) {
     static_assert(Mode == decltype(Mode)::Exclusive, "DeviceNoAtomic requires one exclusive GPU owner per QP");
     static_assert(NumWords >= 1 && NumWords <= 4, "Inline packet write supports 4 to 16 bytes");
+    constexpr int mirrorEnd = (NumWords <= 3) ? 6 : 8;
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
     const uint64_t sqLimit = sendSqBackpressureLimit(q->sq_wqe_num, q->cq_sq.cqe_num);
     if (q->sq_rsvd_index - q->cq_sq.cqe_ci >= sqLimit) flushQp(q, maxSpinCount, /*forcePublish=*/true);
@@ -1052,12 +1054,16 @@ struct GpuNetIoImmediateDeviceHandle {
       prepareInlineWords<NumWords>(q, staged, index, dst.addr + dstOffset, dst.key, words);
       auto* d = reinterpret_cast<uint64_t*>(globalWqe);
       auto* s = reinterpret_cast<uint64_t*>(staged);
-      for (int segment = 0; segment < 8; segment += 2) doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
+#pragma unroll
+      for (int segment = 0; segment < mirrorEnd; segment += 2) {
+        doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
+      }
       asm volatile("" ::: "memory");
       doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
       fenceReleaseSys();
       doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
       fenceReleaseSys();
+      bulkFenceGlobal();
       bulkFence();
       q->sq_wqe_pi = index + 1;
       bulkStore(q->sq_db, staged, 64);
@@ -1066,11 +1072,14 @@ struct GpuNetIoImmediateDeviceHandle {
       return;
     }
 #endif
-    alignas(16) doca_gpu_dev_verbs_wqe localWqe;
+    alignas(16) doca_gpu_dev_verbs_wqe localWqe{};
     prepareInlineWords<NumWords>(q, &localWqe, index, dst.addr + dstOffset, dst.key, words);
     auto* d = reinterpret_cast<uint64_t*>(globalWqe);
     auto* s = reinterpret_cast<uint64_t*>(&localWqe);
-    for (int segment = 0; segment < 8; segment += 2) doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
+#pragma unroll
+    for (int segment = 0; segment < mirrorEnd; segment += 2) {
+      doca_gpu_dev_verbs_store_wqe_seg(d + segment, s + segment);
+    }
     asm volatile("" ::: "memory");
     doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
     doca_gpu_dev_verbs_submit_db<sharing, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT,

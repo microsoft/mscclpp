@@ -2061,6 +2061,9 @@ __global__ void kernelDeviceNoAtomicPacketRoundTrip(uint8_t* srcData, uint8_t* d
 
   constexpr uint8_t kSentinel = 0xA5;
   constexpr uint32_t kGuardBytes = 16U;
+  constexpr uint64_t kDstPktOffset = 2ULL * sizeof(PacketType);
+  constexpr uint64_t kSrcPktOffset = 5ULL * sizeof(PacketType);
+  constexpr int64_t kMaxSpinCount = 100000000LL;
   uint8_t* src = srcData + kGuardBytes + unalignedOffset;
   uint8_t* dst = dstData + kGuardBytes + unalignedOffset;
   const int peer = 1 - rank;
@@ -2088,20 +2091,24 @@ __global__ void kernelDeviceNoAtomicPacketRoundTrip(uint8_t* srcData, uint8_t* d
 
     if (rank == 0) {
       if constexpr (Cooperative) {
-        channel.putPackets<PacketType>(0, 0, originPtr, payloadBytes, tid, nWorkers, flag, sync);
-        channel.unpackPackets<PacketType>(recvPktBuf, 0, outPtr, payloadBytes, tid, nWorkers, flag);
+        channel.putPackets<PacketType>(kDstPktOffset, kSrcPktOffset, originPtr, payloadBytes, tid, nWorkers, flag,
+                                       sync);
+        channel.unpackPackets<PacketType>(recvPktBuf, kDstPktOffset, outPtr, payloadBytes, tid, nWorkers, flag,
+                                          kMaxSpinCount);
       } else {
-        channel.putPackets<PacketType>(0, 0, originPtr, payloadBytes, flag);
-        channel.unpackPackets<PacketType>(recvPktBuf, 0, outPtr, payloadBytes, flag);
+        channel.putPackets<PacketType>(kDstPktOffset, kSrcPktOffset, originPtr, payloadBytes, flag);
+        channel.unpackPackets<PacketType>(recvPktBuf, kDstPktOffset, outPtr, payloadBytes, flag, kMaxSpinCount);
       }
     } else {
       if constexpr (Cooperative) {
-        channel.unpackPackets<PacketType>(recvPktBuf, 0, outPtr, payloadBytes, tid, nWorkers, flag);
+        channel.unpackPackets<PacketType>(recvPktBuf, kDstPktOffset, outPtr, payloadBytes, tid, nWorkers, flag,
+                                          kMaxSpinCount);
         __syncthreads();
-        channel.putPackets<PacketType>(0, 0, originPtr, payloadBytes, tid, nWorkers, flag, sync);
+        channel.putPackets<PacketType>(kDstPktOffset, kSrcPktOffset, originPtr, payloadBytes, tid, nWorkers, flag,
+                                       sync);
       } else {
-        channel.unpackPackets<PacketType>(recvPktBuf, 0, outPtr, payloadBytes, flag);
-        channel.putPackets<PacketType>(0, 0, originPtr, payloadBytes, flag);
+        channel.unpackPackets<PacketType>(recvPktBuf, kDstPktOffset, outPtr, payloadBytes, flag, kMaxSpinCount);
+        channel.putPackets<PacketType>(kDstPktOffset, kSrcPktOffset, originPtr, payloadBytes, flag);
       }
     }
     if constexpr (Cooperative) __syncthreads();
@@ -2134,6 +2141,13 @@ __global__ void kernelDeviceNoAtomicHeaderPeekAndInline(uint8_t* srcMsg, uint8_t
   const uint32_t tid = threadIdx.x;
   const uint32_t nWorkers = blockDim.x;
   constexpr uint32_t kHeaderBytes = sizeof(typename PacketType::Payload);
+  constexpr uint64_t kHeaderPacketIndex = 3ULL;
+  constexpr uint64_t kDstPktOffset = kHeaderPacketIndex * sizeof(PacketType);
+  constexpr uint64_t kSrcPktOffset = 6ULL * sizeof(PacketType);
+  constexpr uint64_t kAckPacketIndex = 5ULL;
+  constexpr uint64_t kAckPktOffset = kAckPacketIndex * sizeof(PacketType);
+  constexpr uint32_t kMaxRxPayloadBytes = 256U;
+  constexpr int64_t kMaxSpinCount = 100000000LL;
   auto sync = []() { __syncthreads(); };
 
   uint32_t flag = startFlag;
@@ -2153,9 +2167,10 @@ __global__ void kernelDeviceNoAtomicHeaderPeekAndInline(uint8_t* srcMsg, uint8_t
         srcMsg[kHeaderBytes + i] = static_cast<uint8_t>((iter * 29U + i * 3U) & 0xffU);
       }
       __syncthreads();
-      channel.putPackets<PacketType>(0, 0, srcMsg, kHeaderBytes + payloadBytes, tid, nWorkers, flag, sync);
+      channel.putPackets<PacketType>(kDstPktOffset, kSrcPktOffset, srcMsg, kHeaderBytes + payloadBytes, tid, nWorkers,
+                                     flag, sync);
       if (tid == 0U) {
-        const auto ack = channel.unpackPacket<PacketType>(recvPktBuf, 0, flag);
+        const auto ack = channel.unpackPacket<PacketType>(recvPktBuf, kAckPacketIndex, flag, kMaxSpinCount);
         if constexpr (std::is_same<PacketType, mscclpp::LL16Packet>::value) {
           if (ack.x != payloadBytes || ack.y != (magic ^ 0x5a5a5a5aU)) atomicAdd(errors, 1);
         } else {
@@ -2164,7 +2179,11 @@ __global__ void kernelDeviceNoAtomicHeaderPeekAndInline(uint8_t* srcMsg, uint8_t
       }
       __syncthreads();
     } else {
-      const auto hdr = channel.unpackPacket<PacketType>(recvPktBuf, 0, flag);
+      for (uint32_t i = tid; i < payloadBytes; i += nWorkers) {
+        dstPayload[i] = 0x5AU;
+      }
+      __syncthreads();
+      const auto hdr = channel.unpackPacket<PacketType>(recvPktBuf, kHeaderPacketIndex, flag, kMaxSpinCount);
       uint32_t rxBytes = 0U;
       if constexpr (std::is_same<PacketType, mscclpp::LL16Packet>::value) {
         rxBytes = hdr.x;
@@ -2172,21 +2191,26 @@ __global__ void kernelDeviceNoAtomicHeaderPeekAndInline(uint8_t* srcMsg, uint8_t
       } else {
         rxBytes = hdr;
       }
-      channel.unpackPackets<PacketType>(recvPktBuf, sizeof(PacketType), dstPayload, rxBytes, tid, nWorkers, flag);
-      __syncthreads();
-      for (uint32_t i = tid; i < rxBytes; i += nWorkers) {
-        const uint8_t expected = static_cast<uint8_t>((iter * 29U + i * 3U) & 0xffU);
-        if (dstPayload[i] != expected) {
-          atomicAdd(errors, 1);
-          break;
+      if (rxBytes != payloadBytes || rxBytes > kMaxRxPayloadBytes) {
+        if (tid == 0U) atomicAdd(errors, 1);
+      } else {
+        channel.unpackPackets<PacketType>(recvPktBuf, kDstPktOffset + sizeof(PacketType), dstPayload, rxBytes, tid,
+                                          nWorkers, flag, kMaxSpinCount);
+        __syncthreads();
+        for (uint32_t i = tid; i < rxBytes; i += nWorkers) {
+          const uint8_t expected = static_cast<uint8_t>((iter * 29U + i * 3U) & 0xffU);
+          if (dstPayload[i] != expected) {
+            atomicAdd(errors, 1);
+            break;
+          }
         }
       }
       __syncthreads();
       if (tid == 0U) {
         if constexpr (std::is_same<PacketType, mscclpp::LL16Packet>::value) {
-          channel.putInlinePacket<PacketType>(0, make_uint2(rxBytes, magic ^ 0x5a5a5a5aU), flag);
+          channel.putInlinePacket<PacketType>(kAckPktOffset, make_uint2(rxBytes, magic ^ 0x5a5a5a5aU), flag);
         } else {
-          channel.putInlinePacket<PacketType>(0, rxBytes ^ 0x5a5a5a5aU, flag);
+          channel.putInlinePacket<PacketType>(kAckPktOffset, rxBytes ^ 0x5a5a5a5aU, flag);
         }
       }
       __syncthreads();
@@ -2196,14 +2220,73 @@ __global__ void kernelDeviceNoAtomicHeaderPeekAndInline(uint8_t* srcMsg, uint8_t
   if (tid == 0U) channel.flush();
 }
 
+template <typename PacketType>
+__global__ void kernelDeviceNoAtomicInlineFallbackAndBackpressure(void* recvPktBuf, int rank, uint32_t flag,
+                                                                  uint32_t burstPackets, int* errors) {
+  auto channel = getPortChannel<mscclpp::PortChannelBackend::DeviceNoAtomic>(gChannelOneToOneTestConstPortChans).chan;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t nWorkers = blockDim.x;
+  // Lane 33 is outside blueFlameSlot() (< 32 or warp-aligned < 1024), forcing the localWqe + submit_db fallback.
+  constexpr uint32_t kSenderLane = 33U;
+  constexpr uint64_t kBaseSlot = 4ULL;
+  constexpr int64_t kMaxSpinCount = 100000000LL;
+  const int peer = 1 - rank;
+
+  auto sendBurst = [&]() {
+    if (tid == kSenderLane) {
+      for (uint32_t i = 0; i < burstPackets; ++i) {
+        const uint64_t dstOffset = (kBaseSlot + i) * sizeof(PacketType);
+        const uint32_t v0 = static_cast<uint32_t>(rank * 0x10000U + i);
+        if constexpr (std::is_same<PacketType, mscclpp::LL16Packet>::value) {
+          channel.putInlinePacket<PacketType>(dstOffset, make_uint2(v0, v0 ^ 0xa5a5a5a5U), flag);
+        } else {
+          channel.putInlinePacket<PacketType>(dstOffset, v0, flag);
+        }
+      }
+    }
+  };
+
+  auto recvBurst = [&]() {
+    for (uint32_t i = tid; i < burstPackets; i += nWorkers) {
+      const auto pkt = channel.unpackPacket<PacketType>(recvPktBuf, kBaseSlot + i, flag, kMaxSpinCount);
+      const uint32_t expect0 = static_cast<uint32_t>(peer * 0x10000U + i);
+      if constexpr (std::is_same<PacketType, mscclpp::LL16Packet>::value) {
+        if (pkt.x != expect0 || pkt.y != (expect0 ^ 0xa5a5a5a5U)) {
+          atomicAdd(errors, 1);
+          break;
+        }
+      } else {
+        if (pkt != expect0) {
+          atomicAdd(errors, 1);
+          break;
+        }
+      }
+    }
+  };
+
+  if (rank == 0) {
+    sendBurst();
+    recvBurst();
+  } else {
+    recvBurst();
+    __syncthreads();
+    sendBurst();
+  }
+  __syncthreads();
+  if (tid == kSenderLane) channel.flush();
+}
+
 TEST(PortChannelOneToOneTest, IbDeviceNoAtomicPutUnpackPacketsLL16) {
   REQUIRE_GPUNETIO_SDK;
   if (gEnv->rank >= numRanksToUse) return;
 
-  constexpr uint64_t kMaxPayloadBytes = 24 * 1024;
+  constexpr uint64_t kMaxPayloadBytes = 300 * 1024;  // 600 KiB wire bytes (> 512 KiB kDefaultBlueFlameLimit).
   constexpr uint64_t kGuardPadding = 64;
-  constexpr uint64_t kMaxPackets = mscclpp::BasePortChannelDeviceHandle<
-      mscclpp::PortChannelBackend::DeviceNoAtomic>::packetsForPayload<mscclpp::LL16Packet>(kMaxPayloadBytes);
+  constexpr uint64_t kExtraPacketSlots = 8;
+  constexpr uint64_t kMaxPackets =
+      mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::packetsForPayload<
+          mscclpp::LL16Packet>(kMaxPayloadBytes) +
+      kExtraPacketSlots;
   constexpr uint64_t kPktBufBytes = kMaxPackets * sizeof(mscclpp::LL16Packet);
 
   auto sendPktBuf = mscclpp::GpuBuffer<mscclpp::LL16Packet>(kMaxPackets).memory();
@@ -2224,11 +2307,11 @@ TEST(PortChannelOneToOneTest, IbDeviceNoAtomicPutUnpackPacketsLL16) {
   MSCCLPP_CUDATHROW(cudaMemset(errors.data(), 0, sizeof(int)));
 
   uint32_t flag = 0xfffffffdU;
-  constexpr int kIters = 6;  // Crosses 0xffffffff -> 1 wraparound.
-  for (uint64_t size : {0ULL, 1ULL, 7ULL, 13ULL, 33ULL, 8192ULL, 24576ULL}) {
-    for (uint32_t unaligned : {0U, 3U}) {
-      // Single-thread round-trip.
-      kernelDeviceNoAtomicPacketRoundTrip<mscclpp::LL16Packet, false><<<1, 1>>>(
+  constexpr int kIters = 6;  // Crosses 0xffffffff -> 1 wraparound on first cooperative multi-packet launch.
+  for (uint64_t size : {33ULL, 0ULL, 1ULL, 7ULL, 13ULL, 8192ULL, 24576ULL, 307200ULL}) {
+    for (uint32_t unaligned : {0U, 3U, 4U}) {
+      // Cooperative multi-thread round-trip.
+      kernelDeviceNoAtomicPacketRoundTrip<mscclpp::LL16Packet, true><<<1, 64>>>(
           srcData.get(), dstData.get(), recvPktBuf.get(), gEnv->rank, size, unaligned, flag, kIters, errors.data());
       MSCCLPP_CUDATHROW(cudaGetLastError());
       MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
@@ -2237,8 +2320,8 @@ TEST(PortChannelOneToOneTest, IbDeviceNoAtomicPutUnpackPacketsLL16) {
         flag = mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::nextPacketFlag(flag);
       }
 
-      // Cooperative multi-thread round-trip.
-      kernelDeviceNoAtomicPacketRoundTrip<mscclpp::LL16Packet, true><<<1, 64>>>(
+      // Single-thread round-trip.
+      kernelDeviceNoAtomicPacketRoundTrip<mscclpp::LL16Packet, false><<<1, 1>>>(
           srcData.get(), dstData.get(), recvPktBuf.get(), gEnv->rank, size, unaligned, flag, kIters, errors.data());
       MSCCLPP_CUDATHROW(cudaGetLastError());
       MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
@@ -2258,7 +2341,7 @@ TEST(PortChannelOneToOneTest, IbDeviceNoAtomicPacketHeaderPeekAndInline) {
   REQUIRE_GPUNETIO_SDK;
   if (gEnv->rank >= numRanksToUse) return;
 
-  constexpr uint64_t kMaxPackets = 64;
+  constexpr uint64_t kMaxPackets = 128;
   constexpr uint64_t kPktBufBytes = kMaxPackets * sizeof(mscclpp::LL16Packet);
   auto sendPktBuf = mscclpp::GpuBuffer<mscclpp::LL16Packet>(kMaxPackets).memory();
   auto recvPktBuf = mscclpp::GpuBuffer<mscclpp::LL16Packet>(kMaxPackets).memory();
@@ -2289,14 +2372,59 @@ TEST(PortChannelOneToOneTest, IbDeviceNoAtomicPacketHeaderPeekAndInline) {
   EXPECT_EQ(hostErrors, 0);
 }
 
+TEST(PortChannelOneToOneTest, IbDeviceNoAtomicInlineFallbackAndBackpressure) {
+  REQUIRE_GPUNETIO_SDK;
+  if (gEnv->rank >= numRanksToUse) return;
+
+  constexpr uint32_t kBurstPackets = 1280U;  // Exceeds sq_nwqe (1024) to trigger SQ backpressure drain.
+  constexpr uint64_t kMaxPackets = 4ULL + kBurstPackets;
+  constexpr uint64_t kPktBufBytes = kMaxPackets * sizeof(mscclpp::LL16Packet);
+  auto sendPktBuf = mscclpp::GpuBuffer<mscclpp::LL16Packet>(kMaxPackets).memory();
+  auto recvPktBuf = mscclpp::GpuBuffer<mscclpp::LL16Packet>(kMaxPackets).memory();
+  MSCCLPP_CUDATHROW(cudaMemset(sendPktBuf.get(), 0, kPktBufBytes));
+  MSCCLPP_CUDATHROW(cudaMemset(recvPktBuf.get(), 0, kPktBufBytes));
+
+  std::vector<TestPortChannel> portChannels;
+  setupMeshConnections(portChannels, /*useCudaIpc=*/false, /*useIb=*/true, /*useEthernet=*/false, sendPktBuf.get(),
+                       kPktBufBytes, recvPktBuf.get(), kPktBufBytes, IbMode::DeviceNoAtomic,
+                       ReceiveVisibility::Explicit);
+  ASSERT_EQ(portChannels.size(), 1);
+  copyChannelToSymbol(portChannels[0], IbMode::DeviceNoAtomic);
+
+  mscclpp::GpuBuffer<int> errors(1);
+  MSCCLPP_CUDATHROW(cudaMemset(errors.data(), 0, sizeof(int)));
+
+  kernelDeviceNoAtomicInlineFallbackAndBackpressure<mscclpp::LL16Packet>
+      <<<1, 64>>>(recvPktBuf.get(), gEnv->rank, 1U, kBurstPackets, errors.data());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  communicator->bootstrap()->barrier();
+
+  MSCCLPP_CUDATHROW(cudaMemset(recvPktBuf.get(), 0, kPktBufBytes));
+  communicator->bootstrap()->barrier();
+
+  kernelDeviceNoAtomicInlineFallbackAndBackpressure<mscclpp::LL8Packet>
+      <<<1, 64>>>(recvPktBuf.get(), gEnv->rank, 2U, kBurstPackets, errors.data());
+  MSCCLPP_CUDATHROW(cudaGetLastError());
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+  communicator->bootstrap()->barrier();
+
+  int hostErrors = 0;
+  MSCCLPP_CUDATHROW(cudaMemcpy(&hostErrors, errors.data(), sizeof(int), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(hostErrors, 0);
+}
+
 TEST(PortChannelOneToOneTest, IbDeviceNoAtomicPutUnpackPacketsLL8) {
   REQUIRE_GPUNETIO_SDK;
   if (gEnv->rank >= numRanksToUse) return;
 
   constexpr uint64_t kMaxPayloadBytes = 8 * 1024;
   constexpr uint64_t kGuardPadding = 64;
-  constexpr uint64_t kMaxPackets = mscclpp::BasePortChannelDeviceHandle<
-      mscclpp::PortChannelBackend::DeviceNoAtomic>::packetsForPayload<mscclpp::LL8Packet>(kMaxPayloadBytes);
+  constexpr uint64_t kExtraPacketSlots = 8;
+  constexpr uint64_t kMaxPackets =
+      mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::packetsForPayload<
+          mscclpp::LL8Packet>(kMaxPayloadBytes) +
+      kExtraPacketSlots;
   constexpr uint64_t kPktBufBytes = kMaxPackets * sizeof(mscclpp::LL8Packet);
 
   auto sendPktBuf = mscclpp::GpuBuffer<mscclpp::LL8Packet>(kMaxPackets).memory();
@@ -2318,23 +2446,25 @@ TEST(PortChannelOneToOneTest, IbDeviceNoAtomicPutUnpackPacketsLL8) {
 
   uint32_t flag = 0xfffffffeU;
   constexpr int kIters = 5;
-  for (uint64_t size : {0ULL, 1ULL, 3ULL, 5ULL, 13ULL, 33ULL, 8192ULL}) {
-    kernelDeviceNoAtomicPacketRoundTrip<mscclpp::LL8Packet, false>
-        <<<1, 1>>>(srcData.get(), dstData.get(), recvPktBuf.get(), gEnv->rank, size, 1U, flag, kIters, errors.data());
-    MSCCLPP_CUDATHROW(cudaGetLastError());
-    MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
-    communicator->bootstrap()->barrier();
-    for (int i = 0; i < kIters; ++i) {
-      flag = mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::nextPacketFlag(flag);
-    }
+  for (uint64_t size : {33ULL, 0ULL, 1ULL, 3ULL, 5ULL, 13ULL, 8192ULL}) {
+    for (uint32_t unaligned : {0U, 1U}) {
+      kernelDeviceNoAtomicPacketRoundTrip<mscclpp::LL8Packet, true><<<1, 32>>>(
+          srcData.get(), dstData.get(), recvPktBuf.get(), gEnv->rank, size, unaligned, flag, kIters, errors.data());
+      MSCCLPP_CUDATHROW(cudaGetLastError());
+      MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+      communicator->bootstrap()->barrier();
+      for (int i = 0; i < kIters; ++i) {
+        flag = mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::nextPacketFlag(flag);
+      }
 
-    kernelDeviceNoAtomicPacketRoundTrip<mscclpp::LL8Packet, true>
-        <<<1, 32>>>(srcData.get(), dstData.get(), recvPktBuf.get(), gEnv->rank, size, 0U, flag, kIters, errors.data());
-    MSCCLPP_CUDATHROW(cudaGetLastError());
-    MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
-    communicator->bootstrap()->barrier();
-    for (int i = 0; i < kIters; ++i) {
-      flag = mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::nextPacketFlag(flag);
+      kernelDeviceNoAtomicPacketRoundTrip<mscclpp::LL8Packet, false><<<1, 1>>>(
+          srcData.get(), dstData.get(), recvPktBuf.get(), gEnv->rank, size, unaligned, flag, kIters, errors.data());
+      MSCCLPP_CUDATHROW(cudaGetLastError());
+      MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
+      communicator->bootstrap()->barrier();
+      for (int i = 0; i < kIters; ++i) {
+        flag = mscclpp::BasePortChannelDeviceHandle<mscclpp::PortChannelBackend::DeviceNoAtomic>::nextPacketFlag(flag);
+      }
     }
   }
 

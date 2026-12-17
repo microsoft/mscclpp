@@ -127,16 +127,25 @@ mirroring `MemoryChannelDeviceHandle`:
   synchronization packets).
 - `nextPacketFlag(flag)` advances a non-zero 32-bit epoch flag, wrapping `0xffffffff` to `1`.
 - `putPackets<PacketType = LL16Packet>(...)` cooperatively (with a caller-supplied `sync()` barrier) or from a single
-  thread packs `originBytes` (including 0-byte and arbitrary unaligned pointers or tail byte counts without out-of-bounds
-  access) into a registered packet buffer and posts a plain RDMA `WRITE` from worker `0` (no RQ CQE, no `DUMP`,
-  MRC out-of-order and PCIe Relaxed Ordering safe). `PortChannelDeviceHandle<DeviceNoAtomic>` provides convenience
-  overloads using its bound `dstMemory_` / `srcMemory_` handles.
+  thread packs `originBytes` (including 0-byte and arbitrary unaligned payload pointers or tail byte counts without
+  out-of-bounds access) into a registered packet buffer and posts a plain RDMA `WRITE` from worker `0` (no RQ CQE, no
+  `DUMP`, safe under out-of-order RDMA packet placement and PCIe Relaxed Ordering for payload carried inside the
+  packets or pure control/barrier synchronization; under `ReceiveVisibility::Explicit`, a 0-byte packet does not order
+  prior non-packet `put()` payloads—use `wait()` / `completeReceiveVisibility()` for those).
+  `PortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic>` provides convenience overloads using its bound
+  `dstMemory_` / `srcMemory_` handles.
 - `putInlinePacket<PacketType = LL16Packet>(...)` sends a single 16-byte (`LL16Packet`) or 8-byte (`LL8Packet`) packet
-  directly from registers via an inline RDMA `WRITE` without needing a local source buffer.
+  directly from registers via an inline RDMA `WRITE` without needing a local source buffer. Prefer `putInlinePacket`
+  for latency-sensitive single-packet transfers to avoid staging through global memory.
 - `unpackPacket<PacketType = LL16Packet>(recvPacketPtr, packetIndex, flag, maxSpinCount = -1)` polls a single packet
   (for example, to peek an in-band header before unpacking a variable-length payload).
 - `unpackPackets<PacketType = LL16Packet>(recvPacketPtr, recvPacketOffset, dstPtr, originBytes, ...)` cooperatively or
   from a single thread polls and unpacks `originBytes` into `dstPtr` without out-of-bounds writes.
+- **Preconditions:** `flag` must be non-zero; packet buffers and packet offsets (`srcPacketPtr + srcPacketOffset`,
+  `dstPacketMem.addr + dstPacketOffset`, `recvPacketPtr + recvPacketOffset`) must be aligned to `alignof(PacketType)`
+  (distinct from `originPtr`/`dstPtr`, which may have arbitrary byte alignment); `srcPacketPtr` must match
+  `srcPacketMem.addr`; only `Concurrency::Exclusive` is supported (worker `0` is the sole QP owner); and `putPackets`
+  does not flush, so callers must not overwrite `srcPacketPtr` until `flush()` or peer acknowledgment.
 
 ## Requirements
 
