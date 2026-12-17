@@ -75,7 +75,9 @@ Optional numerical alignment flags on `MegaMoEConfig` (both default to `False`):
   without FTZ on the reciprocal.
 - `mxfp8_quant_fast_math=True` (requires `activation_dtype="mxfp8"`): select E8M0
   block scales via CUDA `--use_fast_math` `ceilf(log2f(amax * (1 / 448)))` with
-  `(254 - code) << 23` inverse scales and FTZ normalization multiplies.
+  `(254 - code) << 23` inverse scales and FTZ normalization multiplies, and clear
+  E2M1 magnitude `0.5` weights at E8M0 scale code `1` (`±2^-127` FP32 subnormals)
+  to signed zero during packing.
 
 ## Load an existing JSON profile
 

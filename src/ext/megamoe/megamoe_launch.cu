@@ -129,21 +129,29 @@ MSCCLPP_DEVICE_INLINE int canonicalFc1Row(int row, int intermediate) {
   return row / 32 * 16 + row % 16 + (row % 32 >= 16 ? intermediate : 0);
 }
 
-template <int ValuesPerByte>
+template <int ValuesPerByte, bool FtzFp4 = false>
 MSCCLPP_DEVICE_INLINE void packWeightValues(const Config& c, const Weights& src, const Weights& dst, size_t idx,
                                             size_t stride) {
+  static_assert(!FtzFp4 || ValuesPerByte == 2);
   int experts = c.numExperts / c.worldSize;
   int fc1RowBytes = c.hidden / ValuesPerByte;
+  int fc1ScaleCols = c.hidden / 32;
   size_t fc1Size = size_t(experts) * 2 * c.intermediate * fc1RowBytes;
   size_t fc2Size = size_t(experts) * c.hidden * (c.intermediate / ValuesPerByte);
   for (size_t i = idx; i < fc1Size; i += stride) {
     int k = i % fc1RowBytes;
     size_t row = i / fc1RowBytes;
     int m = row % (2 * c.intermediate);
-    int canonical = canonicalFc1Row(m, c.intermediate);
-    dst.fc1[i] = src.fc1[(row / (2 * c.intermediate) * 2 * c.intermediate + canonical) * fc1RowBytes + k];
+    size_t srcRow = row / (2 * c.intermediate) * 2 * c.intermediate + canonicalFc1Row(m, c.intermediate);
+    uint8_t value = src.fc1[srcRow * fc1RowBytes + k];
+    if constexpr (FtzFp4) value = hal::ftzMxfp4(value, src.fc1Scale[srcRow * fc1ScaleCols + k / 16]);
+    dst.fc1[i] = value;
   }
-  for (size_t i = idx; i < fc2Size; i += stride) dst.fc2[i] = src.fc2[i];
+  for (size_t i = idx; i < fc2Size; i += stride) {
+    uint8_t value = src.fc2[i];
+    if constexpr (FtzFp4) value = hal::ftzMxfp4(value, src.fc2Scale[i / 16]);
+    dst.fc2[i] = value;
+  }
 }
 
 __global__ void packWeightsKernel(Config c, Weights src, Weights dst) {
@@ -175,7 +183,10 @@ __global__ void packW4A8WeightsKernel(Config c, Weights src, Weights dst, W4Scal
   int experts = c.numExperts / c.worldSize;
   size_t fc1Rows = size_t(experts) * 2 * c.intermediate;
   size_t fc2Rows = size_t(experts) * c.hidden;
-  packWeightValues<2>(c, src, dst, idx, stride);
+  if (c.mxfp8QuantFastMath)
+    packWeightValues<2, true>(c, src, dst, idx, stride);
+  else
+    packWeightValues<2, false>(c, src, dst, idx, stride);
   size_t fc1Scales = fc1Rows * (c.hidden / 32);
   for (size_t i = idx; i < fc1Scales; i += stride) {
     int k = i % (c.hidden / 32);

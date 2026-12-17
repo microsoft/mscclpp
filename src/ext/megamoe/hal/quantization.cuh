@@ -97,6 +97,14 @@ MSCCLPP_DEVICE_INLINE mscclpp::f32x8 dequantizeE4M3x8(uint2 raw) {
   return out;
 }
 
+// At E8M0 scale code 1 (2^-126), E2M1 magnitude 0.5 produces +-2^-127 (an FP32 subnormal)
+// that fast-math MXFP8 weight conversion flushes to signed zero.
+MSCCLPP_DEVICE_INLINE uint8_t ftzMxfp4(uint8_t packed, uint8_t scale) {
+  if (scale != 1) return packed;
+  uint8_t clearMask = uint8_t((packed & 0x07u) == 0x01u) | (uint8_t((packed & 0x70u) == 0x10u) << 4);
+  return packed & ~clearMask;
+}
+
 template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE uint32_t expandE8M0ScalePair(uint8_t scale) {
   const uint16_t packedScale = uint16_t(scale) | (uint16_t(scale) << 8);

@@ -860,7 +860,43 @@ def test_native_w4a8_swiglu_bf16_round_and_mxfp8_quant_fast_math(tmp_path):
     ids = torch.tensor([[0, 1]] * 8, dtype=torch.int32, device=device)
     scores = torch.full((8, 2), 0.5, dtype=torch.float32, device=device)
 
-    # 1. Scale-254 +Inf -> NaN (inverse=0) under mxfp8_quant_fast_math=True vs non-NaN under exact.
+    # 1. Subnormal FP4 weight packing: E2M1 +-0.5 at E8M0 scale code 1 becomes signed zero when
+    # mxfp8_quant_fast_math=True, while scale != 1 and magnitude != 0.5 stay intact.
+    fc1_pack = torch.zeros((experts, 2 * intermediate, hidden // 2), dtype=torch.uint8, device=device)
+    fc1_spack = torch.full((experts, 2 * intermediate, hidden // 32), 127, dtype=torch.uint8, device=device)
+    fc2_pack = torch.zeros((experts, hidden, intermediate // 2), dtype=torch.uint8, device=device)
+    fc2_spack = torch.full((experts, hidden, intermediate // 32), 127, dtype=torch.uint8, device=device)
+    fc1_pack[:, 0, 0] = 0x91  # low=+0.5, high=-0.5 at scale=1 -> cleared to 0x80
+    fc1_pack[:, 0, 1] = 0x21  # low=+0.5, high=+1.0 at scale=1 -> cleared to 0x20
+    fc1_spack[:, 0, 0] = 1
+    fc1_pack[:, 0, 16] = 0x91  # scale=2 -> untouched (0x91)
+    fc1_spack[:, 0, 1] = 2
+    fc1_pack[:, intermediate, 0] = 0x02  # up[0] = 1.0 at scale=127 (for end-to-end forward check)
+    fc2_pack[:, 0, 0] = 0x19  # low=-0.5, high=+0.5 at scale=1 -> cleared to 0x08
+    fc2_spack[:, 0, 0] = 1
+    fc2_pack[:, 1, 0] = 0x02  # out[1] reads hidden[0] with 1.0 at scale=127
+    ctx_fast = MegaMoE(
+        make_cfg(swiglu_bf16_round=True, mxfp8_quant_fast_math=True), comm, fc1_pack, fc1_spack, fc2_pack, fc2_spack
+    )
+    ctx_exact = MegaMoE(
+        make_cfg(swiglu_bf16_round=True, mxfp8_quant_fast_math=False), comm, fc1_pack, fc1_spack, fc2_pack, fc2_spack
+    )
+    assert int(ctx_fast.weight_views()[0][0, 0].item()) == 0x80
+    assert int(ctx_fast.weight_views()[0][0, 1].item()) == 0x20
+    assert int(ctx_fast.weight_views()[0][0, 16].item()) == 0x91
+    assert int(ctx_fast.weight_views()[2][0, 0].item()) == 0x08
+    assert int(ctx_exact.weight_views()[0][0, 0].item()) == 0x91
+    assert int(ctx_exact.weight_views()[2][0, 0].item()) == 0x19
+    x_huge = torch.zeros((8, hidden), dtype=torch.bfloat16, device=device)
+    x_huge[:, 0] = 2.0**120  # 0.5 * 2^-126 * 2^120 = 2^-7 (normal) vs cleared 0.0
+    out_fast_pack = ctx_fast(x_huge, ids, scores)
+    out_exact_pack = ctx_exact(x_huge, ids, scores)
+    torch.cuda.synchronize()
+    assert (out_fast_pack[:, 1] == 0).all()
+    assert (out_exact_pack[:, 1] != 0).all()
+    del ctx_fast, ctx_exact
+
+    # 2. Scale-254 +Inf -> NaN (inverse=0) under mxfp8_quant_fast_math=True vs non-NaN under exact.
     fc1_unit = torch.zeros((experts, 2 * intermediate, hidden // 2), dtype=torch.uint8, device=device)
     fc1_sunit = torch.full((experts, 2 * intermediate, hidden // 32), 127, dtype=torch.uint8, device=device)
     fc2_unit = torch.zeros((experts, hidden, intermediate // 2), dtype=torch.uint8, device=device)
@@ -883,7 +919,7 @@ def test_native_w4a8_swiglu_bf16_round_and_mxfp8_quant_fast_math(tmp_path):
     assert not torch.isnan(out_exact_inf[:, 0]).any()
     del ctx_fast, ctx_exact
 
-    # 2. Subnormal FTZ: 2^-133 is flushed to 0 under mxfp8_quant_fast_math=True while 2^-126 survives.
+    # 3. Subnormal FTZ: 2^-133 is flushed to 0 under mxfp8_quant_fast_math=True while 2^-126 survives.
     fc1_sub = torch.zeros_like(fc1_unit)
     fc1_ssub = torch.full_like(fc1_sunit, 254)
     fc1_sub[:, 0, 0] = 0x02  # gate[0] reads col 0 (2^-133)
@@ -909,7 +945,7 @@ def test_native_w4a8_swiglu_bf16_round_and_mxfp8_quant_fast_math(tmp_path):
     assert (out_exact_sub[:, 0] != 0).all()
     del ctx_fast, ctx_exact
 
-    # 3. Non-FTZ rcp.approx.f32 in swiglu_bf16_round=True preserves subnormal sigmoid for gate=-88.5.
+    # 4. Non-FTZ rcp.approx.f32 in swiglu_bf16_round=True preserves subnormal sigmoid for gate=-88.5.
     fc1_rcp = torch.zeros_like(fc1_unit)
     fc1_rcp[:, 0, 0] = 0x02  # gate[0] reads col 0 (-88.5)
     fc1_rcp[:, intermediate, 16] = 0x02  # up[0] reads col 32 (2^120)
@@ -929,7 +965,7 @@ def test_native_w4a8_swiglu_bf16_round_and_mxfp8_quant_fast_math(tmp_path):
     assert (out_ftz[:, 0] == 0).all()
     del ctx_round, ctx_ftz
 
-    # 4. Normal workload + CUDA Graph + JIT module ABI parity with both flags enabled.
+    # 5. Normal workload + CUDA Graph + JIT module ABI parity with both flags enabled.
     cfg_jit = make_cfg(swiglu_bf16_round=True, mxfp8_quant_fast_math=True)
     torch.manual_seed(9101)
     weights = _weights(cfg_jit, device)
