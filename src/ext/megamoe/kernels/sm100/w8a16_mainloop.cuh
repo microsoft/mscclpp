@@ -15,12 +15,20 @@
 
 namespace mscclpp::megamoe {
 
+constexpr int W8WeightTileM = 128;
+constexpr int W8WeightTileK = 128;
+constexpr int W8WeightStageBytes = W8WeightTileM * W8WeightTileK;
+constexpr int W8ScaleTileK = W8WeightTileK / MxfpScaleBlockSize;
+constexpr int W8ScaleStageBytes = W8WeightTileM * W8ScaleTileK;
+
 __host__ __device__ constexpr int w8RawOffset(int stage, int lane, int k) {
   // SW128: the low three row bits select the 16-byte K swizzle.
-  return stage * 16384 + lane * 128 + (k ^ ((lane & 7) * 16));
+  return stage * W8WeightStageBytes + lane * W8WeightTileK + (k ^ ((lane & 7) * 16));
 }
 
-__host__ __device__ constexpr int w8ScaleOffset(int stage, int lane, int k32) { return stage * 512 + k32 * 128 + lane; }
+__host__ __device__ constexpr int w8ScaleOffset(int stage, int lane, int k32) {
+  return stage * W8ScaleStageBytes + k32 * W8WeightTileM + lane;
+}
 
 __host__ __device__ constexpr uint32_t w8WeightAddress(uint32_t base, int stage, int k16, int lane = 0) {
   return base + uint32_t(stage * 64 + k16 * 8) + ((uint32_t(lane) & 96u) << 16);
@@ -53,9 +61,9 @@ struct W8A16MainloopT {
   };
 
   struct alignas(1024) TensorStorage {
-    alignas(512) uint8_t smem_A[16384 * LoadStages];
-    alignas(1024) uint8_t smem_B[TileN * 128 * LoadStages];
-    uint8_t smem_scale[512 * LoadStages];
+    alignas(512) uint8_t smem_A[W8WeightStageBytes * LoadStages];
+    alignas(1024) uint8_t smem_B[TileN * W8WeightTileK * LoadStages];
+    uint8_t smem_scale[W8ScaleStageBytes * LoadStages];
   };
 
   using Load2TransformPipeline = hal::W8WeightPipeline<LoadStages>;
@@ -64,8 +72,8 @@ struct W8A16MainloopT {
   using Mma2AccumPipeline = hal::AccumulatorPipeline<AccumStages, 2>;
   using Load2MmaPipelineState = typename Load2MmaPipeline::PipelineState;
   using Load2TransformPipelineState = typename Load2TransformPipeline::PipelineState;
-  static constexpr uint32_t TmaTransactionBytes_A = 128 * 128 + 128 * 4;
-  static constexpr uint32_t TmaTransactionBytes_B = TileN * 128 * 2;
+  static constexpr uint32_t TmaTransactionBytes_A = W8WeightStageBytes + W8ScaleStageBytes;
+  static constexpr uint32_t TmaTransactionBytes_B = TileN * W8WeightTileK * 2;
 
   template <int... SubTileNs>
   struct SubtileActivationTmaSet {
@@ -119,7 +127,8 @@ struct W8A16MainloopT {
 
   static bool can_implement(const ProblemShape& shape, const Arguments& args) {
     // Pre-SW128 K-tile-contiguous A and scale buffers, 16-byte aligned.
-    return shape.k % 128 == 0 && shape.m % 128 == 0 && args.ptr_A != nullptr && args.ptr_S != nullptr &&
+    return shape.k % W8WeightTileK == 0 && shape.m % W8WeightTileM == 0 && args.ptr_A != nullptr &&
+           args.ptr_S != nullptr &&
            ((reinterpret_cast<uintptr_t>(args.ptr_A) | reinterpret_cast<uintptr_t>(args.ptr_S)) & 15u) == 0u;
   }
 
@@ -131,8 +140,8 @@ struct W8A16MainloopT {
     params.subtileTmaB = SubtileTmaB::make(shape, args, kW8L2Promotion);
     params.ptrA = static_cast<const uint8_t*>(args.ptr_A);
     params.ptrS = static_cast<const uint8_t*>(args.ptr_S);
-    params.mBlocks = m / 128;
-    params.kTiles = k / 128;
+    params.mBlocks = m / W8WeightTileM;
+    params.kTiles = k / W8WeightTileK;
     return params;
   }
 
@@ -154,19 +163,19 @@ struct W8A16MainloopT {
                                                            bool weightEvictNormal) const {
     const size_t plane =
         (size_t(coord.expert) * params.mBlocks + (coord.m / 2 * 2 + int(ctaRank_))) * params.kTiles + kFirst;
-    const uint8_t* ptrA = params.ptrA + plane * 16384u;
-    const uint8_t* ptrS = params.ptrS + plane * 512u;
+    const uint8_t* ptrA = params.ptrA + plane * W8WeightStageBytes;
+    const uint8_t* ptrS = params.ptrS + plane * W8ScaleStageBytes;
     const auto hint = weightEvictNormal ? hal::TmaCacheHint::EvictNormal : hal::TmaCacheHint::EvictFirst;
     auto ready = pipe.producerTryAcquire(state, kTiles <= 0);
 #pragma unroll 1
-    for (; kTiles > 0; --kTiles, ptrA += 16384u, ptrS += 512u) {
+    for (; kTiles > 0; --kTiles, ptrA += W8WeightStageBytes, ptrS += W8ScaleStageBytes) {
       pipe.producerAcquire(state, ready);
       const int stage = state.index();
       auto* barrier = pipe.producerGetBarrier(state);
       ++state;
       ready = pipe.producerTryAcquire(state, kTiles <= 1);
-      hal::issueTma(ptrA, barrier, shared.smem_A, stage * 16384, 16384u, hint);
-      hal::issueTma(ptrS, barrier, shared.smem_scale, stage * 512, 512u, hint);
+      hal::issueTma(ptrA, barrier, shared.smem_A, stage * W8WeightStageBytes, uint32_t(W8WeightStageBytes), hint);
+      hal::issueTma(ptrS, barrier, shared.smem_scale, stage * W8ScaleStageBytes, uint32_t(W8ScaleStageBytes), hint);
     }
     return state;
   }

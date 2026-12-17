@@ -157,24 +157,27 @@ MSCCLPP_DEVICE_INLINE void packWeightValues(const Config& c, const Weights& src,
 template <bool CanonicalFc1>
 MSCCLPP_DEVICE_INLINE void packW8SwizzledWeights(const uint8_t* srcBytes, uint8_t* dstBytes, int experts, int rows,
                                                  int cols, int intermediate, size_t idx, size_t stride) {
-  const int mBlocks = rows / 128;
-  const int kTiles = cols / 128;
-  const int kVecs = cols / 16;
+  constexpr int VecBytes = sizeof(uint4);
+  constexpr int TileKVecs = W8WeightTileK / VecBytes;
+  constexpr int TileVecs = W8WeightStageBytes / VecBytes;
+  const int mBlocks = rows / W8WeightTileM;
+  const int kTiles = cols / W8WeightTileK;
+  const int kVecs = cols / VecBytes;
   const size_t totalVecs = size_t(experts) * rows * kVecs;
   const auto* src = reinterpret_cast<const uint4*>(srcBytes);
   auto* dst = reinterpret_cast<uint4*>(dstBytes);
   // Pre-apply SWIZZLE_128B within each contiguous [128, 128] K-tile: kSrcVec = kDstVec ^ (mLocal & 7).
   for (size_t i = idx; i < totalVecs; i += stride) {
-    const int kDstVec = int(i & 7);
-    const int mLocal = int((i >> 3) & 127);
-    const size_t plane = i >> 10;
+    const int kDstVec = int(i % TileKVecs);
+    const int mLocal = int((i / TileKVecs) % W8WeightTileM);
+    const size_t plane = i / TileVecs;
     const int kTile = int(plane % kTiles);
     const size_t planeM = plane / kTiles;
     const int mBlock = int(planeM % mBlocks);
     const size_t expert = planeM / mBlocks;
-    const int m = mBlock * 128 + mLocal;
+    const int m = mBlock * W8WeightTileM + mLocal;
     const int srcRow = CanonicalFc1 ? canonicalFc1Row(m, intermediate) : m;
-    const int kSrcVec = kTile * 8 + (kDstVec ^ (mLocal & 7));
+    const int kSrcVec = kTile * TileKVecs + (kDstVec ^ (mLocal & (TileKVecs - 1)));
     dst[i] = src[(expert * rows + srcRow) * kVecs + kSrcVec];
   }
 }
@@ -182,21 +185,21 @@ MSCCLPP_DEVICE_INLINE void packW8SwizzledWeights(const uint8_t* srcBytes, uint8_
 template <bool CanonicalFc1>
 MSCCLPP_DEVICE_INLINE void packW8ContiguousScales(const uint8_t* src, uint8_t* dst, int experts, int rows, int cols,
                                                   int intermediate, size_t idx, size_t stride) {
-  const int mBlocks = rows / 128;
-  const int kTiles = cols / 128;
-  const int kScales = cols / 32;
+  const int mBlocks = rows / W8WeightTileM;
+  const int kTiles = cols / W8WeightTileK;
+  const int kScales = cols / MxfpScaleBlockSize;
   const size_t totalScales = size_t(experts) * rows * kScales;
   for (size_t i = idx; i < totalScales; i += stride) {
-    const int mLocal = int(i & 127);
-    const int kLocal = int((i >> 7) & 3);
-    const size_t plane = i >> 9;
+    const int mLocal = int(i % W8WeightTileM);
+    const int kLocal = int((i / W8WeightTileM) % W8ScaleTileK);
+    const size_t plane = i / W8ScaleStageBytes;
     const int kTile = int(plane % kTiles);
     const size_t planeM = plane / kTiles;
     const int mBlock = int(planeM % mBlocks);
     const size_t expert = planeM / mBlocks;
-    const int m = mBlock * 128 + mLocal;
+    const int m = mBlock * W8WeightTileM + mLocal;
     const int srcRow = CanonicalFc1 ? canonicalFc1Row(m, intermediate) : m;
-    dst[i] = src[(expert * rows + srcRow) * kScales + kTile * 4 + kLocal];
+    dst[i] = src[(expert * rows + srcRow) * kScales + kTile * W8ScaleTileK + kLocal];
   }
 }
 
