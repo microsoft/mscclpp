@@ -372,8 +372,7 @@ inline void combineHiddenMode(void* output, const void* expertOutput, const int6
   static thread_local KernelConfigCache kernelConfig;
   const int residentBlocks = configureKernel(combineFunc, CombineNThreads, sharedBytes, context, kernelConfig);
   const bool staged = Hierarchical && context.hierarchicalCtx_.mrc_;
-  const int blockLimit = staged ? parseMrcWorkerBlocks(std::getenv("MSCCLPP_EP_MRC_WORKER_BLOCKS")) : 0;
-  if (blockLimit < 0) EP_THROW("MSCCLPP_EP_MRC_WORKER_BLOCKS must be an integer in [1,128]");
+  const int blockLimit = staged ? context.hierarchicalCtx_.mrcWorkerBlocks_ : 0;
   EP_HOST_ASSERT(residentBlocks > 0 && (staged || residentBlocks >= numBlocks));
   if constexpr (Hierarchical) {
     if (staged && context.hierarchicalCtx_.mrcFused_) {
@@ -390,19 +389,19 @@ inline void combineHiddenMode(void* output, const void* expertOutput, const int6
         const int streamWorkers = fusedCombineCoResidentWorkersForGateways(
             streamWork, numBlocks, streamResidentBlocks, context.numSms_, blockLimit,
             context.hierarchicalCtx_.mrcCombineWorkers_, nGatewayBlocks);
-        if (streamWorkers > 0) {
-          const int waveSplits = parseMrcCombineWaveSplits(std::getenv("MSCCLPP_EP_MRC_COMBINE_WAVE_SPLITS"));
-          if (waveSplits < 0) EP_THROW("MSCCLPP_EP_MRC_COMBINE_WAVE_SPLITS must be 0, 1, or 2");
-          auto streamWorkload = workload;
-          streamWorkload.gatewayStage_ =
-              (GatewayStageCombineStream + (nGatewayBlocks - 1)) |
-              ((waveSplits << GatewayStageCombineStreamWaveSplitsShift) & GatewayStageCombineStreamWaveSplitsMask);
-          streamFunc<<<dim3(streamWorkers + nGatewayBlocks), dim3(CombineSingleGroupNThreads), singleGroupSharedBytes,
-                       stream>>>(output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, streamWorkload,
-                                 recvBuffer, dispatchRecvBuffer, context.devicePtr_);
-          MSCCLPP_CUDATHROW(cudaGetLastError());
-          return;
+        if (streamWorkers <= 0) {
+          EP_THROW("MRC combine stream mode requires at least 1 co-resident worker block");
         }
+        const int waveSplits = context.hierarchicalCtx_.mrcCombineWaveSplits_;
+        auto streamWorkload = workload;
+        streamWorkload.gatewayStage_ =
+            (GatewayStageCombineStream + (nGatewayBlocks - 1)) |
+            ((waveSplits << GatewayStageCombineStreamWaveSplitsShift) & GatewayStageCombineStreamWaveSplitsMask);
+        streamFunc<<<dim3(streamWorkers + nGatewayBlocks), dim3(CombineSingleGroupNThreads), singleGroupSharedBytes,
+                     stream>>>(output, expertOutput, topkIndices, topkWeights, srcInfo, layoutRange, streamWorkload,
+                               recvBuffer, dispatchRecvBuffer, context.devicePtr_);
+        MSCCLPP_CUDATHROW(cudaGetLastError());
+        return;
       }
       auto singleGroupFunc =
           KernelSelector::template getSingleGroup<Hidden, DispatchType, ScaleBlockSize, Layout, MaxNTopk>();

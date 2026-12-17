@@ -18,6 +18,11 @@ namespace mscclpp {
 namespace ep {
 
 MoERuntime::MoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank, int hidden,
+                       int numExperts, int numTopk, DispatchLayout outputLayout, CombineMode combineMode)
+    : MoERuntime(communicator, mode, maxTokensPerRank, hidden, numExperts, numTopk, outputLayout, combineMode, 4, 8,
+                 mscclpp::DataType::FLOAT32) {}
+
+MoERuntime::MoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank, int hidden,
                        int numExperts, int numTopk, DispatchLayout outputLayout, CombineMode combineMode,
                        int qpsPerPeer, int nTokensPerChunk, mscclpp::DataType combineInterDomainDtype)
     : communicator_(communicator),
@@ -47,10 +52,14 @@ MoERuntime::MoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int ma
   }
 }
 
-MoERuntime::~MoERuntime() noexcept(false) { close(); }
+MoERuntime::~MoERuntime() noexcept(false) {
+  if (latencyContext_) latencyContext_->close(/*collective=*/false);
+  if (throughputContext_) throughputContext_->close();
+  available_ = false;
+}
 
-void MoERuntime::close() {
-  if (latencyContext_) latencyContext_->close();
+void MoERuntime::close(bool collective) {
+  if (latencyContext_) latencyContext_->close(collective);
   if (throughputContext_) throughputContext_->close();
   available_ = false;
 }
@@ -74,12 +83,14 @@ void MoERuntime::initialize() {
     int combineStream;
     int dispatchStream;
     int dispatchPdl;
+    int workerBlocks;
     int combineWorkers;
     int dispatchCodec;
     int dispatchMinBytesPerQp;
     int combineCodec;
     int combineBf16;
     int combineSubWaves;
+    int combineWaveSplits;
     int combineProfile;
     int ll16Threshold;
   };
@@ -94,12 +105,14 @@ void MoERuntime::initialize() {
                   parseMrcCombineStream(std::getenv("MSCCLPP_EP_MRC_COMBINE_STREAM")),
                   parseMrcDispatchStream(std::getenv("MSCCLPP_EP_MRC_DISPATCH_STREAM")),
                   parseMrcDispatchPdl(std::getenv("MSCCLPP_EP_MRC_DISPATCH_PDL")),
+                  parseMrcWorkerBlocks(std::getenv("MSCCLPP_EP_MRC_WORKER_BLOCKS")),
                   parseMrcCombineWorkers(std::getenv("MSCCLPP_EP_MRC_COMBINE_WORKERS")),
                   parseMrcDispatchCodec(std::getenv("MSCCLPP_EP_MRC_DISPATCH_CODEC")),
                   parseMrcDispatchMinBytesPerQp(std::getenv("MSCCLPP_EP_MRC_DISPATCH_MIN_BYTES_PER_QP")),
                   parseMrcCombineCodec(std::getenv("MSCCLPP_EP_MRC_COMBINE_CODEC")),
                   parseMrcCombineBf16(std::getenv("MSCCLPP_EP_MRC_COMBINE_BF16")),
                   parseMrcCombineSubWaves(std::getenv("MSCCLPP_EP_MRC_COMBINE_SUBWAVES")),
+                  parseMrcCombineWaveSplits(std::getenv("MSCCLPP_EP_MRC_COMBINE_WAVE_SPLITS")),
                   parseMrcCombineProfile(std::getenv("MSCCLPP_EP_MRC_COMBINE_PROFILE")),
                   parseMrcLl16Threshold(std::getenv("MSCCLPP_EP_MRC_LL16_THRESHOLD"))};
   std::vector<Selection> selections(numRanks_);
@@ -154,6 +167,12 @@ void MoERuntime::initialize() {
           "requires MSCCLPP_EP_MRC=1, MSCCLPP_EP_MRC_FUSED=1, direct or direct-fused exchange mode, "
           "and MSCCLPP_EP_MRC_DISPATCH_STREAM=0");
     }
+    if (selection.workerBlocks < 0 || selection.workerBlocks != local.workerBlocks ||
+        (!selection.enabled && selection.workerBlocks != 0)) {
+      EP_THROW(
+          "MSCCLPP_EP_MRC_WORKER_BLOCKS must be an integer in [1,128] and agree on every rank; "
+          "requires MSCCLPP_EP_MRC=1");
+    }
     if (selection.combineWorkers < 0 || selection.combineWorkers != local.combineWorkers ||
         (!selection.enabled && selection.combineWorkers != 0)) {
       EP_THROW(
@@ -191,12 +210,18 @@ void MoERuntime::initialize() {
           "MSCCLPP_EP_MRC_COMBINE_SUBWAVES must be 0/auto, 1, 2, or 4 and agree on every rank; "
           "requires MSCCLPP_EP_MRC=1");
     }
+    if (selection.combineWaveSplits < 0 || selection.combineWaveSplits != local.combineWaveSplits ||
+        (!selection.enabled && selection.combineWaveSplits != 1)) {
+      EP_THROW(
+          "MSCCLPP_EP_MRC_COMBINE_WAVE_SPLITS must be 0, 1, or 2 and agree on every rank; "
+          "requires MSCCLPP_EP_MRC=1");
+    }
     if (selection.combineProfile < 0 || selection.combineProfile != local.combineProfile ||
         (!selection.enabled && selection.combineProfile != 0)) {
       EP_THROW("MSCCLPP_EP_MRC_COMBINE_PROFILE must be 0 or 1 and agree on every rank; requires MSCCLPP_EP_MRC=1");
     }
     if (selection.ll16Threshold < 0 || selection.ll16Threshold != local.ll16Threshold) {
-      EP_THROW("MSCCLPP_EP_MRC_LL16_THRESHOLD must be an integer in [0, 1<<30] and agree on every rank");
+      EP_THROW("MSCCLPP_EP_MRC_LL16_THRESHOLD must be an integer in [0, 65536] and agree on every rank");
     }
   }
   if (local.enabled) {
@@ -308,9 +333,11 @@ void MoERuntime::initialize() {
         latencyContext_->mrcFused_ && latencyContext_->mrcDirectExchange_ && local.dispatchStream == 1;
     latencyContext_->mrcDispatchPdl_ =
         latencyContext_->mrcFused_ && latencyContext_->mrcDirectExchange_ && local.dispatchPdl == 1;
+    latencyContext_->mrcWorkerBlocks_ = local.workerBlocks;
     latencyContext_->mrcCombineWorkers_ = local.combineWorkers;
     latencyContext_->mrcCombineSubWaves_ = resolveMrcCombineSubWaves(
         local.combineSubWaves, latencyContext_->combineInterDomainDtype_ == mscclpp::DataType::BFLOAT16);
+    latencyContext_->mrcCombineWaveSplits_ = local.combineWaveSplits;
     latencyContext_->mrcCombineProfile_ = latencyContext_->mrcCombineStream_ && local.combineProfile == 1;
     latencyContext_->mrcDispatchCodec_ =
         latencyContext_->mrcDirectExchange_ && latencyContext_->mrcFused_ && local.dispatchCodec == 1;
@@ -450,6 +477,13 @@ void MoERuntime::combine(const CombineRequest& request) {
     default:
       EP_THROW("Unsupported MoE runtime mode");
   }
+}
+
+std::shared_ptr<MoERuntime> createMoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank,
+                                             int hidden, int numExperts, int numTopk, DispatchLayout outputLayout,
+                                             CombineMode combineMode) {
+  return createMoERuntime(communicator, mode, maxTokensPerRank, hidden, numExperts, numTopk, outputLayout, combineMode,
+                          4, 8, mscclpp::DataType::FLOAT32);
 }
 
 std::shared_ptr<MoERuntime> createMoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank,

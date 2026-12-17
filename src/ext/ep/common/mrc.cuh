@@ -825,42 +825,28 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcCombineCodecDirect(const DeviceContext* co
   }
 }
 
-// Co-resident 1-kernel streaming Dispatch direct exchange (CTA 0 of hierarchicalDispatchKernelStream):
-// waits for worker CTAs to finish Phase-1A remote packing/encoding (dispatchSendReady >= 1), fires
-// the 1-RTT RDMA exchange immediately (overlapping with worker Phase 1B/2 intra-domain NVLink TMA),
-// and release-publishes dispatchRemoteReady = 1 for Phase-3 decode/forward.
-MSCCLPP_DEVICE_INLINE void exchangeMrcDispatchDirectStream(const DeviceContext* context) {
-  const auto& gateway = context->hierarchicalCtx_;
-  if (threadIdx.x == 0) {
-    waitAtLeast<mscclpp::scopeDevice>(&gateway.dispatchScratch_->dispatchSendReady, 1);
-  }
-  __syncwarp();
-  exchangeMrcGatewayDirect(context, /*dispatch=*/true);
-  __syncwarp();
-  if (threadIdx.x == 0) {
-    mscclpp::atomicStore<int, mscclpp::scopeDevice>(&gateway.dispatchScratch_->dispatchRemoteReady, 1,
-                                                    mscclpp::memoryOrderRelease);
-  }
-}
+#if defined(MSCCLPP_DEVICE_CUDA)
+#define MSCCLPP_EP_MRC_NOINLINE static __device__ __noinline__
+#else
+#define MSCCLPP_EP_MRC_NOINLINE MSCCLPP_DEVICE_INLINE
+#endif
 
-MSCCLPP_DEVICE_INLINE void exchangeMrcGatewayDirectNoInline(const DeviceContext* context, bool dispatch) {
+MSCCLPP_EP_MRC_NOINLINE void exchangeMrcGatewayDirectNoInline(const DeviceContext* context, bool dispatch) {
   exchangeMrcGatewayDirect(context, dispatch);
 }
 
-MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStreamNoInline(const DeviceContext* context, uint32_t flag,
-                                                                  CombinePhaseProfileRecord* profRec = nullptr,
-                                                                  int waveSplits = 1, int nWorkers = 0,
-                                                                  int totalAlignedBlocks = 1) {
+MSCCLPP_EP_MRC_NOINLINE void exchangeMrcCombineDirectStreamNoInline(const DeviceContext* context, uint32_t flag,
+                                                                    CombinePhaseProfileRecord* profRec = nullptr,
+                                                                    int waveSplits = 1, int nWorkers = 0,
+                                                                    int totalAlignedBlocks = 1) {
   exchangeMrcCombineDirectStream(context, flag, profRec, waveSplits, nWorkers, totalAlignedBlocks);
 }
 
-MSCCLPP_DEVICE_INLINE void exchangeMrcCombineCodecDirectNoInline(const DeviceContext* context, uint32_t flag) {
+MSCCLPP_EP_MRC_NOINLINE void exchangeMrcCombineCodecDirectNoInline(const DeviceContext* context, uint32_t flag) {
   exchangeMrcCombineCodecDirect(context, flag);
 }
 
-MSCCLPP_DEVICE_INLINE void exchangeMrcDispatchDirectStreamNoInline(const DeviceContext* context) {
-  exchangeMrcDispatchDirectStream(context);
-}
+#undef MSCCLPP_EP_MRC_NOINLINE
 
 MSCCLPP_DEVICE_INLINE void finishMrcGateway(const DeviceContext* context) {
   const TransportView transport(context);

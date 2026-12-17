@@ -1313,14 +1313,15 @@ struct BasePortChannelDeviceHandle<PortChannelBackend::DeviceNoAtomic> {
   MSCCLPP_DEVICE_INLINE void completeReceiveVisibility(int64_t maxSpinCount = 100000000) {
     immediate_.completeReceiveVisibility(maxSpinCount);
   }
+  /// Opaque ticket returned by postReceiveVisibility() and consumed by waitReceiveVisibility().
+  using ReceiveVisibilityTicket = detail::GpuNetIoImmediateDeviceHandle::ReceiveDmaTicket;
   /// Post an asynchronous receive DMA visibility flush and return a ticket for waitReceiveVisibility().
-  MSCCLPP_DEVICE_INLINE detail::GpuNetIoImmediateDeviceHandle::ReceiveDmaTicket postReceiveVisibility(
-      int64_t maxSpinCount = 100000000) {
+  MSCCLPP_DEVICE_INLINE ReceiveVisibilityTicket postReceiveVisibility(int64_t maxSpinCount = 100000000) {
     return immediate_.postReceiveVisibility(maxSpinCount);
   }
   /// Wait for a previously posted receive DMA visibility flush ticket to complete.
-  MSCCLPP_DEVICE_INLINE void waitReceiveVisibility(
-      const detail::GpuNetIoImmediateDeviceHandle::ReceiveDmaTicket& ticket, int64_t maxSpinCount = 100000000) {
+  MSCCLPP_DEVICE_INLINE void waitReceiveVisibility(const ReceiveVisibilityTicket& ticket,
+                                                   int64_t maxSpinCount = 100000000) {
     immediate_.waitReceiveVisibility(ticket, maxSpinCount);
   }
 #endif

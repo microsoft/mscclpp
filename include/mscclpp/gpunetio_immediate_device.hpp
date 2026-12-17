@@ -183,6 +183,7 @@ struct GpuNetIoImmediateDeviceHandle {
   struct ReceiveDmaTicket {
     uint64_t ticket = 0;
     bool bfPending = false;
+    uint64_t verifiedCi = 0;
   };
 
 #if defined(MSCCLPP_DEVICE_COMPILE)
@@ -566,7 +567,7 @@ struct GpuNetIoImmediateDeviceHandle {
 
   MSCCLPP_DEVICE_INLINE void sendAcknowledgment(ImmediateMailbox* state, int64_t maxSpinCount = 100000000) {
     write<ControlOwner::Exclusive>(remoteControl, 0, scratch, 0, 0, true,
-                                   acknowledgmentTag | static_cast<uint32_t>(state->received & sequenceMask),
+                                   acknowledgmentTag | static_cast<uint32_t>(state->received & sequenceMask), 0,
                                    maxSpinCount);
     state->acknowledgmentSent = state->received;
   }
@@ -686,6 +687,7 @@ struct GpuNetIoImmediateDeviceHandle {
         return true;
       }
       if (__builtin_expect(shouldPublish, 0)) publishReceives(q);
+      immediateRequire(decodeSignalMeta(immediate) == 0u, "Buffered immediate signal metadata is unsupported");
       immediateRequire(
           (immediate & signalSequenceMask) == ((counters[0] + state->pendingSignals + 1) & signalSequenceMask),
           "Immediate receive sequence mismatch");
@@ -932,12 +934,19 @@ struct GpuNetIoImmediateDeviceHandle {
   }
 
   MSCCLPP_DEVICE_INLINE ReceiveDmaTicket postReceiveVisibility(int64_t maxSpinCount = 100000000) {
-    if (implicitVisibility) return {0, false};
-    return {postReceiveDma(maxSpinCount), false};
+    if (implicitVisibility) return {0, false, 0};
+    auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
+    const uint64_t verifiedCi = q != nullptr ? q->cq_rq.cqe_ci : 0;
+    return {postReceiveDma(maxSpinCount), false, verifiedCi};
   }
 
   MSCCLPP_DEVICE_INLINE void waitReceiveVisibility(const ReceiveDmaTicket& dma, int64_t maxSpinCount = 100000000) {
-    if (!implicitVisibility) waitReceiveDma(dma.ticket, maxSpinCount);
+    if (implicitVisibility) return;
+    waitReceiveDma(dma.ticket, maxSpinCount);
+    if (localControl.addr != 0) {
+      auto* state = reinterpret_cast<ImmediateMailbox*>(localControl.addr);
+      if (dma.verifiedCi > state->dmaVerifiedCi) state->dmaVerifiedCi = dma.verifiedCi;
+    }
   }
 
   MSCCLPP_DEVICE_INLINE static void prepare(doca_gpu_dev_verbs_qp* q, doca_gpu_dev_verbs_wqe* wqe, uint64_t index,
@@ -1112,7 +1121,7 @@ struct GpuNetIoImmediateDeviceHandle {
       q->sq_wqe_pi = index + 1;
       bulkStore(q->sq_db, staged, 64);
       bulkStoreCommit();
-      bulkStoreWaitSource();
+      bulkStoreWait();
       return;
     }
 #endif
@@ -1355,7 +1364,7 @@ struct GpuNetIoImmediateDeviceHandle {
   }
   MSCCLPP_DEVICE_INLINE ReceiveDmaTicket postReceiveVisibility(int64_t = 100000000) {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");
-    return {0, false};
+    return {0, false, 0};
   }
   MSCCLPP_DEVICE_INLINE void waitReceiveVisibility(const ReceiveDmaTicket&, int64_t = 100000000) {
     immediateRequire(false, "DeviceNoAtomic requires the SDK provider");

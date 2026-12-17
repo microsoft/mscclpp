@@ -3,6 +3,7 @@
 #ifndef MSCCLPP_EP_MRC_SETTINGS_HPP_
 #define MSCCLPP_EP_MRC_SETTINGS_HPP_
 
+#include <cstdint>
 #include <cstring>
 
 #include "mrc_exchange.hpp"
@@ -123,13 +124,12 @@ inline int parseMrcCombineWaveSplits(const char* setting) {
 inline int parseMrcCombineProfile(const char* setting) { return parseMrcBinaryFlag(setting); }
 
 // Explicit-visibility LL16 payload threshold in bytes for EP (default 24 KiB = 24576).
-// 0 disables LL16 and uses M6 BlueFlame + DUMP for all sizes; [1, 1<<30] sets the byte cap
-// (clamped to MrcDirectTinyFrameBytes at runtime).
+// 0 disables LL16 and uses M6 BlueFlame + DUMP for all sizes; [1, MrcDirectTinyFrameBytes] sets the byte cap.
 inline int parseMrcLl16Threshold(const char* setting) {
   constexpr int kDefaultLl16Threshold = 24576;
   if (setting == nullptr) return kDefaultLl16Threshold;
   if (*setting == '\0') return -1;
-  constexpr int64_t kMaxThreshold = 1LL << 30;
+  constexpr int64_t kMaxThreshold = static_cast<int64_t>(MrcDirectTinyFrameBytes);
   int64_t value = 0;
   for (const char* p = setting; *p; ++p) {
     if (*p < '0' || *p > '9') return -1;

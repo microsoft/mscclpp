@@ -84,12 +84,30 @@ float expertValue(int source, int token, int h, int epoch, int expert) {
       static_cast<Bf16>(inputValue(source, token, h, epoch) + static_cast<float>(expert % ExpertsPerRank + 1) / 4.0f));
 }
 
+class ScopedStream {
+ public:
+  ScopedStream() { MSCCLPP_CUDATHROW(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking)); }
+  ~ScopedStream() {
+    if (stream_ != nullptr) cudaStreamDestroy(stream_);
+  }
+  ScopedStream(const ScopedStream&) = delete;
+  ScopedStream& operator=(const ScopedStream&) = delete;
+  cudaStream_t get() const { return stream_; }
+
+ private:
+  cudaStream_t stream_ = nullptr;
+};
+
 template <typename F>
-bool rejected(F&& operation) {
+bool rejected(F&& operation, const char* expectedSubstring = nullptr) {
   try {
     operation();
   } catch (const EPException& error) {
     std::cerr << "expected rejection: " << error.what() << '\n';
+    if (expectedSubstring != nullptr && std::strstr(error.what(), expectedSubstring) == nullptr) {
+      std::cerr << "rejection message missing expected substring: " << expectedSubstring << '\n';
+      return false;
+    }
     return true;
   }
   return false;
@@ -105,8 +123,8 @@ void gatewayReference(Communicator& communicator, int capacity, int hidden, int 
   MoERuntime runtime(communicator, MoEMode::LATENCY, capacity, hidden, experts, Topk, DispatchLayout::RANK_MAJOR, mode,
                      qpsPerPeer, 8, wireType);
   runtime.initialize();
-  cudaStream_t stream;
-  MSCCLPP_CUDATHROW(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  ScopedStream scopedStream;
+  cudaStream_t stream = scopedStream.get();
   {
     const size_t rows = static_cast<size_t>(ranks) * capacity;
     GpuBuffer<Bf16> input(static_cast<size_t>(capacity) * hidden), output(static_cast<size_t>(capacity) * hidden);
@@ -253,7 +271,6 @@ void gatewayReference(Communicator& communicator, int capacity, int hidden, int 
   }
   MSCCLPP_CUDATHROW(cudaStreamSynchronize(stream));
   runtime.close();
-  MSCCLPP_CUDATHROW(cudaStreamDestroy(stream));
   communicator.bootstrap()->barrier();
 }
 }  // namespace
@@ -268,6 +285,9 @@ class EpMrcGatewayTest : public CommunicatorTestBase {
     }
     cudaDeviceProp properties{};
     MSCCLPP_CUDATHROW(cudaGetDeviceProperties(&properties, rankToLocalRank(gEnv->rank)));
+    if (properties.major < 9) {
+      SKIP_TEST() << "Requires CUDA SM90 or newer GPU";
+    }
     char pci[32]{};
     MSCCLPP_CUDATHROW(cudaDeviceGetPCIBusId(pci, sizeof(pci), rankToLocalRank(gEnv->rank)));
     std::cout << "gateway rank=" << gEnv->rank << " local_device=" << rankToLocalRank(gEnv->rank)
@@ -421,7 +441,6 @@ TEST(EpMrcGatewayTest, CollectiveConfigurationRejections) {
   }
 }
 
-#if defined(MSCCLPP_GPUNETIO_SDK)
 TEST(EpMrcGatewayTest, RequestScopeRejections) {
   REQUIRE_GPUNETIO_SDK;
   MrcSetting setting("1");
@@ -444,33 +463,31 @@ TEST(EpMrcGatewayTest, RequestScopeRejections) {
     if (variant == 0) invalid.quant.dispatchDataType = DispatchDataType::FP8_E4M3_STATIC;
     if (variant == 1) invalid.maxTokensPerRank = 32;
     if (variant == 2) invalid.numBlocks = 16;
-    EXPECT_TRUE(rejected([&] { (void)runtime.dispatch(DispatchRequest{invalid}); }));
+    EXPECT_TRUE(rejected([&] { (void)runtime.dispatch(DispatchRequest{invalid}); }, "MRC"));
   }
   auto handle = runtime.dispatch(DispatchRequest{dispatch});
-  EXPECT_TRUE(rejected([&] { (void)runtime.dispatch(DispatchRequest{dispatch}); }));
+  EXPECT_TRUE(rejected([&] { (void)runtime.dispatch(DispatchRequest{dispatch}); }, "combine"));
   LatencyCombineRequest combine{};
   combine.output = output.data();
   combine.input = runtime.combineInputBuffer();
   combine.handle = handle;
-  cudaStream_t other;
-  MSCCLPP_CUDATHROW(cudaStreamCreateWithFlags(&other, cudaStreamNonBlocking));
+  ScopedStream scopedOther;
+  cudaStream_t other = scopedOther.get();
   combine.stream = other;
-  EXPECT_TRUE(rejected([&] { runtime.combine(CombineRequest{combine}); }));
+  EXPECT_TRUE(rejected([&] { runtime.combine(CombineRequest{combine}); }, "stream"));
   combine.stream = nullptr;
   runtime.combine(CombineRequest{combine});
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
   dispatch.stream = other;
-  EXPECT_TRUE(rejected([&] { (void)runtime.dispatch(DispatchRequest{dispatch}); }));
+  EXPECT_TRUE(rejected([&] { (void)runtime.dispatch(DispatchRequest{dispatch}); }, "stream"));
   MSCCLPP_CUDATHROW(cudaStreamBeginCapture(other, cudaStreamCaptureModeGlobal));
-  EXPECT_TRUE(rejected([&] { (void)runtime.dispatch(DispatchRequest{dispatch}); }));
+  EXPECT_TRUE(rejected([&] { (void)runtime.dispatch(DispatchRequest{dispatch}); }, "eager"));
   cudaGraph_t graph;
   MSCCLPP_CUDATHROW(cudaStreamEndCapture(other, &graph));
   MSCCLPP_CUDATHROW(cudaGraphDestroy(graph));
-  MSCCLPP_CUDATHROW(cudaStreamDestroy(other));
   runtime.close();
   communicator->bootstrap()->barrier();
 }
-#endif
 
 class EpGatewayIpcTest : public CommunicatorTestBase {
  protected:
@@ -478,6 +495,11 @@ class EpGatewayIpcTest : public CommunicatorTestBase {
     CommunicatorTestBase::SetUp();
     if (gEnv->worldSize != communicator->bootstrap()->getNranksPerIpcDomain()) {
       SKIP_TEST() << "Requires one IPC domain";
+    }
+    cudaDeviceProp properties{};
+    MSCCLPP_CUDATHROW(cudaGetDeviceProperties(&properties, rankToLocalRank(gEnv->rank)));
+    if (properties.major < 9) {
+      SKIP_TEST() << "Requires CUDA SM90 or newer GPU";
     }
   }
 };

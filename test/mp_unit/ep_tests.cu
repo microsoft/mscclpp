@@ -352,8 +352,8 @@ std::vector<OutputExpectation> makeOutputExpectation(int rank, int numTokens, in
   const bool expertMajor = layout == DispatchLayout::EXPERT_MAJOR;
   const bool staticFp8 = quant.dispatchDataType == DispatchDataType::FP8_E4M3_STATIC;
   const bool fp8Combine = quant.combineDataType == DispatchDataType::FP8_E4M3_STATIC;
-  const float dispatchScale = quant.scale.first;
-  const float combineScale = quant.scale.second.value_or(dispatchScale);
+  const float dispatchScale = quant.dispatchScale;
+  const float combineScale = quant.combineScale.value_or(dispatchScale);
   constexpr float Weight = 1.0f / NumTopk;
   std::vector<OutputExpectation> expectation;
   expectation.reserve(numTokens);
@@ -608,9 +608,10 @@ void runCorrectnessCase(
   constexpr float StaticFp8Scale = 0.5f;
   const mscclpp::ep::QuantConfig quant{
       .dispatchDataType = dataType,
-      .scale = {staticFp8 ? StaticFp8Scale : 1.0f, combineScale},
+      .dispatchScale = staticFp8 ? StaticFp8Scale : 1.0f,
       .inputMode = inputMode,
       .combineDataType = combineDataType,
+      .combineScale = combineScale,
   };
   const void* dispatchInput = buffers.input.data();
   if (staticFp8 && inputMode == mscclpp::ep::QuantConfig::InputMode::PREQUANTIZED) {
@@ -663,7 +664,7 @@ void runCorrectnessCase(
     const size_t elements = static_cast<size_t>(rows) * hidden * (directSend ? NumTopk : 1);
     stageStaticFp8RankMajorExpertOutput<<<numBlocks(elements), Threads, 0, stream>>>(
         combineInput, static_cast<const Fp8E4M3*>(dispatchOutput), outputTopkIdx, outputTopkWeights, rank, rows, hidden,
-        directSend, NumExperts, StaticFp8Scale, fp8Combine, quant.scale.second.value_or(quant.scale.first));
+        directSend, NumExperts, StaticFp8Scale, fp8Combine, quant.combineScale.value_or(quant.dispatchScale));
     MSCCLPP_CUDATHROW(cudaGetLastError());
     expertOutput = combineInput;
   } else if (!expertMajor) {
@@ -1191,7 +1192,8 @@ TEST(MoERuntimeTest, InitializationAndModeValidation) {
       mscclpp::ep::LatencyDispatchRequest request{};
       request.maxTokensPerRank = 1;
       request.quant.dispatchDataType = mscclpp::ep::DispatchDataType::FP8_E4M3_STATIC;
-      request.quant.scale = {0.5f, scale};
+      request.quant.dispatchScale = 0.5f;
+      request.quant.combineScale = scale;
       request.quant.combineDataType = mscclpp::ep::DispatchDataType::FP8_E4M3_STATIC;
       runtime->dispatch(mscclpp::ep::DispatchRequest{request});
     }));
@@ -1199,7 +1201,8 @@ TEST(MoERuntimeTest, InitializationAndModeValidation) {
   ASSERT_TRUE(rejectsEpRequest([&] {
     mscclpp::ep::LatencyDispatchRequest request{};
     request.maxTokensPerRank = 1;
-    request.quant.scale = {1.0f, 1.0f};
+    request.quant.dispatchScale = 1.0f;
+    request.quant.combineScale = 1.0f;
     runtime->dispatch(mscclpp::ep::DispatchRequest{request});
   }));
   ASSERT_TRUE(rejectsEpRequest([&] {

@@ -82,8 +82,8 @@ struct MrcLl16RingDeviceHandle {
     h.localSrcData_ = localSrcData;
     h.localDstData_ = localDstData;
     h.state_ = state;
-    h.thresholdBytes_ = thresholdBytes;
     if (thresholdBytes > 0 && numSlots >= 2U) {
+      h.thresholdBytes_ = thresholdBytes;
       const uint64_t sp = slotPacketsForCapacity(thresholdBytes);
       const uint64_t halfPkts = halfRingPackets(thresholdBytes, numSlots);
       h.localRecvScratch_ = localSendScratch + halfPkts;

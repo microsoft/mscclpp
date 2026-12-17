@@ -250,6 +250,7 @@ class MscclppEPComm:
 
                     if torch.cuda.is_available():
                         torch.cuda.synchronize(dev)
+                self.comm.close()
         finally:
             self.handle = self.prepare_handle = self.route_ids = self.route_weights = self.route_valid_rows = None
             self.combine_buffer = self.comm = self.group = self.x = self.dispatch_input = self.dispatch_quant = None

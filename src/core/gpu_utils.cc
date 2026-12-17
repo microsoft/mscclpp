@@ -25,10 +25,20 @@ AvoidCudaGraphCaptureGuard::~AvoidCudaGraphCaptureGuard() {
   (void)cudaThreadExchangeStreamCaptureMode(&mode_);
 }
 
+namespace {
+inline bool isRuntimeUnloadingError(cudaError_t err) {
+#if defined(MSCCLPP_USE_ROCM)
+  return err == cudaErrorContextIsDestroyed;
+#else   // !defined(MSCCLPP_USE_ROCM)
+  return err == cudaErrorCudartUnloading || err == cudaErrorContextIsDestroyed;
+#endif  // !defined(MSCCLPP_USE_ROCM)
+}
+}  // namespace
+
 CudaDeviceGuard::CudaDeviceGuard(int deviceId) : deviceId_(deviceId), origDeviceId_(-1) {
   if (deviceId_ >= 0) {
     cudaError_t err = cudaGetDevice(&origDeviceId_);
-    if (isCudaTeardownError(err)) {
+    if (isRuntimeUnloadingError(err)) {
       (void)cudaGetLastError();
       origDeviceId_ = -1;
       return;
@@ -36,7 +46,7 @@ CudaDeviceGuard::CudaDeviceGuard(int deviceId) : deviceId_(deviceId), origDevice
     MSCCLPP_CUDATHROW(err);
     if (origDeviceId_ != deviceId_) {
       err = cudaSetDevice(deviceId_);
-      if (isCudaTeardownError(err)) {
+      if (isRuntimeUnloadingError(err)) {
         (void)cudaGetLastError();
         origDeviceId_ = -1;
         return;

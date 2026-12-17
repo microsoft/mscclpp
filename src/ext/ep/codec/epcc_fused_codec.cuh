@@ -936,6 +936,7 @@ static __device__ __forceinline__ void epccFusedEncodeTokenCta(const VecT (&toke
       const uint32_t warpBase = (warpIdx == 0) ? 0u : smemExcWarp[warpIdx - 1];
       excBase[stepIdx] = totalExceptions + warpBase + wScan - myExc;
       totalExceptions += smemExcWarp[kNWarps - 1];
+      if (stepIdx + 1 < MaxVectorsPerThread) syncFn();
     }
   }
 
@@ -990,7 +991,7 @@ static __device__ __forceinline__ void epccFusedEncodeTokenCta(const VecT (&toke
     return;
   }
 
-  // Dense bit-exact fallback (incompressible full-entropy FP32).
+  // Dense bit-exact fallback (incompressible full-entropy FP32, 16-byte aligned per EpccAlignBytes).
   constexpr uint32_t kAllocBytes = epccAlignUp(kRawBytes, EpccAlignBytes);
   if (tid == 0) {
     const uint32_t tokOff = atomicAdd(payloadCursor, kAllocBytes);
@@ -998,11 +999,15 @@ static __device__ __forceinline__ void epccFusedEncodeTokenCta(const VecT (&toke
     smemTokOff = tokOff;
   }
   syncFn();
-  auto* dstVec = reinterpret_cast<VecT*>(payBase + smemTokOff);
+  auto* dstVec4 = reinterpret_cast<uint4*>(payBase + smemTokOff);
 #pragma unroll
   for (int stepIdx = 0; stepIdx < MaxVectorsPerThread; ++stepIdx) {
     const int vectorIdx = tid + stepIdx * NThreads;
-    if (vectorIdx < kNHiddenVectors) dstVec[vectorIdx] = tokenSum[stepIdx];
+    if (vectorIdx < kNHiddenVectors) {
+      const auto* srcVec4 = reinterpret_cast<const uint4*>(&tokenSum[stepIdx]);
+      dstVec4[vectorIdx * 2] = srcVec4[0];
+      dstVec4[vectorIdx * 2 + 1] = srcVec4[1];
+    }
   }
 }
 
@@ -1038,19 +1043,6 @@ static __device__ __forceinline__ uint32_t epccFusedFinalizeQpFrame(uint8_t* __r
   hdr.receiverRank = receiverRank;
   *reinterpret_cast<EpccFusedHeader*>(frameBase) = hdr;
   return (finalFrameBytes <= frameCap) ? finalFrameBytes : frameCap;
-}
-
-// Legacy cooperative CTA/warp finalizer wrapper (delegates to single-lane finalizer on tid == 0).
-static __device__ __forceinline__ void epccFusedFinalizeFrame(uint8_t* __restrict__ frameBase,
-                                                              uint32_t* __restrict__ payloadCursor,
-                                                              uint32_t* __restrict__ sendBytesOut, uint32_t nTokens,
-                                                              uint32_t hidden, uint64_t epoch, uint32_t senderRank,
-                                                              uint32_t receiverRank, uint32_t frameCap, uint32_t tid,
-                                                              uint32_t /*nThreads*/) {
-  if (tid == 0u) {
-    *sendBytesOut =
-        epccFusedFinalizeQpFrame(frameBase, payloadCursor, nTokens, hidden, epoch, senderRank, receiverRank, frameCap);
-  }
 }
 
 // Fused low-register EX16 decode + consumer callback: eliminates decodedWords[2][8] (-16 regs) and
@@ -1136,6 +1128,7 @@ static __device__ __forceinline__ bool epccFusedDecodeVisitEx16Cta(const uint8_t
       const uint32_t warpBase = (warpIdx == 0) ? 0u : smemDecExcWarp[warpIdx - 1];
       excBase[stepIdx] = totalExc + warpBase + wScan - myExc;
       totalExc += smemDecExcWarp[kNWarps - 1];
+      if (stepIdx + 1 < MaxVectorsPerThread) syncFn();
     }
   }
   if (totalExc != nExceptions) return false;
@@ -1161,18 +1154,6 @@ static __device__ __forceinline__ bool epccFusedDecodeVisitEx16Cta(const uint8_t
   return true;
 }
 
-// Decode an EX16 token directly in-register across 512 threads (zero SMEM scatter!).
-template <int Hidden, int NThreads, int MaxVectorsPerThread, typename SyncFn>
-static __device__ __forceinline__ bool epccFusedDecodeEx16Cta(const uint8_t* __restrict__ exBuf, uint32_t lenBytes,
-                                                              uint32_t (&outWords)[MaxVectorsPerThread][8], int tid,
-                                                              SyncFn&& syncFn) {
-  return epccFusedDecodeVisitEx16Cta<Hidden, NThreads, MaxVectorsPerThread>(
-      exBuf, lenBytes, tid, static_cast<SyncFn&&>(syncFn), [&](int stepIdx, int, const uint32_t(&words)[8]) {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) outWords[stepIdx][k] = words[k];
-      });
-}
-
 // Decode an RLE token directly into sharedScratch (uint32_t[Hidden]) across all warps in the CTA
 // with zero intra-loop CTA barriers (16 warps fill disjoint [startPos, endPos) ranges in parallel).
 template <int Hidden, int NThreads, typename SyncFn>
@@ -1195,7 +1176,7 @@ static __device__ __forceinline__ bool epccFusedDecodeRleToSmem(const uint8_t* _
     if (r < nRuns) {
       runLen = epccLoadU32Safe(recBytes + r * 8u);
       val = epccLoadU32Safe(recBytes + r * 8u + 4u);
-      badRun = (runLen == 0u);
+      badRun = (runLen == 0u || runLen > kHidden);
     }
     if (__any_sync(0xFFFFFFFFu, badRun)) return false;
     const uint32_t scan = detail::epccWarpInclusiveScan(runLen, lane);

@@ -285,9 +285,10 @@ def _setup_mscclpp_latency(args, comm, rank, num_ranks, inputs):
     def teardown():
         if graph_spec is not None:
             _cap.clear()
+        torch.cuda.synchronize()
+        moe_comm.close()
         state.clear()
         gc.collect()
-        torch.cuda.synchronize()
 
     return {
         "dispatch": dispatch_fn,
@@ -326,14 +327,16 @@ def _setup_mscclpp_throughput(args, comm, rank, num_ranks, inputs):
 
     ep_group = _make_comm_group(comm)
     moe_comm = ep.MoECommunicator(
-        comm=ep_group,
-        num_experts=num_experts,
-        hidden_size=hidden,
-        topk=num_topk,
-        max_tokens_per_rank=num_tokens,
-        mode=ep.MoEMode.THROUGHPUT,
-        num_blocks=args.num_sms or None,
-        output_layout=output_layout,
+        ep.MoECommunicatorConfig(
+            comm=ep_group,
+            num_experts=num_experts,
+            hidden_size=hidden,
+            topk=num_topk,
+            max_tokens_per_rank=num_tokens,
+            mode=ep.MoEMode.THROUGHPUT,
+            num_blocks=args.num_sms or None,
+            output_layout=output_layout,
+        )
     )
     assert moe_comm.is_available()
 
@@ -344,28 +347,33 @@ def _setup_mscclpp_throughput(args, comm, rank, num_ranks, inputs):
         assert torch.isfinite(got).all().item(), "mscclpp throughput combine produced NaN/Inf"
         if output_layout == ep.DispatchLayout.RANK_MAJOR:
             ref_comm = ep.MoECommunicator(
-                comm=ep_group,
-                num_experts=num_experts,
-                hidden_size=hidden,
-                topk=num_topk,
-                max_tokens_per_rank=num_tokens,
-                mode=ep.MoEMode.THROUGHPUT,
-                num_blocks=args.num_sms or None,
-                output_layout=ep.DispatchLayout.TOKEN_MAJOR,
+                ep.MoECommunicatorConfig(
+                    comm=ep_group,
+                    num_experts=num_experts,
+                    hidden_size=hidden,
+                    topk=num_topk,
+                    max_tokens_per_rank=num_tokens,
+                    mode=ep.MoEMode.THROUGHPUT,
+                    num_blocks=args.num_sms or None,
+                    output_layout=ep.DispatchLayout.TOKEN_MAJOR,
+                )
             )
-            ref_dispatch_out, ref_handle = ref_comm.dispatch(x, topk_idx, topk_weights)
-            ref = ref_comm.combine(simulated_gemm_output(ref_dispatch_out), ref_handle)
-            torch.cuda.synchronize()
+            try:
+                ref_dispatch_out, ref_handle = ref_comm.dispatch(x, topk_idx, topk_weights)
+                ref = ref_comm.combine(simulated_gemm_output(ref_dispatch_out), ref_handle)
+                torch.cuda.synchronize()
+            finally:
+                ref_comm.close()
             diff = validate_combine_output_mpi(got, ref, comm, exact=True)
             if rank == 0:
                 print(f"[validate] mscclpp throughput rank-major bit-exact max|diff|={diff:.4e}", flush=True)
         elif rank == 0:
             print("[validate] mscclpp throughput token-major combine finite OK", flush=True)
 
-    initial_handle = moe_comm.dispatch(x, topk_idx, topk_weights)[1]
+    prepare_handle = moe_comm.prepare(topk_idx)
 
     def dispatch_fn():
-        return moe_comm.dispatch(x, topk_idx, topk_weights, previous_handle=initial_handle)
+        return moe_comm.dispatch(x, topk_idx, topk_weights, prepare_handle=prepare_handle)
 
     def combine_fn(dout):
         dispatch_out, handle = dout
@@ -377,7 +385,7 @@ def _setup_mscclpp_throughput(args, comm, rank, num_ranks, inputs):
 
         def graph_dispatch():
             captured["out"], captured["handle"] = moe_comm.dispatch(
-                x, topk_idx, topk_weights, previous_handle=initial_handle
+                x, topk_idx, topk_weights, prepare_handle=prepare_handle
             )
 
         def graph_combine():
@@ -392,9 +400,10 @@ def _setup_mscclpp_throughput(args, comm, rank, num_ranks, inputs):
     state = {"moe": moe_comm, "grp": ep_group}
 
     def teardown():
+        torch.cuda.synchronize()
+        moe_comm.close()
         state.clear()
         gc.collect()
-        torch.cuda.synchronize()
 
     return {
         "dispatch": dispatch_fn,

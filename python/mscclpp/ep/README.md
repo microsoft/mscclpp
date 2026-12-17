@@ -264,7 +264,9 @@ Runtime views are reused by later operations, not independent results.
   PyTorch allocations are recorded on the caller stream to prevent premature
   allocator reuse. This is not cross-stream execution or peer synchronization.
   The caller must complete **all local and peer GPU use** before releasing the
-  last runtime, handle, or view.
+  last runtime, handle, or view. Call `comm.close()` (or use `with comm:`)
+  explicitly before MPI/Python teardown to release GPU, IPC, RDMA, and MRC
+  resources deterministically while CUDA contexts are still active.
 * CUDA graph replay supports throughput dispatch/combine with either preparation
   captured in the graph (automatically by dispatch or explicitly before dispatch)
   or a reusable `PrepareHandle` created before capture. Construct, initialize,

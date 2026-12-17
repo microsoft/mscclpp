@@ -103,10 +103,19 @@ width-dependent producer/forwarder tuning; combine uses two groups per CTA.
 
 Set `MSCCLPP_EP_MRC_WORKER_BLOCKS=1` on all ranks to retain single-CTA data work
 for comparison/fallback, or an integer in `[1,128]` to cap the automatic grid.
-Unset means automatic; empty, zero, signed, whitespace and out-of-range values
-are rejected before launching that operation. This limit never enlarges a
-budget or changes control/exchange/finish geometry. Existing MRC default-only
-request block-count restrictions remain; no new API parameter is required.
+Unset means automatic; empty, zero, signed, whitespace, out-of-range values, or
+rank disagreement are rejected collectively during runtime initialization. This
+limit never enlarges a budget or changes control/exchange/finish geometry.
+Existing MRC default-only request block-count restrictions remain; no new API
+parameter is required.
+
+Additional opt-in environment controls (all validated collectively during
+`initialize()`, requiring rank agreement):
+- `MSCCLPP_EP_MRC_EXCHANGE_MODE`: `windowed` (default), `direct`, or `direct-fused`.
+- `MSCCLPP_EP_MRC_LL16_THRESHOLD`: integer in `[0, 65536]` bytes (`0` disables the
+  LL16 tiny-frame ring; default `24576`).
+- `MSCCLPP_EP_MRC_COMBINE_WAVE_SPLITS`: `0`, `1` (default), or `2` to control
+  combine wave splitting in direct-fused streaming mode.
 
 Each forward CTA participates in the last-worker completion even if idle.
 Forward TMA stores are drained, every participating lane system-fences IPC

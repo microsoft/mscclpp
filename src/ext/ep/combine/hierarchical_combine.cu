@@ -554,14 +554,17 @@ MSCCLPP_DEVICE_INLINE void combineStoreFinalCodecToken(void* output,
     return;
   }
 
-  // Mode::Dense bit-exact fallback.
-  const auto* denseVec = reinterpret_cast<const mscclpp::f32x8*>(payBase + entry.offsetOrVal);
+  // Mode::Dense bit-exact fallback (16-byte aligned per EpccAlignBytes).
+  const auto* denseVec4 = reinterpret_cast<const uint4*>(payBase + entry.offsetOrVal);
 #pragma unroll
   for (int stepIdx = 0; stepIdx < MaxVectorsPerThread; ++stepIdx) {
     const int vectorIdx = group.threadIdx + stepIdx * HierarchicalCombineGroupThreads;
     if (vectorIdx < NHiddenVectors) {
       mscclpp::f32x8 sum = tokenSum[stepIdx];
-      const mscclpp::f32x8 partial = denseVec[vectorIdx];
+      mscclpp::f32x8 partial;
+      auto* partialVec4 = reinterpret_cast<uint4*>(&partial);
+      partialVec4[0] = denseVec4[vectorIdx * 2];
+      partialVec4[1] = denseVec4[vectorIdx * 2 + 1];
       auto* sumPairs = reinterpret_cast<mscclpp::f32x2*>(&sum);
       const auto* partialPairs = reinterpret_cast<const mscclpp::f32x2*>(&partial);
 #pragma unroll

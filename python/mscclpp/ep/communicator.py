@@ -36,19 +36,30 @@ from .utils import (
 )
 
 
-_LIVE_COMMUNICATORS: list[weakref.ReferenceType[MoECommunicator]] = []
+_LIVE_COMMUNICATORS: list[weakref.ref[MoECommunicator]] = []
+
+
+def _prune_live_communicator(
+    ref: weakref.ref[MoECommunicator],
+    live: list[weakref.ref[MoECommunicator]] = _LIVE_COMMUNICATORS,
+) -> None:
+    try:
+        live.remove(ref)
+    except ValueError:
+        pass
 
 
 def _close_live_communicators() -> None:
     """Release native GPU/IPC/MRC resources before Python/CUDA/MPI teardown."""
-    while _LIVE_COMMUNICATORS:
-        ref = _LIVE_COMMUNICATORS.pop()
+    for ref in list(reversed(_LIVE_COMMUNICATORS)):
         comm = ref()
-        if comm is not None:
-            try:
-                comm.close()
-            except Exception:
-                pass
+        if comm is None:
+            _prune_live_communicator(ref)
+            continue
+        try:
+            comm.close(collective=False)
+        except Exception:
+            pass
 
 
 atexit.register(_close_live_communicators)
@@ -71,6 +82,8 @@ class MoECommunicator:
             raise TypeError("config must be a MoECommunicatorConfig")
         self._config = config
         self._initialized = False
+        self._closed = False
+        self._live_ref: Optional[weakref.ref[MoECommunicator]] = None
         with torch.cuda.device(self.device):
             self._runtime = _cpp.create_moe_runtime(
                 comm=self.comm.communicator,
@@ -86,19 +99,32 @@ class MoECommunicator:
                 combine_inter_domain_dtype=torch_dtype_to_mscclpp_dtype(self._config.combine_inter_domain_dtype),
             )
         self._request_builder = RequestBuilder(self._config, self._runtime)
-        _LIVE_COMMUNICATORS.append(weakref.ref(self))
+        self._live_ref = weakref.ref(self, _prune_live_communicator)
+        _LIVE_COMMUNICATORS.append(self._live_ref)
 
     def __enter__(self) -> MoECommunicator:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.close()
+        self.close(collective=(exc_type is None))
 
-    def close(self) -> None:
-        """Deterministically release native GPU, IPC, RDMA, and MRC resources."""
-        if self._runtime is not None:
-            self._runtime.close()
+    def close(self, collective: bool = True) -> None:
+        """Deterministically release native GPU, IPC, RDMA, and MRC resources.
+
+        When ``collective`` is True (default), initialized MRC runtimes perform a
+        collective device drain and bootstrap barrier across all ranks. Pass
+        ``collective=False`` during exception unwinding or process teardown to
+        release local resources without blocking peer ranks.
+        """
+        if self._closed:
+            return
+        self._closed = True
         self._initialized = False
+        if self._live_ref is not None:
+            _prune_live_communicator(self._live_ref)
+            self._live_ref = None
+        if self._runtime is not None:
+            self._runtime.close(collective=collective)
 
     @property
     def comm(self) -> CommGroup:
@@ -183,6 +209,8 @@ class MoECommunicator:
 
     def initialize(self) -> None:
         """Collectively initialize once, outside capture; later calls are no-ops."""
+        if self._closed:
+            raise RuntimeError("MoECommunicator has been closed")
         if self._initialized:
             return
         with torch.cuda.device(self.device):

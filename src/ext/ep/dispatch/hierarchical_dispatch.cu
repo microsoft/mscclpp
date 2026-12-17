@@ -541,7 +541,7 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlock(void* output, int* outputIds, fl
   const bool useCodec = hierarchicalCtx.mrcDispatchCodec_;
 
   for (int tokenIdx = producerIdx; tokenIdx < workload.numTokens_; tokenIdx += nProducers) {
-    RankMajorRoute route{-1, -1, -1, false};
+    RankMajorRoute route{-1, -1, false, -1};
     float weight = 0.0f;
     bool isRemote = false;
     bool hasRemote = false;
@@ -641,11 +641,12 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlock(void* output, int* outputIds, fl
   }
 
   // Ensure this CTA's intra-domain IPC metadata writes are visible before the last CTA signals peers.
+  if (warpIdx == 0 && sHasLocal) {
+    __threadfence_system();
+    __syncwarp();
+  }
   if (tid == 0) {
     ws.barrier.invalidate();
-    if (sHasLocal) {
-      __threadfence_system();
-    }
   }
 }
 
@@ -700,7 +701,7 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
 
   __shared__ bool sHasRemote;
   __shared__ int sRemoteTokenIdx;
-  RankMajorRoute route{-1, -1, -1, false};
+  RankMajorRoute route{-1, -1, false, -1};
   float weight = 0.0f;
   bool isRemote = false;
   bool isLocalLeader = false;
@@ -748,6 +749,7 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
     }
 
     __syncthreads();
+    mscclpp::bulkFence();
     if (prof != nullptr) {
       tLoadDone = readGlobalTimerNs();
       if (producerIdx == 0) prof[kProfD0Cta0LoadDone] = tLoadDone;
@@ -879,6 +881,8 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
       if (isLocalLeader) {
         mscclpp::bulkStoreWait();
       }
+      __syncwarp();
+      __threadfence_system();
     } else if (producerIdx == 0) {
       const Gateway combineGateway(transport, hierarchicalCtx.gatewayRank_, hierarchicalCtx.nTokensPerChunk_, 0,
                                    hierarchicalCtx.combineSendBuffer_, hierarchicalCtx.combineRecvBuffer_,
@@ -1144,6 +1148,7 @@ MSCCLPP_DEVICE_INLINE void dispatchForwardCodecBlock(void* output, [[maybe_unuse
         __syncthreads();
       }
     }
+    __syncthreads();
     if (tid == 0 && barrierInited) {
       ws.barrier.invalidate();
     }
@@ -1154,6 +1159,8 @@ MSCCLPP_DEVICE_INLINE void dispatchForwardCodecBlock(void* output, [[maybe_unuse
       padInterDomainWorkers();
     }
   }
+  __threadfence_system();
+  __syncthreads();
   if (warpIdx == 0) {
     gateway.signalIntraDomain<Gateway::Scope::Warp>(&hierarchicalCtx.dispatchScratch_->nCompletedForwarders,
                                                     nForwarders, state->payloadReady, flag);
@@ -1944,6 +1951,7 @@ __global__ __launch_bounds__(DispatchStreamNThreads, 1) void hierarchicalDispatc
 
       if (tid == 0) ws.barrier.wait(phase);
       __syncthreads();
+      mscclpp::bulkFence();
       if (prof != nullptr) {
         tLoad = readGlobalTimerNs();
         if (isProfCta0) prof[kProfD0Cta0LoadDone] = tLoad;
@@ -2047,8 +2055,9 @@ __global__ __launch_bounds__(DispatchStreamNThreads, 1) void hierarchicalDispatc
         mscclpp::bulkStoreWait();
       }
       __syncwarp();
+      __threadfence_system();
+      __syncwarp();
       if (laneIdx == 0) {
-        __threadfence_system();
         ws.barrier.invalidate();
       }
     }

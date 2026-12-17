@@ -38,6 +38,7 @@ struct ChannelCtx {
 struct HierarchicalDispatchControl;
 struct HierarchicalCombineControl;
 struct HierarchicalDispatchScratch;
+struct HierarchicalCombineRoute;
 struct CombinePhaseProfileRing;
 
 inline constexpr uint32_t DispatchProfileCapacity = 64u;
@@ -116,8 +117,10 @@ struct HierarchicalDeviceContext {
   bool mrcCombineStream_ = false;
   bool mrcDispatchStream_ = false;
   bool mrcDispatchPdl_ = false;
+  int mrcWorkerBlocks_ = 0;
   int mrcCombineWorkers_ = 0;
   int mrcCombineSubWaves_ = 0;
+  int mrcCombineWaveSplits_ = 1;
   int mrcNumQpsPerPeer_ = 1;
   CombinePhaseProfileRing* combineProfileRing_ = nullptr;
   bool mrcDispatchCodec_ = false;

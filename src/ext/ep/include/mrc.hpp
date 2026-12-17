@@ -24,7 +24,10 @@ void gatewayStage(Communicator& communicator, bool collective, const char* stage
   try {
     operation();
   } catch (const std::exception& exception) {
-    std::snprintf(error.data(), error.size(), "%s", exception.what());
+    const char* msg = exception.what();
+    std::snprintf(error.data(), error.size(), "%s", (msg != nullptr && msg[0] != '\0') ? msg : "unknown error");
+  } catch (...) {
+    std::snprintf(error.data(), error.size(), "unknown non-std exception");
   }
   auto bootstrap = communicator.bootstrap();
   std::vector<decltype(error)> errors(bootstrap->getNranks());

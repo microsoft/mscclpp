@@ -4763,13 +4763,13 @@ TEST(EpMrcExchangeTest, AdaptiveSelfDescribingAsymmetricAndZeroByteExchange) {
 TEST(EpMrcSettingsTest, Ll16ThresholdSettingAndRingLayout) {
   using namespace mscclpp::ep;
 
-  // Threshold parser defaults to 24 KiB, allows 0 (disabled) and [1, 1<<30], rejects invalid values.
+  // Threshold parser defaults to 24 KiB, allows 0 (disabled) and [1, 65536], rejects invalid values.
   EXPECT_EQ(parseMrcLl16Threshold(nullptr), static_cast<int>(EpDefaultLl16ThresholdBytes));
   EXPECT_EQ(parseMrcLl16Threshold("0"), 0);
   EXPECT_EQ(parseMrcLl16Threshold("16384"), 16384);
   EXPECT_EQ(parseMrcLl16Threshold("24576"), 24576);
-  EXPECT_EQ(parseMrcLl16Threshold("1073741824"), 1 << 30);
-  for (const char* invalid : {"", "-1", "1073741825", "24k", "abc", " 24576", "24576 "}) {
+  EXPECT_EQ(parseMrcLl16Threshold("65536"), static_cast<int>(MrcDirectTinyFrameBytes));
+  for (const char* invalid : {"", "-1", "65537", "1073741825", "24k", "abc", " 24576", "24576 "}) {
     EXPECT_EQ(parseMrcLl16Threshold(invalid), -1);
   }
 

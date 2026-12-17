@@ -63,7 +63,7 @@ struct DispatchHandle::Impl {
         maxTokensPerRank_(request.maxTokensPerRank),
         dispatchDataType_(request.quant.dispatchDataType),
         combineDataType_(request.quant.combineDataType),
-        scale_{request.quant.scale.first, request.quant.scale.second.value_or(request.quant.scale.first)},
+        scale_{request.quant.dispatchScale, request.quant.combineScale.value_or(request.quant.dispatchScale)},
         metadata_(
             LatencyMetadata{request.topkIdx, request.topkWeights, request.outputSrcInfo, request.outputLayoutRange}) {}
 
@@ -98,13 +98,14 @@ struct LatencyRuntimeContext {
   friend class MoERuntime;
 
   void initialize();
-  void close();
+  void close(bool collective = false);
   LatencyStorageLayout storageLayout() const;
 
   int rank_;
   int numRanks_;
   int numRanksPerIpcDomain_;
   bool available_ = false;
+  bool initialized_ = false;
   bool closed_ = false;
   int deviceId_;
   int maxTokensPerRank_;
@@ -125,8 +126,10 @@ struct LatencyRuntimeContext {
   bool mrcCombineStream_ = false;
   bool mrcDispatchStream_ = false;
   bool mrcDispatchPdl_ = false;
+  int mrcWorkerBlocks_ = 0;
   int mrcCombineWorkers_ = 0;
   int mrcCombineSubWaves_ = 0;
+  int mrcCombineWaveSplits_ = 1;
   bool mrcCombineProfile_ = false;
   bool mrcDispatchCodec_ = false;
   uint32_t mrcDispatchMinBytesPerQp_ = 65536u;

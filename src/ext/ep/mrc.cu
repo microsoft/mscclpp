@@ -24,6 +24,7 @@ __global__ __launch_bounds__((Direct && Codec) ? 128 : 32,
 #else
   (void)context;
   MSCCLPP_ASSERT_DEVICE(false, "MRC EP requires the SDK provider");
+  __trap();
 #endif
 }
 
@@ -58,6 +59,7 @@ __global__ void combineGatewayExchangeKernel(const DeviceContext* context) {
 #else
   (void)context;
   MSCCLPP_ASSERT_DEVICE(false, "MRC EP requires the SDK provider");
+  __trap();
 #endif
 }
 
@@ -67,6 +69,7 @@ __global__ void combineGatewayFinishKernel(const DeviceContext* context) {
 #else
   (void)context;
   MSCCLPP_ASSERT_DEVICE(false, "MRC EP requires the SDK provider");
+  __trap();
 #endif
 }
 }  // namespace

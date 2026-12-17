@@ -87,6 +87,10 @@ EPCD_FUSED_HD_INLINE constexpr uint32_t epcdAlignUp(uint32_t value, uint32_t ali
   return (value + align - 1u) & ~(align - 1u);
 }
 
+EPCD_FUSED_HD_INLINE constexpr uint64_t epcdAlignUp64(uint64_t value, uint64_t align) {
+  return (value + align - 1u) & ~(align - 1u);
+}
+
 EPCD_FUSED_HD_INLINE constexpr uint32_t epcdMetaBytesPerToken(uint32_t topk) { return topk * 12u; }
 
 EPCD_FUSED_HD_INLINE constexpr uint32_t epcdTokenRawBytes(uint32_t hidden) { return hidden * 2u; }
@@ -100,21 +104,26 @@ EPCD_FUSED_HD_INLINE uint32_t epcdFusedMetaOffset(uint32_t numRanks) {
 }
 
 EPCD_FUSED_HD_INLINE uint32_t epcdFusedDirOffset(uint32_t dirCapacity, uint32_t topk, uint32_t numRanks) {
-  return epcdAlignUp(epcdFusedMetaOffset(numRanks) + dirCapacity * epcdMetaBytesPerToken(topk), EpcdAlignBytes);
+  const uint64_t off = epcdAlignUp64(static_cast<uint64_t>(epcdFusedMetaOffset(numRanks)) +
+                                         static_cast<uint64_t>(dirCapacity) * epcdMetaBytesPerToken(topk),
+                                     EpcdAlignBytes);
+  return off > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(off);
 }
 
 EPCD_FUSED_HD_INLINE uint32_t epcdFusedPayloadOffset(uint32_t dirCapacity, uint32_t topk, uint32_t numRanks) {
-  return epcdAlignUp(
-      epcdFusedDirOffset(dirCapacity, topk, numRanks) + dirCapacity * static_cast<uint32_t>(sizeof(EpcdFusedDirEntry)),
-      EpcdAlignBytes);
+  const uint64_t off = epcdAlignUp64(static_cast<uint64_t>(epcdFusedDirOffset(dirCapacity, topk, numRanks)) +
+                                         static_cast<uint64_t>(dirCapacity) * sizeof(EpcdFusedDirEntry),
+                                     EpcdAlignBytes);
+  return off > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(off);
 }
 
 // Guaranteed upper bound on wire frame bytes for any input (all tokens dense fallback).
 EPCD_FUSED_HD_INLINE uint32_t epcdFusedMaxFrameBytes(uint32_t maxRemoteTokens, uint32_t hidden, uint32_t topk,
                                                      uint32_t numRanks) {
-  const uint32_t payOff = epcdFusedPayloadOffset(maxRemoteTokens, topk, numRanks);
-  const uint32_t maxPay = maxRemoteTokens * epcdTokenMaxAllocBytes(hidden);
-  return epcdAlignUp(payOff + maxPay, EpcdAlignBytes);
+  const uint64_t payOff = epcdFusedPayloadOffset(maxRemoteTokens, topk, numRanks);
+  const uint64_t maxPay = static_cast<uint64_t>(maxRemoteTokens) * epcdTokenMaxAllocBytes(hidden);
+  const uint64_t total = epcdAlignUp64(payOff + maxPay, EpcdAlignBytes);
+  return total > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(total);
 }
 
 EPCD_FUSED_HD_INLINE uint32_t epcdLoadU32Safe(const uint8_t* ptr) {
@@ -192,11 +201,13 @@ EPCD_FUSED_HD_INLINE EpcdStatus validateEpcdFusedHeader(const EpcdFusedHeader& h
   if (hdr.dirOffset != expectedDirOff || hdr.payloadOffset != expectedPayOff) {
     return EpcdStatus::BadSectionLayout;
   }
-  if ((hdr.payloadBytes & (EpcdAlignBytes - 1u)) != 0u ||
-      hdr.payloadBytes > hdr.nRemoteTokens * epcdTokenMaxAllocBytes(hdr.hidden)) {
+  const uint64_t maxPayload = static_cast<uint64_t>(hdr.nRemoteTokens) * epcdTokenMaxAllocBytes(hdr.hidden);
+  if ((hdr.payloadBytes & (EpcdAlignBytes - 1u)) != 0u || static_cast<uint64_t>(hdr.payloadBytes) > maxPayload) {
     return EpcdStatus::BadSectionLayout;
   }
-  if (hdr.frameBytes != epcdAlignUp(expectedPayOff + hdr.payloadBytes, EpcdAlignBytes)) {
+  const uint64_t expectedFrameBytes =
+      epcdAlignUp64(static_cast<uint64_t>(expectedPayOff) + hdr.payloadBytes, EpcdAlignBytes);
+  if (expectedFrameBytes > 0xFFFFFFFFull || hdr.frameBytes != static_cast<uint32_t>(expectedFrameBytes)) {
     return EpcdStatus::BadSectionLayout;
   }
   return EpcdStatus::Ok;
@@ -426,8 +437,7 @@ inline EpcdStatus decodeEpcdFusedHost(const uint8_t* src, uint32_t actualReceive
 
 // Fast predicate for a valid 1-run (4B) RLE directory entry that can be decoded by worker warps
 // while warp 0 concurrently preloads cold RDMA routing metadata and destination pointers.
-MSCCLPP_HOST_DEVICE_INLINE constexpr bool epcdIsSingleRunDirEntry(const EpcdFusedDirEntry& entry,
-                                                                  uint32_t payloadBytes) {
+EPCD_FUSED_HD_INLINE constexpr bool epcdIsSingleRunDirEntry(const EpcdFusedDirEntry& entry, uint32_t payloadBytes) {
   const bool isDense = (entry.desc & EpcdTokenFlagDense) != 0u;
   const uint32_t lenBytes = entry.desc & EpcdTokenBytesMask;
   const uint32_t tokOff = entry.offset;

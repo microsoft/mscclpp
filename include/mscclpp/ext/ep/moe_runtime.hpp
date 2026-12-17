@@ -43,18 +43,32 @@ class MoERuntime {
   /// @param numTopk Number of routed experts per token, in [1, 8].
   /// @param outputLayout Dispatch output layout.
   /// @param combineMode Latency-mode combine algorithm.
+  /// @throws EPException For an unsupported mode or invalid configuration.
+  /// @warning @p communicator is retained by reference and must remain alive
+  /// until initialize() returns (and through explicit close(), if called).
+  MoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank, int hidden, int numExperts,
+             int numTopk, DispatchLayout outputLayout = DispatchLayout::EXPERT_MAJOR,
+             CombineMode combineMode = CombineMode::RANK_LOCAL_REDUCE);
+  /// Construct an MoE runtime with explicit cross-domain hierarchical EP parameters.
+  /// @param communicator Initialized MSCCL++ communicator.
+  /// @param mode Runtime algorithm family.
+  /// @param maxTokensPerRank Fixed per-rank token capacity.
+  /// @param hidden Hidden dimension in elements.
+  /// @param numExperts Total number of experts across all ranks.
+  /// @param numTopk Number of routed experts per token, in [1, 8].
+  /// @param outputLayout Dispatch output layout.
+  /// @param combineMode Latency-mode combine algorithm.
   /// @param qpsPerPeer Queue pairs per peer for cross-domain hierarchical EP, in [1, 4].
   /// @param nTokensPerChunk Tokens per RDMA chunk for cross-domain hierarchical EP, in [1, 128].
   /// @param combineInterDomainDtype Data type (`FLOAT32` or `BFLOAT16`) used to transfer remote-domain partial sums
   /// over RDMA in cross-domain hierarchical combine.
   /// @throws EPException For an unsupported mode or invalid configuration.
   /// @warning @p communicator is retained by reference and must remain alive
-  /// until initialize() returns.
+  /// until initialize() returns (and through explicit close(), if called).
   MoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank, int hidden, int numExperts,
-             int numTopk, DispatchLayout outputLayout = DispatchLayout::EXPERT_MAJOR,
-             CombineMode combineMode = CombineMode::RANK_LOCAL_REDUCE, int qpsPerPeer = 4, int nTokensPerChunk = 8,
+             int numTopk, DispatchLayout outputLayout, CombineMode combineMode, int qpsPerPeer, int nTokensPerChunk = 8,
              mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32);
-  /// Release owned resources without explicitly synchronizing user streams.
+  /// Release owned resources non-collectively without explicitly synchronizing user streams.
   /// The caller must ensure all local and peer GPU work using these resources,
   /// including graph replays, has completed before destruction.
   ~MoERuntime() noexcept(false);
@@ -76,8 +90,14 @@ class MoERuntime {
   ///
   /// Idempotent; safe to call explicitly before MPI_Finalize or Python exit so
   /// CUDA/IPC/MRC allocations are released while CUDA contexts are still active.
-  /// All local and peer GPU work using this runtime must complete beforehand.
-  void close();
+  /// When @p collective is true (default) and MRC mode was initialized, this
+  /// performs a collective drain and bootstrap barrier across all ranks, so every
+  /// rank must call close(true) while @p communicator is still alive. Passing
+  /// @p collective as false releases resources non-collectively without
+  /// synchronizing user streams or touching @p communicator (matching
+  /// ~MoERuntime()).
+  /// @param collective Whether to perform collective MRC drain and barrier.
+  void close(bool collective = true);
 
   /// Return the local rank.
   int rank() const { return rank_; }
@@ -202,8 +222,12 @@ class MoERuntime {
 std::shared_ptr<MoERuntime> createMoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank,
                                              int hidden, int numExperts, int numTopk,
                                              DispatchLayout outputLayout = DispatchLayout::EXPERT_MAJOR,
-                                             CombineMode combineMode = CombineMode::RANK_LOCAL_REDUCE,
-                                             int qpsPerPeer = 4, int nTokensPerChunk = 8,
+                                             CombineMode combineMode = CombineMode::RANK_LOCAL_REDUCE);
+
+/// Construct an MoE runtime with explicit cross-domain hierarchical EP parameters.
+std::shared_ptr<MoERuntime> createMoERuntime(mscclpp::Communicator& communicator, MoEMode mode, int maxTokensPerRank,
+                                             int hidden, int numExperts, int numTopk, DispatchLayout outputLayout,
+                                             CombineMode combineMode, int qpsPerPeer, int nTokensPerChunk = 8,
                                              mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32);
 
 }  // namespace ep

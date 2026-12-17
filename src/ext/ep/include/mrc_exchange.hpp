@@ -4,6 +4,7 @@
 #define MSCCLPP_EP_MRC_EXCHANGE_HPP_
 
 #include <cstddef>
+#include <cstdint>
 #include <mscclpp/device.hpp>
 
 namespace mscclpp::ep {

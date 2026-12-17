@@ -125,8 +125,7 @@ inline void dispatchHiddenMode(void* output, void* outputScales, int* outputSrcI
   auto kernel = KernelSelector::template get<Hidden, DataType, ScaleBlockSize>();
   const int residentBlocks = configureKernel(kernel, DispatchNThreads, dynamicSharedBytes, context, kernelConfig);
   const bool staged = Hierarchical && context.hierarchicalCtx_.mrc_;
-  const int blockLimit = staged ? parseMrcWorkerBlocks(std::getenv("MSCCLPP_EP_MRC_WORKER_BLOCKS")) : 0;
-  if (blockLimit < 0) EP_THROW("MSCCLPP_EP_MRC_WORKER_BLOCKS must be an integer in [1,128]");
+  const int blockLimit = staged ? context.hierarchicalCtx_.mrcWorkerBlocks_ : 0;
   EP_HOST_ASSERT(residentBlocks > 0 && (staged || residentBlocks >= numBlocks));
   if constexpr (Hierarchical) {
     if (staged && context.hierarchicalCtx_.mrcFused_) {
