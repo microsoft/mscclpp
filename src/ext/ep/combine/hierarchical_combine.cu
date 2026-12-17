@@ -1350,13 +1350,16 @@ __global__ __launch_bounds__(CombineSingleGroupNThreads, 1) void hierarchicalCom
       }
 
       // Phase 1 + RDMA-post NVLink priority barrier: hold Phase 2 local NVLink gathers until CTA 0
-      // has finished posting all RDMA WQEs (combineRdmaPostedFlag == flag) so neither early Phase 2
-      // workers nor a thundering herd at sw0_rdy contend with Phase 1 NVLink loads or CTA 0's
-      // fence.sc.sys + BlueFlame PCIe BAR submission. Phase 2 (~13 us) still completes well ahead
-      // of RDMA arrival (~25 us wire time).
+      // has finished posting all RDMA WQEs (combineRdmaPostedFlag == flag) when Phase 1 is large
+      // enough to contend with NVLink/PCIe (>8 tokens). For tiny batches (<=8 tokens), Phase 1 is
+      // already finished and holding Phase 2 would push Phase 2 + early release past RDMA arrival,
+      // so workers only wait for combineSendBufFlushedFlag (which orders qpSignals reset).
       if (!hierarchicalCtx.mrcCombineCodec_) {
         if (group.threadIdx == 0) {
-          while (!pollEqual<mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->combineRdmaPostedFlag, flag)) {
+          const uint32_t* gateFlag = activeSendTokens > 8
+                                         ? &hierarchicalCtx.dispatchScratch_->combineRdmaPostedFlag
+                                         : &hierarchicalCtx.dispatchScratch_->combineSendBufFlushedFlag;
+          while (!pollEqual<mscclpp::scopeDevice>(gateFlag, flag)) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             __nanosleep(32);
 #endif

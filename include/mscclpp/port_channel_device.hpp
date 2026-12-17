@@ -672,7 +672,14 @@ MSCCLPP_DEVICE_INLINE bool allActiveBelow(uint64_t p, uint64_t limit) {
 }
 
 MSCCLPP_DEVICE_INLINE void storeLl16PacketRelaxed(LL16Packet* dst, uint32_t v1, uint32_t v2, uint32_t flag) {
+#if defined(MSCCLPP_DEVICE_CUDA)
+  asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(dst), "r"(v1), "r"(flag), "r"(v2), "r"(flag)
+               : "memory");
+#else
   *reinterpret_cast<uint4*>(dst) = make_uint4(v1, flag, v2, flag);
+#endif
 }
 
 MSCCLPP_DEVICE_INLINE void storeLl8PacketRelaxed(LL8Packet* dst, uint32_t v, uint32_t flag) {

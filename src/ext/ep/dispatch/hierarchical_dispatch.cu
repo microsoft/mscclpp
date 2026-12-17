@@ -681,6 +681,12 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
   auto& ws = workspaces[0];
   WorkspaceView workspace(context->workspace_, context->numRanks_, workload.numExperts_);
   const bool useCodec = hierarchicalCtx.mrcDispatchCodec_;
+  const int activeProducers =
+      workload.numTokens_ > 0 ? (workload.numTokens_ < nProducers ? workload.numTokens_ : nProducers) : 1;
+  if (producerIdx >= activeProducers) {
+    pdlTriggerLaunchCompletion();
+    return;
+  }
   const bool hasToken = producerIdx < workload.numTokens_;
   uint64_t* prof = (tid == 0 && hierarchicalCtx.dispatchProfileBuffer_ != nullptr)
                        ? dispatchProfileSlot(hierarchicalCtx.dispatchProfileBuffer_, static_cast<uint64_t>(flag))
@@ -794,7 +800,7 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
     if (laneIdx == 0) {
       isLastRemotePack =
           mscclpp::atomicFetchAdd<int, mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->nCompletedRemotePack, 1,
-                                                             mscclpp::memoryOrderAcqRel) == nProducers - 1;
+                                                             mscclpp::memoryOrderAcqRel) == activeProducers - 1;
       if (prof != nullptr) {
         tAtomicDone = readGlobalTimerNs();
         if (producerIdx == 0) prof[kProfD0Cta0AtomicDone] = tAtomicDone;
@@ -908,7 +914,7 @@ MSCCLPP_DEVICE_INLINE void dispatchProduceBlockPdl(void* output, int* outputIds,
   if (tid == 0) {
     sIsLastProducer =
         mscclpp::atomicFetchAdd<int, mscclpp::scopeDevice>(&hierarchicalCtx.dispatchScratch_->nCompletedProducers, 1,
-                                                           mscclpp::memoryOrderAcqRel) == nProducers - 1;
+                                                           mscclpp::memoryOrderAcqRel) == activeProducers - 1;
   }
   __syncthreads();
   if (sIsLastProducer) {
