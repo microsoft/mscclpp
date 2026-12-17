@@ -992,32 +992,35 @@ MSCCLPP_DEVICE_INLINE void dispatchForwardCodecBlock(void* output, [[maybe_unuse
     }
   };
 
-  // Parallelize inter-domain RecvSource count read + tail padding across warps 2..7 (192 threads)
-  // using named barrier 1 so padding overlaps completely behind warp 0's bulkStoreWait().
+  // Broadcast rankCounts immediately on CTA 0 warp 1 before token 0 decode so intra-domain peers
+  // receive remote token counts without waiting behind CTA 0's first token decode/sync.
+  if (forwarderIdx == 0 && warpIdx == 1) {
+    broadcastRankCountsAndValidateWarp();
+  }
+
+  // Parallelize inter-domain RecvSource count read + tail padding across all CTA threads AFTER
+  // signalIntraDomain(payloadReady) so forwarding/signaling never stalls behind remote peers' rankCounts.
   __shared__ int sPadRankTokens;
   auto padInterDomainWorkers = [&]() {
     if (outputCount == nullptr) return;
-    constexpr int kPadThreads = NThreads - 2 * WARP_SIZE;
-    static_assert(kPadThreads >= WARP_SIZE && kPadThreads % WARP_SIZE == 0);
-    const int padTid = tid - 2 * WARP_SIZE;
     const int nMetadataEntries = workload.maxTokensPerRank_ * nTopk;
     auto* rankTokenCounts = static_cast<mscclpp::LL8Packet*>(recvBuffer);
     for (int source = forwarderIdx; source < context->numRanks_; source += nForwarders) {
       if (transport.isIntraDomainPeer(source)) continue;
-      if (padTid == 0) {
+      if (tid == 0) {
         const int nRankTokens = static_cast<int>(rankTokenCounts[source].read(flag, -1));
         outputCount[source] = nRankTokens;
         sPadRankTokens = nRankTokens;
       }
-      syncNamedBarrier(1, kPadThreads);
+      __syncthreads();
       const int nRankTokens = sPadRankTokens;
-      for (int metadataIdx = nRankTokens * nTopk + padTid; metadataIdx < nMetadataEntries; metadataIdx += kPadThreads) {
+      for (int metadataIdx = nRankTokens * nTopk + tid; metadataIdx < nMetadataEntries; metadataIdx += NThreads) {
         const size_t outputIdx = static_cast<size_t>(source) * nMetadataEntries + metadataIdx;
         outputIds[outputIdx] = workload.invalidTokenExpertId_;
         outputWeights[outputIdx] = 0.0f;
       }
       if (source + nForwarders < context->numRanks_) {
-        syncNamedBarrier(1, kPadThreads);
+        __syncthreads();
       }
     }
   };
@@ -1085,10 +1088,6 @@ MSCCLPP_DEVICE_INLINE void dispatchForwardCodecBlock(void* output, [[maybe_unuse
             if (isLocalLeader) mscclpp::bulkStoreWait();
             __syncwarp();
           }
-        } else if (warpIdx == 1 && forwarderIdx == 0 && tokenIdx == 0) {
-          broadcastRankCountsAndValidateWarp();
-        } else if (warpIdx >= 2 && tokenIdx == forwarderIdx) {
-          padInterDomainWorkers();
         }
       } else {
         if ((dirEntry.desc & codec::EpcdTokenFlagDense) != 0u && !barrierInited) {
@@ -1138,10 +1137,6 @@ MSCCLPP_DEVICE_INLINE void dispatchForwardCodecBlock(void* output, [[maybe_unuse
             hierarchicalCtx.combineRoutes_[static_cast<size_t>(tokenIdx) * nTopk + laneIdx] = {expertIdx, slotIdx,
                                                                                                weight};
           }
-        } else if (warpIdx == 1 && forwarderIdx == 0 && tokenIdx == 0) {
-          broadcastRankCountsAndValidateWarp();
-        } else if (warpIdx >= 2 && tokenIdx == forwarderIdx) {
-          padInterDomainWorkers();
         }
       }
       if (tokenIdx + nForwarders < codecIncomingTokens) {
@@ -1152,19 +1147,19 @@ MSCCLPP_DEVICE_INLINE void dispatchForwardCodecBlock(void* output, [[maybe_unuse
     if (tid == 0 && barrierInited) {
       ws.barrier.invalidate();
     }
-  } else {
-    if (warpIdx == 1 && forwarderIdx == 0) {
-      broadcastRankCountsAndValidateWarp();
-    } else if (warpIdx >= 2) {
-      padInterDomainWorkers();
-    }
   }
-  __threadfence_system();
+  // Only CTAs that wrote remote NVLink memory (forwarded tokens or CTA 0's rankCounts broadcast)
+  // need a system-scope fence before signaling intra-domain payloadReady.
+  if (forwarderIdx < codecIncomingTokens || forwarderIdx == 0) {
+    __threadfence_system();
+  }
   __syncthreads();
   if (warpIdx == 0) {
     gateway.signalIntraDomain<Gateway::Scope::Warp>(&hierarchicalCtx.dispatchScratch_->nCompletedForwarders,
                                                     nForwarders, state->payloadReady, flag);
   }
+  __syncthreads();
+  padInterDomainWorkers();
 }
 
 // Forwarder blocks: receive header, forward incoming gateway tokens within the domain, and signal intra-domain workers.

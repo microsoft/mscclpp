@@ -4234,7 +4234,9 @@ TEST(EpMrcExchangeTest, CombineWaveP1SliceBijectionAndAlignmentEdgeCases) {
 
   // Verify activation gating: only active when waveSplits > 1 && subWaves == 1 && sendQps > 1 && activeTokens > 0.
   EXPECT_TRUE(useMrcCombineWaveP1(2, 1, 4, 128));
-  EXPECT_TRUE(useMrcCombineWaveP1(2, 1, 2, 1));
+  EXPECT_TRUE(useMrcCombineWaveP1(2, 1, 2, MrcCombineWaveP1MinTokens));
+  EXPECT_FALSE(useMrcCombineWaveP1(2, 1, 2, MrcCombineWaveP1MinTokens - 1));
+  EXPECT_FALSE(useMrcCombineWaveP1(2, 1, 2, 1));
   EXPECT_FALSE(useMrcCombineWaveP1(0, 1, 4, 128));
   EXPECT_FALSE(useMrcCombineWaveP1(1, 1, 4, 128));
   EXPECT_FALSE(useMrcCombineWaveP1(2, 2, 4, 128));

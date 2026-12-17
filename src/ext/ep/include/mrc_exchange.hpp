@@ -326,9 +326,11 @@ MSCCLPP_HOST_DEVICE_INLINE constexpr int mrcCombineWaveP1AlignedBlocks(int hidde
   return blocks > 0 ? blocks : 1;
 }
 
+inline constexpr int MrcCombineWaveP1MinTokens = 65;
+
 MSCCLPP_HOST_DEVICE_INLINE constexpr bool useMrcCombineWaveP1(int waveSplits, int subWaves, int sendQps,
                                                               int activeTokens) {
-  return waveSplits > 1 && subWaves == 1 && sendQps > 1 && activeTokens > 0;
+  return waveSplits > 1 && subWaves == 1 && sendQps > 1 && activeTokens >= MrcCombineWaveP1MinTokens;
 }
 
 MSCCLPP_HOST_DEVICE_INLINE constexpr int mrcCombineWaveP1Splits(int qpTokenCount, int nWorkers, int totalAlignedBlocks,

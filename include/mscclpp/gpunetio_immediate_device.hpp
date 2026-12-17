@@ -1114,13 +1114,14 @@ struct GpuNetIoImmediateDeviceHandle {
       asm volatile("" ::: "memory");
       doca_gpu_dev_verbs_mark_wqes_ready<sharing>(q, index, index);
       fenceReleaseSys();
-      doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
-      fenceReleaseSys();
       bulkFenceGlobal();
       bulkFence();
       q->sq_wqe_pi = index + 1;
       bulkStore(q->sq_db, staged, 64);
       bulkStoreCommit();
+      doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(q, index + 1);
+      doca_gpu_dev_verbs_ring_db<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS,
+                                 DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_ASYNC_STORE_RELEASE>(q, index + 1);
       bulkStoreWait();
       return;
     }

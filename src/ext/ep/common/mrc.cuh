@@ -684,9 +684,9 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* c
     if (tid == 0) {
       adapter.waitBlueFlame();
     }
-    ll16Rings[gateway.gatewayRank_].recvLl16Cooperative(dst, recvBytes, static_cast<uint32_t>(tid),
-                                                        MaxQpsPerPeer * WARP_SIZE,
-                                                        [] { syncNamedBarrier(3, MaxQpsPerPeer * WARP_SIZE); });
+    ll16Rings[gateway.gatewayRank_].recvLl16UnpackCooperative(dst, recvBytes, static_cast<uint32_t>(tid),
+                                                              MaxQpsPerPeer * WARP_SIZE,
+                                                              [] { syncNamedBarrier(3, MaxQpsPerPeer * WARP_SIZE); });
     if (tid == 0) {
       atomicStore<uint64_t, scopeDevice>(gateway.combineControl_->qpSignals, static_cast<uint64_t>(nRecvWaves),
                                          memoryOrderRelease);
@@ -696,6 +696,8 @@ MSCCLPP_DEVICE_INLINE void exchangeMrcCombineDirectStream(const DeviceContext* c
           profRec->gwSwRecvDone[w] = tRecv;
         }
       }
+      // Post inline credit ACK after publishing qpSignals so workers finalize off the ACK path.
+      ll16Rings[gateway.gatewayRank_].finishRecvAndAck();
     }
   } else {
     for (int w = 0; w < maxRecvWaves; ++w) {

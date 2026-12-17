@@ -18,8 +18,8 @@ namespace mscclpp::ep {
 /// larger batches on zero-copy M6 BlueFlame.
 inline constexpr uint64_t EpDefaultLl16ThresholdBytes = 24576ULL;
 
-/// Default number of slots in each half of the EP LL16 scratch ring.
-inline constexpr uint32_t EpLl16RingDefaultSlots = 4U;
+/// Default number of slots in each half of the EP LL16 scratch ring (16 slots -> credit ACK every 8 receives).
+inline constexpr uint32_t EpLl16RingDefaultSlots = 16U;
 
 /// Persistent per-peer device state for EP's internal LL16 scratch ring.
 /// Accessed exclusively by the QP owner thread (or coordinated via cooperative barriers).
@@ -140,6 +140,24 @@ struct MrcLl16RingDeviceHandle {
     const uint32_t slot = static_cast<uint32_t>(seq % numSlots_);
     return scratchChannel_.unpackPacket<LL16Packet>(recvSlotPtr(slot), packetIndex, flag, maxSpinCount);
   }
+
+  /// Outlined cooperative multi-thread LL16 receive without sending the credit ACK yet,
+  /// allowing callers to publish completion signals before running `finishRecvAndAck()`.
+  template <typename SyncFn>
+  MSCCLPP_EP_LL16_NOINLINE void recvLl16UnpackCooperative(uint64_t dstOffset, uint64_t size, uint32_t workerId,
+                                                          uint32_t numWorkers, SyncFn&& sync,
+                                                          int64_t maxSpinCount = 100000000) {
+    const uint64_t seq = state_->recvSeq;
+    const uint32_t flag = state_->recvFlag;
+    const uint32_t slot = static_cast<uint32_t>(seq % numSlots_);
+    scratchChannel_.unpackPackets<LL16Packet>(localRecvScratch_, slotOffsetBytes(slot), localDstData_ + dstOffset, size,
+                                              workerId, numWorkers, flag, maxSpinCount);
+    sync();
+  }
+
+  /// Advance receive sequence/epoch and post a batched inline credit ACK when due.
+  /// Must be called by worker 0 after `recvLl16UnpackCooperative()`.
+  MSCCLPP_DEVICE_INLINE void finishRecvAndAck() { advanceRecvAndAck(state_->recvSeq, state_->recvFlag); }
 
   /// Outlined cooperative multi-thread LL16 receive using `PortChannelDeviceHandle::unpackPackets`
   /// and batched inline BlueFlame credit ACKs via `PortChannelDeviceHandle::putInlinePacket`.
