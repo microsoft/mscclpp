@@ -10,6 +10,28 @@
 #                             warnings. libmscclpp does not link it; it is loaded at runtime with dlopen(RTLD_LOCAL)
 #                             (see src/core/gpunetio_wrapper.cc), so its symbols never enter the global symbol scope.
 
+if(MSCCLPP_GPUNETIO_SDK)
+    if(NOT MLX5_FOUND)
+        message(FATAL_ERROR "MSCCLPP_GPUNETIO_SDK=ON requires MLX5 Direct Verbs (libmlx5 / mlx5dv.h)")
+    endif()
+    if(CUDAToolkit_VERSION VERSION_LESS "12.8")
+        message(FATAL_ERROR "MSCCLPP_GPUNETIO_SDK=ON requires CUDA Toolkit >= 12.8 (found ${CUDAToolkit_VERSION})")
+    endif()
+    set(MSCCLPP_DOCA_SDK_ROOT "/opt/mellanox/doca" CACHE PATH "Matching DOCA SDK headers and libraries")
+    find_path(MSCCLPP_DOCA_SDK_INCLUDE doca_verbs_mp.h HINTS ${MSCCLPP_DOCA_SDK_ROOT}/include REQUIRED)
+    add_library(mscclpp_gpunetio_headers INTERFACE)
+    target_include_directories(mscclpp_gpunetio_headers SYSTEM INTERFACE ${MSCCLPP_DOCA_SDK_INCLUDE})
+    target_compile_definitions(mscclpp_gpunetio_headers INTERFACE MSCCLPP_GPUNETIO_SDK DOCA_ALLOW_EXPERIMENTAL_API)
+    set(MSCCLPP_DOCA_SDK_LIBRARIES "")
+    foreach(component gpunetio verbs common)
+        find_library(MSCCLPP_DOCA_${component} NAMES doca_${component}
+            HINTS ${MSCCLPP_DOCA_SDK_ROOT}/lib/${CMAKE_LIBRARY_ARCHITECTURE}
+                  ${MSCCLPP_DOCA_SDK_ROOT}/lib64 ${MSCCLPP_DOCA_SDK_ROOT}/lib REQUIRED)
+        list(APPEND MSCCLPP_DOCA_SDK_LIBRARIES ${MSCCLPP_DOCA_${component}})
+    endforeach()
+    return()
+endif()
+
 include(FetchContent)
 FetchContent_Declare(gpunetio
     GIT_REPOSITORY https://github.com/NVIDIA-DOCA/gpunetio.git

@@ -5,6 +5,7 @@
 
 #include "api.h"
 #include "context.hpp"
+#include "ib.hpp"
 #include "logger.hpp"
 #include "serialization.hpp"
 #include "socket.h"
@@ -14,6 +15,7 @@ namespace mscclpp {
 
 Endpoint::Impl::Impl(const EndpointConfig& config, Context::Impl& contextImpl)
     : config_(config), hostHash_(getHostHash()), pidHash_(getPidHash()) {
+  detail::validateReceiveVisibility(config_);
   if (config_.device.type == DeviceType::GPU && config_.device.id < 0) {
     MSCCLPP_CUDATHROW(cudaGetDevice(&(config_.device.id)));
   }
@@ -33,13 +35,30 @@ Endpoint::Impl::Impl(const EndpointConfig& config, Context::Impl& contextImpl)
 }
 
 Endpoint::Impl::Impl(const std::vector<char>& serialization) {
+  constexpr size_t kMinHeaderSize =
+      detail::endpointModeWireOffset + sizeof(EndpointConfig::Ib::Mode) + sizeof(hostHash_) + sizeof(pidHash_);
+  if (serialization.size() < kMinHeaderSize) {
+    throw Error("Endpoint deserialization failed: truncated buffer", ErrorCode::Aborted);
+  }
   auto it = serialization.begin();
   it = detail::deserialize(it, config_);
   it = detail::deserialize(it, hostHash_);
   it = detail::deserialize(it, pidHash_);
   if (getRdmaTransports().has(config_.transport)) {
+    using Mode = EndpointConfig::Ib::Mode;
+    const size_t remaining = static_cast<size_t>(serialization.end() - it);
+    if (config_.ib.mode == Mode::DeviceNoAtomic) {
+      if (remaining != sizeof(IbQpInfo) + sizeof(bool) + sizeof(uint32_t)) {
+        THROW(CONN, Error, ErrorCode::InvalidUsage, "Invalid DeviceNoAtomic protocol record length");
+      }
+    } else if (remaining != sizeof(IbQpInfo) + sizeof(bool)) {
+      throw Error("Endpoint deserialization failed: invalid RDMA record length", ErrorCode::Aborted);
+    }
     it = detail::deserialize(it, config_, rdmaEndpoint_);
   } else if (config_.transport == Transport::Ethernet) {
+    if (static_cast<size_t>(serialization.end() - it) != sizeof(socketAddress_)) {
+      throw Error("Endpoint deserialization failed: invalid Ethernet record length", ErrorCode::Aborted);
+    }
     it = detail::deserialize(it, socketAddress_);
   }
   if (it != serialization.end()) {

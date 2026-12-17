@@ -37,7 +37,8 @@ void register_port_channel(nb::module_& m) {
            nb::arg("semaphore_id"), nb::arg("semaphore"), nb::arg("proxy"))
       .def(nb::init<std::shared_ptr<PortDevice2DeviceSemaphore>>(), nb::arg("semaphore"))
       .def("device_handle", &BasePortChannel::deviceHandle<PortChannelBackend::Host>)
-      .def("device_backend_handle", &BasePortChannel::deviceHandle<PortChannelBackend::Device>);
+      .def("device_backend_handle", &BasePortChannel::deviceHandle<PortChannelBackend::Device>)
+      .def("device_no_atomic_handle", &BasePortChannel::deviceHandle<PortChannelBackend::DeviceNoAtomic>);
 
   nb::class_<BasePortChannel::DeviceHandle<PortChannelBackend::Host>>(m, "CppBasePortChannelDeviceHandle")
       .def(nb::init<>())
@@ -55,7 +56,8 @@ void register_port_channel(nb::module_& m) {
       .def(nb::init<std::shared_ptr<PortDevice2DeviceSemaphore>, RegisteredMemory, RegisteredMemory>(),
            nb::arg("semaphore"), nb::arg("dst"), nb::arg("src"))
       .def("device_handle", &PortChannel::deviceHandle<PortChannelBackend::Host>)
-      .def("device_backend_handle", &PortChannel::deviceHandle<PortChannelBackend::Device>);
+      .def("device_backend_handle", &PortChannel::deviceHandle<PortChannelBackend::Device>)
+      .def("device_no_atomic_handle", &PortChannel::deviceHandle<PortChannelBackend::DeviceNoAtomic>);
 
   nb::class_<PortChannel::DeviceHandle<PortChannelBackend::Host>>(m, "CppPortChannelDeviceHandle")
       .def(nb::init<>())
@@ -77,6 +79,20 @@ void register_port_channel(nb::module_& m) {
   nb::class_<PortChannel::DeviceHandle<PortChannelBackend::Device>>(m, "CppPortChannelDeviceBackendHandle")
       .def(nb::init<>())
       .def_prop_ro("raw", [](const PortChannel::DeviceHandle<PortChannelBackend::Device>& self) -> nb::bytes {
+        return nb::bytes(reinterpret_cast<const char*>(&self), sizeof(self));
+      });
+
+  nb::class_<BasePortChannel::DeviceHandle<PortChannelBackend::DeviceNoAtomic>>(
+      m, "CppBasePortChannelDeviceNoAtomicHandle")
+      .def(nb::init<>())
+      .def_prop_ro("raw",
+                   [](const BasePortChannel::DeviceHandle<PortChannelBackend::DeviceNoAtomic>& self) -> nb::bytes {
+                     return nb::bytes(reinterpret_cast<const char*>(&self), sizeof(self));
+                   });
+
+  nb::class_<PortChannel::DeviceHandle<PortChannelBackend::DeviceNoAtomic>>(m, "CppPortChannelDeviceNoAtomicHandle")
+      .def(nb::init<>())
+      .def_prop_ro("raw", [](const PortChannel::DeviceHandle<PortChannelBackend::DeviceNoAtomic>& self) -> nb::bytes {
         return nb::bytes(reinterpret_cast<const char*>(&self), sizeof(self));
       });
 };

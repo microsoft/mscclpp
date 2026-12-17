@@ -12,6 +12,10 @@
 
 namespace mscclpp {
 
+namespace detail {
+struct GpuNetIoImmediateDeviceHandle;
+}
+
 /// A semaphore for sending signals from the host to the device.
 class Host2DeviceSemaphore {
  private:
@@ -115,7 +119,7 @@ class MemoryDevice2DeviceSemaphore {
 };
 
 /// A semaphore for sending signals from the local device to a peer device through a PortChannel in device mode
-/// (PortChannelBackend::Device).
+/// (PortChannelBackend::Device or PortChannelBackend::DeviceNoAtomic).
 class PortDevice2DeviceSemaphore {
  private:
   Semaphore semaphore_;
@@ -140,7 +144,15 @@ class PortDevice2DeviceSemaphore {
   using DeviceHandle = PortDevice2DeviceSemaphoreDeviceHandle;
 
   /// Returns the device-side handle.
+  /// @throws Error with InvalidUsage if moved from or backed by a DeviceNoAtomic connection.
   DeviceHandle deviceHandle() const;
+
+ private:
+  friend struct BasePortChannel;
+
+  /// Extract SDK immediate progress state, including the registered command mailboxes.
+  /// Requires an immediate-mode connection and retains the semaphore's exclusive QP ownership.
+  detail::GpuNetIoImmediateDeviceHandle immediateDeviceHandle();
 };
 
 /// @deprecated Use MemoryDevice2DeviceSemaphore instead.
