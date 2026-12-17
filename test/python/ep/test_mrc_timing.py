@@ -4,13 +4,12 @@
 import unittest
 from types import SimpleNamespace
 
-from ep_bench_timing import parse_mrc_stage_timings, staged_kernel_us
+from ep_bench_timing import parse_mrc_stage_timings, staged_kernel_us, timeline_union_span_us
 
 
-def event(name, count=1, duration=10, start=0):
-    return SimpleNamespace(
-        key=name, count=count, self_device_time_total=duration, time_range=SimpleNamespace(start=start)
-    )
+def event(name, count=1, duration=10, start=0, end=None):
+    tr = SimpleNamespace(start=start) if end is None else SimpleNamespace(start=start, end=end)
+    return SimpleNamespace(key=name, count=count, self_device_time_total=duration, time_range=tr)
 
 
 def trace(phase, iterations=2):
@@ -258,6 +257,39 @@ class MrcTimingTest(unittest.TestCase):
             ),
             130.0,
         )
+
+    def test_timeline_union_span_eliminates_pdl_double_counting(self):
+        # 3-kernel PDL dispatch across 2 iterations:
+        # Iter 0: D#0 [100, 112] (12), D#1 [108, 138] (30), D#2 [110, 150] (40)
+        #   sum = 82, exact union span = 150 - 100 = 50, overlap = 32
+        # Iter 1: D#0 [200, 214] (14), D#1 [210, 240] (30), D#2 [212, 254] (42)
+        #   sum = 86, exact union span = 254 - 200 = 54, overlap = 32
+        worker = "hierarchicalDispatchKernelMrc<7168, BF16, 0>"
+        events = [
+            event(worker, duration=12, start=100, end=112),
+            event("dispatchGatewayExchangeKernel", duration=30, start=108, end=138),
+            event(worker, duration=40, start=110, end=150),
+            event(worker, duration=14, start=200, end=214),
+            event("dispatchGatewayExchangeKernel", duration=30, start=210, end=240),
+            event(worker, duration=42, start=212, end=254),
+        ]
+        info = timeline_union_span_us(events, "dispatch", 2)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["kernels_per_iter"], 3)
+        self.assertAlmostEqual(info["span_us"], 52.0)
+        self.assertAlmostEqual(info["span_min_us"], 50.0)
+        self.assertAlmostEqual(info["span_max_us"], 54.0)
+        self.assertAlmostEqual(info["kernel_sum_us"], 84.0)
+        self.assertAlmostEqual(info["overlap_us"], 32.0)
+
+        stage_rep = parse_mrc_stage_timings(events, "dispatch", 2)
+        self.assertAlmostEqual(stage_rep["timeline_span_us"]["avg"], 52.0)
+        self.assertAlmostEqual(stage_rep["overlap_us"], 32.0)
+
+        # Missing end timestamp gracefully returns None
+        self.assertIsNone(timeline_union_span_us([event(worker, duration=10, start=100)], "dispatch", 1))
+        # Mismatched iteration count returns None
+        self.assertIsNone(timeline_union_span_us(events[:5], "dispatch", 2))
 
 
 if __name__ == "__main__":

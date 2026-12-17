@@ -135,6 +135,108 @@ class BenchTimingTest(unittest.TestCase):
         ]
         self.assertEqual(parse_kineto_kernels(events), (20.0, 40.0))
 
+    def test_kineto_prefers_timeline_union_span_for_overlapping_pdl_kernels(self):
+        def act(name, start, end):
+            return SimpleNamespace(
+                key=name,
+                count=1,
+                self_device_time_total=end - start,
+                time_range=SimpleNamespace(start=start, end=end),
+                device_type=torch.autograd.DeviceType.CUDA,
+            )
+
+        prof_d = MagicMock()
+        prof_d.__enter__.return_value.key_averages.return_value = [
+            event("hierarchicalDispatchKernel<7168>", 4, 104),
+            event("dispatchGatewayExchangeKernel", 2, 60),
+        ]
+        prof_d.__enter__.return_value.events.return_value = [
+            act("hierarchicalDispatchKernel<7168>", 100, 112),
+            act("dispatchGatewayExchangeKernel", 108, 138),
+            act("hierarchicalDispatchKernel<7168>", 110, 150),
+            act("hierarchicalDispatchKernel<7168>", 200, 212),
+            act("dispatchGatewayExchangeKernel", 208, 238),
+            act("hierarchicalDispatchKernel<7168>", 210, 250),
+        ]
+        prof_c = MagicMock()
+        prof_c.__enter__.return_value.key_averages.return_value = [
+            event("hierarchicalCombineKernelStream<7168>", 2, 92),
+        ]
+        prof_c.__enter__.return_value.events.return_value = [
+            act("hierarchicalCombineKernelStream<7168>", 300, 346),
+            act("hierarchicalCombineKernelStream<7168>", 400, 446),
+        ]
+        prime_prof = MagicMock()
+        with (
+            patch.dict(os.environ, {"EP_KINETO_SEPARATE": "1"}),
+            patch("torch.ones"),
+            patch("torch.cuda.synchronize"),
+            patch("torch.cuda.is_available", return_value=False),
+            patch("torch.profiler.profile", side_effect=[prime_prof, prof_d, prof_c]),
+        ):
+            disp_us, comb_us = torch_profiler_kernel_us(
+                lambda: None,
+                lambda _: None,
+                None,
+                num_tests=2,
+                flush_l2=False,
+                use_barrier=False,
+                parse_kernels=parse_kineto_kernels,
+            )
+        # Union span is 50.0 (not legacy sum 82.0), combine is 46.0
+        self.assertAlmostEqual(disp_us, 50.0)
+        self.assertAlmostEqual(comb_us, 46.0)
+
+    def test_kineto_cuda_graph_group_size_uses_expected_iterations(self):
+        def act(name, start, end):
+            return SimpleNamespace(
+                key=name,
+                count=1,
+                self_device_time_total=end - start,
+                time_range=SimpleNamespace(start=start, end=end),
+                device_type=torch.autograd.DeviceType.CUDA,
+            )
+
+        num_tests = 2
+        graph_group_size = 50
+        total_iters = num_tests * graph_group_size
+        activities = []
+        t = 1000
+        for _ in range(total_iters):
+            activities.append(act("hierarchicalDispatchKernel<7168>", t, t + 12))
+            activities.append(act("dispatchGatewayExchangeKernel", t + 8, t + 38))
+            activities.append(act("hierarchicalDispatchKernel<7168>", t + 10, t + 50))
+            activities.append(act("hierarchicalCombineKernelStream<7168>", t + 52, t + 98))
+            t += 100
+
+        prof = MagicMock()
+        prof.__enter__.return_value.key_averages.return_value = [
+            event("hierarchicalDispatchKernel<7168>", 2 * total_iters, 52 * total_iters),
+            event("dispatchGatewayExchangeKernel", total_iters, 30 * total_iters),
+            event("hierarchicalCombineKernelStream<7168>", total_iters, 46 * total_iters),
+        ]
+        prof.__enter__.return_value.events.return_value = activities
+        prime_prof = MagicMock()
+        with (
+            patch.dict(os.environ, {"EP_KINETO_SEPARATE": "0"}),
+            patch("torch.ones"),
+            patch("torch.cuda.synchronize"),
+            patch("torch.cuda.is_available", return_value=False),
+            patch("torch.profiler.profile", side_effect=[prime_prof, prof]),
+        ):
+            disp_us, comb_us = torch_profiler_kernel_us(
+                lambda: None,
+                lambda _: None,
+                None,
+                num_tests=num_tests,
+                flush_l2=False,
+                use_barrier=False,
+                parse_kernels=parse_kineto_kernels,
+                graph_group_size=graph_group_size,
+            )
+        self.assertAlmostEqual(disp_us, 50.0)
+        self.assertAlmostEqual(comb_us, 46.0)
+
 
 if __name__ == "__main__":
     unittest.main()

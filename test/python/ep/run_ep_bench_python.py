@@ -126,6 +126,7 @@ from ep_bench_mscclpp import setup_mscclpp, parse_kineto_kernels as mscclpp_pars
 from ep_bench_nccl import setup_nccl, parse_kineto_kernels as nccl_parse_kineto
 from ep_bench_deepep import setup_deepep, parse_kineto_kernels as deepep_parse_kineto
 from ep_bench_flashinfer import setup_flashinfer, parse_kineto_kernels as flashinfer_parse_kineto
+from ep_bench_timing import timeline_union_span_us
 
 
 # ----------------------------------------------------------------------------
@@ -278,6 +279,7 @@ def torch_profiler_kernel_us(
     combine_prepare=None,
     dispatch_complete=None,
     parse_stages=None,
+    graph_group_size=1,
 ):
     """DeepEP bench_kineto-style kernel timing: torch.profiler (CPU + CUDA activity)
     over the paired dispatch->combine loop, with a per-iteration L2 flush and a
@@ -333,15 +335,18 @@ def torch_profiler_kernel_us(
             sum_matching_kernel_us(ka, ("combine",)),
         )
 
-    def _parse_cuda_kernels(events, activities, phases):
+    expected_iterations = num_tests * max(1, graph_group_size)
+
+    def _parse_cuda_kernels(events, activities, phases, ev_us_by_phase=None):
         result = None
         reports = []
         error = None
+        cuda_ka = [event for event in events if event.device_type == torch.autograd.DeviceType.CUDA]
+        cuda_acts = [event for event in activities if event.device_type == torch.autograd.DeviceType.CUDA]
         try:
-            result = parse_kernels([event for event in events if event.device_type == torch.autograd.DeviceType.CUDA])
+            result = parse_kernels(cuda_ka)
             if parse_stages is not None:
-                cuda = [event for event in activities if event.device_type == torch.autograd.DeviceType.CUDA]
-                reports = [parse_stages(cuda, phase, num_tests) for phase in phases]
+                reports = [parse_stages(cuda_acts, phase, expected_iterations) for phase in phases]
         except RuntimeError as exc:
             error = str(exc)
         if parse_stages is not None and comm is not None:
@@ -353,7 +358,81 @@ def torch_profiler_kernel_us(
             for report in reports:
                 report["validated_ranks"] = comm.Get_size() if comm is not None else 1
                 print("[stage-timing] " + json.dumps(report, sort_keys=True), flush=True)
-        return result
+
+        # Prefer exact per-iteration GPU timeline union span (max(end) - min(start))
+        # whenever individual CUDA activities carry start/end timestamps, avoiding
+        # double-counting of overlapping PDL kernels.
+        res_list = list(result)
+        phase_idx = {"dispatch": 0, "combine": 1}
+        nr = comm.Get_size() if comm is not None else 1
+        for phase in phases:
+            span_info = timeline_union_span_us(cuda_acts, phase, expected_iterations)
+            has_span = span_info is not None
+            if comm is not None:
+                has_span = bool(comm.allreduce(1 if has_span else 0, op=MPI.MIN))
+            if has_span:
+                res_list[phase_idx[phase]] = span_info["span_us"]
+                span_avg = span_info["span_us"]
+                sum_avg = span_info["kernel_sum_us"]
+                overlap_avg = span_info["overlap_us"]
+                per_iter = span_info["kernels_per_iter"]
+                ev_avg = ev_us_by_phase.get(phase, 0.0) if ev_us_by_phase else 0.0
+                if comm is not None:
+                    g_span = _mpi_stats(comm, span_avg, span_avg, span_avg, nr)
+                    g_sum = _mpi_stats(comm, sum_avg, sum_avg, sum_avg, nr)
+                    g_ov = _mpi_stats(comm, overlap_avg, overlap_avg, overlap_avg, nr)
+                    g_ev = _mpi_stats(comm, ev_avg, ev_avg, ev_avg, nr)
+                else:
+                    g_span = (span_avg, span_avg, span_avg)
+                    g_sum = (sum_avg, sum_avg, sum_avg)
+                    g_ov = (overlap_avg, overlap_avg, overlap_avg)
+                    g_ev = (ev_avg, ev_avg, ev_avg)
+                if comm is None or comm.Get_rank() == 0:
+                    kernels = []
+                    for e in cuda_ka:
+                        if phase in e.key.split("<", 1)[0].lower() and int(e.count) > 0:
+                            base = e.key.split("<", 1)[0]
+                            if "::" in base:
+                                base = base.split("::")[-1]
+                            cnt = int(e.count)
+                            tot = float(e.self_device_time_total)
+                            kernels.append(
+                                {
+                                    "name": base,
+                                    "count": cnt,
+                                    "avg_us": round(tot / cnt, 3),
+                                    "per_iter_us": round(tot / expected_iterations, 3),
+                                }
+                            )
+                    payload = {
+                        "phase": phase,
+                        "num_tests": num_tests,
+                        "expected_iterations": expected_iterations,
+                        "kernels_per_iter": per_iter,
+                        "kineto_sum_us": {
+                            "avg": round(g_sum[0], 3),
+                            "min": round(g_sum[1], 3),
+                            "max": round(g_sum[2], 3),
+                        },
+                        "timeline_span_us": {
+                            "avg": round(g_span[0], 3),
+                            "min": round(g_span[1], 3),
+                            "max": round(g_span[2], 3),
+                        },
+                        "overlap_us": {
+                            "avg": round(g_ov[0], 3),
+                            "min": round(g_ov[1], 3),
+                            "max": round(g_ov[2], 3),
+                        },
+                        "aligned_cuda_event_us": {
+                            "avg": round(g_ev[0], 3),
+                            "min": round(g_ev[1], 3),
+                            "max": round(g_ev[2], 3),
+                        },
+                        "rank0_kernels": kernels,
+                    }
+                    print("[kineto-detail] " + json.dumps(payload, sort_keys=True), flush=True)
+        return tuple(res_list)
 
     def _do_barrier():
         if not use_barrier:
@@ -379,35 +458,50 @@ def torch_profiler_kernel_us(
                 complete_fn = lambda _: None
             complete_fn(op_fn(prepare_fn()))  # warm / auto-tune
             torch.cuda.synchronize()
+            use_cuda_events = torch.cuda.is_available()
+            if use_cuda_events:
+                ev_s = [torch.cuda.Event(enable_timing=True) for _ in range(num_tests)]
+                ev_e = [torch.cuda.Event(enable_timing=True) for _ in range(num_tests)]
+                cur_stream = torch.cuda.current_stream()
             schedule = _tp.schedule(wait=0, warmup=1, active=1, repeat=1)
             with _tp.profile(
                 activities=[_tp.ProfilerActivity.CPU, _tp.ProfilerActivity.CUDA], schedule=schedule, acc_events=True
             ) as prof:
-                for _ in range(2):
-                    for _ in range(num_tests):
+                for pass_idx in range(2):
+                    for it_idx in range(num_tests):
                         prepared = prepare_fn()
                         if flush_l2:
                             _flush_l2_cache()
                         _do_barrier()
-                        complete_fn(op_fn(prepared))
+                        if use_cuda_events and pass_idx == 1:
+                            ev_s[it_idx].record(cur_stream)
+                        op_out = op_fn(prepared)
+                        if use_cuda_events and pass_idx == 1:
+                            ev_e[it_idx].record(cur_stream)
+                        complete_fn(op_out)
                     torch.cuda.synchronize()
                     prof.step()
-            return prof.key_averages(), prof.events()
+            ev_avg_us = 0.0
+            if use_cuda_events:
+                group = max(1, graph_group_size)
+                ev_us = [ev_s[i].elapsed_time(ev_e[i]) * 1e3 / group for i in range(num_tests)]
+                ev_avg_us = sum(ev_us) / len(ev_us)
+            return prof.key_averages(), prof.events(), ev_avg_us
 
         # Dispatch pass.
-        ka_d, events_d = _run_pass(lambda _: dispatch_fn(), complete_fn=dispatch_complete)
+        ka_d, events_d, ev_d = _run_pass(lambda _: dispatch_fn(), complete_fn=dispatch_complete)
         if combine_prepare is None:
             dout = dispatch_fn()
             torch.cuda.synchronize()
-            ka_c, events_c = _run_pass(lambda _: combine_fn(dout))
+            ka_c, events_c, ev_c = _run_pass(lambda _: combine_fn(dout))
         else:
             # Single-use handles need a fresh dispatch before the combine barrier.
             # Its kernels are excluded by the combine-only parser below.
-            ka_c, events_c = _run_pass(combine_fn, combine_prepare)
+            ka_c, events_c, ev_c = _run_pass(combine_fn, combine_prepare)
         # Dispatch time from the dispatch pass, combine time from the combine pass.
         return (
-            _parse_cuda_kernels(ka_d, events_d, ("dispatch",))[0],
-            _parse_cuda_kernels(ka_c, events_c, ("combine",))[1],
+            _parse_cuda_kernels(ka_d, events_d, ("dispatch",), {"dispatch": ev_d})[0],
+            _parse_cuda_kernels(ka_c, events_c, ("combine",), {"combine": ev_c})[1],
         )
 
     # ---- Paired single-pass loop (EP_KINETO_SEPARATE=0) ----
@@ -554,6 +648,7 @@ def run_backend(
             combine_prepare=combine_prepare,
             dispatch_complete=dispatch_complete,
             parse_stages=parse_stages,
+            graph_group_size=graph_group_size,
         )
         inproc_ok = ck_disp > 0.0 and ck_comb > 0.0
 

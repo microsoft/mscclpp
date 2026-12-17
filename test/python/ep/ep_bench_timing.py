@@ -6,6 +6,56 @@ import math
 import statistics
 
 
+def timeline_union_span_us(events, phase, expected_iterations):
+    """Compute exact per-iteration GPU timeline union span: max(end) - min(start).
+
+    Overlapping kernels within an iteration (for example, 3-kernel PDL dispatch
+    where D#2 waits at cudaGridDependencySynchronize while D#1 runs) are counted
+    once by their wall-clock GPU union rather than double-counted by summing
+    individual kernel durations. Returns None if per-activity start/end timestamps
+    are unavailable or do not evenly partition into ``expected_iterations``.
+    """
+    if expected_iterations <= 0 or not events:
+        return None
+    matching = []
+    for e in events:
+        name = e.key.split("<", 1)[0].lower()
+        if phase not in name:
+            continue
+        tr = getattr(e, "time_range", None)
+        start = getattr(tr, "start", None) if tr is not None else None
+        end = getattr(tr, "end", None) if tr is not None else None
+        if start is None or end is None:
+            return None
+        start_f = float(start)
+        end_f = float(end)
+        if not (math.isfinite(start_f) and math.isfinite(end_f) and end_f > start_f):
+            return None
+        matching.append((start_f, end_f))
+    if not matching or len(matching) % expected_iterations != 0:
+        return None
+    matching.sort(key=lambda interval: interval[0])
+    per_iter = len(matching) // expected_iterations
+    spans = []
+    sums = []
+    for it in range(expected_iterations):
+        chunk = matching[it * per_iter : (it + 1) * per_iter]
+        st = min(s for s, _ in chunk)
+        en = max(e for _, e in chunk)
+        spans.append(en - st)
+        sums.append(sum(e - s for s, e in chunk))
+    span_avg = statistics.fmean(spans)
+    sum_avg = statistics.fmean(sums)
+    return {
+        "span_us": span_avg,
+        "span_min_us": min(spans),
+        "span_max_us": max(spans),
+        "kernel_sum_us": sum_avg,
+        "overlap_us": sum_avg - span_avg,
+        "kernels_per_iter": per_iter,
+    }
+
+
 def staged_kernel_us(entries, phase):
     matching = [e for e in entries if phase in e.key.split("<", 1)[0].lower() and int(e.count) > 0]
     exchange = sum(int(e.count) for e in matching if f"{phase}gatewayexchangekernel" in e.key.lower())
@@ -168,7 +218,7 @@ def parse_mrc_stage_timings(events, phase, expected_iterations):
                 if names[slot] not in event.key.split("<", 1)[0].lower() or not math.isfinite(duration) or duration <= 0:
                     raise RuntimeError(f"Invalid staged {phase} CUDA activity at index {index}: {event.key}")
                 times[labels[slot]].append(duration)
-    return {
+    result = {
         "phase": phase,
         "iterations": expected_iterations,
         "capture_complete": True,
@@ -180,3 +230,12 @@ def parse_mrc_stage_timings(events, phase, expected_iterations):
             for label, values in times.items()
         },
     }
+    span_info = timeline_union_span_us(matching, phase, expected_iterations)
+    if span_info is not None:
+        result["timeline_span_us"] = {
+            "avg": span_info["span_us"],
+            "min": span_info["span_min_us"],
+            "max": span_info["span_max_us"],
+        }
+        result["overlap_us"] = span_info["overlap_us"]
+    return result
