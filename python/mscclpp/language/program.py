@@ -204,6 +204,9 @@ class CollectiveProgram:
     def add_semaphore(self, semaphore):
         self.gpus[semaphore.rank].add_semaphore(semaphore)
 
+    def get_barrier_id(self, rank: int, tb_list: List[int]) -> int:
+        return self.gpus[rank].get_barrier_id(tb_list)
+
     def add_operation(self, rank, tb, operation):
         if self.loop_context != None:
             self.loop_context.add_operation(rank, tb, operation)
