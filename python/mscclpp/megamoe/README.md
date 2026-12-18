@@ -71,8 +71,11 @@ Routing weights are float32.
 Optional numerical alignment flags on `MegaMoEConfig` (both default to `False`):
 
 - `swiglu_bf16_round=True`: round FC1 gate/up inputs and SwiGLU outputs through
-  BF16 (`FP32 -> BF16 -> FP32`) and compute `up * (gate * rcp.approx.f32(1 + exp(-gate)))`
-  without FTZ on the reciprocal.
+  BF16 (`FP32 -> BF16 -> FP32`). For W4A8 (`mxfp8` / `fp8_static`), computes
+  `up * (gate * rcp.approx.f32(1 + ex2.approx.ftz.f32(-gate * log2e)))` without
+  FTZ on the reciprocal. For W8A16 (`bf16`), applies `fma.rn.ftz.f32(x, 1, 0)`
+  before FC1/FC2 BF16 rounding and computes SwiGLU with non-FTZ `ex2.approx.f32`
+  and `div.full.f32`.
 - `mxfp8_quant_fast_math=True` (requires `activation_dtype="mxfp8"`): select E8M0
   block scales via CUDA `--use_fast_math` `ceilf(log2f(amax * (1 / 448)))` with
   `(254 - code) << 23` inverse scales and FTZ normalization multiplies, and clear

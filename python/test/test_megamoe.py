@@ -999,6 +999,149 @@ def test_native_w4a8_swiglu_bf16_round_and_mxfp8_quant_fast_math(tmp_path):
     del graph, ctx_jit, ctx_builtin
 
 
+def test_native_w8a16_swiglu_bf16_round(tmp_path):
+    from mscclpp import Communicator, TcpBootstrap
+    from mscclpp.megamoe import MegaMoE, is_available
+    from mscclpp.megamoe.jit import W8A16KernelConfig, compile_kernel
+
+    torch = pytest.importorskip("torch")
+    if (
+        not is_available()
+        or not torch.cuda.is_available()
+        or torch.version.hip
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))
+    ):
+        pytest.skip("requires SM100-family CUDA GPU with native MegaMoE")
+    device = torch.device("cuda", torch.cuda.current_device())
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    hidden, intermediate, experts, top_k = 4096, 4352, 2, 2
+
+    def make_cfg(**overrides):
+        return _config(
+            world_size=1,
+            max_tokens=16,
+            hidden=hidden,
+            intermediate=intermediate,
+            num_experts=experts,
+            top_k=top_k,
+            sm_margin=sm_count - 8,
+            weight_dtype="mxfp8",
+            combine_route_weights=True,
+            **overrides,
+        )
+
+    bootstrap = TcpBootstrap.create(0, 1)
+    bootstrap.initialize(TcpBootstrap.create_unique_id())
+    comm = Communicator(bootstrap)
+    ids = torch.tensor([[0, 1]] * 8, dtype=torch.int32, device=device)
+    scores = torch.full((8, 2), 0.5, dtype=torch.float32, device=device)
+    one_fp8 = torch.tensor(1.0, dtype=torch.float8_e4m3fn, device=device)
+
+    # 1. FC1 FTZ epilogue: 1.5 * 2^-127 (FP32 subnormal) flushes to 0 instead of rounding up to BF16 2^-126.
+    fc1_t1 = torch.zeros((experts, 2 * intermediate, hidden), dtype=torch.float8_e4m3fn, device=device)
+    sf1_t1 = torch.full((experts, 2 * intermediate, hidden // 32), 127, dtype=torch.uint8, device=device)
+    fc2_t1 = torch.zeros((experts, hidden, intermediate), dtype=torch.float8_e4m3fn, device=device)
+    sf2_t1 = torch.full((experts, hidden, intermediate // 32), 127, dtype=torch.uint8, device=device)
+    fc1_t1[:, 0, 64] = one_fp8
+    fc1_t1[:, intermediate, 0] = one_fp8
+    sf1_t1[:, intermediate, 0] = 7
+    fc1_t1[:, intermediate, 32] = one_fp8
+    sf1_t1[:, intermediate, 1] = 7
+    fc2_t1[:, 0, 0] = one_fp8
+    sf2_t1[:, 0, 0] = 250
+    ctx_on = MegaMoE(make_cfg(swiglu_bf16_round=True), comm, fc1_t1, sf1_t1, fc2_t1, sf2_t1)
+    ctx_off = MegaMoE(make_cfg(swiglu_bf16_round=False), comm, fc1_t1, sf1_t1, fc2_t1, sf2_t1)
+    x_t1 = torch.zeros((8, hidden), dtype=torch.bfloat16, device=device)
+    x_t1[:, 0] = 2.0**-7
+    x_t1[:, 32] = 2.0**-8
+    x_t1[:, 64] = 2.0
+    out_on = ctx_on(x_t1, ids, scores)
+    out_off = ctx_off(x_t1, ids, scores)
+    torch.cuda.synchronize()
+    assert (out_on[:, 0] == 0).all()
+    assert (out_off[:, 0] != 0).all()
+    del ctx_on, ctx_off
+
+    # 2. FC2 FTZ epilogue: 1.5 * 2^-127 (FP32 subnormal) flushes to 0 instead of rounding up to BF16 2^-126.
+    fc1_t2 = torch.zeros_like(fc1_t1)
+    sf1_t2 = torch.full_like(sf1_t1, 127)
+    fc2_t2 = torch.zeros_like(fc2_t1)
+    sf2_t2 = torch.full_like(sf2_t1, 127)
+    fc1_t2[:, 0, 0] = one_fp8
+    fc1_t2[:, intermediate, 1] = one_fp8
+    fc1_t2[:, 32, 0] = one_fp8
+    fc1_t2[:, intermediate + 32, 2] = one_fp8
+    fc2_t2[:, 0, 0] = one_fp8
+    sf2_t2[:, 0, 0] = 7
+    fc2_t2[:, 0, 32] = one_fp8
+    sf2_t2[:, 0, 1] = 7
+    ctx_on = MegaMoE(make_cfg(swiglu_bf16_round=True), comm, fc1_t2, sf1_t2, fc2_t2, sf2_t2)
+    ctx_off = MegaMoE(make_cfg(swiglu_bf16_round=False), comm, fc1_t2, sf1_t2, fc2_t2, sf2_t2)
+    x_t2 = torch.zeros((8, hidden), dtype=torch.bfloat16, device=device)
+    x_t2[:, 0] = 64.0
+    x_t2[:, 1] = 2.0**-13
+    x_t2[:, 2] = 2.0**-14
+    out_on = ctx_on(x_t2, ids, scores)
+    out_off = ctx_off(x_t2, ids, scores)
+    torch.cuda.synchronize()
+    assert (out_on[:, 0] == 0).all()
+    assert (out_off[:, 0] != 0).all()
+    del ctx_on, ctx_off
+
+    # 3. Non-FTZ ex2 + div.full preserves subnormal sigmoid for gate=-88.5.
+    fc1_div = torch.zeros_like(fc1_t1)
+    sf1_div = torch.full_like(sf1_t1, 127)
+    fc2_div = torch.zeros_like(fc2_t1)
+    sf2_div = torch.full_like(sf2_t1, 127)
+    fc1_div[:, 0, 0] = one_fp8
+    fc1_div[:, intermediate, 1] = one_fp8
+    fc2_div[:, 0, 0] = one_fp8
+    ctx_on = MegaMoE(make_cfg(swiglu_bf16_round=True), comm, fc1_div, sf1_div, fc2_div, sf2_div)
+    ctx_off = MegaMoE(make_cfg(swiglu_bf16_round=False), comm, fc1_div, sf1_div, fc2_div, sf2_div)
+    x_div = torch.zeros((8, hidden), dtype=torch.bfloat16, device=device)
+    x_div[:, 0] = -88.5
+    x_div[:, 1] = 2.0**120
+    out_on = ctx_on(x_div, ids, scores)
+    out_off = ctx_off(x_div, ids, scores)
+    torch.cuda.synchronize()
+    assert (out_on[:, 0] < -0.1).all() and torch.isfinite(out_on[:, 0]).all()
+    assert (out_off[:, 0] == 0).all()
+    del ctx_on, ctx_off
+
+    # 4. Normal workload + CUDA Graph + W8A16 JIT module ABI parity.
+    cfg_jit = make_cfg(swiglu_bf16_round=True)
+    torch.manual_seed(9202)
+    weights = _weights(cfg_jit, device)
+    x = torch.randn((16, hidden), device=device, dtype=torch.bfloat16).mul_(0.125)
+    ids_full = torch.tensor([[0, 1]] * 16, dtype=torch.int32, device=device)
+    scores_full = torch.rand((16, 2), device=device, dtype=torch.float32)
+    scores_full /= scores_full.sum(dim=-1, keepdim=True)
+    ctx_builtin = MegaMoE(cfg_jit, comm, *weights)
+    out_builtin = ctx_builtin(x, ids_full, scores_full)
+    torch.cuda.synchronize()
+    expected = _reference(cfg_jit, x, ids_full, scores_full, weights)
+    torch.testing.assert_close(out_builtin, expected, rtol=0.02, atol=0.002)
+
+    try:
+        kernel = compile_kernel(W8A16KernelConfig(load_stages=4), cache_dir=tmp_path)
+    except FileNotFoundError:
+        del ctx_builtin
+        return
+    ctx_jit = MegaMoE(cfg_jit, comm, *weights, kernel=kernel)
+    out_jit = torch.empty_like(out_builtin)
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.graph(graph, stream=stream):
+        ctx_jit(x, ids_full, scores_full, output=out_jit, stream=stream)
+    with torch.cuda.stream(stream):
+        out_jit.zero_()
+        graph.replay()
+    stream.synchronize()
+    assert torch.equal(out_jit.view(torch.uint16), out_builtin.view(torch.uint16))
+    del graph, ctx_jit, ctx_builtin
+
+
 def test_perfetto_trace_export_and_phase_enum_parity(tmp_path):
     import gzip
     import json

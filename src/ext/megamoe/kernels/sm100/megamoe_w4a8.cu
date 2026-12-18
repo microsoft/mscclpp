@@ -67,7 +67,7 @@ __global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
     } else if constexpr (Role == WarpRole::Mma) {
       runW4A8MmaStage(params, sharedStorage, pipelines, threadLoc);
     } else if constexpr (Role == WarpRole::Epilogue) {
-      runW4A8EpilogueStage<Schedule>(params, sharedStorage, pipelines, threadLoc, nTokens, output);
+      runW4A8EpilogueStage<Schedule, /*FastMath=*/true>(params, sharedStorage, pipelines, threadLoc, nTokens, output);
     }
   });
 

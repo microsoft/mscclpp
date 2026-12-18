@@ -66,8 +66,8 @@ __global__ __launch_bounds__((KernelLaunchConfig<WeightDtype::Mxfp8, LocalMode !
     } else if constexpr (Role == WarpRole::Mma) {
       runW8A16MmaStage<Local, Schedule>(params, sharedStorage, pipelines, computeCtx, threadLoc, nTokens);
     } else if constexpr (Role == WarpRole::Epilogue) {
-      runW8A16EpilogueStage<Schedule, LocalMode>(params, sharedStorage, pipelines.accumulate, computeCtx, threadLoc,
-                                                 nTokens, output);
+      runW8A16EpilogueStage<Schedule, LocalMode, /*FastMath=*/false>(params, sharedStorage, pipelines.accumulate,
+                                                                     computeCtx, threadLoc, nTokens, output);
     }
   });
 

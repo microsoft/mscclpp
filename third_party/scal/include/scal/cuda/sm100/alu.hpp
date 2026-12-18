@@ -18,11 +18,13 @@
 namespace scal::cuda::sm100 {
 
 using sm90::cvt_bf16x2_to_e4m3x2;
+using sm90::cvt_bf16x2_to_f32x2;
 using sm90::cvt_e4m3x2_to_bf16x2;
 using sm90::cvt_e4m3x2_to_f16x2;
 using sm90::cvt_e4m3x4_to_bf16x2x2;
 using sm90::cvt_f32x2_to_bf16x2;
 using sm90::cvt_f32x2_to_e4m3x2;
+using sm90::math_div_f32_full;
 using sm90::math_ex2_f32_approx;
 using sm90::math_lg2_f32_approx;
 using sm90::math_mul_bf16x2;
