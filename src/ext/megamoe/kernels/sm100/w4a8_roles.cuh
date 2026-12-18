@@ -215,13 +215,14 @@ MSCCLPP_DEVICE_INLINE void runW4A8MmaStage(const KernelParams& params, Storage& 
              computeCtx.numTokenTiles, computeCtx.numLocalExperts);
 }
 
-template <class Schedule, class KernelParams, class Storage, class Pipelines>
+template <class Schedule, bool FastMath, class KernelParams, class Storage, class Pipelines>
 MSCCLPP_DEVICE_INLINE void runW4A8EpilogueStage(const KernelParams& params, Storage& sharedStorage,
                                                 Pipelines& pipelines, const KernelThreadLocation& threadLoc,
                                                 int nTokens, __bfloat16* output) {
   auto computeCtx = makeW4A8ComputeContext(params, threadLoc.ctaIdx);
-  runEpilogueRole<Schedule>(params, sharedStorage, pipelines.accumulate, sharedStorage.tmem, params.config.hidden,
-                            params.config.intermediate, threadLoc.clusterIdx, computeCtx.numTasks, output, nTokens);
+  runEpilogueRole<Schedule, 0, FastMath>(params, sharedStorage, pipelines.accumulate, sharedStorage.tmem,
+                                         params.config.hidden, params.config.intermediate, threadLoc.clusterIdx,
+                                         computeCtx.numTasks, output, nTokens);
 }
 
 template <class Types, class RoleFn>

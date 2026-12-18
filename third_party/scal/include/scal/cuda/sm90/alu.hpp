@@ -14,7 +14,9 @@
 
 namespace scal::cuda::sm90 {
 
+using cuda::cvt_bf16x2_to_f32x2;
 using cuda::cvt_f32x2_to_bf16x2;
+using cuda::math_div_f32_full;
 using cuda::math_ex2_f32_approx;
 using cuda::math_lg2_f32_approx;
 using cuda::math_rcp_f32_approx;

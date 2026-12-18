@@ -51,14 +51,21 @@ MSCCLPP_DEVICE_INLINE void clampGateUpArray(float (&gate)[HalfTokens], float (&u
   }
 }
 
-template <int CtaFc1M, int HalfTokens>
+template <int CtaFc1M, int HalfTokens, bool FastMath>
 MSCCLPP_DEVICE_INLINE void writeSwigluPairsToScratch(float* scratch, int baseToken, int outFeature,
                                                      const float (&gate)[HalfTokens], const float (&up)[HalfTokens],
                                                      bool bf16Round) {
   if (bf16Round) {
 #pragma unroll
     for (int i = 0; i < HalfTokens; i += 2) {
-      float2 pair = hal::swigluPairBf16Round(make_float2(gate[i], gate[i + 1]), make_float2(up[i], up[i + 1]));
+      const float2 g = make_float2(gate[i], gate[i + 1]);
+      const float2 u = make_float2(up[i], up[i + 1]);
+      float2 pair;
+      if constexpr (FastMath) {
+        pair = hal::swigluPairBf16Round(g, u);
+      } else {
+        pair = hal::swigluPairBf16Exact(g, u);
+      }
       scratch[fc1ScratchIdx<CtaFc1M>(baseToken + i, outFeature)] = pair.x;
       scratch[fc1ScratchIdx<CtaFc1M>(baseToken + i + 1, outFeature)] = pair.y;
     }
@@ -196,7 +203,8 @@ struct Fc1Activation<ActivationDtype::Mxfp8> {
   }
 };
 
-template <int EpilogueThreads, int ChunkTokens, int LocalMode = 0, class KernelParams, class Storage, class Values>
+template <int EpilogueThreads, int ChunkTokens, int LocalMode = 0, bool FastMath = true, class KernelParams,
+          class Storage, class Values>
 MSCCLPP_DEVICE_INLINE void activateFc1Chunk(const KernelParams& params, const Task& task, Storage& sharedStorage,
                                             const Values& values, int tokenOffset, int validRows, int intermediate,
                                             bool lastChunk, bool interleaved = false) {
@@ -232,8 +240,8 @@ MSCCLPP_DEVICE_INLINE void activateFc1Chunk(const KernelParams& params, const Ta
   // 2. Evaluate SwiGLU in registers and stage into swizzled shared scratch.
   syncBeforeFc1ScratchWrite<EpilogueThreads>(tokenOffset, interleaved);
   if (baseToken < validRows) {
-    writeSwigluPairsToScratch<CtaFc1M, HalfTokens>(sharedStorage.epilogue.scratch, baseToken, outFeature, gate, up,
-                                                   params.config.swigluBf16Round);
+    writeSwigluPairsToScratch<CtaFc1M, HalfTokens, FastMath>(sharedStorage.epilogue.scratch, baseToken, outFeature,
+                                                             gate, up, params.config.swigluBf16Round);
   }
   hal::namedBarrierSync(EpilogueThreads, hal::EpilogueBarrierId);
 
@@ -310,7 +318,7 @@ MSCCLPP_DEVICE_INLINE void packFc2ChunkFp8Static(const KernelParams& params, con
   }
 }
 
-template <int ReadTokens, int LocalMode, class KernelParams, class Storage>
+template <int ReadTokens, int LocalMode, bool FtzEpilogue = false, class KernelParams, class Storage>
 MSCCLPP_DEVICE_INLINE void packFc2ChunkBf16(const KernelParams& params, const Task& task, Storage& sharedStorage,
                                             const uint32_t (&accumulator)[2][ReadTokens / 2], int tokenOffset,
                                             int validRows, int firstToken, int laneIdx) {
@@ -327,7 +335,15 @@ MSCCLPP_DEVICE_INLINE void packFc2ChunkBf16(const KernelParams& params, const Ta
     for (int i = 0; i < 4; ++i) {
       // Matrices 0..3 are lanes t/4 and t/4 + 8 of the first, then the second 16-lane half.
       const uint32_t* pair = accumulator[i / 2] + group * 4 + i % 2 * 2;
-      float2 scaled = __fmul2_rn(make_float2(__uint_as_float(pair[0]), __uint_as_float(pair[1])), weights[group]);
+      const float2 value = make_float2(__uint_as_float(pair[0]), __uint_as_float(pair[1]));
+      float2 scaled;
+      if constexpr (FtzEpilogue) {
+        scaled = params.config.swigluBf16Round
+                     ? scal::cuda::sm100::math_fma_f32x2<true>(value, weights[group], make_float2(0.0f, 0.0f))
+                     : __fmul2_rn(value, weights[group]);
+      } else {
+        scaled = __fmul2_rn(value, weights[group]);
+      }
       words[i] = scal::cuda::sm100::cvt_f32x2_to_bf16x2(scaled.x, scaled.y);
     }
     hal::storeMatrixTileTranspose(words[0], words[1], words[2], words[3], rows + group * 8 * PackedRowStride);
@@ -336,7 +352,7 @@ MSCCLPP_DEVICE_INLINE void packFc2ChunkBf16(const KernelParams& params, const Ta
 
 // Scales a warp's 32 FC2 features x ReadTokens tokens by route weights in pairs and writes token-major BF16/FP8 rows.
 // Padded tokens are never stored, so they are not masked.
-template <int ReadTokens, int LocalMode = 0, class KernelParams, class Storage>
+template <int ReadTokens, int LocalMode = 0, bool FtzEpilogue = false, class KernelParams, class Storage>
 MSCCLPP_DEVICE_INLINE void packFc2Chunk(const KernelParams& params, const Task& task, Storage& sharedStorage,
                                         const uint32_t (&accumulator)[2][ReadTokens / 2], int tokenOffset,
                                         int validRows, int readerGroup) {
@@ -350,8 +366,8 @@ MSCCLPP_DEVICE_INLINE void packFc2Chunk(const KernelParams& params, const Task& 
       return;
     }
   }
-  packFc2ChunkBf16<ReadTokens, LocalMode>(params, task, sharedStorage, accumulator, tokenOffset, validRows, firstToken,
-                                          laneIdx);
+  packFc2ChunkBf16<ReadTokens, LocalMode, FtzEpilogue>(params, task, sharedStorage, accumulator, tokenOffset, validRows,
+                                                       firstToken, laneIdx);
 }
 
 template <int EpilogueWarps, class KernelParams, class Storage>
@@ -570,7 +586,7 @@ MSCCLPP_DEVICE_INLINE void runOutputStoreOffloadRole(const KernelParams& params,
 #endif
 }
 
-template <class Schedule, int LocalMode = 0, class KernelParams, class Storage, class Pipeline>
+template <class Schedule, int LocalMode = 0, bool FastMath = true, class KernelParams, class Storage, class Pipeline>
 MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task, Storage& sharedStorage,
                                     Pipeline& pipeline, typename Pipeline::PipelineState& state, uint32_t accumulators,
                                     int hidden, int intermediate, __bfloat16* finalOutput = nullptr, int nTokens = 0,
@@ -611,9 +627,9 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
       }
       if (lastChunk) pipeline.consumerRelease(state);
       traceKernel(KernelTracePhase::ActivationQuantize, true, tokenOffset);
-      activateFc1Chunk<EpilogueThreads, ChunkTokens, LocalMode>(params, task, sharedStorage, values, tokenOffset,
-                                                                validRows, intermediate, lastChunk,
-                                                                OffloadOutput ? false : interleaved);
+      activateFc1Chunk<EpilogueThreads, ChunkTokens, LocalMode, FastMath>(
+          params, task, sharedStorage, values, tokenOffset, validRows, intermediate, lastChunk,
+          OffloadOutput ? false : interleaved);
       traceKernel(KernelTracePhase::ActivationQuantize, false, tokenOffset);
       continue;
     }
@@ -632,8 +648,8 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
     if constexpr (OffloadOutput) {
       hal::namedBarrierSync(OutputOffloadThreads, OutputOffloadSlotEmptyBarrier);
       if (readerGroup * ReadTokens < validRows)
-        packFc2Chunk<ReadTokens, LocalMode>(params, task, sharedStorage, accumulator, tokenOffset, validRows,
-                                            readerGroup);
+        packFc2Chunk<ReadTokens, LocalMode, !FastMath>(params, task, sharedStorage, accumulator, tokenOffset, validRows,
+                                                       readerGroup);
       if (threadIdx.x == 0)
         sharedStorage.outputOffloadTask =
             OutputOffloadTask::makeStore(task.tileIdx * KernelTileN + tokenOffset, validRows, task.mTileIdx);
@@ -643,8 +659,8 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
       bulkStoreWaitSource();
       hal::namedBarrierSync(EpilogueThreads, hal::EpilogueBarrierId);
       if (readerGroup * ReadTokens < validRows)
-        packFc2Chunk<ReadTokens, LocalMode>(params, task, sharedStorage, accumulator, tokenOffset, validRows,
-                                            readerGroup);
+        packFc2Chunk<ReadTokens, LocalMode, !FastMath>(params, task, sharedStorage, accumulator, tokenOffset, validRows,
+                                                       readerGroup);
       bulkFence();
       hal::namedBarrierSync(EpilogueThreads, hal::EpilogueBarrierId);
       traceKernel(KernelTracePhase::Fc2Store, true, tokenOffset);
@@ -660,7 +676,7 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
 #endif
 }
 
-template <class Schedule, int LocalMode = 0, class KernelParams, class Storage, class Accumulate>
+template <class Schedule, int LocalMode = 0, bool FastMath = true, class KernelParams, class Storage, class Accumulate>
 MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& sharedStorage, Accumulate& pipeline,
                                            uint32_t accumulators, int hidden, int intermediate, int clusterIdx,
                                            int nTasks, __bfloat16* finalOutput = nullptr, int nTokens = 0) {
@@ -683,8 +699,8 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
         hal::namedBarrierArrive(OutputOffloadThreads, OutputOffloadSlotFullBarrier);
       }
     }
-    epilogue<Schedule, LocalMode>(params, task, sharedStorage, pipeline, state, accumulators, hidden, intermediate,
-                                  finalOutput, nTokens, interleaved);
+    epilogue<Schedule, LocalMode, FastMath>(params, task, sharedStorage, pipeline, state, accumulators, hidden,
+                                            intermediate, finalOutput, nTokens, interleaved);
     prevWasFc2 = !task.isFc1;
   }
 #if MSCCLPP_BULK_AVAILABLE
