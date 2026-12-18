@@ -135,6 +135,19 @@ GdrContext::~GdrContext() {
 
 // GdrMap::Impl — real implementation with GDRCopy
 
+static GdrMappingType toGdrMappingType(gdr_mapping_type_t type) {
+  switch (type) {
+    case GDR_MAPPING_TYPE_WC:
+      return GdrMappingType::Wc;
+    case GDR_MAPPING_TYPE_CACHING:
+      return GdrMappingType::Caching;
+    case GDR_MAPPING_TYPE_DEVICE:
+      return GdrMappingType::Device;
+    default:
+      return GdrMappingType::None;
+  }
+}
+
 struct GdrMap::Impl {
   std::shared_ptr<GdrContext> ctx;
   std::shared_ptr<void> gpuMem;
@@ -142,6 +155,7 @@ struct GdrMap::Impl {
   void* barPtr;
   uint64_t* hostDstPtr;
   size_t mappedSize;
+  GdrMappingType mappingType;
 };
 
 GdrMap::GdrMap(std::shared_ptr<void> gpuMem, int deviceId) : pimpl_(std::make_unique<Impl>()) {
@@ -151,6 +165,14 @@ GdrMap::GdrMap(std::shared_ptr<void> gpuMem, int deviceId) : pimpl_(std::make_un
   pimpl_->barPtr = nullptr;
   pimpl_->hostDstPtr = nullptr;
   pimpl_->mappedSize = 0;
+  pimpl_->mappingType = GdrMappingType::None;
+
+  if (!pimpl_->ctx->handle()) {
+    THROW(GPU, Error, ErrorCode::InvalidUsage, "GDRCopy is not enabled: ", gdrStatusMessage());
+  }
+  if (!pimpl_->gpuMem) {
+    THROW(GPU, Error, ErrorCode::InvalidUsage, "Cannot create GDRCopy mapping for null GPU memory pointer");
+  }
 
   // Ensure CUDA device context is active for gdr_pin_buffer
   CudaDeviceGuard deviceGuard(deviceId);
@@ -161,23 +183,37 @@ GdrMap::GdrMap(std::shared_ptr<void> gpuMem, int deviceId) : pimpl_(std::make_un
   unsigned long pageOffset = gpuAddr - alignedAddr;
   pimpl_->mappedSize = GPU_PAGE_SIZE;
 
-  // Pin the GPU memory for GDRCopy BAR1 mapping. Try GDR_PIN_FLAG_FORCE_PCIE first for optimal
-  // ordering on platforms that support it (e.g., GB200). Fall back to flags=0 if FORCE_PCIE is
-  // not supported. Both paths work correctly: CPU writes via atomicStore, GPU reads via
-  // system-scope acquire.
-  int ret =
-      gdr_pin_buffer_v2(pimpl_->ctx->handle(), alignedAddr, pimpl_->mappedSize, GDR_PIN_FLAG_FORCE_PCIE, &pimpl_->mh);
+  // Pin the GPU memory for a PCIe BAR1 mapping.
+  // On coherent CPU-GPU platforms (e.g., Grace-Blackwell GB200 / Grace-Hopper GH200),
+  // GDR_PIN_FLAG_DEFAULT (0) maps GPU memory over NVLink-C2C (GDR_MAPPING_TYPE_CACHING), which
+  // bypasses PCIe ordering with NIC RDMA writes and causes silent data corruption. We must
+  // require GDR_PIN_FLAG_FORCE_PCIE and fail loudly if it cannot be honored (never fall back to
+  // flags=0). On non-coherent PCIe platforms (e.g., x86), default mappings already use PCIe BAR1
+  // (GDR_MAPPING_TYPE_WC/DEVICE), whereas GDR_PIN_FLAG_FORCE_PCIE is rejected by the NVIDIA
+  // driver with NV_ERR_NOT_SUPPORTED.
+  int isCoherent = 0;
+  MSCCLPP_CUDATHROW(cudaDeviceGetAttribute(&isCoherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, deviceId));
+  uint32_t pinFlags = isCoherent ? GDR_PIN_FLAG_FORCE_PCIE : GDR_PIN_FLAG_DEFAULT;
+
+  int ret = gdr_pin_buffer_v2(pimpl_->ctx->handle(), alignedAddr, pimpl_->mappedSize, pinFlags, &pimpl_->mh);
   if (ret != 0) {
-    ret = gdr_pin_buffer_v2(pimpl_->ctx->handle(), alignedAddr, pimpl_->mappedSize, 0, &pimpl_->mh);
-    if (ret != 0) {
-      // ENOTTY (25) here means the loaded gdrdrv kernel module doesn't recognise the v2 ioctl
-      // — GdrContext's version gate normally catches that earlier, so reaching here implies
-      // a real allocator or driver problem.
-      THROW(GPU, Error, ErrorCode::InternalError, "gdr_pin_buffer_v2 failed (ret=", ret, ") for addr ", (void*)gpuAddr,
-            "; gdrdrv ", pimpl_->ctx->driverMajor(), ".", pimpl_->ctx->driverMinor(),
-            ". If ret==25 (ENOTTY), the kernel module is too old; otherwise ensure the GPU memory is "
-            "allocated with cudaMalloc (not cuMemCreate/cuMemMap).");
+    if (isCoherent) {
+      THROW(GPU, Error, ErrorCode::InternalError, "gdr_pin_buffer_v2 with GDR_PIN_FLAG_FORCE_PCIE failed (ret=", ret,
+            ") for addr ", (void*)gpuAddr, "; gdrdrv ", pimpl_->ctx->driverMajor(), ".", pimpl_->ctx->driverMinor(),
+            ". On coherent C2C platforms (e.g., GB200/GH200), a forced PCIe BAR1 mapping is required for ordering "
+            "with NIC RDMA writes and falling back to NVLink-C2C (flags=0) is unsafe. "
+            "Common causes: ret==12 (ENOMEM) if PCIe BAR1 P2P mapping space is exhausted; "
+            "ret==22 (EINVAL), 524 (ENOTSUPP), or 95 (EOPNOTSUPP) if the GPU driver (< r570), gdrdrv build "
+            "(e.g., use_persistent_mapping=0), MIG configuration, or platform does not support forced BAR1 mappings; "
+            "or GPU memory not allocated with cudaMalloc.");
     }
+    // ENOTTY (25) here means the loaded gdrdrv kernel module doesn't recognise the v2 ioctl
+    // — GdrContext's version gate normally catches that earlier, so reaching here implies
+    // a real allocator or driver problem.
+    THROW(GPU, Error, ErrorCode::InternalError, "gdr_pin_buffer_v2 failed (ret=", ret, ") for addr ", (void*)gpuAddr,
+          "; gdrdrv ", pimpl_->ctx->driverMajor(), ".", pimpl_->ctx->driverMinor(),
+          ". If ret==25 (ENOTTY), the kernel module is too old; otherwise ensure the GPU memory is "
+          "allocated with cudaMalloc (not cuMemCreate/cuMemMap).");
   }
 
   ret = gdr_map(pimpl_->ctx->handle(), pimpl_->mh, &pimpl_->barPtr, pimpl_->mappedSize);
@@ -186,9 +222,33 @@ GdrMap::GdrMap(std::shared_ptr<void> gpuMem, int deviceId) : pimpl_(std::make_un
     THROW(GPU, Error, ErrorCode::InternalError, "gdr_map failed (ret=", ret, ") for addr ", (void*)gpuAddr);
   }
 
+  // Verify that the established mapping is a PCIe BAR1 mapping (WC or DEVICE), never a coherent
+  // CPU-cacheable mapping (CACHING / NVLink-C2C), which would break ordering with NIC RDMA writes.
+  gdr_info_v2_t info = {};
+  ret = gdr_get_info_v2(pimpl_->ctx->handle(), pimpl_->mh, &info);
+  if (ret != 0) {
+    (void)gdr_unmap(pimpl_->ctx->handle(), pimpl_->mh, pimpl_->barPtr, pimpl_->mappedSize);
+    (void)gdr_unpin_buffer(pimpl_->ctx->handle(), pimpl_->mh);
+    THROW(GPU, Error, ErrorCode::InternalError, "gdr_get_info_v2 failed (ret=", ret, ") for addr ", (void*)gpuAddr);
+  }
+
+  const char* mappingTypeStr = nullptr;
+  if (gdr_get_mapping_type_string(info.mapping_type, &mappingTypeStr) != 0 || mappingTypeStr == nullptr) {
+    mappingTypeStr = "unknown";
+  }
+  if (info.mapping_type != GDR_MAPPING_TYPE_WC && info.mapping_type != GDR_MAPPING_TYPE_DEVICE) {
+    (void)gdr_unmap(pimpl_->ctx->handle(), pimpl_->mh, pimpl_->barPtr, pimpl_->mappedSize);
+    (void)gdr_unpin_buffer(pimpl_->ctx->handle(), pimpl_->mh);
+    THROW(GPU, Error, ErrorCode::InternalError, "GDRCopy produced non-PCIe mapping type '", mappingTypeStr, "' (",
+          static_cast<int>(info.mapping_type), ") for addr ", (void*)gpuAddr,
+          "; a PCIe BAR1 mapping (WC/DEVICE) is required for ordering with NIC RDMA writes.");
+  }
+
+  pimpl_->mappingType = toGdrMappingType(info.mapping_type);
   pimpl_->hostDstPtr = reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(pimpl_->barPtr) + pageOffset);
 
-  INFO(GPU, "GDRCopy mapping established: GPU addr ", (void*)gpuAddr, " -> host ptr ", (const void*)pimpl_->hostDstPtr);
+  INFO(GPU, "GDRCopy mapping established: GPU addr ", (void*)gpuAddr, " -> host ptr ", (const void*)pimpl_->hostDstPtr,
+       " (mapping_type=", mappingTypeStr, ", force_pcie=", isCoherent ? 1 : 0, ")");
 }
 
 GdrMap::~GdrMap() {
@@ -205,6 +265,8 @@ GdrMap::~GdrMap() {
 bool GdrMap::valid() const { return pimpl_ && pimpl_->hostDstPtr != nullptr; }
 
 uint64_t* GdrMap::hostPtr() const { return pimpl_ ? pimpl_->hostDstPtr : nullptr; }
+
+GdrMappingType GdrMap::mappingType() const { return pimpl_ ? pimpl_->mappingType : GdrMappingType::None; }
 
 void GdrMap::copyTo(const void* src, size_t size) { gdr_copy_to_mapping(pimpl_->mh, pimpl_->hostDstPtr, src, size); }
 
@@ -235,6 +297,8 @@ GdrMap::~GdrMap() = default;
 bool GdrMap::valid() const { return false; }
 
 uint64_t* GdrMap::hostPtr() const { return nullptr; }
+
+GdrMappingType GdrMap::mappingType() const { return GdrMappingType::None; }
 
 void GdrMap::copyTo(const void* /*src*/, size_t /*size*/) {}
 

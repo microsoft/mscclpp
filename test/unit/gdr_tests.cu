@@ -38,13 +38,24 @@ class GdrMapTest : public ::mscclpp::test::TestCase {
     try {
       auto testMem = mscclpp::detail::gpuCallocShared<uint64_t>(1);
       mscclpp::GdrMap testMap(std::static_pointer_cast<void>(testMem), deviceId_);
-    } catch (const std::exception&) {
-      SKIP_TEST() << "GDRCopy mapping not supported on this platform.";
+    } catch (const std::exception& e) {
+      SKIP_TEST() << "GDRCopy mapping not supported on this platform: " << e.what();
     }
   }
 
   int deviceId_ = 0;
 };
+
+TEST(GdrMapTest, NullGpuMemThrows) {
+  bool threw = false;
+  try {
+    mscclpp::GdrMap map(nullptr, deviceId_);
+  } catch (const mscclpp::Error& e) {
+    threw = true;
+    EXPECT_EQ(e.getErrorCode(), mscclpp::ErrorCode::InvalidUsage);
+  }
+  EXPECT_TRUE(threw);
+}
 
 TEST(GdrMapTest, BasicMapping) {
   // Allocate GPU memory via cudaMalloc (not VMM) and create a GDRCopy mapping
@@ -53,6 +64,17 @@ TEST(GdrMapTest, BasicMapping) {
 
   ASSERT_TRUE(map.valid());
   EXPECT_NE(map.hostPtr(), nullptr);
+}
+
+TEST(GdrMapTest, MappingTypeIsPcieBar1) {
+  // GDRCopy mappings must use PCIe BAR1 (WC or DEVICE), never NVLink-C2C (Caching),
+  // to preserve ordering with NIC RDMA writes.
+  auto gpuMem = mscclpp::detail::gpuCallocShared<uint64_t>(1);
+  mscclpp::GdrMap map(std::static_pointer_cast<void>(gpuMem), deviceId_);
+
+  ASSERT_TRUE(map.valid());
+  auto type = map.mappingType();
+  EXPECT_TRUE(type == mscclpp::GdrMappingType::Wc || type == mscclpp::GdrMappingType::Device);
 }
 
 TEST(GdrMapTest, CopyToAndFrom) {
