@@ -50,19 +50,27 @@ jobs:
       run: |
         df -h
 
-    - name: Initialize CodeQL
-      uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-      with:
-        languages: ${{ matrix.language }}
-
     - name: Dubious ownership exception
       run: |
         git config --global --add safe.directory /__w/mscclpp/mscclpp
 
-    - name: Build
+    - name: Configure and pre-build third-party dependencies
       run: |
         rm -rf build && mkdir build && cd build
         cmake -DMSCCLPP_BYPASS_GPU_CHECK=ON -DMSCCLPP_USE_CUDA=ON -DMSCCLPP_BUILD_TESTS=OFF ..
+        make -j4 mscclpp_gpunetio
+
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      with:
+        languages: ${{ matrix.language }}
+        config: |
+          paths-ignore:
+            - build/_deps
+
+    - name: Build
+      run: |
+        cd build
         make -j4
 
     - name: Perform CodeQL Analysis
@@ -86,6 +94,11 @@ jobs:
       matrix:
         language: [ 'cpp', 'python' ]
         version: [ 'rocm6.2', 'rocm7.2' ]
+        cxx: [ 'hipcc' ]
+        include:
+          - language: 'cpp'
+            version: 'rocm7.2'
+            cxx: 'default'
 
     steps:
     - name: Checkout repository
@@ -99,6 +112,9 @@ jobs:
       uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         languages: ${{ matrix.language }}
+        config: |
+          paths-ignore:
+            - build/_deps
 
     - name: Dubious ownership exception
       run: |
@@ -107,10 +123,14 @@ jobs:
     - name: Build
       run: |
         rm -rf build && mkdir build && cd build
-        CXX=/opt/rocm/bin/hipcc cmake -DMSCCLPP_BYPASS_GPU_CHECK=ON -DMSCCLPP_USE_ROCM=ON -DMSCCLPP_BUILD_TESTS=OFF ..
+        if [ "${{ matrix.cxx }}" = "default" ]; then
+          cmake -DMSCCLPP_BYPASS_GPU_CHECK=ON -DMSCCLPP_USE_ROCM=ON -DMSCCLPP_BUILD_TESTS=OFF ..
+        else
+          CXX=/opt/rocm/bin/hipcc cmake -DMSCCLPP_BYPASS_GPU_CHECK=ON -DMSCCLPP_USE_ROCM=ON -DMSCCLPP_BUILD_TESTS=OFF ..
+        fi
         make -j4
 
     - name: Perform CodeQL Analysis
       uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
-        category: "/language:${{matrix.language}}/version:${{matrix.version}}"
+        category: "/language:${{matrix.language}}/version:${{matrix.version}}${{ matrix.cxx == 'default' && '-gcc' || '' }}"
