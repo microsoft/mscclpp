@@ -30,6 +30,10 @@ class AllreduceRsAgZeroCopy : public mscclpp::AlgorithmBuilder {
 
   std::vector<BaseMemoryChannel> baseChannels_;
   std::shared_ptr<DeviceHandle<BaseMemoryChannel>> baseMemoryChannelHandles_;
+  // Rank-uniform inputs for the resident-block cap: the smallest SM count across ranks, and whether all ranks have the
+  // same GPU architecture (then per-SM occupancy of a kernel is the same everywhere).
+  uint32_t minNumSms_ = 0;
+  bool uniformArch_ = false;
 };
 }  // namespace collective
 }  // namespace mscclpp
