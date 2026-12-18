@@ -85,6 +85,7 @@ struct TmemAllocator {
   }
 
   MSCCLPP_DEVICE_INLINE void free(uint32_t tmem, int columns) {
+    scal::cuda::sm100::umma_fence_after_sync();
     scal::cuda::sm100::tmem_dealloc<ClusterSize>(tmem, static_cast<uint32_t>(columns));
   }
 
