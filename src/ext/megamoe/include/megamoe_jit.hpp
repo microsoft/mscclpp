@@ -20,6 +20,7 @@
 #define MSCCLPP_MEGAMOE_JIT_FIXED_TOKEN_COUNT_ENTRYPOINT "mscclpp_megamoe_jit_fixed_token_count_v1"
 #define MSCCLPP_MEGAMOE_JIT_OPTIMIZATION_FLAGS_ENTRYPOINT "mscclpp_megamoe_jit_optimization_flags_v1"
 #define MSCCLPP_MEGAMOE_JIT_LAUNCH_DIRECT_ENTRYPOINT "mscclpp_megamoe_jit_launch_direct_v1"
+#define MSCCLPP_MEGAMOE_JIT_BIND_EXPERT_SLOT_ENTRYPOINT "mscclpp_megamoe_jit_bind_expert_slot_v1"
 #define MSCCLPP_MEGAMOE_JIT_W8_TRANSFORM_STAGES_ENTRYPOINT "mscclpp_megamoe_jit_w8_transform_stages_v1"
 #define MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS 1u
 #define MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS 2u
@@ -110,6 +111,10 @@ typedef struct MegaMoeJitApiV1 {
 } MegaMoeJitApiV1;
 
 typedef const MegaMoeJitApiV1* (*MegaMoeJitGetApiV1)(void);
+
+// Optional entrypoint. Slot weights and transfer state remain owned by the runtime.
+typedef int (*MegaMoeJitBindExpertSlotV1)(void* plan, const MegaMoeJitWeightsV1* weights, void* state, char* error,
+                                          size_t capacity);
 
 // MegaMoeJitApiV1::launch with caller-owned BF16 input, top-k IDs, and top-k weights: the launch reads them directly
 // and fuses their workspace staging, so no separate copy precedes it. A null array selects its staged workspace copy.

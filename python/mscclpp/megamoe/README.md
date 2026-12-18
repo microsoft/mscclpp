@@ -81,7 +81,8 @@ Optional numerical alignment flags on `MegaMoEConfig` (both default to `False`):
 
 ## Load an existing JSON profile
 
-`MegaMoE` uses the built-in kernel unless you pass `kernel=`. To reuse a profile
+`MegaMoE` uses the built-in kernel unless you pass `kernel=` or enable
+[C2C replicas](#c2c-replicas-for-eplb). To reuse a profile
 saved by `moe_bench --moe-profile-out` (not the `--json-output` benchmark report),
 run this on each rank after selecting its CUDA device, before graph capture:
 
@@ -179,6 +180,118 @@ compare policies on the same workload before enabling it.
 ```python
 kernel = compile_kernel(W4A8KernelConfig(adaptive_cache_weights=True))
 ```
+
+## C2C replicas for EPLB
+
+`ExpertSlot` owns **one shared GPU weight buffer** per rank. `slot.register()`
+returns a `Replica` handle, initially empty. Calling `replica.set_weights(...)`
+installs that handle's packed weights in pinned host memory. `MegaMoE.forward()`
+automatically triggers the transfer into the shared buffer.
+
+Both routed W4A8 (MXFP8 or static FP8 activations) and W8A16 use the same
+interface. Use a separate slot for each packed weight layout. Local shared
+experts and `compute_only` are not supported. Without a slot, the existing
+kernel selection and dispatch IDs are unchanged.
+
+### Construct once per rank
+
+Keep `config.num_experts` and all four weight tensors at their **home** sizes.
+Register once per independent weight source, not once per rebalance. EPLB
+owns the mapping from model layers to handles. Source IDs are rank-local;
+only collective `MegaMoE` construction and forward order must agree across
+ranks. Pass a handle on every rank, even if it has no local assignment.
+
+```python
+import torch
+from mscclpp.megamoe import ExpertSlot, MegaMoE
+
+# layer_weights holds one (fc1, fc1_scale, fc2, fc2_scale) tuple per layer.
+slot = ExpertSlot(config)
+replicas = [slot.register() for _ in layer_weights]
+layers = [
+    MegaMoE(config, communicator, *weights, replica=replica)
+    for weights, replica in zip(layer_weights, replicas)
+]
+```
+
+The constructor selects the slot-enabled JIT module automatically. To reuse
+a tuning profile, pass its policy as `kernel=policy`. To compile offline,
+use `compile_kernel(policy, expert_slot=True)` instead. This option is
+independent of the scheduling policy and requires no profile changes.
+
+### Install a placement at rebalance
+
+1. Finish outstanding forwards on all ranks. Move home weights first.
+2. For each planned replica, send the four **packed** `uint8` slices from
+   the new home to the receiving rank using the application's existing P2P
+   exchange. Keep the order `(fc1, fc1_scale, fc2, fc2_scale)`. Do not send
+   canonical checkpoint tensors or another backend's packing.
+3. On the receiver, wait for the exchange and install the snapshot. Clear
+   removed assignments with `None`. Publish the new maps on all ranks only
+   after the corresponding weights are installed.
+
+```python
+# On the home rank: send these slices, one per weight kind.
+send = tuple(view[home_local_id] for view in layers[layer_id].weight_views())
+
+# On the receiving rank: fill these buffers via EPLB's P2P exchange.
+recv = tuple(torch.empty(n, dtype=torch.uint8, device=slot.device) for n in slot.weight_bytes)
+# After receive completion:
+replicas[layer_id].set_weights(recv)
+# On a later rebalance, if this rank no longer serves the layer:
+replicas[layer_id].set_weights(None)
+```
+
+`set_weights` is a synchronous **rebalance** operation, not a forward call.
+It drains prior uses and copies the slices into pinned host memory. The receive
+buffers can then be reused. Clearing weights frees the snapshot, not the
+registration. Updating the same handle preserves its source ID and does not
+require graph recapture. The context retains the handle as `moe.replica`.
+A snapshot is independent of
+`update_weights()` and in-place migration; refresh it when its source changes.
+The slot does not replace the planner's temporary migration buffers.
+
+### Route a batch
+
+For `E = config.local_experts`, both maps use `stride = layers[layer_id].dispatch_stride`
+(`E + 1`). Home expert `j` on rank `r` is `r * stride + j`; the replica on
+that rank is `r * stride + E`. Keep `-1` masked. If the planner already uses
+this stride, pass its IDs directly; **do not widen them twice**.
+
+```python
+# Allocate once. Update this scalar in place before replay, consistently across EP ranks.
+enabled = torch.tensor(True, device=slot.device)
+
+# Inside forward/capture: home_ids and replica_ids are int32 [T, top_k] physical IDs.
+ids = torch.where(enabled, replica_ids, home_ids)
+output = layers[layer_id](inputs, ids, topk_weights, replica_enabled=enabled)
+```
+
+When `enabled` is false, use home IDs only. Omitting the flag enables every
+installed assignment. A rank without an assignment never posts for that layer.
+Sending routes to a disabled or unassigned slot is invalid. Keep the layers,
+slot, flag and graph buffers alive; update captured IDs or maps **in place**.
+Serialize all users of a slot, including replays. Use separate slots for
+concurrent streams. There is no built-in batch threshold.
+
+### What runs on each forward
+
+All handles sharing an `ExpertSlot` use one channel, FIFO, host proxy
+and copy stream. Each `put` selects the pinned source by its registration ID.
+Both byte offsets are zero: the transfer starts at the beginning of that
+source and writes to the beginning of the same HBM slot.
+
+`Replica::launchTransfer` launches the standalone `triggerC2CTransfer`
+kernel on the MoE stream. It uses PDL to let quantization (W4A8) or routing
+(W8A16) start while it posts `BasePortChannelDeviceHandle::put()`. The host proxy submits
+FC1 and FC2 copies on a separate stream and publishes each completion in
+order. Only a weight load for the extra ID waits for its projection's ticket.
+The trigger does not reserve an SM or prequeue transfers for future layers.
+
+An enabled local assignment issues one request even if the layer receives no
+routes. `slot.submitted` counts submissions, not completions. The HBM slot
+and each assigned layer's pinned snapshot cost `sum(slot.weight_bytes)` bytes
+each, excluding metadata and routing workspace.
 
 ## Benchmark
 

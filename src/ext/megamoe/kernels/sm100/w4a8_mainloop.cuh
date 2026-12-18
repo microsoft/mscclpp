@@ -175,6 +175,11 @@ struct W4A8Mainloop {
     SubtileTmaB subtileTmaB;
     W4ScaleLayout layout_SFA;
     W4ScaleLayout layout_SFB;
+#if MSCCLPP_MEGAMOE_EXPERT_SLOT
+    CUtensorMap replicaA;
+    CUtensorMap replicaSFA;
+    ExpertSlotReader slot;
+#endif
   };
 
   const Params& params_;
@@ -204,13 +209,17 @@ struct W4A8Mainloop {
            samePlane(W4ScaleLayout::make(n, k, experts, true), args.layout_SFB);
   }
 
+  static void makeWeightMaps(CUtensorMap& data, CUtensorMap& scale, const void* weights, const void* scales, int m,
+                             int k, int experts) {
+    data = hal::makeDataMap<4, true, 128>(weights, m, k, experts, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+    scale = hal::makeW4ScaleMap<TileK, ClusterSize, true, 1>(scales, m, k, experts, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+  }
+
   static Params to_underlying_arguments(const ProblemShape& shape, const Arguments& args, void*) {
     auto [m, n, k, experts] = shape;
     Params params{};
-    params.tmaLoadA = hal::makeDataMap<4, true, 128>(args.ptr_A, m, k, experts, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+    makeWeightMaps(params.tmaLoadA, params.tmaLoadSFA, args.ptr_A, args.ptr_SFA, m, k, experts);
     params.tmaLoadB = hal::makeDataMap<8, false, CtaTileN>(args.ptr_B, n, k, experts);
-    params.tmaLoadSFA = hal::makeW4ScaleMap<TileK, ClusterSize, true, 1>(args.ptr_SFA, m, k, experts,
-                                                                         CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
     params.tmaLoadSFB = hal::makeW4ScaleMap<TileK, ClusterSize, false, NumSfbRowAtoms>(args.ptr_SFB, n, k, experts);
     params.subtileTmaB = SubtileTmaB::make(shape, args);
     params.layout_SFA = args.layout_SFA;
@@ -250,7 +259,19 @@ struct W4A8Mainloop {
                                                    int validRows, bool weightEvictNormal) const {
     const int m = coord.m / ClusterSize;
     const int n = coord.n;
-    const int expert = coord.expert;
+    int expert = coord.expert;
+    const CUtensorMap* aDesc = &params_.tmaLoadA;
+    const CUtensorMap* sfaDesc = &params_.tmaLoadSFA;
+#if MSCCLPP_MEGAMOE_EXPERT_SLOT
+    if (expert == params_.slot.expert) {
+      if constexpr (Operands != 2) {
+        params_.slot.wait();
+        aDesc = &params_.replicaA;
+        sfaDesc = &params_.replicaSFA;
+      }
+      expert = 0;
+    }
+#endif
     const int ctaIdx = int(ctaRank_);
     const int weightRow = (m * ClusterSize + ctaIdx) * 128;
     const int activationRow = hal::activationTmaRow<TileN, ClusterSize>(n, ctaIdx, validRows);
@@ -277,10 +298,10 @@ struct W4A8Mainloop {
         if constexpr (Operands != 2) {
 #pragma unroll
           for (int box = 0; box < TileK / 128; ++box) {
-            hal::issueTma<ClusterSize>(&params_.tmaLoadA, barrier, shared.smem_A,
+            hal::issueTma<ClusterSize>(aDesc, barrier, shared.smem_A,
                                        hal::dataTmaTile<TileK, 128>(stage, box, weightRow, kFirst, expert), weightHint);
           }
-          hal::issueTma<ClusterSize>(&params_.tmaLoadSFA, barrier, shared.smem_SFA,
+          hal::issueTma<ClusterSize>(sfaDesc, barrier, shared.smem_SFA,
                                      hal::w4ScaleTmaTile<TileK, ClusterSize, true>(stage, ctaIdx, m, kFirst, expert),
                                      weightHint);
         }

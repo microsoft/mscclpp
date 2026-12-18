@@ -224,6 +224,16 @@ def test_tile_n192_jit_compile_definitions(compiler_fixture):
     assert jit.load_cached_kernel(compiled.key, cache_dir=cache).config == config
 
 
+@pytest.mark.parametrize("policy", [jit.W4A8KernelConfig(), jit.W8A16KernelConfig()])
+def test_expert_slot_requires_a_separate_module(compiler_fixture, policy):
+    cache, _, _ = compiler_fixture
+    ordinary = jit.compile_kernel(policy, cache_dir=cache)
+    replica = jit.compile_kernel(policy, expert_slot=True, cache_dir=cache)
+    assert ordinary.key != replica.key
+    cached = jit.load_cached_kernel(replica.key, cache_dir=cache)
+    assert cached.has_expert_slot and cached.config == policy
+
+
 def test_fixed_and_cluster_options_have_distinct_cache_keys(compiler_fixture):
     cache, commands, _ = compiler_fixture
     configs = [

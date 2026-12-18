@@ -230,6 +230,16 @@ extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_w8_tra
 }
 #endif
 
+#if MSCCLPP_MEGAMOE_EXPERT_SLOT
+extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_bind_expert_slot_v1(
+    void* plan, const MegaMoeJitWeightsV1* weights, void* state, char* error, size_t capacity) {
+  return jitCall(error, capacity, [&] {
+    if (!plan || !state) throw std::invalid_argument("Invalid MegaMoE expert slot binding");
+    bindExpertSlot(**static_cast<JitPlan*>(plan), makeWeights(weights), static_cast<ExpertSlotState*>(state));
+  });
+}
+#endif
+
 extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_launch_direct_v1(
     void* plan, const void* input, const uint8_t* inputScales, const int32_t* topkIds, const float* topkWeights,
     int32_t numTokens, void* output, void* stream, uint32_t* kernelEntrySignal, char* error, size_t capacity) {

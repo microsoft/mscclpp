@@ -238,10 +238,10 @@ def _native_case(runtime):
     stream = runtime.torch.cuda.Stream(device=runtime.device)
     stream.wait_stream(runtime.torch.cuda.current_stream(runtime.device))
 
-    def create(config, weights, kernel=None):
+    def create(config, weights, kernel=None, **kwargs):
         with runtime.torch.cuda.stream(stream):
             device_weights = [weight.to(runtime.device) for weight in weights]
-            context = MegaMoE(config, runtime.communicator, *device_weights, stream=stream, kernel=kernel)
+            context = MegaMoE(config, runtime.communicator, *device_weights, stream=stream, kernel=kernel, **kwargs)
         contexts.append(context)
         return context
 
@@ -324,6 +324,96 @@ def _check_output(runtime, buffers, sample, expected):
 
     runtime.collective(check)
     return output
+
+
+@_JIT_ONLY
+@pytest.mark.parametrize("activation_dtype", ["mxfp8", "fp8_static", "bf16"])
+def test_native_expert_slot_rebalance_graph_reuse(routing_runtime, activation_dtype):
+    from mscclpp.megamoe import ExpertSlot, Replica
+    from mscclpp.megamoe.jit import W4A8KernelConfig, W8A16KernelConfig, compile_kernel
+    from .megamoe_helpers import make_weights
+
+    rt, torch = routing_runtime, routing_runtime.torch
+    config = replace(
+        rt.config(32, local_experts=2, hidden=5120, intermediate=2688), activation_dtype=activation_dtype, sm_margin=0
+    )
+    policy = W8A16KernelConfig if config.is_w8a16 else W4A8KernelConfig
+    kernel = rt.collective(lambda: compile_kernel(policy(dynamic_scheduling=True), expert_slot=True))
+    slot = ExpertSlot(config)
+    replicas = [slot.register(), slot.register()]
+    if rt.rank % 2:
+        replicas.reverse()  # Source IDs need not match across ranks.
+    weights = make_weights(config, rt.device)
+    with _native_case(rt) as case, torch.cuda.stream(case.stream):
+        layers = [case.create(config, weights, kernel, replica=replica) for replica in replicas]
+        stride = layers[0].dispatch_stride
+        assert stride == config.local_experts + 1
+        views = layers[0].weight_views()
+        assert all(part.size(0) == config.local_experts for part in views)
+        assert slot.weight_bytes == tuple(part.size(1) for part in views)
+        packed = [tuple(part[i] for part in views) for i in range(config.local_experts)]
+        with pytest.raises(ValueError, match="packed expert slice"):
+            replicas[0].set_weights((packed[0][0][:-1], *packed[0][1:]))
+        with pytest.raises(TypeError, match="Replica"):
+            case.create(config, weights, kernel, replica=slot)
+
+        x = torch.randn((config.max_tokens, config.hidden), dtype=torch.bfloat16, device=rt.device)
+        scores = torch.full((config.max_tokens, config.top_k), 1.0 / config.top_k, device=rt.device)
+        base = ((rt.rank + 1) % rt.world) * stride
+        ids = torch.full_like(scores, base, dtype=torch.int32)
+        reference = []
+        for i in range(config.local_experts):
+            ids[:, 1] = base + i
+            reference.append(layers[0](x, ids, scores))
+        rt.synchronize()
+        assert not torch.equal(*reference)
+
+        replicas[0].set_weights(packed[0])
+        replicas[1].set_weights(tuple(t.cpu() for t in packed[1]))
+        enabled = torch.tensor(True, device=rt.device)
+        ids[:, 1] = base + config.local_experts
+        outputs = [torch.empty_like(x) for _ in layers]
+        graph = torch.cuda.CUDAGraph()
+        case.graphs.append(graph)
+        with torch.cuda.graph(graph, stream=case.stream):
+            for layer, output in zip(layers, outputs):
+                layer(x, ids, scores, output=output, replica_enabled=enabled)
+
+        def replay(expected, posts):
+            before = slot.submitted
+            graph.replay()
+            rt.synchronize()
+            assert slot.submitted == before + posts
+            for actual, index in zip(outputs, expected):
+                torch.testing.assert_close(actual, reference[index], rtol=0, atol=0)
+
+        replay((0, 1), len(layers))
+        # Adding another source after capture must not invalidate the graph's bindings.
+        extra = slot.register()
+        extra.set_weights(packed[1])
+        replay((0, 1), len(layers))
+        del extra, replicas
+        assert isinstance(layers[0].replica, Replica)
+        layers[0].replica.set_weights(packed[1])
+        layers[1].replica.set_weights(packed[0])
+        replay((1, 0), len(layers))
+        enabled.fill_(False)
+        with pytest.raises(ValueError, match="replica IDs"):
+            layers[0](x, ids, scores, replica_enabled=enabled, validate_routing=True)
+        ids[:, 1] = base + 1
+        replay((1, 1), 0)
+        enabled.fill_(True)
+        ids.fill_(-1)
+        graph.replay()
+        rt.synchronize()
+        for layer in layers:
+            layer.replica.set_weights(None)
+        ids.fill_(base)
+        replay((0, 0), 0)
+        for layer, expert in zip(layers, packed):
+            layer.replica.set_weights(expert)
+        ids[:, 1] = base + config.local_experts
+        replay((0, 1), len(layers))
 
 
 @pytest.mark.parametrize("weight_dtype", ["mxfp4", "mxfp8"])

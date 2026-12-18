@@ -17,6 +17,7 @@ endif()
 
 add_library(mscclpp_megamoe SHARED
     runtime.cc
+    expert_slot.cu
     kernels/sm100/megamoe_w8a16.cu
     kernels/sm100/megamoe_w4a8.cu
     megamoe_launch.cu

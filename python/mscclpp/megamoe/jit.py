@@ -213,15 +213,18 @@ class CompiledKernel:
     path: str
     key: str
     cache_hit: bool
+    has_expert_slot: bool = False
 
     def __post_init__(self):
         if not isinstance(self.config, (W4A8KernelConfig, W8A16KernelConfig)):
             raise TypeError("config must be W4A8KernelConfig or W8A16KernelConfig")
         if not isinstance(self.path, str) or type(self.cache_hit) is not bool:
             raise TypeError("path must be a string and cache_hit must be bool")
+        if type(self.has_expert_slot) is not bool:
+            raise TypeError("has_expert_slot must be bool")
         if self.key == "builtin":
             default = W8A16KernelConfig() if isinstance(self.config, W8A16KernelConfig) else W4A8KernelConfig()
-            if self.path or self.config != default:
+            if self.path or self.config != default or self.has_expert_slot:
                 raise ValueError("builtin kernel must use the default configuration and an empty path")
         elif not isinstance(self.key, str) or not re.fullmatch(r"[0-9a-f]{64}", self.key):
             raise ValueError("kernel key must be 'builtin' or a SHA256 hexadecimal digest")
@@ -249,10 +252,12 @@ def _config_from_build(build):
     raise ValueError("MegaMoE JIT manifest has an unsupported kernel kind")
 
 
-def _compile_definitions(config):
+def _compile_definitions(config, *, expert_slot=False):
     is_w8 = _config_kind(config) == "w8a16"
     prefix = "W8" if is_w8 else "W4"
     definitions = ["-DMSCCLPP_MEGAMOE_JIT_W8=1"] if is_w8 else []
+    if expert_slot:
+        definitions.append("-DMSCCLPP_MEGAMOE_EXPERT_SLOT=1")
     for name, value in asdict(config).items():
         definitions.append(f"-DMSCCLPP_MEGAMOE_{prefix}_{name.upper()}={int(value)}")
     return definitions
@@ -399,12 +404,13 @@ def _load_cached(key, cache_dir, environment):
     ):
         raise ValueError(f"Stale or incompatible MegaMoE JIT manifest: {folder}")
     config = _config_from_build(build)
-    if build["definitions"] != _compile_definitions(config):
+    expert_slot = build.get("expert_slot", False)
+    if type(expert_slot) is not bool or build["definitions"] != _compile_definitions(config, expert_slot=expert_slot):
         raise ValueError(f"Stale or incompatible MegaMoE JIT manifest: {folder}")
     module = folder / "kernel.so"
     if _file_hash(module) != manifest["module_sha256"]:
         raise ValueError(f"MegaMoE JIT module checksum mismatch: {module}")
-    return CompiledKernel(config, str(module), key, True)
+    return CompiledKernel(config, str(module), key, True, has_expert_slot=expert_slot)
 
 
 def load_cached_kernel(key, *, cache_dir=None, weight_dtype="mxfp4"):
@@ -458,9 +464,10 @@ def _run(command, log, timeout):
             raise RuntimeError(f"MegaMoE JIT command failed ({process.returncode}); see {log.name}\n{output[-4000:]}")
 
 
-def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600):
+def compile_kernel(config, *, expert_slot=False, cache_dir=None, nvcc=None, timeout=600):
     """Compile one specialization once per host/cache, outside collective construction.
 
+    Set ``expert_slot=True`` for a routed W4A8 or W8A16 context with an ExpertSlot.
     Set ``MSCCLPP_MEGAMOE_NVCC`` (nvcc >=13.0) or ``CUDA_HOME`` if needed.
     ``MSCCLPP_MEGAMOE_CUDA_INCLUDE_DIRS`` supplies path-separated matching runtime
     include directories when compiler and runtime packages are installed separately.
@@ -470,7 +477,9 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600):
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float("inf"):
         raise ValueError("timeout must be finite and positive")
     default = W8A16KernelConfig() if isinstance(config, W8A16KernelConfig) else W4A8KernelConfig()
-    if config == default:
+    if type(expert_slot) is not bool:
+        raise TypeError("expert_slot must be bool")
+    if config == default and not expert_slot:
         return CompiledKernel(config, "", "builtin", True)
     environment = runtime_fingerprint()
     source_root = _source_root()
@@ -517,10 +526,11 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600):
         for value in os.environ.get(name, "").split(os.pathsep)
         if value
     ]
-    definitions = _compile_definitions(config)
+    definitions = _compile_definitions(config, expert_slot=expert_slot)
     build = {
         "version": _BUILD_FORMAT_VERSION,
         "kernel_kind": _config_kind(config),
+        "expert_slot": expert_slot,
         "config": asdict(config),
         "definitions": definitions,
         "environment": environment,
@@ -609,4 +619,4 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600):
             }
             (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
             os.replace(stage, destination)
-    return CompiledKernel(config, str(destination / "kernel.so"), key, False)
+    return CompiledKernel(config, str(destination / "kernel.so"), key, False, has_expert_slot=expert_slot)

@@ -3,8 +3,10 @@
 
 """Torch tensor adapter for the pointer-only native MegaMoE binding."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import math
+
+from .expert_slot import Replica
 
 
 def is_available() -> bool:
@@ -124,6 +126,24 @@ class MegaMoEConfig:
         """Number of contiguous experts owned by this rank."""
         return self.num_experts // self.world_size
 
+    def _to_native(self):
+        from mscclpp import _mscclpp
+
+        native = _mscclpp.CppMegaMoeConfig()
+        for field in fields(self):
+            if field.name not in ("weight_dtype", "activation_dtype", "activation_scale"):
+                setattr(native, field.name, getattr(self, field.name))
+        weight = _mscclpp.CppMegaMoeWeightDtype
+        activation = _mscclpp.CppMegaMoeActivationDtype
+        native.weight_dtype = weight.Mxfp8 if self.is_w8a16 else weight.Mxfp4
+        native.activation_dtype = {
+            "bf16": activation.Bf16,
+            "fp8_static": activation.Fp8Static,
+            "mxfp8": activation.Mxfp8,
+        }[self.activation_dtype]
+        native.activation_scale = float(self.activation_scale or 1.0)
+        return native
+
 
 def _tensor(tensor, name, shape, dtype, device):
     import torch
@@ -162,6 +182,9 @@ class MegaMoE:
     Preparing modules before collective construction is recommended; neither
     forward nor graph replay compiles or tunes. The default uses the builtin
     kernel without a compiler dependency. Local shared experts remain unchanged.
+
+    Pass ``replica=slot.register()`` to enable the extra dispatch ID. Keep the
+    home weight shapes and use ``dispatch_stride`` IDs per rank. This opts into JIT.
     """
 
     def __init__(
@@ -175,6 +198,7 @@ class MegaMoE:
         *,
         stream=None,
         kernel=None,
+        replica: Replica | None = None,
     ):
         if not isinstance(config, MegaMoEConfig):
             raise TypeError("config must be a MegaMoEConfig")
@@ -185,7 +209,7 @@ class MegaMoE:
             )
         import torch
         from mscclpp import _mscclpp
-        from .jit import CompiledKernel, W4A8KernelConfig, W8A16KernelConfig, compile_kernel, load_cached_kernel
+        from .jit import CompiledKernel, W4A8KernelConfig, W8A16KernelConfig, compile_kernel
 
         if not torch.cuda.is_available() or torch.version.hip:
             raise RuntimeError("Native MegaMoE requires NVIDIA CUDA and an SM100-family GPU; ROCm is unsupported")
@@ -198,8 +222,11 @@ class MegaMoE:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Construct MegaMoE before CUDA Graph capture")
         self._validate_weights(fc1, fc1_scale, fc2, fc2_scale)
+        if replica is not None and not isinstance(replica, Replica):
+            raise TypeError("replica must be a Replica returned by ExpertSlot.register()")
+        self._replica = replica
         if kernel is None:
-            kernel = load_cached_kernel("builtin", weight_dtype=config.weight_dtype)
+            kernel = W8A16KernelConfig() if config.is_w8a16 else W4A8KernelConfig()
         if not isinstance(kernel, (W4A8KernelConfig, W8A16KernelConfig, CompiledKernel)):
             raise TypeError("kernel must be W4A8KernelConfig, W8A16KernelConfig, CompiledKernel, or None")
         selected = kernel if isinstance(kernel, (W4A8KernelConfig, W8A16KernelConfig)) else kernel.config
@@ -225,48 +252,31 @@ class MegaMoE:
         if config.sm_margin > torch.cuda.get_device_properties(self.device).multi_processor_count - cluster_size:
             raise ValueError(f"sm_margin must leave at least {cluster_size} SMs for the selected cluster")
         if isinstance(kernel, (W4A8KernelConfig, W8A16KernelConfig)):
-            kernel = compile_kernel(kernel)
+            kernel = compile_kernel(kernel, expert_slot=replica is not None)
+        elif kernel.has_expert_slot != (replica is not None):
+            raise ValueError("compile_kernel(expert_slot=True) and replica must be used together")
         self._kernel = kernel
-        native_config = _mscclpp.CppMegaMoeConfig()
-        for name in (
-            "rank",
-            "world_size",
-            "max_tokens",
-            "hidden",
-            "intermediate",
-            "num_experts",
-            "top_k",
-            "sm_margin",
-            "gate_up_clamp",
-            "combine_route_weights",
-            "compute_only",
-            "swiglu_bf16_round",
-            "mxfp8_quant_fast_math",
-        ):
-            setattr(native_config, name, getattr(config, name))
-        native_config.weight_dtype = (
-            _mscclpp.CppMegaMoeWeightDtype.Mxfp8 if config.is_w8a16 else _mscclpp.CppMegaMoeWeightDtype.Mxfp4
-        )
-        native_config.activation_dtype = (
-            _mscclpp.CppMegaMoeActivationDtype.Bf16
-            if config.is_w8a16
-            else (
-                _mscclpp.CppMegaMoeActivationDtype.Fp8Static
-                if config.is_static_fp8
-                else _mscclpp.CppMegaMoeActivationDtype.Mxfp8
-            )
-        )
-        native_config.activation_scale = float(config.activation_scale or 1.0)
         self._native = _mscclpp.CppMegaMoeContext.create(
             communicator,
-            native_config,
+            config._to_native(),
             fc1.data_ptr(),
             fc1_scale.data_ptr(),
             fc2.data_ptr(),
             fc2_scale.data_ptr(),
             stream.cuda_stream,
             kernel.path,
+            replica._native if replica is not None else None,
         )
+
+    @property
+    def replica(self) -> Replica | None:
+        """The bound source handle, or None for a home-only context."""
+        return self._replica
+
+    @property
+    def dispatch_stride(self) -> int:
+        """Physical IDs per rank, including the optional replica ID after the home experts."""
+        return self.config.local_experts + int(self.replica is not None)
 
     @property
     def kernel_config(self):
@@ -447,6 +457,7 @@ class MegaMoE:
         stream=None,
         validate_routing=False,
         signal_start=False,
+        replica_enabled=None,
     ):
         """Enqueue routed experts and return BF16 output on ``stream``.
 
@@ -455,7 +466,7 @@ class MegaMoE:
         dispatched inputs (FP8 E4M3 + ``input_scales`` for W4A8, BF16 for W8A16)
         and writes per-slot BF16 ``[world_size, T, top_k, H]`` output for
         ``DIRECT_SEND`` combine.
-        IDs must be in [0, num_experts); weights must be finite. Every rank must
+        IDs must be in [0, world_size * dispatch_stride); weights must be finite. Every rank must
         participate in the same launch order, but token counts may differ or be
         zero. Optional value validation synchronizes and is forbidden in capture;
         ordinary validation of shape/dtype/contiguity is always performed.
@@ -470,12 +481,21 @@ class MegaMoE:
         ``signal_start=True`` enables ``wait_until_started`` for a subsequent
         consumer stream. It adds a device-flag reset/event before kernel launch;
         the default path does not enqueue these operations.
+
+        ``replica_enabled`` is an optional scalar CUDA bool shared with the caller's
+        dispatch map selection. False skips the copy; IDs must then target home
+        slots only. None enables every installed replica. Keep graph inputs alive.
         """
         import torch
 
         stream = self._stream(stream)
         if not isinstance(signal_start, bool):
             raise TypeError("signal_start must be bool")
+        if replica_enabled is not None:
+            if self.replica is None:
+                raise ValueError("replica_enabled requires a replica")
+            _tensor(replica_enabled, "replica_enabled", (), torch.bool, self.device)
+            replica_enabled.record_stream(stream)
         if self.config.compute_only:
             if not isinstance(inputs, torch.Tensor) or inputs.ndim not in (2, 3):
                 raise ValueError("compute_only inputs must be a rank-2 or rank-3 torch.Tensor")
@@ -542,8 +562,12 @@ class MegaMoE:
             if validate_routing:
                 if torch.cuda.is_current_stream_capturing():
                     raise ValueError("validate_routing=True is not CUDA Graph capturable")
-                if not bool(((topk_ids >= 0) & (topk_ids < self.config.num_experts)).all()):
-                    raise ValueError("routing IDs must be in [0, num_experts)")
+                limit = self.config.world_size * self.dispatch_stride
+                if not bool(((topk_ids >= 0) & (topk_ids < limit)).all()):
+                    raise ValueError(f"routing IDs must be in [0, {limit})")
+                if replica_enabled is not None and not bool(replica_enabled):
+                    if bool((topk_ids % self.dispatch_stride == self.config.local_experts).any()):
+                        raise ValueError("replica IDs are invalid when replica_enabled is false")
                 if not bool(torch.isfinite(topk_weights).all()):
                     raise ValueError("router weights must be finite")
             if output is None:
@@ -560,6 +584,8 @@ class MegaMoE:
                 t,
                 stream.cuda_stream,
                 signal_start,
+                0,
+                0 if replica_enabled is None else replica_enabled.data_ptr(),
             )
         return output
 

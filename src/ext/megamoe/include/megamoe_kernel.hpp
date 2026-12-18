@@ -14,6 +14,8 @@
 
 namespace mscclpp::megamoe {
 
+constexpr int MxfpScaleBlockSize = 32;
+
 enum class WeightDtype : int32_t {
   Mxfp4 = 0,
   Mxfp8 = 1,
@@ -75,6 +77,13 @@ struct Weights {
   uint8_t* fc2Scale = nullptr;
 };
 
+struct ExpertSlotState {
+  uint64_t issued;
+  uint64_t target;
+  uint64_t fc1Ready;
+  uint64_t fc2Ready;
+};
+
 struct KernelResources {
   int ctas = 0;
   int device = -1;
@@ -92,6 +101,10 @@ void validateConfig(const Config& config);
 KernelResources preflightKernel(const Config& config);
 
 struct KernelPlan;
+
+#if MSCCLPP_MEGAMOE_EXPERT_SLOT
+void bindExpertSlot(KernelPlan& plan, const Weights& weights, ExpertSlotState* state);
+#endif
 
 // All allocations and imported peer mappings must outlive this plan and every
 // queued launch. Create outside CUDA Graph capture; initialize workspaces to zero.

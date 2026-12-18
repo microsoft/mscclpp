@@ -12,6 +12,54 @@
 
 namespace mscclpp::megamoe {
 
+/// Byte lengths of the four packed expert tensors, in Weights order.
+std::array<size_t, 4> packedWeightBytes(WeightDtype dtype, int hidden, int intermediate, size_t localExperts);
+
+/// One rank-local HBM slot shared by replicas with the same packed weight layout.
+/// Order all users of the slot on one stream, including CUDA Graph replays.
+class ExpertSlot {
+ public:
+  /// Allocate the shared staging buffer on the current CUDA device, outside capture.
+  explicit ExpertSlot(const Config& config);
+  ~ExpertSlot();
+  ExpertSlot(const ExpertSlot&) = delete;
+  ExpertSlot& operator=(const ExpertSlot&) = delete;
+
+  /// Byte lengths of one packed expert in the same order as MegaMoeContext::weightBytes().
+  std::array<size_t, 4> weightBytes() const;
+  /// Number of replica requests submitted to the copy stream, for diagnostics.
+  uint64_t submitted() const;
+
+ private:
+  friend class Replica;
+  friend class MegaMoeContext;
+  void validate(const Config& config, int device) const;
+  Weights weights() const;
+  ExpertSlotState* state() const;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+/// A stable rank-local source for one shared ExpertSlot. Initially unassigned.
+class Replica {
+ public:
+  /// Register a new source without allocating weights or another GPU slot.
+  explicit Replica(std::shared_ptr<ExpertSlot> slot);
+  ~Replica();
+  Replica(const Replica&) = delete;
+  Replica& operator=(const Replica&) = delete;
+
+  /// Snapshot one packed expert in weightBytes() order at a quiescent rebalance boundary.
+  /// Pass nullptr to release the pinned weights without changing the registration.
+  void setWeights(const Weights* packed);
+
+ private:
+  friend class MegaMoeContext;
+  void launchTransfer(const bool* enabled, cudaStream_t stream) const;
+  std::shared_ptr<ExpertSlot> slot_;
+  uint32_t sourceId_;
+};
+
 /// Owns a native MegaMoE plan, packed weights, registered workspace, and peer mappings.
 ///
 /// Construction is collective and must take place outside CUDA Graph capture on
@@ -27,8 +75,10 @@ class MegaMoeContext {
   /// are packed two per byte with the even K element in the lower nibble.
   /// @param stream CUDA stream used to pack weights; synchronized before returning.
   /// @param kernelPath Absolute path to an optional native JIT module; empty selects the builtin kernel.
+  /// @param replica Optional rank-local replica. All ranks then route with E+1 IDs per rank.
   MegaMoeContext(std::shared_ptr<Communicator> communicator, const Config& config, const Weights& weights,
-                 cudaStream_t stream = nullptr, const std::string& kernelPath = "");
+                 cudaStream_t stream = nullptr, const std::string& kernelPath = "",
+                 std::shared_ptr<Replica> replica = nullptr);
   ~MegaMoeContext();
   MegaMoeContext(const MegaMoeContext&) = delete;
   MegaMoeContext& operator=(const MegaMoeContext&) = delete;
@@ -125,8 +175,10 @@ class MegaMoeContext {
   /// across ranks. Expert ID -1 masks unused slots; valid route counts may differ.
   /// @param signalStart Reset and publish an execution-start signal for waitUntilStarted().
   /// This opt-in adds a reset/event before the kernel; ordinary forwards do not.
+  /// @param replicaEnabled Optional device bool shared with the E+1 dispatch-map selector.
   void forward(const void* input, const int32_t* topkIds, const float* topkWeights, void* output, int numTokens,
-               cudaStream_t stream, bool signalStart = false, const uint8_t* inputScales = nullptr);
+               cudaStream_t stream, bool signalStart = false, const uint8_t* inputScales = nullptr,
+               const bool* replicaEnabled = nullptr);
 
   /// Order a consumer stream after the latest signalStart forward has entered its kernel.
   /// This does not wait for completion or make the forward's output ready. The

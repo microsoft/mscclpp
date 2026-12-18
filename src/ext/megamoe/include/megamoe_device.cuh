@@ -25,6 +25,24 @@ constexpr int MinTransferRegisters = 32;
 constexpr int LocalTokenAlignment = 64;
 using hal::SpinLimit;
 
+#if MSCCLPP_MEGAMOE_EXPERT_SLOT
+struct ExpertSlotReader {
+  int expert;
+  const uint64_t* target;
+  uint64_t* ready;
+
+  MSCCLPP_DEVICE_INLINE void wait() const {
+    const uint64_t ticket = *target;
+    // An invalid route or a failed transfer must not reuse the previous layer's weights.
+    if (!ticket) asm volatile("trap;");
+    for (int64_t spins = 0; atomicLoad<uint64_t, scopeSystem>(ready, memoryOrderAcquire) != ticket; ++spins) {
+      if (spins == SpinLimit) asm volatile("trap;");
+    }
+    hal::fenceAsyncProxyGlobal();
+  }
+};
+#endif
+
 template <WeightDtype WeightType, bool Local = false>
 struct KernelLaunchConfig;
 
@@ -240,7 +258,6 @@ __host__ __device__ constexpr int storageRowIdx(int rowIdx) {
   return rowIdx / Tiles::N * Tiles::TokenStride + rowIdx % Tiles::N;
 }
 
-constexpr int MxfpScaleBlockSize = 32;
 constexpr int BulkCopyAlignment = 16;
 
 __host__ __device__ constexpr int alignedMxfpScaleBytes(int elemBytes) {

@@ -5,6 +5,7 @@
 
 #ifdef MSCCLPP_BUILD_EXT_MEGAMOE
 #include <dlpack/dlpack.h>
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 
@@ -101,19 +102,36 @@ void register_megamoe(nb::module_& m) {
       .def_rw("compute_only", &Config::computeOnly)
       .def_rw("swiglu_bf16_round", &Config::swigluBf16Round)
       .def_rw("mxfp8_quant_fast_math", &Config::mxfp8QuantFastMath);
+  nb::class_<ExpertSlot>(m, "CppExpertSlot")
+      .def(nb::init<const Config&>(), nb::arg("config"))
+      .def_prop_ro("weight_bytes", &ExpertSlot::weightBytes)
+      .def_prop_ro("submitted", &ExpertSlot::submitted);
+  nb::class_<Replica>(m, "CppReplica")
+      .def(nb::init<std::shared_ptr<ExpertSlot>>(), nb::arg("slot"))
+      .def(
+          "set_weights",
+          [](Replica& self, uintptr_t fc1, uintptr_t fc1Scale, uintptr_t fc2, uintptr_t fc2Scale) {
+            const Weights packed{reinterpret_cast<uint8_t*>(fc1), reinterpret_cast<uint8_t*>(fc1Scale),
+                                 reinterpret_cast<uint8_t*>(fc2), reinterpret_cast<uint8_t*>(fc2Scale)};
+            self.setWeights(&packed);
+          },
+          nb::call_guard<nb::gil_scoped_release>())
+      .def("clear_weights", [](Replica& self) { self.setWeights(nullptr); }, nb::call_guard<nb::gil_scoped_release>());
   nb::class_<MegaMoeContext>(m, "CppMegaMoeContext")
       .def_static(
           "create",
           [](std::shared_ptr<mscclpp::Communicator> comm, const Config& config, uintptr_t fc1, uintptr_t fc1Scale,
-             uintptr_t fc2, uintptr_t fc2Scale, uintptr_t stream, const std::string& kernelPath) {
+             uintptr_t fc2, uintptr_t fc2Scale, uintptr_t stream, const std::string& kernelPath,
+             std::shared_ptr<Replica> replica) {
             Weights weights{reinterpret_cast<uint8_t*>(fc1), reinterpret_cast<uint8_t*>(fc1Scale),
                             reinterpret_cast<uint8_t*>(fc2), reinterpret_cast<uint8_t*>(fc2Scale)};
             return std::make_shared<MegaMoeContext>(std::move(comm), config, weights,
-                                                    reinterpret_cast<cudaStream_t>(stream), kernelPath);
+                                                    reinterpret_cast<cudaStream_t>(stream), kernelPath,
+                                                    std::move(replica));
           },
           nb::arg("communicator"), nb::arg("config"), nb::arg("fc1"), nb::arg("fc1_scale"), nb::arg("fc2"),
           nb::arg("fc2_scale"), nb::arg("stream") = 0, nb::arg("kernel_path") = "",
-          nb::call_guard<nb::gil_scoped_release>())
+          nb::arg("replica").none() = nb::none(), nb::call_guard<nb::gil_scoped_release>())
       .def("input_ptr", [](const MegaMoeContext& self) { return reinterpret_cast<uintptr_t>(self.input()); })
       .def("input_dlpack", &inputDlpack, nb::arg("num_tokens"))
       .def("weight_dlpacks", &weightDlpacks)
@@ -172,14 +190,15 @@ void register_megamoe(nb::module_& m) {
       .def(
           "forward",
           [](MegaMoeContext& self, uintptr_t input, uintptr_t ids, uintptr_t scores, uintptr_t output, int tokens,
-             uintptr_t stream, bool signalStart, uintptr_t inputScales) {
+             uintptr_t stream, bool signalStart, uintptr_t inputScales, uintptr_t replicaEnabled) {
             self.forward(reinterpret_cast<const void*>(input), reinterpret_cast<const int32_t*>(ids),
                          reinterpret_cast<const float*>(scores), reinterpret_cast<void*>(output), tokens,
                          reinterpret_cast<cudaStream_t>(stream), signalStart,
-                         reinterpret_cast<const uint8_t*>(inputScales));
+                         reinterpret_cast<const uint8_t*>(inputScales), reinterpret_cast<const bool*>(replicaEnabled));
           },
           nb::arg("input"), nb::arg("topk_ids"), nb::arg("topk_weights"), nb::arg("output"), nb::arg("num_tokens"),
-          nb::arg("stream"), nb::arg("signal_start") = false, nb::arg("input_scales") = 0);
+          nb::arg("stream"), nb::arg("signal_start") = false, nb::arg("input_scales") = 0,
+          nb::arg("replica_enabled") = 0);
 #else
   m.def("megamoe_available", []() { return false; });
 #endif

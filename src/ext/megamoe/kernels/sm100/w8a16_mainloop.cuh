@@ -121,6 +121,11 @@ struct W8A16MainloopT {
     const uint8_t* ptrS;
     int mBlocks;
     int kTiles;
+#if MSCCLPP_MEGAMOE_EXPERT_SLOT
+    const uint8_t* replicaA;
+    const uint8_t* replicaS;
+    ExpertSlotReader slot;
+#endif
   };
 
   explicit MSCCLPP_DEVICE_INLINE W8A16MainloopT(uint32_t ctaRank) : ctaRank_(ctaRank) {}
@@ -161,10 +166,20 @@ struct W8A16MainloopT {
                                                            Load2TransformPipelineState state, TensorStorage& shared,
                                                            TaskCoord coord, int kFirst, int kTiles,
                                                            bool weightEvictNormal) const {
+    const uint8_t* ptrA = params.ptrA;
+    const uint8_t* ptrS = params.ptrS;
+#if MSCCLPP_MEGAMOE_EXPERT_SLOT
+    if (coord.expert == params.slot.expert) {
+      params.slot.wait();
+      ptrA = params.replicaA;
+      ptrS = params.replicaS;
+      coord.expert = 0;
+    }
+#endif
     const size_t plane =
         (size_t(coord.expert) * params.mBlocks + (coord.m / 2 * 2 + int(ctaRank_))) * params.kTiles + kFirst;
-    const uint8_t* ptrA = params.ptrA + plane * W8WeightStageBytes;
-    const uint8_t* ptrS = params.ptrS + plane * W8ScaleStageBytes;
+    ptrA += plane * W8WeightStageBytes;
+    ptrS += plane * W8ScaleStageBytes;
     const auto hint = weightEvictNormal ? hal::TmaCacheHint::EvictNormal : hal::TmaCacheHint::EvictFirst;
     auto ready = pipe.producerTryAcquire(state, kTiles <= 0);
 #pragma unroll 1

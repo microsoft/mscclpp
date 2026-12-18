@@ -134,6 +134,7 @@ struct JitModule {
   void* handle = nullptr;
   const MegaMoeJitApiV1* api = nullptr;
   MegaMoeJitLaunchDirectV1 launchDirect = nullptr;
+  MegaMoeJitBindExpertSlotV1 bindExpertSlot = nullptr;
   WeightDtype weightDtype = WeightDtype::Mxfp4;
   int transformStages = 0;
   bool fixedTokenCount = false;
@@ -210,6 +211,9 @@ struct JitModule {
     const char* launchError = dlerror();
     if (launchError || !launchDirect)
       throw std::invalid_argument("MegaMoE JIT module is missing the direct launch entrypoint; recompile it");
+    bindExpertSlot =
+        reinterpret_cast<MegaMoeJitBindExpertSlotV1>(dlsym(handle, MSCCLPP_MEGAMOE_JIT_BIND_EXPERT_SLOT_ENTRYPOINT));
+    (void)dlerror();
     if (!api->preflight || !api->packWeights || !api->createPlan || !api->destroyPlan || !api->launch)
       throw std::invalid_argument("MegaMoE JIT module has an incomplete function table");
     this->api = api;
@@ -338,8 +342,16 @@ void stage(void* destination, const void* source, size_t bytes, cudaStream_t str
 
 }  // namespace
 
+std::array<size_t, 4> packedWeightBytes(WeightDtype dtype, int hidden, int intermediate, size_t localExperts) {
+  const size_t valuesPerByte = dtype == WeightDtype::Mxfp4 ? 2 : 1;
+  const size_t fc2 = product({localExperts, size_t(hidden), size_t(intermediate)});
+  const size_t fc1 = product({2, fc2});  // Gate and up projections.
+  return {fc1 / valuesPerByte, fc1 / MxfpScaleBlockSize, fc2 / valuesPerByte, fc2 / MxfpScaleBlockSize};
+}
+
 struct MegaMoeContext::Impl {
   Config config;
+  std::shared_ptr<Replica> replica;
   std::string kernelId = "builtin";
   KernelResources resources;
   int device = -1;
@@ -385,14 +397,15 @@ struct MegaMoeContext::Impl {
   }
 };
 
-MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config& c, const Weights& weights,
-                               cudaStream_t stream, const std::string& kernelPath)
+MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config& home, const Weights& weights,
+                               cudaStream_t stream, const std::string& kernelPath, std::shared_ptr<Replica> replica)
     : impl_(std::make_unique<Impl>()) {
   if (!comm || !comm->bootstrap()) throw std::invalid_argument("MegaMoE requires a communicator with a bootstrap");
   auto& p = *impl_;
+  Config c = home;
   RankInfo info{};
   collectiveCheck(comm, "preflight", [&] {
-    validateConfig(c);
+    validateConfig(home);
     if (comm->bootstrap()->getRank() != c.rank || comm->bootstrap()->getNranks() != c.worldSize)
       throw std::invalid_argument("MegaMoE rank/worldSize must match its communicator");
     if (!weights.fc1 || !weights.fc1Scale || !weights.fc2 || !weights.fc2Scale)
@@ -402,7 +415,15 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
     if (capture != cudaStreamCaptureStatusNone)
       throw std::invalid_argument("Construct MegaMoE outside CUDA Graph capture");
     MSCCLPP_CUDATHROW(cudaGetDevice(&p.device));
-    p.config = c;
+    p.config = home;
+    if (replica) {
+      replica->slot_->validate(home, p.device);
+      if (kernelPath.empty() || c.numExperts > std::numeric_limits<int>::max() - c.worldSize)
+        throw std::invalid_argument("MegaMoE C2C requires a C2C JIT kernel and room for one extra ID per rank");
+      // Dispatch and workspace use E+1; packing, migration and weight views still use E.
+      c.numExperts += c.worldSize;
+      p.replica = std::move(replica);
+    }
     if (kernelPath.empty()) {
       p.layout = getSymmetricLayout(c);
       p.workspaceBytes = getPrivateWorkspaceBytes(c);
@@ -412,6 +433,8 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
       // may still have deferred registration work referencing their host stubs.
       p.module = std::make_shared<JitModule>();
       p.module->load(kernelPath);
+      if (bool(p.replica) != bool(p.module->bindExpertSlot))
+        throw std::invalid_argument("MegaMoE expert slot and JIT specialization must be enabled together");
       if (p.module->weightDtype != c.weightDtype)
         throw std::invalid_argument(p.module->weightDtype == WeightDtype::Mxfp8
                                         ? "MegaMoE W8A16 JIT module requires weightDtype=Mxfp8"
@@ -481,14 +504,8 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
     p.kernelEntrySignal = mscclpp::detail::gpuCallocShared<uint32_t>(1);
     MSCCLPP_CUDATHROW(cudaEventCreateWithFlags(&p.startResetEvent, cudaEventDisableTiming));
     p.localMemory = p.communicator->registerMemory(p.symmetric->data(), p.layout.bytes, Transport::CudaIpc);
-    size_t localExperts = c.numExperts / c.worldSize;
-    const size_t valuesPerByte = c.weightDtype == WeightDtype::Mxfp4 ? 2 : 1;
-    const std::array<size_t, 4> sizes{
-        product({localExperts, 2, size_t(c.intermediate), size_t(c.hidden)}) / valuesPerByte,
-        product({localExperts, 2, size_t(c.intermediate), size_t(c.hidden / 32)}),
-        product({localExperts, size_t(c.hidden), size_t(c.intermediate)}) / valuesPerByte,
-        product({localExperts, size_t(c.hidden), size_t(c.intermediate / 32)})};
-    p.weightBufferBytes = sizes;
+    auto& sizes = p.weightBufferBytes;
+    sizes = packedWeightBytes(home.weightDtype, home.hidden, home.intermediate, home.numExperts / home.worldSize);
     for (size_t i = 0; i < sizes.size(); ++i) p.weightBuffers[i] = mscclpp::detail::gpuCallocShared<uint8_t>(sizes[i]);
     packed =
         Weights{p.weightBuffers[0].get(), p.weightBuffers[1].get(), p.weightBuffers[2].get(), p.weightBuffers[3].get()};
@@ -535,6 +552,12 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
                                          &p.jitPlan->handle, error, sizeof(error)),
                error, "plan creation");
       if (!p.jitPlan->handle) throw std::runtime_error("MegaMoE JIT module returned a null plan");
+      if (p.replica) {
+        const auto& slot = *p.replica->slot_;
+        auto slotWeights = jitWeights(slot.weights());
+        checkJit(p.module->bindExpertSlot(p.jitPlan->handle, &slotWeights, slot.state(), error, sizeof(error)), error,
+                 "expert slot binding");
+      }
     } else {
       p.plan = createKernelPlan(c, p.symmetric->data(), p.peerBases.get(), p.workspace.get(), packed);
       p.resources.ctas = kernelPlanCtaCount(*p.plan);
@@ -679,7 +702,9 @@ size_t MegaMoeContext::validateForward(const void* x, void* output, int tokens) 
 }
 
 void MegaMoeContext::forward(const void* x, const int32_t* ids, const float* scores, void* output, int tokens,
-                             cudaStream_t stream, bool signalStart, const uint8_t* inputScales) {
+                             cudaStream_t stream, bool signalStart, const uint8_t* inputScales,
+                             const bool* replicaEnabled) {
+  if (replicaEnabled && !impl_->replica) throw std::invalid_argument("replicaEnabled requires a replica");
   const size_t inputBytes = validateForward(x, output, tokens);
   const size_t routingBytes = size_t(tokens) * config().topK * 4;
   if (tokens && (!ids || (!config().combineRouteWeights && !scores)))
@@ -729,6 +754,8 @@ void MegaMoeContext::forward(const void* x, const int32_t* ids, const float* sco
   const void* launchInput = directLaunch ? x : nullptr;
   const int32_t* launchIds = directLaunch ? ids : nullptr;
   const float* launchScores = directLaunch ? scores : nullptr;
+  // Even a rank with no local tokens can receive routes from its peers.
+  if (impl_->replica) impl_->replica->launchTransfer(replicaEnabled, stream);
   if (impl_->jitPlan) {
     char error[ErrorCapacity]{};
     checkJit(impl_->module->launchDirect(impl_->jitPlan->handle, launchInput, inputScales, launchIds, launchScores,

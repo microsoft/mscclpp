@@ -272,6 +272,10 @@ __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedI
     *reinterpret_cast<uint2*>(output) = quantized.storage;
     if (lane == 0) quantizedInputScale[size_t(token) * scaleStride + block] = scale;
   }
+#if MSCCLPP_MEGAMOE_EXPERT_SLOT
+  // Quantization overlaps the post. Its successor must see the new ticket, not the preceding replay's.
+  hal::waitProgrammaticLaunchDependency();
+#endif
 }
 
 __global__ void quantizeInputStaticKernel(const __bfloat16* input, uint8_t* quantizedInput, float staticScale,
@@ -289,6 +293,9 @@ __global__ void quantizeInputStaticKernel(const __bfloat16* input, uint8_t* quan
     auto output = quantizedInput + size_t(token) * hidden + col;
     *reinterpret_cast<uint2*>(output) = quantized.storage;
   }
+#if MSCCLPP_MEGAMOE_EXPERT_SLOT
+  hal::waitProgrammaticLaunchDependency();
+#endif
 }
 
 template <class Types>
@@ -311,7 +318,8 @@ P makeParameters(const Config& c, void* symmetric, const uint64_t* peers, void* 
   p.stepTaskDivisor = hal::TaskDivmod(nFc1Tiles + nFc2Tiles);
   size_t bytes;
   p.workspace = workspaceLayout(c, workspace, bytes);
-  int experts = c.numExperts / c.worldSize;
+  // W8 activation maps span the dispatch range. W4 redirects the slot to its own single-expert maps.
+  const int experts = c.numExperts / c.worldSize - int(P::WeightMxfp4 && MSCCLPP_MEGAMOE_EXPERT_SLOT);
   auto make = [&](int m, int k, int rows, uint8_t* weight, uint8_t* weightScale, void* input,
                   uint8_t* inputScale = nullptr) {
     ProblemShape shape{m, rows, k, experts};
@@ -379,6 +387,25 @@ struct KernelPlan {
   size_t sharedBytes = 0;
   bool localExpert = false;
 };
+
+#if MSCCLPP_MEGAMOE_EXPERT_SLOT
+void bindExpertSlot(KernelPlan& plan, const Weights& weights, ExpertSlotState* state) {
+  using Parameters = std::conditional_t<MSCCLPP_MEGAMOE_COMPILE_W4, W4A8Parameters, W8A16Parameters>;
+  auto& p = std::get<Parameters>(plan.params);
+  const int slotId = p.config.numExperts / p.config.worldSize - 1;
+  auto bind = [&](auto& params, int m, int k, uint8_t* weight, uint8_t* scales, uint64_t* ready) {
+    params.slot = {slotId, &state->target, ready};
+    if constexpr (Parameters::WeightMxfp4) {
+      W4A8Parameters::Collective::Mainloop::makeWeightMaps(params.replicaA, params.replicaSFA, weight, scales, m, k, 1);
+    } else {
+      params.replicaA = weight;
+      params.replicaS = scales;
+    }
+  };
+  bind(p.fc1, 2 * p.config.intermediate, p.config.hidden, weights.fc1, weights.fc1Scale, &state->fc1Ready);
+  bind(p.fc2, p.config.hidden, p.config.intermediate, weights.fc2, weights.fc2Scale, &state->fc2Ready);
+}
+#endif
 
 void validateConfig(const Config& c) {
   if (c.worldSize < 1 || c.worldSize > 72 || c.rank < 0 || c.rank >= c.worldSize)
@@ -655,7 +682,7 @@ void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, cons
     quantizeLaunch.blockDim = dim3(128);
     quantizeLaunch.stream = stream;
     quantizeLaunch.attrs = quantizeAttr;
-    quantizeLaunch.numAttrs = triggerNextQuantize ? 1 : 0;
+    quantizeLaunch.numAttrs = (MSCCLPP_MEGAMOE_EXPERT_SLOT || triggerNextQuantize) ? 1 : 0;
     if (params.config.activationDtype == ActivationDtype::Fp8Static) {
       MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&quantizeLaunch, quantizeInputStaticKernel, source,
                                            at<uint8_t>(params.local, params.symmetric.quantizedInput),
@@ -750,7 +777,7 @@ void launchW8A16Mode(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids
       launchAttributes[numAttrs].val.clusterSchedulingPolicyPreference = cudaClusterSchedulingPolicySpread;
       ++numAttrs;
     }
-    if (useStandaloneCombine) {
+    if (MSCCLPP_MEGAMOE_EXPERT_SLOT || useStandaloneCombine) {
       launchAttributes[numAttrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
       launchAttributes[numAttrs].val.programmaticStreamSerializationAllowed = 1;
       ++numAttrs;
