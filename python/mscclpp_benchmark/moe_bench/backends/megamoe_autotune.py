@@ -283,11 +283,20 @@ def stage2_scheduler_candidates(
     variants = [replace(winner, balanced_token_tiles=False), *_balanced_variants(winner)]
     if hasattr(winner, "offload_output_store") and _supports_offload(winner):
         variants = [replace(c, offload_output_store=off) for c in variants for off in (False, True)]
-    cands = [replace(c, spread_cluster_scheduling=spr) for c in variants for spr in (False, True)]
+    cands = [
+        replace(c, spread_cluster_scheduling=spr, dynamic_scheduling=dyn)
+        for c in variants
+        for spr in (False, True)
+        for dyn in (False, True)
+    ]
     if runner_up is not None and runner_up.tile_n != winner.tile_n:
         if hasattr(runner_up, "offload_output_store"):
             runner_up = replace(runner_up, offload_output_store=_supports_offload(runner_up))
-        cands.extend(replace(c, spread_cluster_scheduling=True) for c in _balanced_variants(runner_up))
+        cands.extend(
+            replace(c, spread_cluster_scheduling=True, dynamic_scheduling=dyn)
+            for c in _balanced_variants(runner_up)
+            for dyn in (False, True)
+        )
     return _dedupe([c for c in cands if c != winner])
 
 
