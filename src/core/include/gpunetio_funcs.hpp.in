@@ -1,0 +1,10 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+#ifndef MSCCLPP_GPUNETIO_FUNCS_HPP_
+#define MSCCLPP_GPUNETIO_FUNCS_HPP_
+
+#define MSCCLPP_GPUNETIO_FUNCS(X) \
+@MSCCLPP_GPUNETIO_FUNCS_MACRO_BODY@
+
+#endif  // MSCCLPP_GPUNETIO_FUNCS_HPP_

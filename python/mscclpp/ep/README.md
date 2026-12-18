@@ -140,9 +140,10 @@ means one per valid route. Routing values are not read or validated on the host.
 RANK_MAJOR and throughput outputs include CUDA int32 `topk_ids` and FP32
 `weights` with shape `tokens.shape[:-1] + (K,)`. Latency IDs are global by
 default, with `invalid_token_expert_id` (default `num_experts`) marking dropped
-or non-local entries. Latency RANK_MAJOR can set `emit_local_expert_ids=True`
-to emit valid IDs in `[0, num_local_experts)` instead; its default invalid ID is
-`-1`. Throughput IDs are local to the destination rank, with `-1` marking
+or non-local entries. Latency RANK_MAJOR, including hierarchical inter-domain dispatch,
+can set `emit_local_expert_ids=True` to emit valid IDs in
+`[0, num_local_experts)` instead; its default invalid ID is `-1`.
+Input routing IDs remain global. Throughput IDs are local to the destination rank, with `-1` marking
 invalid routes in valid rows.
 
 Latency RANK_MAJOR must dispatch into the runtime-owned buffer. It also exposes
@@ -188,9 +189,13 @@ with latency `DIRECT_SEND` (either layout). The default is `True` for
   destination. Neither mode has a block-scale sideband.
 * Latency RANK_MAJOR combine input is BF16 by default. This means MM2 has
   already produced/dequantized BF16 output. Static-FP8 dispatch may instead set
-  `combine_format=DispatchDataType.FP8_E4M3_STATIC`; MM2 writes
-  `q = E4M3(real * S)` to `combine_input_buffer`, and combine computes
-  `FP32(q) * (1 / S)` with the existing dispatch scale. Combine never
+  `combine_format=DispatchDataType.FP8_E4M3_STATIC` and `scale=(S, C)` (or a
+  scalar `scale=S`); MM2 writes `q = E4M3(real * C)` to `combine_input_buffer`,
+  and combine computes `FP32(q) * (1 / C)`. Passing a scalar `scale=S` or
+  `scale=(S, None)` uses `S` for combine as well. An explicit combine scale must
+  be finite and positive with a finite float32 reciprocal, and is accepted only
+  for static-FP8 combine. Both scales are selected at dispatch and retained by
+  its handle. Combine never
   quantizes; it applies FP32 route weights only for `DIRECT_SEND`, accumulates
   in FP32, and writes BF16.
 * Throughput FP8 requires `torch.float8_e4m3fn` input and
@@ -275,9 +280,10 @@ Runtime views are reused by later operations, not independent results.
   input, routing, and weight values may change while their pointers, shapes,
   token count, and active capacity remain fixed. Every rank must replay
   collectives in the same order.
-* CUDA SM90+ and one IPC domain are required; HIP and inter-domain transports
-  are unsupported. The implementation accepts 1-64 ranks, not a claim of
-  hardware qualification of every 64-rank topology. Expert placement is even
+* CUDA SM90+ is required; HIP is unsupported. Within one CUDA IPC domain, both
+  modes accept 1-64 ranks; latency `RANK_MAJOR` additionally supports up to 128
+  ranks across two equal IPC domains via GPUNetIO (not a claim of hardware
+  qualification of every topology). Expert placement is even
   and contiguous; top-k is 1-16; throughput allows at most 128 experts per rank.
 * Latency hidden sizes are `256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2560, 4096, 4352, 5120, 5376, 6656, 7168, 8192, 8704, 9216`.
   Throughput combine always consumes BF16 and requires hidden size to be a
@@ -286,7 +292,7 @@ Runtime views are reused by later operations, not independent results.
   Default dispatch/combine blocks are `(130, 128)` for latency or `(24, 32)` for
   throughput, clipped to SM count. Custom values must satisfy `D <= 130` and
   `1 <= C <= 128`; latency also requires `D >= R+2`, and latency RANK_MAJOR
-  combine requires `C > 1`. Native shared-memory, residency, and occupancy
+  combine requires `C > 1` (`C >= R` across domains). Native shared-memory, residency, and occupancy
   checks still apply. `num_blocks=(D, C)` sets the two grid sizes explicitly. A
   scalar `N` sets the dispatch grid to `N`; latency dispatch reserves two control
   blocks, so combine uses the remaining `N-2` worker blocks, while throughput
@@ -294,88 +300,204 @@ Runtime views are reused by later operations, not independent results.
 * The API does not automatically overlap communication with expert computation
   or provide PyTorch autograd backward support.
 
-## Unified EP benchmark
+## Cross-domain hierarchical latency `RANK_MAJOR`
 
-`python -m mscclpp_benchmark.ep.bench` compares MSCCL++ EP, NVIDIA NCCL-EP,
-and DeepEP V2.5 (`EPBuffer`) through their Python APIs using the same BF16
-tokens, routing IDs, and weights. Install PyTorch and `mpi4py`, plus the backends
-being compared: this project's EP extension, NCCL's `nccl4py` package exposing
-`nccl.core` and `nccl.ep`, and DeepEP V2.5 exposing `deep_ep.EPBuffer`.
-NCCL-EP also needs compatible `libnccl_ep.so`/`libnccl.so` libraries and its
-JIT kernel build environment. Follow each backend's installation instructions.
-The JIT compiler must also find NCCL-EP's public headers, including `ep_enums.h`;
-if necessary, add `-I<nccl-build>/include` through `NVCC_PREPEND_FLAGS`.
-After fixing a JIT configuration error, use a fresh `NCCL_EP_JIT_CACHE_DIR`
-to avoid reusing cached compilation failures.
+Cross-domain EP maps each GPU (`0`–`7`) to `Transport::RDMA0`–`RDMA7` using
+`MSCCLPP_HCA_DEVICES` when set, or the default `ibverbs` device order otherwise.
+`qps_per_peer` (`qpsPerPeer`, 1–4, default 4) sets the QPs per peer, and
+`n_tokens_per_chunk` (`nTokensPerChunk`, 1–128, default 8) sets the tokens per
+RDMA chunk. Hierarchical dispatch and combine stripe chunks round-robin across all
+configured QPs.
 
-For a single-node run, use a loopback rendezvous address and one process per GPU:
+### Hierarchical dispatch
 
-```bash
-export MASTER_ADDR=127.0.0.1
+Latency `RANK_MAJOR` EP automatically uses the hierarchical algorithm when ranks span
+two equal, fully IPC-mapped domains (`topk <= 16`; BF16, `FP8_E4M3_STATIC`, or
+`MXFP8_E4M3`). Rank `r` pairs with gateway rank `(r + domainSize) % worldSize`
+in the other domain:
 
-mpirun -np 8 --bind-to none python -m mscclpp_benchmark.ep.bench \
-    --backend all --mode latency --ep-layout rank_major \
-    --num-tokens 128 --hidden 7168 --num-experts 256 --num-topk 8
+- **Control block (block 0).** Counts routes, writes a self-validating `LL8Packet`
+  header (`nRemoteTokens` and per-rank counts), publishes local intra-domain counts and
+  completion signals, and posts RDMA transfers. QP 0 sends the header
+  (`Gateway::postPackets`), all QPs post their ready chunks (`Gateway::postChunks`), and
+  QP 0 signals the peer (`Gateway::signalForwardComplete`) once local forwarding finishes.
+- **Forwarder blocks (`1 .. min((gridBlocks - 1) // 2, 16)`).** Read the peer
+  header (forwarder 0 relays per-rank counts to intra-domain peers), wait for
+  per-QP `qpSignals`, TMA-load incoming tokens, forward payloads and metadata to
+  intra-domain destinations (`Gateway::forward`), cache routes for combine, and
+  publish intra-domain readiness (`Gateway::signalIntraDomain`).
+- **Producer blocks (remaining worker blocks).** Quantize or TMA-load input
+  tokens, enqueue compact remote tokens into the RDMA send buffer
+  (`Gateway::enqueue`), and store intra-domain tokens directly.
+- **Receive.** Each worker block finalizes counts and padding metadata for a
+  subset of source ranks, waiting on intra-domain semaphores for intra-domain sources
+  and `Gateway::waitIntraDomain` for cross-domain sources.
 
-mpirun -np 8 --bind-to none python -m mscclpp_benchmark.ep.bench \
-    --backend all --mode latency --ep-layout expert_major --dispatch-dtype fp8_e4m3 \
-    --num-tokens 128 --hidden 7168 --num-experts 256 --num-topk 8
+Dispatch returns without draining QPs. The paired rank sends a completion signal
+(`Gateway::signalForwardComplete`) on QP 0 after its forwarders finish, and the next Combine
+control block consumes that completion (`Gateway::waitForwardComplete`) before the next
+Dispatch reuses the buffers.
 
-mpirun -np 8 --bind-to none python -m mscclpp_benchmark.ep.bench \
-    --backend mscclpp --mode throughput --ep-layout rank_major \
-    --num-tokens 128 --hidden 7168 --num-experts 256 --num-topk 8 \
-    --cuda-graph --iters-per-graph 50 --validate
+### Hierarchical combine
+
+Hierarchical combine uses gateway aggregation for both `RANK_LOCAL_REDUCE` and
+`DIRECT_SEND`. Each gateway reduces local-domain expert outputs in FP32 and
+streams compact partial sums back over RDMA in per-QP chunks (FP32 by default, or
+BF16 when `combine_inter_domain_dtype` / `combineInterDomainDtype` is set to
+BF16). Each owner reduces its own intra-domain
+contributions in FP32, adds the returned remote-domain partial sum, and casts to
+BF16 once (**FP32 addition grouping differs** from single-domain combine):
+
+- **Control block (block 0).** Exchanges intra-domain start signals, streams
+  ready reduced chunks over RDMA (`Gateway::postChunks`), resets dispatch
+  send counters, and waits for the peer's Dispatch completion.
+- **Worker blocks.** Split into two 16-warp groups. Gateway reductions run first
+  (`Gateway::reduce`: chunk 0 launches uncontested, later chunks pace
+  behind one grid wave of completed TMA loads); groups then reduce local tokens
+  and fuse remote partial sums directly as chunks arrive (`Gateway::poll`/`wait`).
+
+Combine requires at least `worldSize` blocks and **exactly one fresh Dispatch
+before every Combine**, including CUDA graph replays.
+
+### Cross-round synchronization
+
+Paired gateway ranks (`A`, `B`) and their intra-domain peers (`B'`) alternate
+`Dispatch -> Combine` rounds on their bound CUDA streams using a monotonic
+per-round `flag` (shown below for `A -> B -> B'` dispatch and `B' -> B -> A`
+combine; the reverse direction is symmetric):
+
+```mermaid
+sequenceDiagram
+    participant A as Rank A (Domain 0)
+    participant B as Gateway Rank B (Domain 1)
+    participant B2 as Peer Rank B' (Domain 1)
+
+    loop Each round (monotonic flag)
+        Note over A,B2: Dispatch
+        Note over A: Reset local combine QP counters
+        A->>B: RDMA header (token counts, round flag)
+        A->>B: RDMA token chunks + increment dispatch QP counters
+        B->>B2: Write token count (round flag) + TMA-store tokens
+        Note over B: Last forwarder resets dispatch QP counters
+        B->>B2: Signal intra-domain payload ready (round flag)
+        B->>A: RDMA forward-complete signal
+
+        Note over A,B2: Stream boundary (expert compute)
+
+        Note over A,B2: Combine
+        B->>B2: Intra-domain ready signal
+        B2->>B: Intra-domain ready signal
+        B2-->>B: TMA-load expert outputs and reduce domain partials
+        B->>A: RDMA reduced chunks + increment combine QP counters
+        Note over B: Wait and reset forward-complete signal
+        Note over A: Wait for reduced chunks, wait and reset forward-complete signal
+    end
 ```
 
-`--backend all` runs NCCL-EP, MSCCL++, then DeepEP, reporting missing optional
-packages explicitly; installed-backend setup or execution errors stop the run.
-Use `--backend nccl`, `mscclpp`, or `deepep` to run one backend. The benchmark
-uses MPI bootstrap and is launched only with `mpirun`.
-DeepEP and the NCCL profiling barrier require `MASTER_ADDR` on rank 0. For
-multi-node runs, set it to rank 0's IP or hostname reachable by every rank
-instead of a loopback address. `MASTER_PORT` defaults to `29700`.
+During `Dispatch`, `A` resets its combine QP counters before sending the
+round-tagged header and token chunks to `B`. Once `B`'s forwarders finish
+relaying tokens to intra-domain peers (`B'`), the last forwarder resets `B`'s
+dispatch QP counters before `B` notifies both `B'` (intra-domain ready) and `A`
+(RDMA forward-complete). During `Combine`, intra-domain peers synchronize before
+`B` gathers and reduces domain partials back to `A`, while each rank waits on
+and resets its peer's forward-complete signal before the stream can enter the
+next `Dispatch`—ensuring receive buffers and counters are never reused while
+prior-round transfers are in flight or before local resets complete.
 
-The MSCCL++ backend still requires SM90+ and one IPC domain; this benchmark
-does not add inter-domain transport support.
+## Unified EP benchmark
 
-Latency accepts `expert_major` or `rank_major`; MSCCL++ throughput accepts
-`token_major` or `rank_major`, and NCCL-EP throughput accepts `token_major`
-(`Layout.FLAT`, default) or `expert_major`. DeepEP accepts `rank_major` or
-`expert_major`, so omit `--ep-layout` for a three-backend throughput run.
-When `--ep-layout` is omitted in latency mode with `--backend all`, the
-benchmark defaults to `expert_major` so all three backends share the same
-layout and dtype; single-backend runs keep each backend's default.
-`--num-sms 0` keeps backend defaults; a positive value sets MSCCL++'s scalar
-dispatch/combine block configuration or DeepEP's communication SM budget.
-`--combine-mode` selects reduction for MSCCL++ latency (`rank_local_reduce` or
-`direct_send`) and DeepEP `EPBuffer` (`allow_multiple_reduction=1` vs `0`).
-`--dispatch-dtype` selects the dispatch wire format: `bf16` (default),
-`fp8_e4m3` (128-element FP32 block-scaled on `expert_major`/`token_major`, or
-mapped to static FP8 on `rank_major` for MSCCL++ latency and DeepEP),
-`fp8_e4m3_static` (`rank_major` static FP8 for MSCCL++ latency and DeepEP), or
-`mxfp8_e4m3` (`rank_major` MXFP8 for MSCCL++ latency and DeepEP). NCCL-EP
-supports `bf16` and `fp8_e4m3` (latency `expert_major`). For
-static FP8, `--fp8-scale` sets the scalar multiplier (default `1.0`),
-`--fp8-input-mode` selects MSCCL++ fused BF16 quantization (`quantize`,
-default) or prequantized E4M3 input (`prequantized`), and `--combine-dtype`
-selects MSCCL++ latency `rank_major` combine input (`bf16` default or
-`fp8_e4m3_static`). `--validate` checks MSCCL++'s identity-expert combine
-result before timing.
+`python -m mscclpp_benchmark.moe_bench` compares MSCCL++ EP (`--comm mscclpp-ep`),
+NVIDIA NCCL-EP (`--comm nccl-ep`), and DeepEP V2.5 (`--comm deepep`, `EPBuffer`)
+using the same BF16 tokens, routing IDs, and weights. Pass `--compute none` for
+comm-only dispatch+combine benchmarking and `--profile-kernels` (with optional
+`--flush-l2`) for per-kernel Kineto CUDA timings. Install PyTorch plus the
+communication backends being compared: this project's EP extension, NCCL's
+`nccl4py` package exposing `nccl.core` and `nccl.ep`, or DeepEP V2.5 exposing
+`deep_ep.EPBuffer`. NCCL-EP also needs compatible `libnccl_ep.so`/`libnccl.so`
+libraries and its JIT kernel build environment (if necessary, add
+`-I<nccl-build>/include` through `NVCC_PREPEND_FLAGS` and use a fresh
+`NCCL_EP_JIT_CACHE_DIR` after fixing JIT errors).
 
-CUDA events measure paired dispatch/combine, excluding input generation and
-synthetic expert-output construction. NCCL-EP uses a prebuilt routing handle;
-throughput MSCCL++ reuses a fixed-routing prepare handle. DeepEP eager dispatch
-recomputes layout with CPU count synchronization; its graph path uses cached
-routing. These API costs are part of the measured dispatch time. The first timed
-iteration is discarded when more than one is requested.
-Kineto adds kernel-only measurements with L2 flushing and GPU barriers.
-Bandwidth uses logical routed bytes (`tokens * topk * hidden * element_bytes`),
-not measured link traffic; kernel-only times are not end-to-end latency.
+Launch with `torchrun`, `mpirun`, or `srun` (one process per GPU):
 
-MSCCL++ supports both latency and throughput graph replay.
-NCCL-EP graph timing is wired for latency, and DeepEP graph capture uses the
-NVLink path (`EP_DISABLE_GIN=1`). A captured graph contains
-`--iters-per-graph` pairs; event timing reports total D+C only, normalized per
-pair. The harness replays the graph directly as one operation during warmup,
-timing, and profiling, while Kineto attributes kernel times to each phase.
-Capture errors stop the benchmark rather than silently falling back.
+```bash
+# Latency rank_major comm-only comparison (repeat with --comm nccl-ep or --comm deepep)
+torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
+    --backend unfused --comm mscclpp-ep --comm-mode latency --layout rank_major \
+    --compute none --tokens 128 --hidden 7168 --num-experts 256 --top-k 8 \
+    --graph-batch 1 --profile-kernels --flush-l2
+
+# Latency expert_major FP8 dispatch (also supported with --comm nccl-ep or --comm deepep)
+torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
+    --backend unfused --comm mscclpp-ep --comm-mode latency --layout expert_major \
+    --compute none --dispatch-dtype fp8_e4m3 \
+    --tokens 128 --hidden 7168 --num-experts 256 --top-k 8 --profile-kernels
+
+# Throughput rank_major with CUDA graph replay and combine correctness check
+torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
+    --backend unfused --comm mscclpp-ep --comm-mode throughput --layout rank_major \
+    --compute none --tokens 128 --hidden 7168 --num-experts 256 --top-k 8 \
+    --graph layer --graph-batch 50 --check --profile-kernels
+```
+
+For multi-node `mpirun` or `srun` launches, set `MASTER_ADDR` to rank 0's IP or
+hostname reachable by every rank (`MASTER_PORT` defaults to `29500`).
+
+The MSCCL++ backend requires SM90+. Hierarchical latency `rank_major` also supports
+two equal NVLink/IPC domains connected by GPUNetIO. Set `MSCCLPP_HCA_DEVICES`
+to the GPU-index-ordered HCA list for the hosts; NCCL-EP uses its own
+`NCCL_IB_HCA`/GIN configuration. The benchmark records the discovered IPC domain
+size for MSCCL++ and the LSA-team count and GIN type for NCCL-EP in metadata.
+It does not emulate topology or override the NIC mapping automatically.
+
+For example, on 32 ranks split into two physical NVL16 domains, benchmark BF16
+rank-local aggregation with 16 experts per rank:
+
+```bash
+mpirun -np 32 -x MASTER_ADDR=<head-node-ip> -x MASTER_PORT=29500 \
+    python -m mscclpp_benchmark.moe_bench \
+    --backend unfused --comm mscclpp-ep --comm-mode latency --layout rank_major \
+    --combine-mode rank_local_reduce --compute none \
+    --dispatch-dtype bf16 --combine-dtype bf16 \
+    --tokens 64 --hidden 4096 --top-k 8 --num-experts 512 \
+    --qps-per-peer 4 --n-tokens-per-chunk 16 \
+    --graph layer --graph-batch 50 --check
+```
+
+Run the same command with `--comm nccl-ep` (without `--n-tokens-per-chunk`) for
+NCCL-EP. `--qps-per-peer` also sets NCCL-EP's QPs per rank; `--n-tokens-per-chunk`
+and `--combine-inter-domain-dtype` are MSCCL++-specific. Omitting these options
+preserves each backend's defaults. MSCCL++ hierarchical `--n-tokens-per-chunk`
+accepts any integer from 1 through 128, including non-powers-of-two; all ranks
+must use the same chunk setting.
+
+Key EP knobs in `moe_bench`:
+- `--comm-mode`: `latency` or `throughput` (ignored by `deepep`, which always uses `EPBuffer`).
+- `--layout`: `expert_major` or `rank_major` for latency; `token_major` or
+  `rank_major` for MSCCL++ throughput; `token_major` (`Layout.FLAT`) or
+  `expert_major` for NCCL-EP throughput; `rank_major` (default) or `expert_major`
+  for DeepEP.
+- `--comm-blocks`: optional `N` or `D,C` block grid for `mscclpp-ep`, or scalar
+  `N` (`num_sms`) for `deepep`.
+- `--combine-mode`: `rank_local_reduce` or `direct_send` (for `mscclpp-ep`
+  latency `expert_major` and `deepep` `allow_multiple_reduction=1` vs `0`).
+- `--qps-per-peer`: optional QPs per remote peer (`1`–`4` for `mscclpp-ep`
+  hierarchical, or positive integer `num_qp_per_rank` for `nccl-ep`).
+- `--n-tokens-per-chunk`: optional `1`–`128` tokens per RDMA chunk for
+  `mscclpp-ep` hierarchical latency.
+- `--combine-inter-domain-dtype`: `fp32` (default) or `bf16` inter-domain
+  partial-sum wire format for `mscclpp-ep` hierarchical latency `rank_major` combine.
+- `--dispatch-dtype`: `bf16` (default), `fp8_e4m3`, `fp8_e4m3_static`, or
+  `mxfp8_e4m3`; paired with `--fp8-scale`, `--fp8-input-mode`
+  (`quantize`/`prequantized`), and `--combine-dtype` (`bf16`/`fp8_e4m3_static`).
+  NCCL-EP supports `bf16` and `fp8_e4m3` in latency `expert_major` or `rank_major`
+  (NCCL-EP rank-major FP8 uses block scales and BF16 combine, whereas MSCCL++
+  rank-major maps `fp8_e4m3` to static scaling).
+- `--graph layer --graph-batch N`: captures `N` dispatch+combine pairs in one
+  CUDA graph (MSCCL++ latency/throughput, NCCL-EP latency, and DeepEP with
+  `EP_DISABLE_GIN=1`; `deepep` rejects `--graph layer` when `EP_DISABLE_GIN=0`).
+  `--check` validates combine output before and after timing.
+
+See `python/mscclpp_benchmark/moe_bench/README.md` for full CLI options,
+routing presets, end-to-end MoE layer benchmarking (FlashInfer MXFP8/MXFP4
+grouped GEMM), and JSON reporting.
