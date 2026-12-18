@@ -208,6 +208,7 @@ MSCCLPP_DEVICE_INLINE void runMmaRole(const KernelParams& params, Storage& share
     auto accumulateState = hal::producerStartState<Accumulate>();
     auto mmaInputs = Mainloop::mmaInit(accumulators, sharedStorage.tensors);
     if constexpr (KernelParams::Activation == ActivationDtype::Fp8Static) {
+      scal::cuda::sm100::umma_fence_after_sync();
       if (hal::electOneSync()) {
         copyW4Scale<KernelParams::Tiles::ClusterSize, KernelParams::Tiles::K, Mainloop::NumSfbRowAtoms>(
             mmaInputs.sharedScaleB, mmaInputs.scaleB, 0);

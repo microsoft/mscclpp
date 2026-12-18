@@ -204,6 +204,7 @@ struct AccumulatorPipeline {
   MSCCLPP_DEVICE_INLINE void producerAcquire(PipelineState state) {
     stageCheckRole(params_.role, ThreadCategory::Producer);
     stageWait(&empty_[state.index()], state.phase());
+    scal::cuda::sm100::umma_fence_after_sync();
   }
 
   MSCCLPP_DEVICE_INLINE void producerCommit(PipelineState state) {
@@ -221,6 +222,7 @@ struct AccumulatorPipeline {
   MSCCLPP_DEVICE_INLINE void consumerWait(PipelineState state) {
     stageCheckRole(params_.role, ThreadCategory::Consumer);
     stageWait(&full_[state.index()], state.phase());
+    scal::cuda::sm100::umma_fence_after_sync();
   }
 
   MSCCLPP_DEVICE_INLINE void consumerRelease(PipelineState state) {
@@ -311,6 +313,7 @@ struct TmaUmmaPipeline {
   MSCCLPP_DEVICE_INLINE void consumerWait(PipelineState s, StageReady ready = StageReady::WaitAgain) {
     stageCheckRole(role_, Role::Consumer);
     if (ready == StageReady::WaitAgain) stageWait(&full_[s.index()], s.phase());
+    scal::cuda::sm100::umma_fence_after_sync();
   }
 
   MSCCLPP_DEVICE_INLINE void consumerRelease(PipelineState s) {
@@ -425,6 +428,7 @@ struct W8TransformPipeline {
   MSCCLPP_DEVICE_INLINE void producerAcquire(PipelineState s) {
     stageCheckRole(role_, Role::Producer);
     stageWait(&empty_[s.index()], s.phase());
+    scal::cuda::sm100::umma_fence_after_sync();
   }
 
   MSCCLPP_DEVICE_INLINE void producerCommit(PipelineState s) {
@@ -446,10 +450,11 @@ struct W8TransformPipeline {
   }
 
   MSCCLPP_DEVICE_INLINE void consumerWait(PipelineState s, StageReady ready) {
+    stageCheckRole(role_, Role::Consumer);
     if (ready == StageReady::WaitAgain) {
-      stageCheckRole(role_, Role::Consumer);
       stageWait(&full_[s.index()], s.phase());
     }
+    scal::cuda::sm100::umma_fence_after_sync();
   }
 
   MSCCLPP_DEVICE_INLINE void consumerRelease(PipelineState s) {
