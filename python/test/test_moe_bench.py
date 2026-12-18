@@ -292,6 +292,17 @@ def test_reference_compare_and_simulated_gemm_output():
     assert np.allclose(simulated_gemm_output(x / 2.0, dispatch_dtype="mxfp8_e4m3", quant=q_mx), x, atol=1e-5)
 
 
+@pytest.mark.parametrize("mode", ["latency", "throughput"])
+def test_mscclpp_mxfp8_reference_keeps_tiny_blocks(mode):
+    torch = pytest.importorskip("torch")
+    x = torch.full((4, 128), 2.0**-40, dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1], [1, 0], [0, -1], [1, 0]])
+    w = torch.ones((4, 2), dtype=torch.float32)
+    cfg = _cfg(compute="none", comm="mscclpp-ep", comm_mode=mode, layout="rank_major", dispatch_dtype="mxfp8_e4m3")
+    expected, _ = unfused_reference_output(cfg, x, ids, w)
+    assert torch.equal(expected[0].float(), torch.full((128,), 2.0**-39))
+
+
 def test_results_kernel_profile_json_and_env(tmp_path, monkeypatch):
     assert latency_stats([10.0, 20.0, 30.0])["median_us"] == pytest.approx(20.0)
     assert stability_diagnostics([100.0] * 10 + [140.0] * 10)["split_prefix_pass"] is False

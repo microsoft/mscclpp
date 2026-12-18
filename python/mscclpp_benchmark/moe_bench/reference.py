@@ -181,6 +181,11 @@ def _wire_roundtrip_torch(x, config: MoEBenchConfig):
         s = float(config.fp8_scale)
         return (quantize_fp8_static(x, s).float() / s).to(torch.bfloat16)
     if dtype == "mxfp8_e4m3":
+        if config.comm == "mscclpp-ep":
+            # The MSCCL++ quantizer has no amax floor, so tiny blocks keep their values.
+            from .quantization import dequantize_mxfp8, quantize_mxfp8
+
+            return dequantize_mxfp8(*quantize_mxfp8(x)).to(torch.bfloat16)
         return quantize_mxfp8_ref(x).to(torch.bfloat16)
     q, scales = quantize_fp8_block128(x)
     return (q.float().view(x.shape[0], -1, 128) * scales.unsqueeze(-1)).reshape_as(x).to(torch.bfloat16)
