@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..config import MoEBenchConfig
+from ..quantization import quantize_mxfp8
 from ..reference import quantize_fp8_block128, quantize_fp8_static
 
 
@@ -90,16 +91,20 @@ class MscclppEPComm:
             self.dispatch_quant = None
             return
         ep = self._ep
-        if self.mode == "throughput" and self.quant.format == ep.DispatchDataType.FP8_E4M3:
-            if self._config.hidden % 128 != 0:
-                raise ValueError("MSCCL++ throughput FP8 dispatch requires hidden to be a multiple of 128")
-            q_fp8, scales = quantize_fp8_block128(inputs)
+        throughput_formats = (ep.DispatchDataType.FP8_E4M3, ep.DispatchDataType.MXFP8_E4M3)
+        if self.mode == "throughput" and self.quant.format in throughput_formats:
+            if self.quant.format == ep.DispatchDataType.MXFP8_E4M3:
+                q_fp8, scales = quantize_mxfp8(inputs)
+            else:
+                if self._config.hidden % 128 != 0:
+                    raise ValueError("MSCCL++ throughput FP8 dispatch requires hidden to be a multiple of 128")
+                q_fp8, scales = quantize_fp8_block128(inputs)
             self.dispatch_input = self._update_inplace(self.dispatch_input, q_fp8)
             prev_scales = getattr(self.dispatch_quant, "block_scales", None)
             updated_scales = self._update_inplace(prev_scales, scales)
             if self.dispatch_quant is None or updated_scales is not prev_scales:
                 self.dispatch_quant = ep.QuantConfig(
-                    format=ep.DispatchDataType.FP8_E4M3,
+                    format=self.quant.format,
                     block_scales=updated_scales,
                 )
         elif (
