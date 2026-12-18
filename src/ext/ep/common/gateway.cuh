@@ -24,7 +24,9 @@ struct alignas(BufferAlignmentBytes) WarpForwardWorkspace {
 
 #if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && MSCCLPP_BULK_AVAILABLE
 
-// Cross-domain two-hop gateway channel over device-initiated RDMA PortChannels and intra-domain peers.
+// Cross-domain two-hop gateway channel over device-initiated RDMA PortChannels and intra-domain peers. One Gateway
+// serves one connection (remote domain): it RDMA-writes compact tokens to the connection's rail peer and forwards or
+// polls tokens that the rail peer wrote into this rank's per-connection landing buffers.
 class Gateway {
  public:
   enum class Scope : uint8_t {
@@ -38,38 +40,52 @@ class Gateway {
     size_t dstSlotIndex = 0;
   };
 
-  MSCCLPP_DEVICE_INLINE Gateway(const TransportView& transport, int peerRank, int nTokensPerChunk, size_t tokenBytes,
-                                void* sendBuffer, void* recvBuffer, uint64_t* qpSignals, int* chunkReadySignals,
-                                uint64_t* completionSignal = nullptr, int* chunkLoadReadySignals = nullptr,
+  // Endpoint buffers of one connection. Local buffers are this rank's per-connection buffers for the connection. Remote
+  // targets are this rank's own symmetric buffers at the rail peer's connection index for this rank, which the
+  // symmetric offset maps to the rail peer's buffers for this rank.
+  struct Connection {
+    int peerRank = -1;
+    // Index of this connection among this rank's connections.
+    int connIdx = 0;
+    void* sendBuffer = nullptr;
+    void* recvBuffer = nullptr;
+    uint64_t* qpSignals = nullptr;
+    uint64_t* completionSignal = nullptr;
+    void* remoteRecvBuffer = nullptr;
+    uint64_t* remoteQpSignals = nullptr;
+    uint64_t* remoteCompletionSignal = nullptr;
+  };
+
+  MSCCLPP_DEVICE_INLINE Gateway(const TransportView& transport, const Connection& connection, int nTokensPerChunk,
+                                size_t tokenBytes, int* chunkReadySignals, int* chunkLoadReadySignals = nullptr,
                                 int* forwardComplete = nullptr)
       : transport_(transport),
-        peerRank_(peerRank),
+        connection_(connection),
         nTokensPerChunk_(nTokensPerChunk),
         tokenBytes_(tokenBytes),
-        sendBuffer_(sendBuffer),
-        recvBuffer_(recvBuffer),
-        qpSignals_(qpSignals),
         chunkReadySignals_(chunkReadySignals),
-        completionSignal_(completionSignal),
         chunkLoadReadySignals_(chunkLoadReadySignals),
-        forwardComplete_(forwardComplete) {}
+        forwardComplete_(forwardComplete) {
+    // Assigned here rather than in the initializer list, where clang-format 18 misformats '->' as ' -> '.
+    wqeSlotBase_ = connection.connIdx * transport.portChannelCtx_->numQpsPerPeer;
+  }
 
-  MSCCLPP_DEVICE_INLINE int peerRank() const { return peerRank_; }
+  MSCCLPP_DEVICE_INLINE int peerRank() const { return connection_.peerRank; }
   MSCCLPP_DEVICE_INLINE size_t tokenBytes() const { return tokenBytes_; }
 
   // ---------------------------------------------------------------------------
   // Single-thread operations (Scope::Thread)
   // ---------------------------------------------------------------------------
 
-  // Post an unmediated RDMA write for self-validating packets (LL8Packet / LL16Packet) without qpSignals_.
+  // Post an unmediated RDMA write for self-validating packets (LL8Packet / LL16Packet) without qpSignals.
   template <Scope Mode = Scope::Thread, typename Packet>
   MSCCLPP_DEVICE_INLINE void postPackets(int chanId, Packet* dst, const Packet* src, size_t nPackets = 1) {
     static_assert(Mode == Scope::Thread);
     static_assert(std::is_same_v<Packet, mscclpp::LL8Packet> || std::is_same_v<Packet, mscclpp::LL16Packet>);
     auto& channel = getChannel(chanId);
     constexpr auto kExclusive = PortChannelDeviceHandle::Concurrency::Exclusive;
-    channel.put<kExclusive, MaxQpsPerPeer>(transport_.symmetricOffset(dst), transport_.symmetricOffset(src),
-                                           nPackets * sizeof(Packet), chanId);
+    channel.put<kExclusive, HierarchicalMaxWqeSlots>(transport_.symmetricOffset(dst), transport_.symmetricOffset(src),
+                                                     nPackets * sizeof(Packet), wqeSlot(chanId));
   }
 
   // Post this channel's ready chunks from [0, nTokens) in order: chanId, chanId + nQps, ... (the order poll expects).
@@ -83,9 +99,9 @@ class Gateway {
     const int tokenStride = nQps * nTokensPerChunk_;
     auto& channel = getChannel(chanId);
     constexpr auto kExclusive = PortChannelDeviceHandle::Concurrency::Exclusive;
-    const uint64_t dstOffset = transport_.symmetricOffset(recvBuffer_);
-    const uint64_t srcOffset = transport_.symmetricOffset(sendBuffer_);
-    const uint64_t flagOffset = transport_.symmetricOffset(qpSignals_ + chanId);
+    const uint64_t dstOffset = transport_.symmetricOffset(connection_.remoteRecvBuffer);
+    const uint64_t srcOffset = transport_.symmetricOffset(connection_.sendBuffer);
+    const uint64_t flagOffset = transport_.symmetricOffset(connection_.remoteQpSignals + chanId);
     if (flushChannel && firstTokenIdx < nTokens) {
       channel.flush<kExclusive>(-1);
     }
@@ -93,14 +109,14 @@ class Gateway {
          chunkIdx += nQps, tokenBegin += tokenStride) {
       const int nChunkTokens = min(nTokensPerChunk_, nTokens - tokenBegin);
       const uint64_t byteOffset = static_cast<uint64_t>(tokenBegin) * tokenBytes_;
-      putWithAccumulateAfter<MaxQpsPerPeer>(
+      putWithAccumulateAfter<HierarchicalMaxWqeSlots>(
           channel, dstOffset + byteOffset, srcOffset + byteOffset, static_cast<uint64_t>(nChunkTokens) * tokenBytes_,
-          flagOffset, 1, chanId,
+          flagOffset, 1, wqeSlot(chanId),
           [&] { waitAtLeast<mscclpp::scopeDevice>(chunkReadySignals_ + chunkIdx, nChunkTokens); });
     }
   }
 
-  // Wait for forwarders on this GPU to finish intra-domain forwarding and resetting qpSignals_.
+  // Wait for this connection's forwarders on this GPU to finish intra-domain forwarding and resetting its qpSignals.
   template <Scope Mode = Scope::Thread>
   MSCCLPP_DEVICE_INLINE void waitForward() const {
     static_assert(Mode == Scope::Thread);
@@ -108,24 +124,25 @@ class Gateway {
     waitAtLeast<mscclpp::scopeDevice>(forwardComplete_, 1);
   }
 
-  // Notify the peer that local forwarding is complete so the next round can reuse recvBuffer_.
+  // Notify the rail peer that local forwarding is complete so the next round can reuse this connection's landing
+  // buffer.
   template <Scope Mode = Scope::Thread>
   MSCCLPP_DEVICE_INLINE void signalForwardComplete(int chanId) {
     static_assert(Mode == Scope::Thread);
-    EP_DEVICE_ASSERT(completionSignal_ != nullptr);
+    EP_DEVICE_ASSERT(connection_.remoteCompletionSignal != nullptr);
     auto& channel = getChannel(chanId);
-    const uint64_t signalOffset = transport_.symmetricOffset(completionSignal_);
+    const uint64_t signalOffset = transport_.symmetricOffset(connection_.remoteCompletionSignal);
     constexpr auto kExclusive = PortChannelDeviceHandle::Concurrency::Exclusive;
-    channel.accumulate<kExclusive, MaxQpsPerPeer>(signalOffset, 1, chanId);
+    channel.accumulate<kExclusive, HierarchicalMaxWqeSlots>(signalOffset, 1, wqeSlot(chanId));
   }
 
-  // Wait for and consume the peer's forward-completion signal before starting the next round.
+  // Wait for and consume the rail peer's forward-completion signal before starting the next round.
   template <Scope Mode = Scope::Thread>
   MSCCLPP_DEVICE_INLINE void waitForwardComplete() const {
     static_assert(Mode == Scope::Thread);
-    EP_DEVICE_ASSERT(completionSignal_ != nullptr);
-    waitAtLeast<mscclpp::scopeSystem>(completionSignal_, 1);
-    *completionSignal_ = 0;
+    EP_DEVICE_ASSERT(connection_.completionSignal != nullptr);
+    waitAtLeast<mscclpp::scopeSystem>(connection_.completionSignal, 1);
+    *connection_.completionSignal = 0;
   }
 
   // 1-dst RDMA receiver poll/wait.
@@ -135,7 +152,7 @@ class Gateway {
     const int nQps = transport_.portChannelCtx_->numQpsPerPeer;
     const int chunkIdx = tokenIdx / nTokensPerChunk_;
     const int chanId = chunkIdx % nQps;
-    return pollAtLeast<mscclpp::scopeSystem>(qpSignals_ + chanId, chunkIdx / nQps + 1);
+    return pollAtLeast<mscclpp::scopeSystem>(connection_.qpSignals + chanId, chunkIdx / nQps + 1);
   }
 
   template <Scope Mode = Scope::Thread>
@@ -162,9 +179,10 @@ class Gateway {
   // Warp-cooperative operations (Scope::Warp, 32 convergent lanes)
   // ---------------------------------------------------------------------------
 
-  // Multi-dst intra-domain forward: all 32 lanes pass the same (tokenIdx, tokenStride, nTokens) and per-warp workspace;
-  // lane 0 waits for incoming RDMA chunks and TMA-loads each token, lanes resolve destinations during bulkLoad, unique
-  // intra-domain leaders TMA-store payload (and optional AuxBytes), and overlapFn runs while bulkStore is in flight.
+  // Multi-dst intra-domain forward of this connection's incoming tokens: all 32 lanes pass the same (tokenIdx,
+  // tokenStride, nTokens) and per-warp workspace; lane 0 waits for incoming RDMA chunks and TMA-loads each token, lanes
+  // resolve destinations during bulkLoad via resolveRoute(idx, landing), unique intra-domain leaders TMA-store payload
+  // (and optional AuxBytes), and overlapFn(idx, route, leaderMask) runs while bulkStore is in flight.
   template <Scope Mode, size_t PrimaryBytes, size_t AuxBytes = 0, typename ResolveRouteFn, typename OverlapFn>
   MSCCLPP_DEVICE_INLINE void forward(int tokenIdx, int tokenStride, int nTokens,
                                      WarpForwardWorkspace<PrimaryBytes, AuxBytes>& workspace, void* dstBuffer,
@@ -184,7 +202,7 @@ class Gateway {
       if (laneIdx == 0) wait(idx);
       __syncwarp();
 
-      auto* landing = static_cast<uint8_t*>(recvBuffer_) + static_cast<size_t>(idx) * tokenBytes_;
+      auto* landing = static_cast<uint8_t*>(connection_.recvBuffer) + static_cast<size_t>(idx) * tokenBytes_;
       if (laneIdx == 0) {
         workspace.barrier.arriveAndExpect(LoadBytes);
         mscclpp::bulkLoad(workspace.staged, landing, LoadBytes, workspace.barrier);
@@ -222,8 +240,9 @@ class Gateway {
     if (laneIdx == 0) workspace.barrier.invalidate();
   }
 
-  // Intra-domain completion signal: the last forwarder resets incoming QP counters, marks local forwarding complete,
-  // and notifies intra-domain receivers across warp lanes.
+  // Intra-domain completion signal of this connection: the last of the connection's nForwarders forwarder warps resets
+  // the connection's incoming QP counters, marks its local forwarding complete, and notifies intra-domain receivers
+  // across warp lanes that the rail peer's tokens have landed.
   template <Scope Mode>
   MSCCLPP_DEVICE_INLINE void signalIntraDomain(int* nCompletedForwarders, int nForwarders, uint32_t* peerReadyFlags,
                                                uint32_t flag) const {
@@ -234,13 +253,15 @@ class Gateway {
     const int laneIdx = getLaneId();
     const int nRanks = transport_.numRanks_;
     const int nQps = transport_.portChannelCtx_->numQpsPerPeer;
+    // Order every lane's forwarding writes before lane 0's release increment.
+    __syncwarp();
     bool isLast = false;
     if (laneIdx == 0) {
       const int nCompleted =
           mscclpp::atomicFetchAdd<int, mscclpp::scopeDevice>(nCompletedForwarders, 1, mscclpp::memoryOrderAcqRel);
       isLast = nCompleted == nForwarders - 1;
       if (isLast) {
-        for (int chanId = 0; chanId < nQps; ++chanId) qpSignals_[chanId] = 0;
+        for (int chanId = 0; chanId < nQps; ++chanId) connection_.qpSignals[chanId] = 0;
         mscclpp::atomicStore<int, mscclpp::scopeDevice>(forwardComplete_, 1, mscclpp::memoryOrderRelease);
       }
     }
@@ -250,7 +271,8 @@ class Gateway {
       for (int peerIdx = laneIdx; peerIdx < nRanks; peerIdx += WARP_SIZE) {
         if (transport_.isIntraDomainPeer(peerIdx)) {
           auto* target = static_cast<uint32_t*>(transport_.mappedBuffer(peerReadyFlags, peerIdx));
-          mscclpp::atomicStore<uint32_t, mscclpp::scopeSystem>(target + peerRank_, flag, mscclpp::memoryOrderRelease);
+          mscclpp::atomicStore<uint32_t, mscclpp::scopeSystem>(target + connection_.peerRank, flag,
+                                                               mscclpp::memoryOrderRelease);
         }
       }
     }
@@ -269,7 +291,7 @@ class Gateway {
     resetSendSignals(maxTokens, tid, nThreads);
   }
 
-  // Copy payload into sendBuffer_ slot and enqueue it for RDMA chunk transmission.
+  // Copy payload into this connection's send-buffer slot and enqueue it for RDMA chunk transmission.
   template <Scope Mode, size_t PayloadBytes, typename SyncFn>
   MSCCLPP_DEVICE_INLINE void enqueue(int tokenIdx, const void* staged, int tid, int nThreads,
                                      SyncFn&& threadBarrierFn) const {
@@ -278,7 +300,7 @@ class Gateway {
     if (tokenIdx < 0) return;
     EP_DEVICE_ASSERT(nThreads > 0 && tid >= 0 && tid < nThreads);
     EP_DEVICE_ASSERT(PayloadBytes <= tokenBytes_);
-    auto* sendToken = static_cast<uint8_t*>(sendBuffer_) + static_cast<size_t>(tokenIdx) * tokenBytes_;
+    auto* sendToken = static_cast<uint8_t*>(connection_.sendBuffer) + static_cast<size_t>(tokenIdx) * tokenBytes_;
     for (int vectorIdx = tid; vectorIdx < static_cast<int>(PayloadBytes / sizeof(mscclpp::u32x4));
          vectorIdx += nThreads) {
       reinterpret_cast<mscclpp::u32x4*>(sendToken)[vectorIdx] =
@@ -288,8 +310,9 @@ class Gateway {
     if (tid == 0) ready(tokenIdx);
   }
 
-  // Cooperative reduction into sendBuffer_: all nThreads threads pass the same (tokenIdx, tokenStride, nTokens),
-  // wave-pace intra-domain TMA loads across chunks, synchronize via threadBarrierFn, and publish ready chunks.
+  // Cooperative reduction into this connection's send buffer: all nThreads threads pass the same (tokenIdx,
+  // tokenStride, nTokens), wave-pace intra-domain TMA loads across chunks, synchronize via threadBarrierFn, and publish
+  // ready chunks. reduceTokenFn(dst, idx, markLoadReady) reduces token idx into its send-buffer slot dst.
   template <Scope Mode, typename SyncFn, typename ReduceTokenFn>
   MSCCLPP_DEVICE_INLINE void reduce(int tokenIdx, int tokenStride, int nTokens, int tid, int nThreads,
                                     SyncFn&& threadBarrierFn, ReduceTokenFn&& reduceTokenFn) const {
@@ -305,12 +328,13 @@ class Gateway {
     const int nGroupsPerBlock = static_cast<int>(blockDim.x) / nThreads;
     const int nWorkerBlocks = max(1, tokenStride / nGroupsPerBlock);
     const int loadWindowChunks = max(1, nWorkerBlocks / nTokensPerChunk_);
-    auto* sendBase = static_cast<uint8_t*>(sendBuffer_);
+    auto* sendBase = static_cast<uint8_t*>(connection_.sendBuffer);
     for (int idx = tokenIdx; idx < nTokens; idx += tokenStride) {
       const int chunkIdx = idx / nTokensPerChunk_;
       if (chunkIdx > 0) {
         if (tid == 0) {
-          // Launch chunk 0 uncontested to kick off RDMA immediately, then pace by one 1-CTA-per-SM grid wave.
+          // Launch chunk 0 uncontested to kick off RDMA immediately, then keep about tokenStride / nGroupsPerBlock
+          // tokens (this connection's share of one 1-CTA-per-SM grid wave) of loads in flight.
           const int prevLoadChunk = max(0, chunkIdx - loadWindowChunks);
           waitAtLeast<mscclpp::scopeDevice>(chunkLoadReadySignals_ + prevLoadChunk, nTokensPerChunk_);
         }
@@ -335,9 +359,11 @@ class Gateway {
   }
 
  private:
+  MSCCLPP_DEVICE_INLINE int wqeSlot(int chanId) const { return wqeSlotBase_ + chanId; }
+
   MSCCLPP_DEVICE_INLINE PortChannelDeviceHandle& getChannel(int chanId) {
     if (cachedChanId_ != chanId) {
-      cachedChannel_ = transport_.portChannelCtx_->channel(peerRank_, chanId);
+      cachedChannel_ = transport_.portChannelCtx_->channel(connection_.peerRank, chanId);
       cachedChanId_ = chanId;
     }
     return cachedChannel_;
@@ -346,7 +372,7 @@ class Gateway {
   MSCCLPP_DEVICE_INLINE void resetRecvSignals(int tid, int nThreads) const {
     const int nQps = transport_.portChannelCtx_->numQpsPerPeer;
     for (int chanId = tid; chanId < nQps; chanId += nThreads) {
-      qpSignals_[chanId] = 0;
+      connection_.qpSignals[chanId] = 0;
     }
   }
 
@@ -365,16 +391,16 @@ class Gateway {
   MSCCLPP_DEVICE_INLINE void ready(int tokenIdx) const { ready(chunkReadySignals_, tokenIdx); }
 
   const TransportView& transport_;
-  int peerRank_;
+  Connection connection_;
   int nTokensPerChunk_;
   size_t tokenBytes_;
-  void* sendBuffer_;
-  void* recvBuffer_;
-  uint64_t* qpSignals_;
   int* chunkReadySignals_;
-  uint64_t* completionSignal_;
   int* chunkLoadReadySignals_;
   int* forwardComplete_;
+  // First per-block BlueFlame WQE slot of this connection, computed at construction so posts do not reload the QP
+  // count. Connection connIdx owns slots [connIdx * nQps, (connIdx + 1) * nQps), which stay below
+  // HierarchicalMaxWqeSlots so every connection's QPs keep BlueFlame.
+  int wqeSlotBase_;
   PortChannelDeviceHandle cachedChannel_{};
   int cachedChanId_ = -1;
 };
