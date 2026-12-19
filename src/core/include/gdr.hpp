@@ -20,6 +20,13 @@ enum class GdrStatus {
   KernelTooOld,   // gdrdrv kernel module is older than the required minimum
 };
 
+enum class GdrMappingType {
+  None,     // Not mapped
+  Wc,       // PCIe BAR1 write-combining mapping
+  Caching,  // Coherent CPU-cacheable mapping (e.g. NVLink-C2C)
+  Device,   // PCIe BAR1 device-memory mapping
+};
+
 /// Return the detailed status of the global GDRCopy context.
 GdrStatus gdrStatus();
 
@@ -30,7 +37,9 @@ bool gdrEnabled();
 std::string gdrStatusMessage();
 
 /// RAII wrapper for a GDRCopy BAR1 mapping of a GPU address.
-/// When GDRCopy is not available, all operations are no-ops and valid() returns false.
+/// When built without MSCCLPP_USE_GDRCOPY, this class is a no-op stub and valid() returns false.
+/// When built with MSCCLPP_USE_GDRCOPY, callers should check gdrEnabled() before constructing;
+/// GdrMap throws Error(InvalidUsage) if GDRCopy is not enabled at runtime or if gpuMem is null.
 class GdrMap {
  public:
   /// Pin and map a GPU address for direct host-side access.
@@ -47,6 +56,9 @@ class GdrMap {
 
   /// Return the BAR1-mapped host pointer to the GPU location.
   uint64_t* hostPtr() const;
+
+  /// Return the underlying GDRCopy CPU mapping type.
+  GdrMappingType mappingType() const;
 
   /// Copy data from host memory to the mapped GPU location.
   void copyTo(const void* src, size_t size);
