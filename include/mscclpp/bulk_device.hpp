@@ -81,27 +81,31 @@ struct BulkBarrier {
   /// thread. Use this to initialize several barriers under a single fence; otherwise use init().
   /// @param arriveCount Number of arrivals that complete a phase.
   MSCCLPP_DEVICE_INLINE void relaxedInit(uint32_t arriveCount = 1) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(addr()), "r"(arriveCount));
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(addr()), "r"(arriveCount) : "memory");
   }
 
   /// Invalidate the barrier, releasing the underlying hardware state. Called by a single thread
   /// before the shared memory holding this barrier is reused for another purpose.
-  MSCCLPP_DEVICE_INLINE void invalidate() { asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(addr())); }
+  MSCCLPP_DEVICE_INLINE void invalidate() {
+    asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(addr()) : "memory");
+  }
 
   /// Add to the bytes the current phase waits for, without arriving.
   /// @param bytes Bytes expected to arrive.
   MSCCLPP_DEVICE_INLINE void expect(uint32_t bytes) {
-    asm volatile("mbarrier.expect_tx.shared::cta.b64 [%0], %1;" ::"r"(addr()), "r"(bytes));
+    asm volatile("mbarrier.expect_tx.shared::cta.b64 [%0], %1;" ::"r"(addr()), "r"(bytes) : "memory");
   }
 
   /// Signal one arrival on the current phase.
-  MSCCLPP_DEVICE_INLINE void arrive() { asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(addr())); }
+  MSCCLPP_DEVICE_INLINE void arrive() {
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(addr()) : "memory");
+  }
 
   /// Signal one arrival and add to the bytes the current phase waits for. Equivalent to expect()
   /// followed by arrive(), issued as a single instruction.
   /// @param bytes Bytes expected to arrive.
   MSCCLPP_DEVICE_INLINE void arriveAndExpect(uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(addr()), "r"(bytes));
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(addr()), "r"(bytes) : "memory");
   }
 
   /// Check whether the given phase has completed, without blocking or advancing the phase.
@@ -111,7 +115,8 @@ struct BulkBarrier {
     uint32_t done;
     asm volatile("{.reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p;}"
                  : "=r"(done)
-                 : "r"(addr()), "r"(phase & 1u));
+                 : "r"(addr()), "r"(phase & 1u)
+                 : "memory");
     return done != 0;
   }
 
