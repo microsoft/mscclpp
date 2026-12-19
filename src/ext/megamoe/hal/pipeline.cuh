@@ -98,7 +98,29 @@ MSCCLPP_DEVICE_INLINE void stageArriveCta(const uint64_t* bar) {
 
 MSCCLPP_DEVICE_INLINE void stageArriveLeader(const uint64_t* bar) {
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-  scal::cuda::sm100::mbar_arrive_leader_cta2(addr);
+  scal::cuda::sm100::mbar_arrive_relaxed_cluster_leader_cta2(addr);
+}
+
+template <int ClusterSize>
+MSCCLPP_DEVICE_INLINE void stageWaitRelaxed(const uint64_t* bar, uint32_t phase) {
+  if constexpr (ClusterSize == 1) {
+    stageWait(bar, phase);
+  } else {
+    static_assert(ClusterSize == 2);
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
+    scal::cuda::sm100::mbar_wait_parity_relaxed_cluster(addr, phase);
+  }
+}
+
+template <int ClusterSize>
+MSCCLPP_DEVICE_INLINE bool stageTryWaitRelaxed(const uint64_t* bar, uint32_t phase) {
+  if constexpr (ClusterSize == 1) {
+    return stageTryWait(bar, phase);
+  } else {
+    static_assert(ClusterSize == 2);
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
+    return scal::cuda::sm100::mbar_try_wait_parity_relaxed_cluster(addr, phase);
+  }
 }
 
 // The forwarding lane waits for the local readers; it is not itself a local arrival.
@@ -203,7 +225,7 @@ struct AccumulatorPipeline {
 
   MSCCLPP_DEVICE_INLINE void producerAcquire(PipelineState state) {
     stageCheckRole(params_.role, ThreadCategory::Producer);
-    stageWait(&empty_[state.index()], state.phase());
+    stageWaitRelaxed<ClusterSize>(&empty_[state.index()], state.phase());
     scal::cuda::sm100::umma_fence_after_sync();
   }
 
@@ -221,7 +243,7 @@ struct AccumulatorPipeline {
 
   MSCCLPP_DEVICE_INLINE void consumerWait(PipelineState state) {
     stageCheckRole(params_.role, ThreadCategory::Consumer);
-    stageWait(&full_[state.index()], state.phase());
+    stageWaitRelaxed<ClusterSize>(&full_[state.index()], state.phase());
     scal::cuda::sm100::umma_fence_after_sync();
   }
 
@@ -427,7 +449,7 @@ struct W8TransformPipeline {
 
   MSCCLPP_DEVICE_INLINE void producerAcquire(PipelineState s) {
     stageCheckRole(role_, Role::Producer);
-    stageWait(&empty_[s.index()], s.phase());
+    stageWaitRelaxed<2>(&empty_[s.index()], s.phase());
     scal::cuda::sm100::umma_fence_after_sync();
   }
 
@@ -446,13 +468,13 @@ struct W8TransformPipeline {
   MSCCLPP_DEVICE_INLINE StageReady consumerTryWait(PipelineState s, uint32_t skip) {
     stageCheckRole(role_, Role::Consumer);
     if (skip) return StageReady::WaitDone;
-    return static_cast<StageReady>(stageTryWait(&full_[s.index()], s.phase()));
+    return static_cast<StageReady>(stageTryWaitRelaxed<2>(&full_[s.index()], s.phase()));
   }
 
   MSCCLPP_DEVICE_INLINE void consumerWait(PipelineState s, StageReady ready) {
     stageCheckRole(role_, Role::Consumer);
     if (ready == StageReady::WaitAgain) {
-      stageWait(&full_[s.index()], s.phase());
+      stageWaitRelaxed<2>(&full_[s.index()], s.phase());
     }
     scal::cuda::sm100::umma_fence_after_sync();
   }

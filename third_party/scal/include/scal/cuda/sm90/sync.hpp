@@ -199,6 +199,23 @@ __device__ __forceinline__ bool mbar_try_wait_parity_cta(uint32_t mbar_smem_addr
   return ready != 0u;
 }
 
+// Non-blocking parity try-wait with relaxed cluster scope (for pipelines ordered via tcgen05 fences).
+__device__ __forceinline__ bool mbar_try_wait_parity_relaxed_cluster(uint32_t mbar_smem_addr, uint32_t phase) {
+  SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
+  SCAL_EXPECT((phase & ~1u) == 0u);
+  uint32_t ready;
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 p, [%1], %2;\n\t"
+      "selp.b32 %0, 1, 0, p;\n\t"
+      "}"
+      : "=r"(ready)
+      : "r"(mbar_smem_addr), "r"(phase)
+      : "memory");
+  return ready != 0u;
+}
+
 // Non-blocking parity test-wait without sleeping/yielding.
 __device__ __forceinline__ bool mbar_test_wait_parity_cta(uint32_t mbar_smem_addr, uint32_t phase, uint32_t pred = 1u) {
   SCAL_EXPECT(pred == 0u || ((mbar_smem_addr & 7u) == 0u && (phase & ~1u) == 0u));
@@ -245,6 +262,22 @@ __device__ __forceinline__ void mbar_wait_parity_acquire_cluster(uint32_t mbar_s
       ".reg .pred p;\n\t"
       "LAB_WAIT:\n\t"
       "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, %2;\n\t"
+      "@!p bra LAB_WAIT;\n\t"
+      "}" ::"r"(mbar_smem_addr),
+      "r"(phase), "r"(kTimeoutNs)
+      : "memory");
+}
+
+// Wait on the local mbarrier with relaxed cluster scope (for pipelines ordered via tcgen05 fences).
+__device__ __forceinline__ void mbar_wait_parity_relaxed_cluster(uint32_t mbar_smem_addr, uint32_t phase) {
+  SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
+  SCAL_EXPECT((phase & ~1u) == 0u);
+  constexpr uint32_t kTimeoutNs = 0x989680u;  // 10,000,000 ns suspend hint
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "LAB_WAIT:\n\t"
+      "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 p, [%0], %1, %2;\n\t"
       "@!p bra LAB_WAIT;\n\t"
       "}" ::"r"(mbar_smem_addr),
       "r"(phase), "r"(kTimeoutNs)

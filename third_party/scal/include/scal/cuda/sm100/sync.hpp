@@ -54,8 +54,10 @@ using sm90::mbar_init_cta;
 using sm90::mbar_inval_cta;
 using sm90::mbar_test_wait_parity_cta;
 using sm90::mbar_try_wait_parity_cta;
+using sm90::mbar_try_wait_parity_relaxed_cluster;
 using sm90::mbar_wait_parity_acquire_cluster;
 using sm90::mbar_wait_parity_cta;
+using sm90::mbar_wait_parity_relaxed_cluster;
 using sm90::reg_dec_wg;
 using sm90::reg_inc_wg;
 using sm90::warp_elect;
@@ -96,13 +98,12 @@ __device__ __forceinline__ float warp_reduce_min_f32(float val, uint32_t mask = 
   return out;
 }
 
-// Fast arrival to CTA 0 in a 2-CTA cluster without mapa: bit 24 encodes CTA rank parity, so & 0xfeffffffu maps CTA 1
-// to CTA 0.
-__device__ __forceinline__ void mbar_arrive_leader_cta2(uint32_t mbar_smem_addr) {
+// Fast relaxed cluster arrival to CTA 0 in a 2-CTA cluster without mapa: clearing bit 24 maps CTA 1 to CTA 0.
+__device__ __forceinline__ void mbar_arrive_relaxed_cluster_leader_cta2(uint32_t mbar_smem_addr) {
   SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
   const uint32_t leader_addr = mbar_smem_addr & 0xfeffffffu;
   SCAL_PERTURB_POINT();
-  asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" ::"r"(leader_addr) : "memory");
+  asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];" ::"r"(leader_addr) : "memory");
 }
 
 // Fast expect-tx arrival to CTA 0 in a 2-CTA cluster without mapa (clears bit 24) with explicit release ordering.
