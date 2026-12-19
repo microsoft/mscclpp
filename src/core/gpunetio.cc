@@ -26,6 +26,8 @@
       THROW(NET, Error, ErrorCode::SystemError, "DOCA GPUNetIO call failed: ", #expr, " (", status__, ")"); \
     }                                                                                                       \
   } while (0)
+#elif defined(MSCCLPP_GPUNETIO_SDK)
+#include <doca_gpunetio_verbs_def.h>
 #endif  // defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
 
 namespace mscclpp {
@@ -254,6 +256,40 @@ detail::GpuNetIoImmediateDeviceHandle GpuNetIoConnection::getImmediateBackendInf
   std::lock_guard<std::mutex> lock(immediateRegistryMutex_);
   const int gpuId = localEndpoint_.device().id;
   CudaDeviceGuard guard(gpuId);
+  if (handle.qp != nullptr) {
+    doca_gpu_dev_verbs_qp devQp{};
+    MSCCLPP_CUDATHROW(cudaMemcpy(&devQp, handle.qp, sizeof(devQp), cudaMemcpyDeviceToHost));
+    handle.qpSqDb = devQp.sq_db;
+    handle.qpSqDbrec = reinterpret_cast<uint32_t*>(devQp.sq_dbrec);
+    handle.qpSqWqeDaddr = devQp.sq_wqe_daddr;
+    handle.qpRqCqeDaddr = devQp.cq_rq.cqe_daddr;
+    handle.qpSqCqeDaddr = devQp.cq_sq.cqe_daddr;
+    handle.qpSqNumShift8Be = devQp.sq_num_shift8_be;
+    handle.qpSqNumShift8Be2ds = devQp.sq_num_shift8_be_2ds;
+    handle.qpSqNumShift8Be3ds = devQp.sq_num_shift8_be_3ds;
+    handle.qpSqNumShift8Be4ds = devQp.sq_num_shift8_be_4ds;
+    handle.qpSqCqeNum = devQp.cq_sq.cqe_num;
+    handle.qpSqCqeMask = devQp.cq_sq.cqe_mask;
+    handle.qpRqCqeNum = devQp.cq_rq.cqe_num;
+    handle.qpRqCqeMask = devQp.cq_rq.cqe_mask;
+    handle.qpRqWqeNum = devQp.rq_wqe_num;
+    handle.qpSqWqeNum = devQp.sq_wqe_num;
+    handle.qpSqWqeMask = devQp.sq_wqe_mask;
+  }
+  if (handle.consistencyQp != nullptr) {
+    doca_gpu_dev_verbs_qp devCqp{};
+    MSCCLPP_CUDATHROW(cudaMemcpy(&devCqp, handle.consistencyQp, sizeof(devCqp), cudaMemcpyDeviceToHost));
+    handle.cqpSqDb = devCqp.sq_db;
+    handle.cqpSqDbrec = reinterpret_cast<uint32_t*>(devCqp.sq_dbrec);
+    handle.cqpSqWqeDaddr = devCqp.sq_wqe_daddr;
+    handle.cqpSqCqeDaddr = devCqp.cq_sq.cqe_daddr;
+    handle.cqpSqNumShift8Be = devCqp.sq_num_shift8_be;
+    handle.cqpSqNumShift8Be2ds = devCqp.sq_num_shift8_be_2ds;
+    handle.cqpSqCqeNum = devCqp.cq_sq.cqe_num;
+    handle.cqpSqCqeMask = devCqp.cq_sq.cqe_mask;
+    handle.cqpSqWqeNum = devCqp.sq_wqe_num;
+    handle.cqpSqWqeMask = devCqp.sq_wqe_mask;
+  }
   auto provider = std::static_pointer_cast<IbProvider>(getImpl(*context_).getRdmaProvider(transport_));
   auto memories = provider->immediateMemorySnapshot(gpuId);
   if (memories.empty() || memories.size() > 4096) {
