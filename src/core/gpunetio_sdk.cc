@@ -112,7 +112,7 @@ std::shared_ptr<SharedConsistencyQp> getOrCreateSharedConsistencyQp(ibv_pd* pd, 
   shared->gpuId = gpuId;
   shared->state = detail::gpuCallocShared<detail::ImmediateConsistencyState>();
   sdkCall([&] {
-    shared->sdkQp = std::make_unique<detail::SdkQueuePair>(pd, gpuId, port, gidIndex);
+    shared->sdkQp = std::make_unique<detail::SdkQueuePair>(pd, gpuId, port, gidIndex, /*depth=*/256);
     shared->deviceQp = shared->sdkQp->connect(shared->sdkQp->peer()).qp;
   });
   cache[key] = shared;
@@ -127,7 +127,7 @@ GpuNetIoDevice& IbCtx::gpuNetIoDevice() {
   THROW(NET, Error, ErrorCode::InvalidUsage, "OSS GPUNetIO device handles are unavailable in the SDK-provider build");
 }
 
-GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
+GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex, bool implicitReceiveVisibility)
     : gpuId_(gpuId), gidIndex_(gidIndex < 0 ? 0 : gidIndex) {
   if (!ibCtx.isDataDirect() || !ibCtx.isMlx5()) {
     THROW(NET, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires an mlx5 Data Direct protection domain");
@@ -139,7 +139,10 @@ GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
   if (major < 9) THROW(NET, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic BlueFlame requires Hopper or newer");
   CudaDeviceGuard guard(gpuId_);
   std::unique_ptr<detail::SdkQueuePair> sdkQp;
-  sdkCall([&] { sdkQp = std::make_unique<detail::SdkQueuePair>(ibCtx.getPd(), gpuId_, port_, gidIndex_); });
+  sdkCall([&] {
+    sdkQp = std::make_unique<detail::SdkQueuePair>(ibCtx.getPd(), gpuId_, port_, gidIndex_,
+                                                   detail::SdkQueuePair::kDefaultDepth, implicitReceiveVisibility);
+  });
   auto sharedConsistency = getOrCreateSharedConsistencyQp(ibCtx.getPd(), gpuId_, port_, gidIndex_);
   sdkQp_ = std::move(sdkQp);
   consistencyQp_ = sharedConsistency->deviceQp;

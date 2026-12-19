@@ -15,13 +15,19 @@
 #include <doca_verbs_bridge.h>
 #include <doca_verbs_mp.h>
 #include <infiniband/mlx5dv.h>
+#include <linux/mempolicy.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -86,6 +92,68 @@ size_t pageSize() {
   return static_cast<size_t>(page);
 }
 
+constexpr size_t kNumaMaskWords = 16;
+constexpr size_t kNumaBitsPerWord = sizeof(unsigned long) * 8;
+constexpr unsigned long kNumaMaxNodes = kNumaMaskWords * kNumaBitsPerWord;
+
+int readPciNumaNode(const char* pciBusId) noexcept {
+  if (!pciBusId || pciBusId[0] == '\0') return -1;
+  try {
+    std::string normalized(pciBusId);
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::ifstream file("/sys/bus/pci/devices/" + normalized + "/numa_node");
+    int node = -1;
+    if (!file || !(file >> node) || node < 0) return -1;
+    return node;
+  } catch (...) {
+    return -1;
+  }
+}
+
+class ScopedNumaMemPolicy {
+ public:
+  explicit ScopedNumaMemPolicy(int numaNode) noexcept {
+    if (numaNode < 0 || static_cast<unsigned long>(numaNode) >= kNumaMaxNodes - 1) return;
+    if (syscall(SYS_get_mempolicy, &prevMode_, prevMask_.data(), kNumaMaxNodes, nullptr, 0UL) != 0) {
+      warnNoexcept("get_mempolicy failed (errno=", errno, "); skipping NUMA binding for CQ allocation");
+      return;
+    }
+    std::array<unsigned long, kNumaMaskWords> targetMask{};
+    targetMask[static_cast<size_t>(numaNode) / kNumaBitsPerWord] =
+        1UL << (static_cast<size_t>(numaNode) % kNumaBitsPerWord);
+    if (syscall(SYS_set_mempolicy, MPOL_PREFERRED, targetMask.data(), kNumaMaxNodes) != 0) {
+      warnNoexcept("set_mempolicy(MPOL_PREFERRED, node=", numaNode, ") failed (errno=", errno,
+                   "); falling back to default NUMA placement");
+      return;
+    }
+    active_ = true;
+  }
+
+  ~ScopedNumaMemPolicy() noexcept {
+    if (!active_) return;
+#ifdef MPOL_MODE_FLAGS
+    const int baseMode = prevMode_ & ~MPOL_MODE_FLAGS;
+#else
+    const int baseMode = prevMode_;
+#endif
+    const bool emptyMaskPolicy = (baseMode == MPOL_DEFAULT || baseMode == MPOL_LOCAL);
+    const unsigned long* maskPtr = emptyMaskPolicy ? nullptr : prevMask_.data();
+    const unsigned long maxNode = emptyMaskPolicy ? 0UL : kNumaMaxNodes;
+    if (syscall(SYS_set_mempolicy, prevMode_, maskPtr, maxNode) != 0) {
+      warnNoexcept("set_mempolicy restore failed (mode=", prevMode_, ", errno=", errno, ")");
+    }
+  }
+
+  ScopedNumaMemPolicy(const ScopedNumaMemPolicy&) = delete;
+  ScopedNumaMemPolicy& operator=(const ScopedNumaMemPolicy&) = delete;
+
+ private:
+  int prevMode_ = MPOL_DEFAULT;
+  std::array<unsigned long, kNumaMaskWords> prevMask_{};
+  bool active_ = false;
+};
+
 struct NonBlockingStream {
   cudaStream_t stream = nullptr;
   NonBlockingStream() { checkCuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate"); }
@@ -99,17 +167,30 @@ struct NonBlockingStream {
 struct Region {
   doca_gpu* gpu = nullptr;
   Resource<void> memory{"doca_gpu_mem_free", [this](void* ptr) { return doca_gpu_mem_free(gpu, ptr); }};
+  void* cpuMemory = nullptr;
   Resource<doca_umem> umem{"doca_umem_destroy", doca_umem_destroy};
 
-  void allocate(doca_gpu* owner, doca_dev* device, size_t bytes, cudaStream_t stream) {
+  void allocate(doca_gpu* owner, doca_dev* device, size_t bytes, cudaStream_t stream,
+                doca_gpu_mem_type memType = DOCA_GPU_MEM_TYPE_GPU, int numaNode = -1) {
     gpu = owner;
     const size_t page = pageSize();
     const size_t size = ((bytes + page - 1) / page) * page;
-    check(doca_gpu_mem_alloc(gpu, size, page, DOCA_GPU_MEM_TYPE_GPU, memory.out(), nullptr), "doca_gpu_mem_alloc");
-    checkCuda(cudaMemsetAsync(memory.get(), 0, size, stream), "cudaMemsetAsync(queue)");
-    checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(queue)");
-    check(doca_umem_gpu_create(gpu, device, memory.get(), size, DOCA_ACCESS_FLAG_LOCAL_READ_WRITE, umem.out()),
-          "doca_umem_gpu_create");
+    if (memType == DOCA_GPU_MEM_TYPE_CPU_GPU) {
+      {
+        ScopedNumaMemPolicy numaGuard(numaNode);
+        check(doca_gpu_mem_alloc(gpu, size, page, DOCA_GPU_MEM_TYPE_CPU_GPU, memory.out(), &cpuMemory),
+              "doca_gpu_mem_alloc");
+        std::memset(cpuMemory, 0, size);
+      }
+      check(doca_umem_create(device, cpuMemory, size, DOCA_ACCESS_FLAG_LOCAL_READ_WRITE, umem.out()),
+            "doca_umem_create");
+    } else {
+      check(doca_gpu_mem_alloc(gpu, size, page, memType, memory.out(), nullptr), "doca_gpu_mem_alloc");
+      checkCuda(cudaMemsetAsync(memory.get(), 0, size, stream), "cudaMemsetAsync(queue)");
+      checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(queue)");
+      check(doca_umem_gpu_create(gpu, device, memory.get(), size, DOCA_ACCESS_FLAG_LOCAL_READ_WRITE, umem.out()),
+            "doca_umem_gpu_create");
+    }
   }
 };
 
@@ -133,7 +214,8 @@ doca_mtu_size mtuFromBytes(uint32_t bytes) {
 }  // namespace
 
 struct SdkQueuePair::Impl {
-  static constexpr uint32_t depth = 1024;
+  uint32_t depth = kDefaultDepth;
+  bool recvCqInGpuMem = false;
   int port = 0;
   int gidIndex = 0;
   bool connectAttempted = false;
@@ -157,23 +239,31 @@ struct SdkQueuePair::Impl {
                                        }};
   doca_gpu_dev_verbs_qp* gpuQp = nullptr;
 
-  void createCq(Region& ring, Resource<doca_verbs_cq>& cq, cudaStream_t stream) {
+  void createCq(Region& ring, Resource<doca_verbs_cq>& cq, cudaStream_t stream, doca_gpu_mem_type memType,
+                uint8_t allowOverrun, int numaNode) {
     const size_t bytes = depth * sizeof(mlx5_cqe64);
-    ring.allocate(gpu.get(), device.get(), bytes + 2 * sizeof(uint32_t), stream);
-    std::vector<mlx5_cqe64> initial(depth);
-    for (auto& entry : initial) {
-      entry.op_own = (MLX5_CQE_INVALID << DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT) | MLX5_CQE_OWNER_MASK;
+    ring.allocate(gpu.get(), device.get(), bytes + 2 * sizeof(uint32_t), stream, memType, numaNode);
+    if (ring.cpuMemory != nullptr) {
+      auto* entries = static_cast<mlx5_cqe64*>(ring.cpuMemory);
+      for (uint32_t i = 0; i < depth; ++i) {
+        entries[i].op_own = (MLX5_CQE_INVALID << DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT) | MLX5_CQE_OWNER_MASK;
+      }
+    } else {
+      std::vector<mlx5_cqe64> initial(depth);
+      for (auto& entry : initial) {
+        entry.op_own = (MLX5_CQE_INVALID << DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT) | MLX5_CQE_OWNER_MASK;
+      }
+      checkCuda(cudaMemcpyAsync(ring.memory.get(), initial.data(), bytes, cudaMemcpyHostToDevice, stream),
+                "initialize CQ");
+      checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(CQ)");
     }
-    checkCuda(cudaMemcpyAsync(ring.memory.get(), initial.data(), bytes, cudaMemcpyHostToDevice, stream),
-              "initialize CQ");
-    checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(CQ)");
     Resource<doca_verbs_cq_attr> attr{"doca_verbs_cq_attr_destroy", doca_verbs_cq_attr_destroy};
     check(doca_verbs_cq_attr_create(attr.out()), "doca_verbs_cq_attr_create");
     check(doca_verbs_cq_attr_set_external_datapath_en(attr.get(), 1), "CQ external datapath");
     check(doca_verbs_cq_attr_set_external_umem(attr.get(), ring.umem.get(), 0), "CQ UMEM");
     check(doca_verbs_cq_attr_set_external_uar(attr.get(), uar.get()), "CQ UAR");
     check(doca_verbs_cq_attr_set_cq_size(attr.get(), depth), "CQ depth");
-    check(doca_verbs_cq_attr_set_cq_overrun(attr.get(), 0), "CQ reject overrun");
+    check(doca_verbs_cq_attr_set_cq_overrun(attr.get(), allowOverrun), "CQ overrun");
     check(doca_verbs_cq_create(context.get(), attr.get(), cq.out()), "doca_verbs_cq_create");
   }
 
@@ -217,11 +307,17 @@ struct SdkQueuePair::Impl {
     if (gpuId >= 0 && gpuId != currentDevice)
       throw std::invalid_argument("SDK queue pair GPU does not match current GPU");
     checkCuda(cudaDeviceGetPCIBusId(pci, sizeof(pci), currentDevice), "cudaDeviceGetPCIBusId");
+    const int gpuNumaNode = readPciNumaNode(pci);
     check(doca_gpu_create(pci, gpu.out()), "doca_gpu_create");
     check(doca_uar_create(device.get(), DOCA_UAR_ALLOCATION_TYPE_BLUEFLAME, uar.out()), "doca_uar_create");
+    int coherentCpuGpu = 0;
+    checkCuda(cudaDeviceGetAttribute(&coherentCpuGpu, cudaDevAttrPageableMemoryAccessUsesHostPageTables, currentDevice),
+              "cudaDeviceGetAttribute(coherentCpuGpu)");
+    const doca_gpu_mem_type cqMemType = coherentCpuGpu ? DOCA_GPU_MEM_TYPE_CPU_GPU : DOCA_GPU_MEM_TYPE_GPU;
+    const doca_gpu_mem_type recvCqMemType = recvCqInGpuMem ? DOCA_GPU_MEM_TYPE_GPU : cqMemType;
     NonBlockingStream initStream;
-    createCq(sendRing, sendCq, initStream.stream);
-    createCq(recvRing, recvCq, initStream.stream);
+    createCq(sendRing, sendCq, initStream.stream, cqMemType, /*allowOverrun=*/1, gpuNumaNode);
+    createCq(recvRing, recvCq, initStream.stream, recvCqMemType, /*allowOverrun=*/0, gpuNumaNode);
     qpRing.allocate(gpu.get(), device.get(), depth * (sizeof(mlx5_wqe_data_seg) + sizeof(doca_gpu_dev_verbs_wqe)),
                     initStream.stream);
     qpDbr.allocate(gpu.get(), device.get(), 2 * sizeof(uint32_t), initStream.stream);
@@ -250,10 +346,14 @@ struct SdkQueuePair::Impl {
   }
 };
 
-SdkQueuePair::SdkQueuePair(ibv_pd* pd, int gpuId, int port, int gidIndex) : impl_(std::make_unique<Impl>()) {
-  if (!pd || gpuId < 0 || port < 1 || port > 255 || gidIndex < 0 || gidIndex > 255) {
+SdkQueuePair::SdkQueuePair(ibv_pd* pd, int gpuId, int port, int gidIndex, uint32_t depth, bool recvCqInGpuMem)
+    : impl_(std::make_unique<Impl>()) {
+  if (!pd || gpuId < 0 || port < 1 || port > 255 || gidIndex < 0 || gidIndex > 255 || depth < 16 ||
+      (depth & (depth - 1)) != 0) {
     throw std::invalid_argument("Invalid borrowed SDK queue pair configuration");
   }
+  impl_->depth = depth;
+  impl_->recvCqInGpuMem = recvCqInGpuMem;
   impl_->domain = pd;
   impl_->gpuId = gpuId;
   impl_->port = port;

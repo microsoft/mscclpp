@@ -28,7 +28,9 @@ struct PacketHandle {
 
 class SdkQueuePair {
  public:
-  SdkQueuePair(ibv_pd* pd, int gpuId, int port, int gidIndex);
+  static constexpr uint32_t kDefaultDepth = 1024;
+  SdkQueuePair(ibv_pd* pd, int gpuId, int port, int gidIndex, uint32_t depth = kDefaultDepth,
+               bool recvCqInGpuMem = false);
   ~SdkQueuePair();
   SdkQueuePair(const SdkQueuePair&) = delete;
   SdkQueuePair& operator=(const SdkQueuePair&) = delete;
