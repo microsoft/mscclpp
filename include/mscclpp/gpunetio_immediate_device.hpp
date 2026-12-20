@@ -245,11 +245,9 @@ struct GpuNetIoImmediateDeviceHandle {
   }
 
   MSCCLPP_DEVICE_INLINE static uint64_t prepareSqDb(uint32_t sqNumShift8Be, uint64_t prodIndex) {
-    doca_gpu_dev_verbs_wqe_ctrl_seg ctrlSeg = {};
-    ctrlSeg.qpn_ds = sqNumShift8Be;
-    ctrlSeg.opmod_idx_opcode = doca_gpu_dev_verbs_bswap32(static_cast<uint32_t>(static_cast<uint16_t>(prodIndex))
-                                                          << DOCA_GPUNETIO_VERBS_WQE_IDX_SHIFT);
-    return *reinterpret_cast<const uint64_t*>(&ctrlSeg);
+    const uint32_t opmodIdxOpcode = doca_gpu_dev_verbs_bswap32(static_cast<uint32_t>(static_cast<uint16_t>(prodIndex))
+                                                               << DOCA_GPUNETIO_VERBS_WQE_IDX_SHIFT);
+    return (static_cast<uint64_t>(sqNumShift8Be) << 32) | static_cast<uint64_t>(opmodIdxOpcode);
   }
 
   MSCCLPP_DEVICE_INLINE static void updateSqDbr(uint32_t* dbrecPtr, uint32_t prodIndex) {
@@ -480,12 +478,9 @@ struct GpuNetIoImmediateDeviceHandle {
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
         if (result.bfPending) {
           bulkStoreWait();
-        } else {
-          fenceReleaseSys();
         }
-#else
-        fenceReleaseSys();
 #endif
+        fenceReleaseSys();
         releaseConsistencyLock(&cState->lock);
         done = true;
       } else {
