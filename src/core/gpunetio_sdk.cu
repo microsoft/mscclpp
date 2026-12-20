@@ -15,6 +15,7 @@ void initializeSdkReceives(void* qp) {
   if (qp == nullptr) {
     throw Error("SDK receive queue initialization requires a non-null QP", ErrorCode::InvalidUsage);
   }
+  AvoidCudaGraphCaptureGuard cgcGuard;
   cudaStream_t stream = nullptr;
   MSCCLPP_CUDATHROW(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   struct StreamGuard {

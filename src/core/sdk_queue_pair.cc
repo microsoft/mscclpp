@@ -26,6 +26,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <mscclpp/gpu_utils.hpp>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -315,6 +316,7 @@ struct SdkQueuePair::Impl {
               "cudaDeviceGetAttribute(coherentCpuGpu)");
     const doca_gpu_mem_type cqMemType = coherentCpuGpu ? DOCA_GPU_MEM_TYPE_CPU_GPU : DOCA_GPU_MEM_TYPE_GPU;
     const doca_gpu_mem_type recvCqMemType = recvCqInGpuMem ? DOCA_GPU_MEM_TYPE_GPU : cqMemType;
+    AvoidCudaGraphCaptureGuard cgcGuard;
     NonBlockingStream initStream;
     createCq(sendRing, sendCq, initStream.stream, cqMemType, /*allowOverrun=*/1, gpuNumaNode);
     createCq(recvRing, recvCq, initStream.stream, recvCqMemType, /*allowOverrun=*/0, gpuNumaNode);

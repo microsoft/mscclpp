@@ -258,7 +258,7 @@ detail::GpuNetIoImmediateDeviceHandle GpuNetIoConnection::getImmediateBackendInf
   CudaDeviceGuard guard(gpuId);
   if (handle.qp != nullptr) {
     doca_gpu_dev_verbs_qp devQp{};
-    MSCCLPP_CUDATHROW(cudaMemcpy(&devQp, handle.qp, sizeof(devQp), cudaMemcpyDeviceToHost));
+    mscclpp::gpuMemcpy(&devQp, static_cast<const doca_gpu_dev_verbs_qp*>(handle.qp), 1, cudaMemcpyDeviceToHost);
     handle.qpSqDb = devQp.sq_db;
     handle.qpSqDbrec = reinterpret_cast<uint32_t*>(devQp.sq_dbrec);
     handle.qpSqWqeDaddr = devQp.sq_wqe_daddr;
@@ -278,7 +278,8 @@ detail::GpuNetIoImmediateDeviceHandle GpuNetIoConnection::getImmediateBackendInf
   }
   if (handle.consistencyQp != nullptr) {
     doca_gpu_dev_verbs_qp devCqp{};
-    MSCCLPP_CUDATHROW(cudaMemcpy(&devCqp, handle.consistencyQp, sizeof(devCqp), cudaMemcpyDeviceToHost));
+    mscclpp::gpuMemcpy(&devCqp, static_cast<const doca_gpu_dev_verbs_qp*>(handle.consistencyQp), 1,
+                       cudaMemcpyDeviceToHost);
     handle.cqpSqDb = devCqp.sq_db;
     handle.cqpSqDbrec = reinterpret_cast<uint32_t*>(devCqp.sq_dbrec);
     handle.cqpSqWqeDaddr = devCqp.sq_wqe_daddr;
