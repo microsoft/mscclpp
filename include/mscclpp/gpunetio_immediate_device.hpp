@@ -400,6 +400,8 @@ struct GpuNetIoImmediateDeviceHandle {
   }
 
 #if MSCCLPP_BULK_AVAILABLE && defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY)
+  MSCCLPP_DEVICE_INLINE static void bulkFenceGlobal() { asm volatile("fence.proxy.async.global;" ::: "memory"); }
+
   MSCCLPP_DEVICE_INLINE static uint32_t blueFlameSlot() {
     const uint32_t tid = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
     if (tid < 32U) return tid;
@@ -1172,6 +1174,7 @@ struct GpuNetIoImmediateDeviceHandle {
       }
       asm volatile("" ::: "memory");
       fenceReleaseSys();
+      if (!isInline && bytes > 0) bulkFenceGlobal();
       bulkFence();
       bulkStore(qpSqDb, staged, 64);
       bulkStoreCommit();

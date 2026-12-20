@@ -671,6 +671,11 @@ __global__ void kernelImmediateAccumulate(uint8_t* source, uint8_t* destination,
     channel.wait();
     channel.flushAccumulates<exclusive>();
 
+    // Synchronize both ranks so neither can ACK the next phase's accumulate while still in flushAccumulates().
+    channel.signal<exclusive>();
+    channel.flush<exclusive>();
+    channel.wait();
+
     // Exercise poll() draining a buffered notification that also requires visibility flush.
     for (int byte = 0; byte < 64; ++byte) source[256 + byte] = static_cast<uint8_t>(0x40 + byte);
     __threadfence_system();

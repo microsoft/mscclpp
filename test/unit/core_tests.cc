@@ -238,6 +238,27 @@ TEST(ReceiveVisibilityTest, RejectsInvalidPoliciesBeforeEndpointCreation) {
     }
     EXPECT_TRUE(threw);
   }
+  // Malformed Transport values in serialized EndpointConfig must throw mscclpp::Error (not std::out_of_range).
+  for (auto badTransport :
+       {Transport::NumTransports, static_cast<Transport>(static_cast<size_t>(Transport::NumTransports) + 7)}) {
+    for (auto mode : {EndpointConfig::Ib::Mode::DeviceNoAtomic, detail::implicitReceiveModeWire}) {
+      EndpointConfig validCfg(Transport::RDMA0, DeviceType::CPU, 0);
+      validCfg.ib.mode = EndpointConfig::Ib::Mode::DeviceNoAtomic;
+      if (mode == detail::implicitReceiveModeWire) validCfg.ib.receiveVisibility = ReceiveVisibility::Implicit;
+      std::vector<char> malformed;
+      detail::serialize(malformed, validCfg);
+      std::memcpy(malformed.data(), &badTransport, sizeof(badTransport));
+      EndpointConfig decoded;
+      bool threw = false;
+      try {
+        (void)detail::deserialize(malformed.cbegin(), decoded);
+      } catch (const Error& error) {
+        threw = (error.getErrorCode() == ErrorCode::InvalidUsage) &&
+                (std::string(error.what()).find("Invalid transport in serialized EndpointConfig") != std::string::npos);
+      }
+      EXPECT_TRUE(threw);
+    }
+  }
 }
 
 class LocalCommunicatorTest : public ::mscclpp::test::TestCase {

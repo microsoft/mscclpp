@@ -69,6 +69,9 @@ inline std::vector<char>::const_iterator deserialize(const std::vector<char>::co
                                                      EndpointConfig& config) {
   std::copy_n(pos, endpointModeWireOffset, reinterpret_cast<char*>(&config));
   const auto end = deserialize(pos + endpointModeWireOffset, config.ib.mode);
+  if (static_cast<size_t>(config.transport) >= static_cast<size_t>(Transport::NumTransports)) {
+    throw Error("Invalid transport in serialized EndpointConfig", ErrorCode::InvalidUsage);
+  }
   config.ib.receiveVisibility =
       config.ib.mode == implicitReceiveModeWire ? ReceiveVisibility::Implicit : ReceiveVisibility::Explicit;
   if (config.ib.mode == implicitReceiveModeWire) config.ib.mode = EndpointConfig::Ib::Mode::DeviceNoAtomic;

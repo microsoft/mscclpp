@@ -173,8 +173,9 @@ void GpuNetIoQp::connect(const IbQpInfo& remote) {
   peer.lid = remote.lid;
   peer.linkLayer = remote.linkLayer;
   CudaDeviceGuard guard(gpuId_);
-  deviceQp_ = sdkCall([&] { return sdkQp_->connect(peer).qp; });
-  initializeSdkReceives(deviceQp_);
+  void* qp = sdkCall([&] { return sdkQp_->connect(peer); }).qp;
+  initializeSdkReceives(qp);
+  deviceQp_ = qp;
 }
 
 }  // namespace mscclpp
