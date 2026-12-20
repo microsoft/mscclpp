@@ -304,8 +304,7 @@ detail::GpuNetIoImmediateDeviceHandle GpuNetIoConnection::getImmediateBackendInf
   // device handles keep valid GPU pointers without pinning IbMemory past RegisteredMemory destruction.
   if (immediateRegistries_.empty() || immediateRegistries_.back().regions != regions) {
     auto deviceRegions = detail::gpuCallocShared<detail::ImmediateRegion>(regions.size());
-    MSCCLPP_CUDATHROW(
-        cudaMemcpy(deviceRegions.get(), regions.data(), regions.size() * sizeof(regions[0]), cudaMemcpyHostToDevice));
+    mscclpp::gpuMemcpy(deviceRegions.get(), regions.data(), regions.size(), cudaMemcpyHostToDevice);
     immediateRegistries_.push_back({std::move(regions), std::move(deviceRegions)});
   }
   const auto& registry = immediateRegistries_.back();

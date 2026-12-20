@@ -761,6 +761,7 @@ void PortChannelOneToOneTest::testImmediateAccumulate(ReceiveVisibility receiveV
   for (auto* counter : {&state->transmitted, &state->received, &state->acknowledged, &state->acknowledgmentSent}) {
     MSCCLPP_CUDATHROW(cudaMemcpy(counter, &seed, sizeof(seed), cudaMemcpyHostToDevice));
   }
+  MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
   auto ret = mscclpp::detail::gpuCallocHostShared<int>();
   communicator->bootstrap()->barrier();
   kernelImmediateAccumulate<<<1, 1>>>(source.get(), destination.get(), gEnv->rank, ret.get());

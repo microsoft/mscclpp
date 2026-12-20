@@ -94,7 +94,7 @@ std::shared_ptr<SharedConsistencyQp> getOrCreateSharedConsistencyQp(ibv_pd* pd, 
       if (!existing->shared) {
         CudaDeviceGuard guard(gpuId);
         const uint32_t one = 1;
-        MSCCLPP_CUDATHROW(cudaMemcpy(&existing->state->shared, &one, sizeof(one), cudaMemcpyHostToDevice));
+        mscclpp::gpuMemcpy(&existing->state->shared, &one, 1, cudaMemcpyHostToDevice);
         existing->shared = true;
       }
       return existing;
