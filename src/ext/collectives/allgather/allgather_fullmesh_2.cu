@@ -8,6 +8,21 @@
 namespace mscclpp {
 namespace collective {
 
+// Copies `bytes` (a multiple of 4) with the threads of a warp. Unlike mscclpp::copy<16>(), it does not require `dst`
+// and `src` to have the same offset from a 16-byte boundary. Each rank makes this choice from its own addresses, so it
+// stays correct when the ranks' buffers are aligned differently.
+MSCCLPP_DEVICE_INLINE void copyAnyAlignment(char* dst, char* src, size_t bytes, uint32_t threadId,
+                                            uint32_t numThreads) {
+  const uintptr_t misalignment = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
+  if (((misalignment | bytes) % 16) == 0) {
+    mscclpp::copy<16, false>(dst, src, bytes, threadId, numThreads);
+  } else if (misalignment % sizeof(int) == 0) {
+    mscclpp::copy<4, true>(dst, src, bytes, threadId, numThreads);
+  } else {
+    mscclpp::detail::copy<char>(dst, src, bytes, threadId, numThreads);
+  }
+}
+
 template <bool IsOutOfPlace>
 __global__ void __launch_bounds__(1024, 1)
     allgatherFullmesh2(void* sendbuff, mscclpp::DeviceHandle<mscclpp::MemoryChannel>* memoryChannels,
@@ -58,16 +73,18 @@ __global__ void __launch_bounds__(1024, 1)
         char* src = reinterpret_cast<char*>(memChans[peerIdx].src_);
         char* buff = reinterpret_cast<char*>(sendbuff);
         const size_t offsetWithinRank = chunkIdx * unitBytesPerWarp;
-        mscclpp::copy<16, false>(dst + offset + channelOutOffset, buff + offsetWithinRank, unitBytesPerWarp, lid,
-                                 WARP_SIZE);
+        copyAnyAlignment(dst + offset + channelOutOffset, buff + offsetWithinRank, unitBytesPerWarp, lid, WARP_SIZE);
         const size_t localOffset = wid * localCopyBytesPerWarp;
         if (localOffset < bytesPerGPU) {
           const size_t nBytes = min(localCopyBytesPerWarp, bytesPerGPU - localOffset);
-          mscclpp::copy<16, true>(src + bytesPerGPU * rank + localOffset + channelOutOffset, buff + localOffset, nBytes,
-                                  lid, WARP_SIZE);
+          copyAnyAlignment(src + bytesPerGPU * rank + localOffset + channelOutOffset, buff + localOffset, nBytes, lid,
+                           WARP_SIZE);
         }
       } else {
-        memChans[peerIdx].put<16, false>(offset + channelOutOffset, unitBytesPerWarp, lid, WARP_SIZE);
+        char* dst = reinterpret_cast<char*>(memChans[peerIdx].dst_);
+        char* src = reinterpret_cast<char*>(memChans[peerIdx].src_);
+        copyAnyAlignment(dst + offset + channelOutOffset, src + offset + channelOutOffset, unitBytesPerWarp, lid,
+                         WARP_SIZE);
       }
     }
 
@@ -81,16 +98,18 @@ __global__ void __launch_bounds__(1024, 1)
         char* src = reinterpret_cast<char*>(memChans[peerIdx].src_);
         char* buff = reinterpret_cast<char*>(sendbuff);
         const size_t offsetWithinRank = chunkIdx * unitBytesPerWarp;
-        mscclpp::copy<16, false>(dst + offset + channelOutOffset, buff + offsetWithinRank, unitBytesPerWarp, lid,
-                                 WARP_SIZE);
+        copyAnyAlignment(dst + offset + channelOutOffset, buff + offsetWithinRank, unitBytesPerWarp, lid, WARP_SIZE);
         const size_t localOffset = gWid * localCopyBytesPerWarp;
         if (localOffset < bytesPerGPU) {
           const size_t localBytes = min(localCopyBytesPerWarp, bytesPerGPU - localOffset);
-          mscclpp::copy<16, true>(src + bytesPerGPU * rank + localOffset + channelOutOffset, buff + localOffset,
-                                  localBytes, lid, WARP_SIZE);
+          copyAnyAlignment(src + bytesPerGPU * rank + localOffset + channelOutOffset, buff + localOffset, localBytes,
+                           lid, WARP_SIZE);
         }
       } else {
-        memChans[peerIdx].put<16, false>(offset + channelOutOffset, unitBytesPerWarp, lid, WARP_SIZE);
+        char* dst = reinterpret_cast<char*>(memChans[peerIdx].dst_);
+        char* src = reinterpret_cast<char*>(memChans[peerIdx].src_);
+        copyAnyAlignment(dst + offset + channelOutOffset, src + offset + channelOutOffset, unitBytesPerWarp, lid,
+                         WARP_SIZE);
       }
     }
 
@@ -108,16 +127,18 @@ __global__ void __launch_bounds__(1024, 1)
           char* dst = reinterpret_cast<char*>(memChans[peerIdx].dst_);
           char* src = reinterpret_cast<char*>(memChans[peerIdx].src_);
           char* buff = reinterpret_cast<char*>(sendbuff);
-          mscclpp::copy<16, true>(dst + offset + channelOutOffset, buff + offsetWithinRank, remainBytes, lid,
-                                  WARP_SIZE);
+          copyAnyAlignment(dst + offset + channelOutOffset, buff + offsetWithinRank, remainBytes, lid, WARP_SIZE);
           const size_t localOffset = gWid * localCopyBytesPerWarp;
           if (localOffset < bytesPerGPU) {
             const size_t localBytes = min(localCopyBytesPerWarp, bytesPerGPU - localOffset);
-            mscclpp::copy<16, true>(src + bytesPerGPU * rank + localOffset + channelOutOffset, buff + localOffset,
-                                    localBytes, lid, WARP_SIZE);
+            copyAnyAlignment(src + bytesPerGPU * rank + localOffset + channelOutOffset, buff + localOffset, localBytes,
+                             lid, WARP_SIZE);
           }
         } else {
-          memChans[peerIdx].put<16, true>(offset + channelOutOffset, remainBytes, lid, WARP_SIZE);
+          char* dst = reinterpret_cast<char*>(memChans[peerIdx].dst_);
+          char* src = reinterpret_cast<char*>(memChans[peerIdx].src_);
+          copyAnyAlignment(dst + offset + channelOutOffset, src + offset + channelOutOffset, remainBytes, lid,
+                           WARP_SIZE);
         }
       }
     }
