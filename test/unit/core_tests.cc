@@ -246,6 +246,21 @@ TEST(LocalCommunicatorTest, SendMemoryToSelf) {
   EXPECT_EQ(sameMemory.transports(), memory.transports());
 }
 
+TEST(LocalCommunicatorTest, RecvMemoryFromSelfBeforeSend) {
+  int first[1];
+  int second[2];
+  auto firstMemory = comm->registerMemory(&first, sizeof(first), mscclpp::NoTransports);
+  auto secondMemory = comm->registerMemory(&second, sizeof(second), mscclpp::NoTransports);
+
+  auto firstFuture = comm->recvMemory(0);
+  comm->sendMemory(firstMemory, 0);
+  auto secondFuture = comm->recvMemory(0);
+  comm->sendMemory(secondMemory, 0);
+
+  EXPECT_EQ(firstFuture.get().data(), firstMemory.data());
+  EXPECT_EQ(secondFuture.get().data(), secondMemory.data());
+}
+
 TEST(RdmaProviderTest, ImportedEndpointPreservesWireBytes) {
   using namespace mscclpp;
   IbQpInfo info;

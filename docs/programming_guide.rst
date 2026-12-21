@@ -9,10 +9,8 @@ This section provides advanced topics and best practices for using MSCCL++. It i
    :hidden:
 
    guide/memory-management
-   guide/advanced-connections
    guide/mrc
    guide/gpunetio
    guide/cpp-examples
    guide/customized-algorithm-with-nccl-api
-   guide/mscclpp-dsl-integration
    guide/mscclpp-torch-integration
