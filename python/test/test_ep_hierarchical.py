@@ -13,6 +13,7 @@ Example (four nodes, four GPUs each)::
 
 from contextlib import contextmanager
 import importlib.util
+from unittest.mock import Mock
 
 from mpi4py import MPI
 import pytest
@@ -64,6 +65,35 @@ def initialized_runtime(group, **kwargs):
     finally:
         torch.cuda.synchronize()
         group.barrier()
+
+
+def _topology_config(nranks, nranks_per_ipc_domain):
+    comm = Mock(spec=CommGroup, my_rank=0, nranks=nranks, nranks_per_ipc_domain=nranks_per_ipc_domain)
+    return MoECommunicatorConfig(
+        comm=comm,
+        num_experts=NUM_LOCAL_EXPERTS * nranks,
+        hidden_size=2048,
+        topk=NUM_TOPK,
+        max_tokens_per_rank=4,
+        mode=MoEMode.LATENCY,
+        output_layout=DispatchLayout.RANK_MAJOR,
+        num_blocks=(130, 128),
+    )
+
+
+@pytest.mark.parametrize("nranks,nranks_per_ipc_domain", [(12, 8), (66, 2), (33, 1), (128, 96)])
+def test_hierarchical_topology_rejected(nranks, nranks_per_ipc_domain):
+    with pytest.raises(ValueError, match="2-32 equal domains of at most 64 ranks"):
+        _topology_config(nranks, nranks_per_ipc_domain)
+
+
+@pytest.mark.parametrize("nranks,nranks_per_ipc_domain", [(2, 1), (32, 1), (64, 2), (128, 4), (128, 64)])
+def test_hierarchical_topology_accepted(nranks, nranks_per_ipc_domain):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("EP requires SM90 or newer")
+    config = _topology_config(nranks, nranks_per_ipc_domain)
+    assert config.num_blocks == (130, 128)
+    assert config.num_local_experts == NUM_LOCAL_EXPERTS
 
 
 def token_routes(rank, world_size, token, num_tokens, topk=NUM_TOPK):
