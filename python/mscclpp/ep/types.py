@@ -57,7 +57,9 @@ class QuantConfig:
     E4M3(real * scale); combine dequantizes it with the existing dispatch scale.
     MXFP8 E4M3 uses one uint8 E8M0 scale per 32 hidden elements. Latency
     RANK_MAJOR MXFP8 quantizes BF16 input and returns contiguous scales with shape
-    ``[rank, row, hidden // 32]``.
+    ``[rank, row, hidden // 32]``. ``mxfp8_quant_fast_math`` selects CUDA
+    fast-math scale selection and normalization, including flush-to-zero.
+    The default preserves subnormal values.
     BF16 dispatch does not use scales.
     """
 
@@ -68,6 +70,7 @@ class QuantConfig:
     scale: Optional[float] = None
     input_mode: NativeQuantConfig.InputMode = NativeQuantConfig.InputMode.PREQUANTIZED
     combine_format: DispatchDataType = DispatchDataType.BF16
+    mxfp8_quant_fast_math: bool = False
 
 
 @dataclass(frozen=True)

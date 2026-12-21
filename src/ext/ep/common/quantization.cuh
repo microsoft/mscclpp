@@ -87,9 +87,30 @@ MSCCLPP_DEVICE_INLINE mscclpp::f8_e4m3x8 quantizeBf16x8ToFp8E4M3(const mscclpp::
 }
 
 MSCCLPP_DEVICE_INLINE mscclpp::f8_e4m3x8 quantizeBf16x8ToMxfp8(const mscclpp::bf16x8& source, uint8_t& scale,
-                                                               int laneId) {
+                                                               int laneId, bool fastMath = false) {
   const mscclpp::f32x8 values = mscclpp::to<mscclpp::f32x8>(source);
   const float maximum = laneGroupMax<4>(maxAbsF32x8(values, 0.0f), laneId);
+  if (fastMath) {
+    uint32_t code;
+    asm("{ .reg .f32 s;\n"
+        "mul.ftz.f32 s, %1, 0f3b124925;\n"
+        "lg2.approx.ftz.f32 s, s;\n"
+        "cvt.rpi.f32.f32 s, s;\n"
+        "max.ftz.f32 s, s, 0fc2fe0000;\n"
+        "min.ftz.f32 s, s, 0f42fe0000;\n"
+        "add.f32 s, s, 0f42fe0000;\n"
+        "cvt.rzi.u32.f32 %0, s; }"
+        : "=r"(code)
+        : "f"(maximum));
+    scale = uint8_t(code);
+    const float inverse = mscclpp::bit_cast<float>((254u - code) << 23);
+    mscclpp::f32x8 scaled;
+#pragma unroll
+    for (int element = 0; element < mscclpp::f32x8::Size; ++element) {
+      asm("mul.ftz.f32 %0, %1, %2;" : "=f"(scaled.data[element]) : "f"(values.data[element]), "f"(inverse));
+    }
+    return mscclpp::to<mscclpp::f8_e4m3x8>(scaled);
+  }
   scale = quantizeE8M0Scale(maximum);
   const float inverse = inverseE8M0Scale(scale);
   // Scale f32x2 pairs: Blackwell multiplies each pair with one packed instruction.

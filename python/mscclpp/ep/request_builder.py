@@ -105,6 +105,8 @@ class RequestBuilder:
         config = self._config
         active = verify_active_capacity(runtime_max_tokens_per_rank, config.max_tokens_per_rank)
         data_type, _, scale, input_mode, combine_data_type = resolve_dispatch_format(config, quant)
+        selected_quant = config.quant if quant is None else quant
+        fast_math = selected_quant is not None and selected_quant.mxfp8_quant_fast_math
         rank_major = config.output_layout == DispatchLayout.RANK_MAJOR
         static_fp8 = rank_major and data_type == DispatchDataType.FP8_E4M3_STATIC
         prequantized_static_fp8 = static_fp8 and input_mode == QuantConfig.InputMode.PREQUANTIZED
@@ -155,6 +157,7 @@ class RequestBuilder:
                 block_scales=scales,
                 scale=scale,
                 combine_format=combine_data_type,
+                mxfp8_quant_fast_math=fast_math,
             )
         )
         output = DispatchOutput(
@@ -174,6 +177,7 @@ class RequestBuilder:
         native_quant.dispatch_scale = 1.0 if scale is None else scale
         native_quant.input_mode = input_mode
         native_quant.combine_data_type = combine_data_type
+        native_quant.mxfp8_quant_fast_math = fast_math
         return _DispatchRequest(
             arguments=dict(
                 input_ptr=ptr(input),

@@ -190,6 +190,9 @@ DispatchHandle MoERuntime::launchLatencyDispatch(const LatencyDispatchRequest& r
   if (dispatchDataType == DispatchDataType::MXFP8_E4M3 && dispatchLayout != DispatchLayout::RANK_MAJOR) {
     EP_THROW("MXFP8 dispatch requires RANK_MAJOR layout");
   }
+  if (request.quant.mxfp8QuantFastMath && dispatchDataType != DispatchDataType::MXFP8_E4M3) {
+    EP_THROW("mxfp8QuantFastMath requires MXFP8 dispatch");
+  }
   if (!isSupportedCombineDataType(combineDataType)) {
     EP_THROW("Combine input supports only BF16 or FP8_E4M3_STATIC");
   }
@@ -223,7 +226,8 @@ DispatchHandle MoERuntime::launchLatencyDispatch(const LatencyDispatchRequest& r
                           .combineDataType_ = combineDataType,
                           .dispatchScale_ = dispatchScale,
                           .emitLocalExpertIds_ = emitLocalExpertIds,
-                          .inputMode_ = inputMode};
+                          .inputMode_ = inputMode,
+                          .mxfp8QuantFastMath_ = request.quant.mxfp8QuantFastMath};
   const size_t workspaceBytes = workspaceSize(context.numRanks_, numExperts, maxTokensPerRank, numTopk);
   EP_HOST_ASSERT(workspaceBytes <= context.workspaceBytes_);
   DispatchHandle handle(std::make_shared<const DispatchHandle::Impl>(latencyContext_, context.epoch_, request));

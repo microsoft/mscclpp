@@ -180,8 +180,8 @@ MSCCLPP_DEVICE_INLINE void dispatchSendQuantized(void* output, void* outputScale
                                                  int nRanks, const int64_t* __restrict__ topkIndices,
                                                  const float* __restrict__ topkWeights, int nTokens, int nTopk,
                                                  int invalidTokenExpertId, int maxTokensPerRank, float quantScale,
-                                                 const TransportView& transport, void* workspace, int nPayloadBlocks,
-                                                 int* sharedMem) {
+                                                 bool mxfp8QuantFastMath, const TransportView& transport,
+                                                 void* workspace, int nPayloadBlocks, int* sharedMem) {
   static_assert(DataType == DispatchDataType::FP8_E4M3_STATIC || DataType == DispatchDataType::MXFP8_E4M3);
   const int warpId = static_cast<int>(threadIdx.x) / WARP_SIZE;
   const int laneId = getLaneId();
@@ -229,7 +229,7 @@ MSCCLPP_DEVICE_INLINE void dispatchSendQuantized(void* output, void* outputScale
         if constexpr (DataType == DispatchDataType::FP8_E4M3_STATIC) {
           quantized[i] = quantizeBf16x8ToStaticFp8(values[i], quantScale);
         } else {
-          quantized[i] = quantizeBf16x8ToMxfp8(values[i], scales[i], laneId);
+          quantized[i] = quantizeBf16x8ToMxfp8(values[i], scales[i], laneId, mxfp8QuantFastMath);
         }
       }
     }
@@ -324,15 +324,16 @@ MSCCLPP_DEVICE_INLINE void dispatchSend(void* output, void* outputScales, int* o
                                         int nRanks, const int64_t* __restrict__ topkIndices,
                                         const float* __restrict__ topkWeights, int nTokens, int nTopk,
                                         int invalidTokenExpertId, int maxTokensPerRank, void* recvBuffer,
-                                        void* workspace, uint32_t flag, float quantScale, int* sharedMem) {
+                                        void* workspace, uint32_t flag, float quantScale, bool mxfp8QuantFastMath,
+                                        int* sharedMem) {
   const int nWorkerBlocks = static_cast<int>(gridDim.x) - DispatchControlBlocks;
   if (static_cast<int>(blockIdx.x) > 0 && static_cast<int>(blockIdx.x) <= nWorkerBlocks) {
     if constexpr (DataType == DispatchDataType::MXFP8_E4M3 ||
                   (DataType == DispatchDataType::FP8_E4M3_STATIC && QuantizeStaticFp8)) {
       dispatchSendQuantized<Hidden, DataType, EmitLocalExpertIds>(
           output, outputScales, outputTopkIdx, outputTopkWeights, inputTokens, nExperts, nRanks, topkIndices,
-          topkWeights, nTokens, nTopk, invalidTokenExpertId, maxTokensPerRank, quantScale, transport, workspace,
-          nWorkerBlocks, sharedMem);
+          topkWeights, nTokens, nTopk, invalidTokenExpertId, maxTokensPerRank, quantScale, mxfp8QuantFastMath,
+          transport, workspace, nWorkerBlocks, sharedMem);
     } else {
       dispatchSendTokens<Hidden, DataType, ScaleBlockSize, EmitLocalExpertIds>(
           output, outputTopkIdx, outputTopkWeights, inputTokens, nExperts, nRanks, topkIndices, topkWeights, nTokens,
@@ -403,7 +404,7 @@ __global__ __launch_bounds__(DispatchNThreads,
   dispatchSend<Hidden, DataType, ScaleBlockSize, EmitLocalExpertIds, QuantizeStaticFp8>(
       output, outputScales, outputTopkIdx, outputTopkWeights, inputTokens, transport, nExperts, nRanks, topkIndices,
       topkWeights, nTokens, nTopk, invalidTokenExpertId, maxTokensPerRank, recvBuffer, context->workspace_, flag,
-      workload.dispatchScale_, sharedMem);
+      workload.dispatchScale_, workload.mxfp8QuantFastMath_, sharedMem);
 
   if (static_cast<int>(blockIdx.x) < nRanks) {
     dispatchRecv(outputTopkIdx, outputTopkWeights, outputCount, transport, nExperts, nRanks, nTopk, maxTokensPerRank,
