@@ -13,6 +13,9 @@
 #ifndef MSCCLPP_MEGAMOE_W4_LOAD_STAGES
 #define MSCCLPP_MEGAMOE_W4_LOAD_STAGES 8
 #endif
+#ifndef MSCCLPP_MEGAMOE_W4_ACTIVATION_STAGES
+#define MSCCLPP_MEGAMOE_W4_ACTIVATION_STAGES 0
+#endif
 #ifndef MSCCLPP_MEGAMOE_W4_NUM_WARPS
 #define MSCCLPP_MEGAMOE_W4_NUM_WARPS 16
 #endif
@@ -56,7 +59,7 @@
 #define MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES 0
 #endif
 #ifndef MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_ALIGNMENT
-#define MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_ALIGNMENT (MSCCLPP_MEGAMOE_W4_TILE_N == 256 ? 16 : 32)
+#define MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_ALIGNMENT (MSCCLPP_MEGAMOE_W4_TILE_N > 192 ? 16 : 32)
 #endif
 #ifndef MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE
 #define MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE 0
@@ -147,9 +150,14 @@ static_assert(!(W8CacheWeights && W8AdaptiveCacheWeights), "Static and adaptive 
 
 constexpr int W4ClusterSize = MSCCLPP_MEGAMOE_W4_CLUSTER_SIZE;
 constexpr int W4TileM = 128 * W4ClusterSize;
-constexpr int W4TileN = MSCCLPP_MEGAMOE_W4_TILE_N;
+// N208 tiles hold at most 208 rows but keep the N256 row pitch and scale layout.
+constexpr int W4PolicyTileN = MSCCLPP_MEGAMOE_W4_TILE_N;
+constexpr int W4TileN = W4PolicyTileN == 208 ? 256 : W4PolicyTileN;
 constexpr int W4TileK = MSCCLPP_MEGAMOE_W4_TILE_K;
 constexpr int W4LoadStages = MSCCLPP_MEGAMOE_W4_LOAD_STAGES;
+// Zero selects one activation stage per weight stage.
+constexpr int W4ActivationStages =
+    MSCCLPP_MEGAMOE_W4_ACTIVATION_STAGES ? MSCCLPP_MEGAMOE_W4_ACTIVATION_STAGES : W4LoadStages;
 constexpr int W4NumWarps = MSCCLPP_MEGAMOE_W4_NUM_WARPS;
 constexpr int W4TransferRegisters = MSCCLPP_MEGAMOE_W4_TRANSFER_REGISTERS;
 constexpr int W4LoadWarps = MSCCLPP_MEGAMOE_W4_LOAD_WARPS;
@@ -172,13 +180,16 @@ constexpr int W4TokenStride = W4TileN < 64 ? 64 : W4TileN;
 
 static_assert(W4ClusterSize == 1 || W4ClusterSize == 2);
 static_assert(W4TileN == 128 || W4TileN == 192 || W4TileN == 256,
-              "MegaMoE W4A8 supports N128, N192, and N256 upper bounds with runtime row sizing");
+              "MegaMoE W4A8 supports N128, N192, N208, and N256 upper bounds with runtime row sizing");
 static_assert(W4TileK == 128 || W4TileK == 256 || W4TileK == 512);
 static_assert(W4LoadStages >= 2 && W4LoadStages <= 10);
 static_assert(W4NumWarps == 12 || W4NumWarps == 16);
 static_assert(W4TransferRegisters == 32 || W4TransferRegisters == 64 || W4TransferRegisters == 96 ||
               W4TransferRegisters == 128);
 static_assert(W4LoadWarps == 1 || W4LoadWarps == 2);
+static_assert(W4ActivationStages == W4LoadStages ||
+                  (W4ActivationStages >= 2 && W4ActivationStages < W4LoadStages && W4LoadWarps == 2),
+              "Fewer activation stages than weight stages require a separate activation load warp");
 static_assert(W4EpilogueTokens == 16 || W4EpilogueTokens == 32);
 static_assert(W4EpilogueWarps == 4 || W4EpilogueWarps == 8);
 static_assert(W4EpilogueRegisters >= 128 && W4EpilogueRegisters <= 224 && W4EpilogueRegisters % 8 == 0);

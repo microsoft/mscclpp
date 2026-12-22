@@ -30,6 +30,11 @@ struct StageState {
       parity ^= 1u;
     }
   }
+  __host__ __device__ constexpr StageState advanced(int steps) const {
+    StageState state = *this;
+    for (int i = 0; i < steps; ++i) ++state;
+    return state;
+  }
 };
 
 template <int Slots>

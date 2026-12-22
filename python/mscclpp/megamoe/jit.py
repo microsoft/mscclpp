@@ -27,7 +27,7 @@ _BUILD_FORMAT_VERSION = 4
 class W4A8KernelConfig:
     """Compile-time W4A8 policy for one external native JIT module.
 
-    ``tile_n`` selects the N128 (default), N192, or N256 upper bound. Activation
+    ``tile_n`` selects the N128 (default), N192, N208, or N256 upper bound. Activation
     loads and MMA rows shrink at runtime for partial tiles; N32/N64 are not
     separate selectable JIT policies.
     ``fixed_token_count=True`` opts captured decode into equal input row counts
@@ -37,8 +37,11 @@ class W4A8KernelConfig:
     L2 priority. Alternatively, ``adaptive_cache_weights`` selects normal priority only
     when an expert's total routed rows exceed ``tile_n``. The two cache policies are
     mutually exclusive and independent of ``expert_major_tasks``; all default to false.
+    ``activation_stages`` sizes the activation ring separately from the ``load_stages``
+    weight ring to save shared memory. Zero (default) matches ``load_stages``; a smaller
+    value requires ``load_warps=2``.
     ``balanced_token_tiles`` partitions multi-tile experts with ``balanced_token_alignment``
-    rows (16 or 32, default 32). N256 has a 240-row cap and only supports 16.
+    rows (16 or 32, default 32). N256 has a 240-row cap. N208 and N256 only support 16.
     ``offload_output_store`` offloads FC2 remote bulk stores onto four spare warps
     (requires ``epilogue_warps=4``, ``epilogue_tokens=32``, ``dispatch_warps>=4``,
     and at least four spare warps).
@@ -76,13 +79,14 @@ class W4A8KernelConfig:
     bulk_reduce_combine: bool = False
     balanced_token_alignment: int | None = None
     dynamic_scheduling: bool = False
+    activation_stages: int = 0
 
     def __post_init__(self):
         if self.balanced_token_alignment is None:
-            object.__setattr__(self, "balanced_token_alignment", 16 if self.tile_n == 256 else 32)
+            object.__setattr__(self, "balanced_token_alignment", 16 if self.tile_n in (208, 256) else 32)
         allowed = (
             ("cluster_size", (1, 2)),
-            ("tile_n", (128, 192, 256)),
+            ("tile_n", (128, 192, 208, 256)),
             ("tile_k", (128, 256, 512)),
             ("num_warps", (12, 16)),
             ("transfer_registers", (32, 64, 96, 128)),
@@ -92,7 +96,7 @@ class W4A8KernelConfig:
             ("dispatch_chunk", (512, 1024, 2048, 2560, 3072, 4096)),
             ("dispatch_warps", (2, 4, 8)),
             ("dispatch_stages", (1, 2)),
-            ("balanced_token_alignment", (16,) if self.tile_n == 256 else (16, 32)),
+            ("balanced_token_alignment", (16,) if self.tile_n in (208, 256) else (16, 32)),
         )
         for name, values in allowed:
             value = getattr(self, name)
@@ -100,6 +104,13 @@ class W4A8KernelConfig:
                 raise ValueError(f"{name} must be one of {values}")
         if type(self.load_stages) is not int or not 2 <= self.load_stages <= 10:
             raise ValueError("load_stages must be an integer in [2, 10]")
+        if type(self.activation_stages) is not int or self.activation_stages not in (
+            0,
+            *range(2, self.load_stages + 1),
+        ):
+            raise ValueError("activation_stages must be 0 or an integer in [2, load_stages]")
+        if self.activation_stages not in (0, self.load_stages) and self.load_warps != 2:
+            raise ValueError("activation_stages below load_stages requires load_warps=2")
         if type(self.epilogue_registers) is not int or not 128 <= self.epilogue_registers <= 224:
             raise ValueError("epilogue_registers must be an integer in [128, 224]")
         if self.epilogue_registers % 8:
@@ -120,7 +131,8 @@ class W4A8KernelConfig:
                 raise ValueError(f"{name} must be bool")
         if self.cache_weights and self.adaptive_cache_weights:
             raise ValueError("cache_weights and adaptive_cache_weights are mutually exclusive")
-        if self.tile_n % self.epilogue_tokens:
+        # N208 uses the N256 row pitch, which every epilogue chunk size divides.
+        if self.tile_n != 208 and self.tile_n % self.epilogue_tokens:
             raise ValueError("epilogue_tokens must divide tile_n")
         if self.dispatch_chunk % self.tile_k:
             raise ValueError("dispatch_chunk must be divisible by tile_k")

@@ -304,6 +304,8 @@ class MegaMoE:
         }
         if self.config.is_w8a16:
             policy["transform_stages"] = self._native.kernel_transform_stages
+        else:
+            policy["activation_stages"] = self.kernel_config.activation_stages or policy["load_stages"]
         return policy
 
     @property

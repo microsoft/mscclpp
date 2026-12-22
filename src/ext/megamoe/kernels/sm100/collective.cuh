@@ -24,10 +24,10 @@ struct ProblemShape {
 
 // Effective token-tile cap and TMEM accumulator stride: decouple from the 256-row workspace pitch
 // so TileN=256 retains double-buffered AccumStages=2 while fitting 2 * EffectiveTileN + scale columns <= 512.
-constexpr int effectiveTileN(int tileN) { return tileN == 256 ? 240 : tileN; }
+constexpr int effectiveTileN(int tileN) { return tileN == 256 ? (W4PolicyTileN == 208 ? 208 : 240) : tileN; }
 
 // SM10x SMs provide 512 TMEM columns per SM; place block-scaled SFA/SFB columns immediately after the
-// accumulator stages so EffectiveTileN in {224, 240} under TileN=256 retains AccumStages=2.
+// accumulator stages so EffectiveTileN in {208, 240} under TileN=256 retains AccumStages=2.
 constexpr int numAccumStages(int tileN, int tileK = 128) {
   constexpr int TmemColumns = hal::ActiveArch::TmemColumns;
   const int effN = effectiveTileN(tileN);
@@ -109,7 +109,7 @@ struct W4A8CollectiveTypesT {
   static constexpr int AccumStages = numAccumStages(TileN_, TileK_);
   using WarpSchedule = W4A8WarpScheduleT<NumWarps, EpilogueWarps, DispatchWarps>;
   using Tiles = TileConfig<TileN_, TileK_>;
-  using Mainloop = W4A8Mainloop<TileN_, TileK_, LoadStages_, W4ClusterSize, BalancedTokenTiles>;
+  using Mainloop = W4A8Mainloop<TileN_, TileK_, LoadStages_, W4ActivationStages, W4ClusterSize, BalancedTokenTiles>;
   using Load = typename Mainloop::MainloopPipeline;
   using Accumulate = hal::AccumulatorPipeline<AccumStages, W4ClusterSize>;
   static_assert(NumWarps == 12 || NumWarps == 16);
