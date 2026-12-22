@@ -335,8 +335,9 @@ domains is sent once per connection:
   sends each connection's header (`Gateway::postPackets`), all QPs post their ready
   chunks (`Gateway::postChunks`), and QP 0 signals each rail peer
   (`Gateway::signalForwardComplete`) once its connection's local forwarding finishes.
-- **Forwarder blocks (`1 .. min((gridBlocks - 1) // 2, 16)`).** Read every
-  connection's header (forwarder 0 relays per-rank counts to intra-domain peers),
+- **Forwarder blocks (`1 .. min((gridBlocks - 1) // 2, 16)`).** Each connection's
+  forwarder warps read its header (the connection's leader warp also relays the
+  per-rank counts to intra-domain peers),
   wait for per-QP `qpSignals`, TMA-load incoming tokens, forward payloads and
   metadata to intra-domain destinations (`Gateway::forward`), and cache routes for
   combine. Forwarder warps are striped across forwarder blocks and dealt
