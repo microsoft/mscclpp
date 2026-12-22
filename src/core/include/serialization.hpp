@@ -1,5 +1,5 @@
 // Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
+// Licensed under the MIT License.
 
 #ifndef MSCCLPP_SERIALIZATION_HPP_
 #define MSCCLPP_SERIALIZATION_HPP_
@@ -28,6 +28,9 @@ std::vector<char>::const_iterator deserialize(const std::vector<char>::const_ite
 }
 
 inline void validateReceiveVisibility(const EndpointConfig& config) {
+  if (static_cast<size_t>(config.transport) >= static_cast<size_t>(Transport::NumTransports)) {
+    throw Error("Invalid transport in EndpointConfig", ErrorCode::InvalidUsage);
+  }
   using Mode = EndpointConfig::Ib::Mode;
   switch (config.ib.mode) {
     case Mode::Default:

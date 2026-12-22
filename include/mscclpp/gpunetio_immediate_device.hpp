@@ -171,13 +171,6 @@ struct GpuNetIoImmediateDeviceHandle {
 #endif
   }
 
-  MSCCLPP_HOST_DEVICE_INLINE static bool shouldPublishSendCq(uint64_t prevCi, uint64_t newCi, uint32_t cqeNum,
-                                                             bool forcePublish) {
-    if (forcePublish) return true;
-    const uint64_t batch = sendCqPublishBatch(cqeNum);
-    return (prevCi & ~(batch - 1)) != (newCi & ~(batch - 1));
-  }
-
   MSCCLPP_HOST_DEVICE_INLINE static uint64_t sendSqBackpressureLimit(uint32_t sqWqeNum, uint32_t cqeNum) {
     const uint32_t depth = sqWqeNum < cqeNum ? sqWqeNum : cqeNum;
     const uint64_t batch = sendCqPublishBatch(cqeNum);

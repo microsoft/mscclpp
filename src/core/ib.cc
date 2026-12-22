@@ -910,15 +910,6 @@ IbEndpoint::IbEndpoint(std::shared_ptr<RdmaProvider> provider, IbCtx& context, E
 
   using Mode = EndpointConfig::Ib::Mode;
   immediate_ = config.ib.mode == Mode::DeviceNoAtomic;
-#if defined(MSCCLPP_GPUNETIO_SDK)
-  if (config.ib.mode == Mode::Device) {
-    THROW(NET, Error, ErrorCode::InvalidUsage, "Atomic Device mode requires the default OSS provider");
-  }
-#else
-  if (immediate_) {
-    THROW(NET, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires the opt-in SDK provider");
-  }
-#endif
   if (config.ib.mode == Mode::Device || immediate_) {
     if (config.device.type != DeviceType::GPU) {
       THROW(NET, Error, ErrorCode::InvalidUsage, "IB Device mode requires a GPU endpoint");
@@ -1038,9 +1029,16 @@ const IbMemory& getIbMemory(const TransportInfo& info) {
 std::vector<char>::const_iterator deserializeIbEndpoint(const std::vector<char>::const_iterator& pos,
                                                         std::shared_ptr<RdmaEndpoint>& endpoint, bool immediate) {
   IbQpInfo info;
-  bool noAtomic;
+  static_assert(sizeof(bool) == sizeof(uint8_t));
+  if (static_cast<uint8_t>(pos[offsetof(IbQpInfo, isGrh)]) > 1) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "Invalid RDMA isGrh flag");
+  }
+  uint8_t noAtomic;
   auto it = detail::deserialize(pos, info);
   it = detail::deserialize(it, noAtomic);
+  if (noAtomic > 1) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "Invalid RDMA noAtomic flag");
+  }
   if (immediate) {
     uint32_t protocol;
     it = detail::deserialize(it, protocol);

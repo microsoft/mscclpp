@@ -94,14 +94,6 @@ TEST(GpuImmediateProtocolTest, SendCqPublishBatchAndBackpressure) {
   EXPECT_EQ(Handle::sendCqPublishBatch(4), 1ULL);
   EXPECT_EQ(Handle::sendCqPublishBatch(1), 1ULL);
 
-  EXPECT_FALSE(Handle::shouldPublishSendCq(0, 2, 1024, false));
-  EXPECT_FALSE(Handle::shouldPublishSendCq(60, 63, 1024, false));
-  EXPECT_TRUE(Handle::shouldPublishSendCq(62, 64, 1024, false));
-  EXPECT_TRUE(Handle::shouldPublishSendCq(63, 65, 1024, false));
-  EXPECT_TRUE(Handle::shouldPublishSendCq(0, 200, 1024, false));
-  EXPECT_TRUE(Handle::shouldPublishSendCq(2, 2, 1024, true));
-  EXPECT_TRUE(Handle::shouldPublishSendCq(0, 1, 4, false));
-
   for (uint32_t depth : {4U, 16U, 64U, 256U, 1024U}) {
     const uint64_t batch = Handle::sendCqPublishBatch(depth);
     const uint64_t limit = Handle::sendSqBackpressureLimit(depth, depth);
@@ -178,6 +170,59 @@ TEST(ReceiveVisibilityTest, PreservesLegacyEndpointWireFormat) {
   }
 }
 
+TEST(ReceiveVisibilityTest, RejectsMalformedRdmaRecords) {
+  using namespace mscclpp;
+  auto rejected = [](const std::vector<char>& bytes) {
+    try {
+      (void)Endpoint::deserialize(bytes);
+      FAIL() << "Accepted malformed RDMA record";
+    } catch (const Error& error) {
+      EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
+    }
+  };
+  for (auto [mode, visibility] : {std::pair{EndpointConfig::Ib::Mode::HostNoAtomic, ReceiveVisibility::Explicit},
+                                  std::pair{EndpointConfig::Ib::Mode::DeviceNoAtomic, ReceiveVisibility::Explicit},
+                                  std::pair{EndpointConfig::Ib::Mode::DeviceNoAtomic, ReceiveVisibility::Implicit}}) {
+    EndpointConfig config(Transport::RDMA0, Device(DeviceType::GPU, 0));
+    config.ib.mode = mode;
+    config.ib.receiveVisibility = visibility;
+    std::vector<char> bytes;
+    detail::serialize(bytes, config);
+    detail::serialize(bytes, uint64_t{1});
+    detail::serialize(bytes, uint64_t{2});
+    const auto grh = bytes.size() + offsetof(IbQpInfo, isGrh);
+    detail::serialize(bytes, IbQpInfo{});
+    const auto flag = bytes.size();
+    detail::serialize(bytes, true);
+    if (mode == EndpointConfig::Ib::Mode::DeviceNoAtomic) detail::serialize(bytes, uint32_t{0x494d0003});
+    EXPECT_TRUE(Endpoint::deserialize(bytes).serialize() == bytes);
+    if (mode == EndpointConfig::Ib::Mode::DeviceNoAtomic) {
+      for (Device device : {Device(DeviceType::CPU, 0), Device(DeviceType::Unknown, 0), Device(DeviceType::GPU, -1)}) {
+        auto invalid = bytes;
+        std::memcpy(invalid.data() + offsetof(EndpointConfig, device), &device, sizeof(device));
+        rejected(invalid);
+      }
+      bytes.push_back(0);
+      rejected(bytes);
+      bytes.pop_back();
+    }
+    bytes[grh] = 2;
+    rejected(bytes);
+    bytes[grh] = 1;
+    bytes[flag] = 2;
+    rejected(bytes);
+    if (mode == EndpointConfig::Ib::Mode::DeviceNoAtomic) {
+      bytes[flag] = 0;
+      rejected(bytes);
+      bytes[flag] = 1;
+      bytes.resize(flag + sizeof(bool));
+      rejected(bytes);
+      detail::serialize(bytes, uint32_t{0x494d0002});
+      rejected(bytes);
+    }
+  }
+}
+
 TEST(ReceiveVisibilityTest, RejectsInvalidPoliciesBeforeEndpointCreation) {
   using namespace mscclpp;
   auto context = Context::create();
@@ -198,7 +243,15 @@ TEST(ReceiveVisibilityTest, RejectsInvalidPoliciesBeforeEndpointCreation) {
     rejected(config, "Implicit receive visibility requires RDMA DeviceNoAtomic mode");
   }
   config.ib.mode = EndpointConfig::Ib::Mode::DeviceNoAtomic;
+  for (auto invalid : {static_cast<Transport>(-1), Transport::NumTransports}) {
+    config.transport = invalid;
+    for (auto visibility : {ReceiveVisibility::Explicit, ReceiveVisibility::Implicit}) {
+      config.ib.receiveVisibility = visibility;
+      rejected(config, "Invalid transport in EndpointConfig");
+    }
+  }
   config.transport = Transport::Ethernet;
+  config.ib.receiveVisibility = ReceiveVisibility::Implicit;
   rejected(config, "Implicit receive visibility requires RDMA DeviceNoAtomic mode");
   config.ib.receiveVisibility = static_cast<ReceiveVisibility>(123);
   rejected(config, "Invalid receive visibility policy");
@@ -593,11 +646,8 @@ TEST(RdmaProviderTest, DeviceModeRequiresGpuEndpoint) {
 #if defined(MSCCLPP_GPUNETIO_SDK)
 TEST(RdmaProviderTest, SdkProviderRejectsAtomicDeviceMode) {
   using namespace mscclpp;
-  if (getIBDeviceCount() == 0) {
-    SKIP_TEST() << "Requires an IB device";
-  }
   auto context = Context::create();
-  EndpointConfig config(Transport::RDMA0, Device(DeviceType::GPU, 0));
+  EndpointConfig config(Transport::RDMA0);
   config.ib.mode = EndpointConfig::Ib::Mode::Device;
   try {
     context->createEndpoint(config);
@@ -611,11 +661,8 @@ TEST(RdmaProviderTest, SdkProviderRejectsAtomicDeviceMode) {
 #else
 TEST(RdmaProviderTest, DefaultProviderRejectsDeviceNoAtomicMode) {
   using namespace mscclpp;
-  if (getIBDeviceCount() == 0) {
-    SKIP_TEST() << "Requires an IB device";
-  }
   auto context = Context::create();
-  EndpointConfig config(Transport::RDMA0, Device(DeviceType::GPU, 0));
+  EndpointConfig config(Transport::RDMA0);
   config.ib.mode = EndpointConfig::Ib::Mode::DeviceNoAtomic;
   try {
     context->createEndpoint(config);

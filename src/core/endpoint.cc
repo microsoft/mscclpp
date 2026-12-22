@@ -16,6 +16,18 @@ namespace mscclpp {
 Endpoint::Impl::Impl(const EndpointConfig& config, Context::Impl& contextImpl)
     : config_(config), hostHash_(getHostHash()), pidHash_(getPidHash()) {
   detail::validateReceiveVisibility(config_);
+  if (getRdmaTransports().has(config_.transport)) {
+    using Mode = EndpointConfig::Ib::Mode;
+#if defined(MSCCLPP_GPUNETIO_SDK)
+    if (config_.ib.mode == Mode::Device) {
+      THROW(NET, Error, ErrorCode::InvalidUsage, "Atomic Device mode requires the default OSS provider");
+    }
+#else
+    if (config_.ib.mode == Mode::DeviceNoAtomic) {
+      THROW(NET, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires the opt-in SDK provider");
+    }
+#endif
+  }
   if (config_.device.type == DeviceType::GPU && config_.device.id < 0) {
     MSCCLPP_CUDATHROW(cudaGetDevice(&(config_.device.id)));
   }
@@ -48,6 +60,9 @@ Endpoint::Impl::Impl(const std::vector<char>& serialization) {
     using Mode = EndpointConfig::Ib::Mode;
     const size_t remaining = static_cast<size_t>(serialization.end() - it);
     if (config_.ib.mode == Mode::DeviceNoAtomic) {
+      if (config_.device.type != DeviceType::GPU || config_.device.id < 0) {
+        THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic peer requires a resolved GPU device");
+      }
       if (remaining != sizeof(IbQpInfo) + sizeof(bool) + sizeof(uint32_t)) {
         THROW(CONN, Error, ErrorCode::InvalidUsage, "Invalid DeviceNoAtomic protocol record length");
       }

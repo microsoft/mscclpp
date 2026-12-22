@@ -37,10 +37,13 @@ Select `EndpointConfig::Ib::Mode::DeviceNoAtomic`, construct a `PortDevice2Devic
 with the real communicator's connection and registered memory, then extract
 `deviceHandle<PortChannelBackend::DeviceNoAtomic>()`. This path uses the Context's existing protection domain,
 registrations, resource ownership and TCP bootstrap; it does not require a host proxy.
-The SDK and OSS provider builds are mutually exclusive. Consumers must inherit the SDK include directories and
-compile definitions from the library target, or supply `-DMSCCLPP_GPUNETIO_SDK`, `-DUSE_IBVERBS`, and
-`-DDOCA_ALLOW_EXPERIMENTAL_API` (plus the DOCA SDK include path) explicitly when compiling manually.
-The default OSS build is unchanged; atomic `Mode::Device` is explicitly unavailable in the opt-in SDK build.
+The SDK and OSS provider builds are mutually exclusive. In-tree CMake consumers inherit the SDK include path and
+compile definitions from the library target. When using installed headers without that target, supply the DOCA SDK
+include path and `-DMSCCLPP_GPUNETIO_SDK`, `-DUSE_IBVERBS`, and `-DDOCA_ALLOW_EXPERIMENTAL_API` explicitly.
+Atomic `Mode::Device` remains available in the default OSS build, not in the opt-in SDK build.
+
+Rebuild C++ consumers and native extensions for **both** providers. Adding `receiveVisibility` changes the
+in-memory layout of `EndpointConfig` even though the serialized format for existing modes is unchanged.
 
 Receive visibility is a separate per-endpoint policy, not another backend:
 
@@ -72,10 +75,11 @@ no-payload flag and validate the low 29 bits. The top two immediate bits disting
 general/compact accumulation and acknowledgments.
 Send completion, BlueFlame completion, receive credits and error/timeout checks remain enforced in Release.
 `ReceiveVisibility::Explicit` defaults to a one-byte DUMP on a separate self-connected QP before publishing receive
-completion. Multiple channels sharing the same `consistencyDomain()` within a single CTA can coalesce receive
-visibility by calling `waitWithoutFlush()` per channel and issuing one `completeReceiveVisibility()` followed by an
-intra-CTA barrier (`__syncwarp()` or `__syncthreads()`); consumers in other CTAs/SMs must perform their own
-system-scope acquire before reading received payloads.
+completion. Within a CTA, group channels by non-null `consistencyDomain()` and call `waitWithoutFlush()` per
+channel. If any wait in a group returns true, synchronize the participating threads, issue one
+`completeReceiveVisibility()` on a channel in that group, then synchronize again before reading payloads.
+Use `__syncwarp()` for a single warp or `__syncthreads()` across warps. Consumers in other CTAs/SMs must perform
+their own system-scope acquire. Implicit channels return a null domain and cannot complete Explicit waits.
 `ReceiveVisibility::Implicit` selects hardware/allocation-qualified visibility; a receive CQ alone is
 not a general payload-publication guarantee. Qualify correctness and stress on the actual allocation and hardware
 before using Implicit visibility.

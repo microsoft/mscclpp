@@ -616,11 +616,17 @@ def test_port_channel_device_backend_api(mpi_group: MpiGroup):
 
 
 def test_receive_visibility_config_api():
+    from mscclpp import _mscclpp as native
+
     config = EndpointConfig(Transport.RDMA0)
     assert config.ib_receive_visibility == ReceiveVisibility.Explicit
     config.ib_mode = IbMode.DeviceNoAtomic
     config.ib_receive_visibility = ReceiveVisibility.Implicit
     assert config.ib_receive_visibility == ReceiveVisibility.Implicit
+    config.ib_mode = IbMode.Host
+    with pytest.raises(native.Error, match="Implicit receive visibility requires") as caught:
+        native.CppContext.create().create_endpoint(config)
+    assert caught.value.args[0] == int(ErrorCode.InvalidUsage)
 
 
 @parametrize_mpi_groups(2)
@@ -637,17 +643,26 @@ def test_port_channel_device_no_atomic_api(mpi_group: MpiGroup):
         pytest.skip("Requires SDK CUDA GPUNetIO, enabled IB tests and SM90+ on every participating rank")
     group = CommGroup(mpi_group.comm)
     peer = 1 - group.my_rank
-    probe_config = EndpointConfig(group.my_ib_device(group.my_rank % group.nranks_per_node))
-    probe_config.ib_mode = IbMode.DeviceNoAtomic
     data_direct_supported = True
+    probe_error = None
     try:
+        probe_config = EndpointConfig(group.my_ib_device(group.my_rank % group.nranks_per_node))
+        probe_config.ib_mode = IbMode.DeviceNoAtomic
         native.CppContext.create().create_endpoint(probe_config)
-    except native.Error as err:
-        if err.args[0] == int(ErrorCode.InvalidUsage) and "Data Direct" in str(err):
+    except Exception as err:
+        if (
+            isinstance(err, native.Error)
+            and err.args[0] == int(ErrorCode.InvalidUsage)
+            and "requires an mlx5 Data Direct protection domain" in str(err)
+        ):
             data_direct_supported = False
         else:
-            raise
-    if not all(mpi_group.comm.allgather(data_direct_supported)):
+            probe_error = f"rank {group.my_rank}: {err!r}"
+    results = mpi_group.comm.allgather((data_direct_supported, probe_error))
+    errors = [error for _, error in results if error]
+    if errors:
+        pytest.fail("; ".join(errors))
+    if not all(supported for supported, _ in results):
         pytest.skip("Requires an mlx5 Data Direct protection domain on every participating rank")
     for visibility in (ReceiveVisibility.Explicit, ReceiveVisibility.Implicit):
         config = EndpointConfig(group.my_ib_device(group.my_rank % group.nranks_per_node))
