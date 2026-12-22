@@ -57,8 +57,8 @@ torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
   --routing lognormal --lognormal-sigma 0.85 --expert-placement balanced --placement-noise 0.15 \
   --sm-margin 0 --autotune --moe-profile-out out/megamoe_profiles.json --json-output out/megamoe_tuned.json
 
-# EPLB with replicas (16 home experts plus one replica slot per rank) and trainer-aligned W4A8 numerics
-srun --nodes=8 --ntasks-per-node=4 python -m mscclpp_benchmark.moe_bench \
+# EPLB with replicas (the last expert slot of every rank is reserved for one) and BF16/fast-math W4A8 numerics
+torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
   --backend megamoe --tokens 256 --hidden 4096 --intermediate 4352 --experts-per-rank 17 --top-k 7 \
   --routing lognormal --lognormal-sigma 1.4 --expert-placement replicated --placement-noise 0.3 \
   --combine-route-weights --swiglu-bf16-round --mxfp8-quant-fast-math --sm-margin 0
