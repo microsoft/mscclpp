@@ -63,6 +63,8 @@ The SDK mode requires mlx5 Data Direct, CUDA >=12.8 and SM90+. GPU registrations
 must use PCIe DMA-BUF mapping and Data Direct MRs; unsupported mappings fail instead of silently falling back.
 One semaphore binding is allowed per connection lifetime, and one GPU owner exclusively posts/progresses each QP.
 Channel copies share that owner and its persistent 64-bit counters; they are not independent QP owners.
+Finish creating all connections sharing a consistency QP before launching any of their kernels. Do not change
+that sharing configuration while kernels are running: the single-owner fast path reads an immutable sharing flag.
 `put`, `signal`, `putWithSignal`, `putWithSignalAndFlush`, `poll`, `wait`, `waitWithoutFlush`,
 `completeReceiveVisibility`, and `flush` are supported, including signal-only and unaligned byte transfers up to
 1 GiB per work request (`0x40000000` bytes; larger transfers must be split by the caller).
