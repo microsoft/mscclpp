@@ -19,11 +19,22 @@ using sm90::kTmaL2EvictFirst;
 using sm90::kTmaL2EvictLast;
 using sm90::kTmaL2EvictNormal;
 using sm90::tma_commit_store;
+using sm90::tma_cp_fence_cluster;
+using sm90::tma_cp_fence_cta;
+using sm90::tma_cp_fence_gpu;
+using sm90::tma_cp_fence_sys;
 using sm90::tma_load_1d_cta;
 using sm90::tma_load_4d_im2col;
 using sm90::tma_prefetch;
+using sm90::tma_prefetch_1d_l2;
 using sm90::tma_prefetch_2d_l2;
+using sm90::tma_prefetch_2d_l2_hint;
+using sm90::tma_prefetch_3d_l2;
+using sm90::tma_prefetch_3d_l2_hint;
+using sm90::tma_prefetch_4d_l2;
+using sm90::tma_prefetch_4d_l2_hint;
 using sm90::tma_reduce_add_1d_bf16_cta;
+using sm90::tma_reduce_add_1d_f16_cta;
 using sm90::tma_reduce_add_1d_f32_cta;
 using sm90::tma_reduce_add_1d_u32_cta;
 using sm90::tma_reduce_add_2d_cta;
@@ -34,6 +45,7 @@ using sm90::tma_replace_dim_cta;
 using sm90::tma_store_1d_cta;
 using sm90::tma_store_2d_cta;
 using sm90::tma_store_3d_cta;
+using sm90::tma_store_4d_cta;
 using sm90::tma_store_4d_im2col;
 using sm90::tma_store_5d_cta;
 using sm90::tma_wait_store;
@@ -52,6 +64,7 @@ __device__ __forceinline__ void tma_load_2d(uint32_t smem_dst, const void* tmap_
   const uint64_t tmap = reinterpret_cast<uint64_t>(tmap_ptr);
   if constexpr (CtaGroup == 1 && !Mcast) {
     SCAL_EXPECT(cta_mask == 0u);
+    SCAL_EXPECT(::scal::detail::tma_cta_owners_valid(smem_dst, mbar_smem_addr));
     (void)cta_mask;
     asm volatile(
         "cp.async.bulk.tensor.2d.shared::cta.global."
@@ -59,7 +72,8 @@ __device__ __forceinline__ void tma_load_2d(uint32_t smem_dst, const void* tmap_
         "l"(tmap), "r"(mbar_smem_addr), "r"(c0), "r"(c1), "l"(l2_hint)
         : "memory");
   } else if constexpr (CtaGroup == 1 && Mcast) {
-    SCAL_EXPECT(cta_mask != 0u);
+    SCAL_EXPECT(::scal::detail::mcast_mask_valid(cta_mask));
+    SCAL_EXPECT(::scal::detail::tma_cluster_owners_valid(smem_dst, mbar_smem_addr, false));
     asm volatile(
         "cp.async.bulk.tensor.2d.shared::cluster.global."
         "mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
@@ -68,16 +82,20 @@ __device__ __forceinline__ void tma_load_2d(uint32_t smem_dst, const void* tmap_
         : "memory");
   } else if constexpr (CtaGroup == 2 && !Mcast) {
     SCAL_EXPECT(cta_mask == 0u);
+    SCAL_EXPECT((::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
     (void)cta_mask;
     const uint32_t leader_mbar = mbar_smem_addr & 0xfeffffffu;
+    SCAL_EXPECT(::scal::detail::tma_cluster_owners_valid(smem_dst, leader_mbar, true));
     asm volatile(
         "cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global."
         "mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4}], [%2], %5;" ::"r"(smem_dst),
         "l"(tmap), "r"(leader_mbar), "r"(c0), "r"(c1), "l"(l2_hint)
         : "memory");
   } else {
-    SCAL_EXPECT(cta_mask != 0u);
+    SCAL_EXPECT(::scal::detail::mcast_mask_valid(cta_mask));
+    SCAL_EXPECT((::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
     const uint32_t leader_mbar = mbar_smem_addr & 0xfeffffffu;
+    SCAL_EXPECT(::scal::detail::tma_cluster_owners_valid(smem_dst, leader_mbar, true));
     asm volatile(
         "cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global."
         "mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
@@ -98,13 +116,16 @@ __device__ __forceinline__ void tma_load_3d(uint32_t smem_dst, const void* tmap_
   SCAL_PERTURB_POINT();
   const uint64_t tmap = reinterpret_cast<uint64_t>(tmap_ptr);
   if constexpr (CtaGroup == 1) {
+    SCAL_EXPECT(::scal::detail::tma_cluster_owners_valid(smem_dst, mbar_smem_addr, false));
     asm volatile(
         "cp.async.bulk.tensor.3d.shared::cluster.global."
         "mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;" ::"r"(smem_dst),
         "l"(tmap), "r"(mbar_smem_addr), "r"(c0), "r"(c1), "r"(c2), "l"(l2_hint)
         : "memory");
   } else {
+    SCAL_EXPECT((::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
     const uint32_t leader_mbar = mbar_smem_addr & 0xfeffffffu;
+    SCAL_EXPECT(::scal::detail::tma_cluster_owners_valid(smem_dst, leader_mbar, true));
     asm volatile(
         "cp.async.bulk.tensor.3d.cta_group::2.shared::cluster.global."
         "mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;" ::"r"(smem_dst),
@@ -126,6 +147,7 @@ __device__ __forceinline__ void tma_load_4d(uint32_t smem_dst, const void* tmap_
   const uint64_t tmap = reinterpret_cast<uint64_t>(tmap_ptr);
   if constexpr (CtaGroup == 1 && !Mcast) {
     SCAL_EXPECT(cta_mask == 0u);
+    SCAL_EXPECT(::scal::detail::tma_cluster_owners_valid(smem_dst, mbar_smem_addr, false));
     (void)cta_mask;
     asm volatile(
         "cp.async.bulk.tensor.4d.shared::cluster.global."
@@ -133,7 +155,8 @@ __device__ __forceinline__ void tma_load_4d(uint32_t smem_dst, const void* tmap_
         "l"(tmap), "r"(mbar_smem_addr), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "l"(l2_hint)
         : "memory");
   } else if constexpr (CtaGroup == 1 && Mcast) {
-    SCAL_EXPECT(cta_mask != 0u);
+    SCAL_EXPECT(::scal::detail::mcast_mask_valid(cta_mask));
+    SCAL_EXPECT(::scal::detail::tma_cluster_owners_valid(smem_dst, mbar_smem_addr, false));
     asm volatile(
         "cp.async.bulk.tensor.4d.shared::cluster.global."
         "mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
@@ -142,16 +165,20 @@ __device__ __forceinline__ void tma_load_4d(uint32_t smem_dst, const void* tmap_
         : "memory");
   } else if constexpr (CtaGroup == 2 && !Mcast) {
     SCAL_EXPECT(cta_mask == 0u);
+    SCAL_EXPECT((::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
     (void)cta_mask;
     const uint32_t leader_mbar = mbar_smem_addr & 0xfeffffffu;
+    SCAL_EXPECT(::scal::detail::tma_cluster_owners_valid(smem_dst, leader_mbar, true));
     asm volatile(
         "cp.async.bulk.tensor.4d.cta_group::2.shared::cluster.global."
         "mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5, %6}], [%2], %7;" ::"r"(smem_dst),
         "l"(tmap), "r"(leader_mbar), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "l"(l2_hint)
         : "memory");
   } else {
-    SCAL_EXPECT(cta_mask != 0u);
+    SCAL_EXPECT(::scal::detail::mcast_mask_valid(cta_mask));
+    SCAL_EXPECT((::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
     const uint32_t leader_mbar = mbar_smem_addr & 0xfeffffffu;
+    SCAL_EXPECT(::scal::detail::tma_cluster_owners_valid(smem_dst, leader_mbar, true));
     asm volatile(
         "cp.async.bulk.tensor.4d.cta_group::2.shared::cluster.global."
         "mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
@@ -174,6 +201,7 @@ __device__ __forceinline__ void tma_load_2d_gather4(uint32_t smem_dst, const voi
   const uint64_t tmap = reinterpret_cast<uint64_t>(tmap_ptr);
   if constexpr (CtaGroup == 1 && !Mcast) {
     SCAL_EXPECT(cta_mask == 0u);
+    SCAL_EXPECT(::scal::detail::tma_cta_owners_valid(smem_dst, mbar_smem_addr));
     (void)cta_mask;
     asm volatile(
         "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes "
@@ -181,7 +209,8 @@ __device__ __forceinline__ void tma_load_2d_gather4(uint32_t smem_dst, const voi
         "l"(tmap), "r"(col), "r"(row0), "r"(row1), "r"(row2), "r"(row3), "r"(mbar_smem_addr)
         : "memory");
   } else if constexpr (CtaGroup == 1 && Mcast) {
-    SCAL_EXPECT(cta_mask != 0u);
+    SCAL_EXPECT(::scal::detail::mcast_mask_valid(cta_mask));
+    SCAL_EXPECT(::scal::detail::tma_cluster_owners_valid(smem_dst, mbar_smem_addr, false));
     asm volatile(
         "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes."
         "multicast::cluster [%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8;" ::"r"(smem_dst),
@@ -189,16 +218,20 @@ __device__ __forceinline__ void tma_load_2d_gather4(uint32_t smem_dst, const voi
         : "memory");
   } else if constexpr (CtaGroup == 2 && !Mcast) {
     SCAL_EXPECT(cta_mask == 0u);
+    SCAL_EXPECT((::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
     (void)cta_mask;
     const uint32_t leader_mbar = mbar_smem_addr & 0xfeffffffu;
+    SCAL_EXPECT(::scal::detail::tma_cluster_owners_valid(smem_dst, leader_mbar, true));
     asm volatile(
-        "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2 "
+        "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2 "
         "[%0], [%1, {%2, %3, %4, %5, %6}], [%7];" ::"r"(smem_dst),
         "l"(tmap), "r"(col), "r"(row0), "r"(row1), "r"(row2), "r"(row3), "r"(leader_mbar)
         : "memory");
   } else {
-    SCAL_EXPECT(cta_mask != 0u);
+    SCAL_EXPECT(::scal::detail::mcast_mask_valid(cta_mask));
+    SCAL_EXPECT((::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
     const uint32_t leader_mbar = mbar_smem_addr & 0xfeffffffu;
+    SCAL_EXPECT(::scal::detail::tma_cluster_owners_valid(smem_dst, leader_mbar, true));
     asm volatile(
         "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes."
         "multicast::cluster.cta_group::2 [%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8;" ::"r"(smem_dst),

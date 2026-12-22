@@ -18,6 +18,7 @@
 #include "megamoe_combine.cuh"
 #include "megamoe_device.cuh"
 #include "megamoe_kernel.hpp"
+#include "megamoe_net.hpp"
 
 #if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
 #define MSCCLPP_MEGAMOE_COMPILE_W4 1
@@ -86,7 +87,7 @@ Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   constexpr size_t ScaleAtomRows = 128;
   const size_t rowsAlign = isW4 ? std::lcm(tileN, ScaleAtomRows) : tileN;
   const size_t elemBytes = isW4 ? sizeof(uint8_t) : sizeof(__bfloat16);
-  const size_t experts = c.numExperts / c.worldSize;
+  const size_t experts = routeSegments(c.numExperts / c.worldSize + int(useSplitExpert(c)), interRack(c));
   const size_t routes = size_t(c.worldSize) * c.maxTokens * c.topK;
   const int inputChunks =
       isW4 ? numInputChunks<W4A8CollectiveTypes>(c.hidden) : numInputChunks<W8A16CollectiveTypesT<false>>(c.hidden);
@@ -116,6 +117,7 @@ Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   if (isW4) w.inputScales = at<uint8_t>(base, appendRegion(bytes, blockScaleBytes(activationRows, c.hidden)));
   w.hiddenActivations = at<uint8_t>(base, appendRegion(bytes, activationRows * c.intermediate * elemBytes));
   if (isW4) w.hiddenScales = at<uint8_t>(base, appendRegion(bytes, blockScaleBytes(activationRows, c.intermediate)));
+  if (useSplitExpert(c)) w.shadow = at<SplitWeights>(base, appendRegion(bytes, sizeof(SplitWeights)));
   w.numPoolRows = int(rows);
   bytes = aligned(bytes);
   return w;
@@ -247,9 +249,10 @@ __global__ void packW4A8WeightsKernel(Config c, Weights src, Weights dst, W4Scal
   }
 }
 
+// With an inter-rack path, `netRows` also receives every token row (activations, then scales) for the rail peers.
 template <bool FastMath>
 __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedInput, uint8_t* quantizedInputScale,
-                                    int tokens, int hidden) {
+                                    int tokens, int hidden, uint8_t* netRows, size_t netRowBytes) {
   constexpr int ValuesPerThread = 8;
   constexpr int ThreadsPerBlockScale = 4;
   constexpr int BlockScalesPerCta = 128 / ThreadsPerBlockScale;
@@ -271,6 +274,11 @@ __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedI
     auto output = quantizedInput + size_t(token) * hidden + block * 32 + lane * ValuesPerThread;
     *reinterpret_cast<uint2*>(output) = quantized.storage;
     if (lane == 0) quantizedInputScale[size_t(token) * scaleStride + block] = scale;
+    if (NetCompiled && netRows) {
+      uint8_t* row = netRows + size_t(token) * netRowBytes;
+      *reinterpret_cast<uint2*>(row + block * 32 + lane * ValuesPerThread) = quantized.storage;
+      if (lane == 0) row[hidden + block] = scale;
+    }
   }
 }
 
@@ -297,13 +305,17 @@ W4ScaleLayout makeW4ScaleLayout(int m, int n, int k, int experts, bool activatio
 }
 
 template <class P>
-P makeParameters(const Config& c, void* symmetric, const uint64_t* peers, void* workspace, const Weights& weights) {
+P makeParameters(const Config& c, void* symmetric, const uint64_t* peers, void* workspace, const Weights& weights,
+                 const NetPlan* net = nullptr) {
   using Mainloop = typename P::Collective::Mainloop;
   P p{};
   p.config = c;
   p.symmetric = getSymmetricLayout(c);
   p.local = symmetric;
   p.peers = peers;
+  p.net = makeNetDevice(c, net ? *net : NetPlan{});
+  if ((p.net.nNet != 0) != interRack(c) || (W4Hybrid && p.net.nNet))
+    throw std::invalid_argument("MegaMoE execution topology does not match the selected policy");
   const int nFc1Tiles = 2 * c.intermediate / P::Tiles::M;
   const int nFc2Tiles = (c.hidden + P::Tiles::M - 1) / P::Tiles::M;
   p.fc1TaskDivisor = hal::TaskDivmod(nFc1Tiles);
@@ -345,6 +357,24 @@ P makeParameters(const Config& c, void* symmetric, const uint64_t* peers, void* 
                  p.workspace.inputActivations, p.workspace.inputScales);
     p.fc2 = make(c.hidden, c.intermediate, activationRows, weights.fc2, weights.fc2Scale, p.workspace.hiddenActivations,
                  p.workspace.hiddenScales);
+    if constexpr (W4Hybrid) {
+      if (useSplitExpert(c)) {
+        auto* inbox = at<SplitInbox>(symmetric, p.symmetric.splitInbox);
+        auto initReplica = [&](auto& loop, int m, int k, void* data, void* scales, void* replicaData,
+                               void* replicaScales) {
+          constexpr auto promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_256B;
+          loop.replica.packedA = data;
+          loop.replica.packedSFA = scales;
+          loop.replica.data = hal::makeDataMap<4, true, 128>(replicaData, m, k, 1, promotion);
+          loop.replica.scales =
+              hal::makeW4ScaleMap<P::Tiles::K, P::Tiles::ClusterSize, true, 1>(replicaScales, m, k, 1, promotion);
+        };
+        initReplica(p.fc1, 2 * c.intermediate, c.hidden, weights.fc1, weights.fc1Scale, inbox->weights.fc1,
+                    inbox->weights.fc1Scale);
+        initReplica(p.fc2, c.hidden, c.intermediate, weights.fc2, weights.fc2Scale, inbox->weights.fc2,
+                    inbox->weights.fc2Scale);
+      }
+    }
   } else {
     void* fc1Input = P::LocalExpert ? at<__bfloat16>(symmetric, p.symmetric.input)
                                     : reinterpret_cast<void*>(p.workspace.inputActivations);
@@ -381,8 +411,13 @@ struct KernelPlan {
 };
 
 void validateConfig(const Config& c) {
-  if (c.worldSize < 1 || c.worldSize > 72 || c.rank < 0 || c.rank >= c.worldSize)
-    throw std::invalid_argument("MegaMoE requires 1 <= worldSize <= 72 and rank in [0, worldSize)");
+  // Per-peer loops assign one kernel thread per rank.
+  static_assert(MaxWorldSize <= KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads);
+  if (c.worldSize < 1 || c.worldSize > MaxWorldSize || c.rank < 0 || c.rank >= c.worldSize)
+    throw std::invalid_argument("MegaMoE requires 1 <= worldSize <= " + std::to_string(MaxWorldSize) +
+                                " and rank in [0, worldSize)");
+  validateRackConfig(c);
+  if (W4Hybrid && interRack(c)) throw std::invalid_argument("Hybrid MegaMoE requires a single NVLink fabric");
   if (c.weightDtype != WeightDtype::Mxfp4 && c.weightDtype != WeightDtype::Mxfp8)
     throw std::invalid_argument("MegaMoE weightDtype must be Mxfp4 or Mxfp8");
   if (c.maxTokens < 1 || c.hidden < 128 || c.intermediate < 128 || c.hidden % 128 || c.intermediate % 128)
@@ -413,7 +448,8 @@ void validateConfig(const Config& c) {
     const size_t maxScratchInts = c.weightDtype == WeightDtype::Mxfp4
                                       ? sizeof(W4A8Parameters::SharedStorage::routing) / sizeof(int)
                                       : sizeof(W8A16Parameters::SharedStorage::routing) / sizeof(int);
-    if (numRoutingScratchHeaderInts(c.numExperts / c.worldSize, c.worldSize) > maxScratchInts)
+    if (numRoutingScratchHeaderInts(routeSegments(c.numExperts / c.worldSize + int(useSplitExpert(c)), interRack(c)),
+                                    c.worldSize) > maxScratchInts)
       throw std::invalid_argument("MegaMoE local experts exceed the specialization's routing scratch");
   }
   if (c.weightDtype == WeightDtype::Mxfp4) {
@@ -457,6 +493,7 @@ SymmetricLayout getSymmetricLayout(const Config& c) {
     layout.quantizedInputScale =
         appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * sourceScaleStride(c.hidden));
   }
+  if (useSplitExpert(c)) layout.splitInbox = appendRegion(layout.bytes, sizeof(SplitInbox));
   layout.bytes = aligned(layout.bytes);
   return layout;
 }
@@ -521,10 +558,17 @@ KernelResources preflightKernel(const Config& c) {
   };
   if (c.weightDtype == WeightDtype::Mxfp4) {
 #if MSCCLPP_MEGAMOE_COMPILE_W4
+    if (interRack(c)) {
+      if (!W4NetAgent) throw std::invalid_argument("Inter-rack MegaMoE requires an idle warp after dispatch");
+      if (UseOutputOffload<W4A8WarpSchedule, 0, W4A8Parameters>)
+        throw std::invalid_argument("Inter-rack MegaMoE cannot use output offload, including implicit tile_k >= 256");
+    }
     constexpr int W4EntryRegisters = KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
     configure(w4a8KernelEntry(c), W4A8Parameters::ThreadCount, W4EntryRegisters, sizeof(W4A8Parameters::SharedStorage));
     configure(w4a8KernelEntry(c, true), W4A8Parameters::ThreadCount, W4EntryRegisters,
               sizeof(W4A8Parameters::SharedStorage));
+    if (interRack(c) && resources.ctas <= 3 * (c.worldSize / c.ranksPerRack - 1))
+      throw std::invalid_argument("Inter-rack MegaMoE needs more than three CTAs per remote rack");
 #endif
     return resources;
   }
@@ -551,7 +595,7 @@ KernelResources preflightKernel(const Config& c) {
 }
 
 std::shared_ptr<KernelPlan> createKernelPlan(const Config& c, void* symmetric, const uint64_t* peers, void* workspace,
-                                             const Weights& weights) {
+                                             const Weights& weights, const NetPlan* net) {
   if (!symmetric || !peers || !workspace || !weights.fc1 || !weights.fc1Scale || !weights.fc2 || !weights.fc2Scale)
     throw std::invalid_argument("MegaMoE plan requires live workspaces, peer addresses, and packed weights");
   const auto resources = preflightKernel(c);
@@ -560,8 +604,10 @@ std::shared_ptr<KernelPlan> createKernelPlan(const Config& c, void* symmetric, c
   plan->ctas = resources.ctas;
   plan->sharedBytes = resources.sharedBytes;
   plan->localExpert = isLocalExpert(c);
+  if ((net && net->rackSize ? net->rackSize : c.worldSize) != (c.ranksPerRack ? c.ranksPerRack : c.worldSize))
+    throw std::invalid_argument("MegaMoE plan does not match the configured rack size");
   if (c.weightDtype == WeightDtype::Mxfp4) {
-    plan->params = makeParameters<W4A8Parameters>(c, symmetric, peers, workspace, weights);
+    plan->params = makeParameters<W4A8Parameters>(c, symmetric, peers, workspace, weights, net);
   } else if (plan->localExpert) {
     plan->params = makeParameters<W8A16LocalParameters>(c, symmetric, peers, workspace, weights);
   } else {
@@ -573,9 +619,12 @@ std::shared_ptr<KernelPlan> createKernelPlan(const Config& c, void* symmetric, c
 int kernelPlanCtaCount(const KernelPlan& plan) { return plan.ctas; }
 size_t kernelPlanSharedBytes(const KernelPlan& plan) { return plan.sharedBytes; }
 
+// With an inter-rack path, `net` adds the rack partial sums. The next launch then waits for this combine to finish
+// instead of starting early: its routes rearm the result counters the combine waits on.
 void launchStandaloneCombine(const Config& config, void* local, const SymmetricLayout& symmetric, int planCtas,
                              const int32_t* ids, const float* scores, int tokens, void* output, cudaStream_t stream,
-                             bool triggerNext) {
+                             bool triggerNext, const NetDevice& net = NetDevice{}) {
+  triggerNext = triggerNext && !net.nNet;
   if (tokens <= 0 || config.computeOnly || (!config.combineRouteWeights && config.worldSize == 1 && config.topK == 1)) {
     return;
   }
@@ -598,9 +647,10 @@ void launchStandaloneCombine(const Config& config, void* local, const SymmetricL
     combineLaunch.stream = stream;
     combineLaunch.attrs = combineAttr;
     combineLaunch.numAttrs = 1;
-    MSCCLPP_CUDATHROW(
-        cudaLaunchKernelEx(&combineLaunch, combineStandaloneKernel<Threads, CombineRouteWeights, TriggerNext>, partial,
-                           routeIds, routeWeights, outBf16, tokens, vectors, tokenTaskDivisor, config.topK));
+    MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&combineLaunch,
+                                         combineStandaloneKernel<Threads, CombineRouteWeights, TriggerNext>, partial,
+                                         routeIds, routeWeights, outBf16, tokens, vectors, tokenTaskDivisor,
+                                         config.topK, net, config.numExperts / config.worldSize));
   };
 
   auto launchForWeightMode = [&]<int Threads, bool CombineRouteWeights>() {
@@ -664,7 +714,8 @@ void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, cons
       auto quantizeKernel = params.config.mxfp8QuantFastMath ? quantizeInputKernel<true> : quantizeInputKernel<false>;
       MSCCLPP_CUDATHROW(cudaLaunchKernelEx(
           &quantizeLaunch, quantizeKernel, source, at<uint8_t>(params.local, params.symmetric.quantizedInput),
-          at<uint8_t>(params.local, params.symmetric.quantizedInputScale), tokens, params.config.hidden));
+          at<uint8_t>(params.local, params.symmetric.quantizedInputScale), tokens, params.config.hidden,
+          params.net.nNet ? params.net.base + params.net.layout.sendRows : nullptr, params.net.layout.rowBytes));
     }
   }
   std::array<cudaLaunchAttribute, 4> launchAttributes{};
@@ -696,9 +747,9 @@ void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, cons
       &launch, w4a8KernelEntry(params.config, capture == cudaStreamCaptureStatusActive), params, tokens,
       static_cast<__bfloat16*>(output), kernelEntrySignal, directInput, directInputScales, ids, scores));
   if (params.config.weightDtype == WeightDtype::Mxfp4 && params.config.activationDtype == ActivationDtype::Mxfp8 &&
-      !useBulkReduceCombine(params.config)) {
+      !useBulkReduceCombine(params)) {
     launchStandaloneCombine(params.config, params.local, params.symmetric, plan->ctas, ids, scores, tokens, output,
-                            stream, triggerNextQuantize);
+                            stream, triggerNextQuantize, params.net);
   }
 }
 #endif

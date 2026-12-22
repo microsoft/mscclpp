@@ -167,6 +167,13 @@ struct W4A8Mainloop {
                          std::conditional_t<BalancedTokenTiles, SubtileActivationTmaSet<32, 64, 96>,
                                             SubtileActivationTmaSet<32, 64>>>>;
 
+  struct Replica {
+    CUtensorMap data;
+    CUtensorMap scales;
+    const void* packedA;
+    const void* packedSFA;
+  };
+
   struct alignas(128) Params {
     CUtensorMap tmaLoadA;
     CUtensorMap tmaLoadB;
@@ -175,6 +182,7 @@ struct W4A8Mainloop {
     SubtileTmaB subtileTmaB;
     W4ScaleLayout layout_SFA;
     W4ScaleLayout layout_SFB;
+    std::conditional_t<W4Hybrid, Replica, EmptyStorage> replica;
   };
 
   const Params& params_;
@@ -244,13 +252,23 @@ struct W4A8Mainloop {
     }
   }
 
-  template <int Operands = 0, ActivationDtype ActDtype = ActivationDtype::Mxfp8>
+  template <int Operands = 0, ActivationDtype ActDtype = ActivationDtype::Mxfp8, bool Split = false>
   MSCCLPP_DEVICE_INLINE MainloopPipelineState load(MainloopPipeline pipe, MainloopPipelineState state,
                                                    TensorStorage& shared, TaskCoord coord, int kFirst, int kTiles,
                                                    int validRows, bool weightEvictNormal) const {
     const int m = coord.m / ClusterSize;
     const int n = coord.n;
-    const int expert = coord.expert;
+    int expert = coord.expert;
+    const auto* aDesc = &params_.tmaLoadA;
+    const auto* sfaDesc = &params_.tmaLoadSFA;
+    if constexpr (Split) {
+      if (expert == 4) {
+        // Replica maps have one plane. Broadcast B/SFB maps also bounds-check the expert coordinate.
+        expert = 0;
+        aDesc = &params_.replica.data;
+        sfaDesc = &params_.replica.scales;
+      }
+    }
     const int ctaIdx = int(ctaRank_);
     const int weightRow = (m * ClusterSize + ctaIdx) * 128;
     const int activationRow = hal::activationTmaRow<TileN, ClusterSize>(n, ctaIdx, validRows);
@@ -277,10 +295,10 @@ struct W4A8Mainloop {
         if constexpr (Operands != 2) {
 #pragma unroll
           for (int box = 0; box < TileK / 128; ++box) {
-            hal::issueTma<ClusterSize>(&params_.tmaLoadA, barrier, shared.smem_A,
+            hal::issueTma<ClusterSize>(aDesc, barrier, shared.smem_A,
                                        hal::dataTmaTile<TileK, 128>(stage, box, weightRow, kFirst, expert), weightHint);
           }
-          hal::issueTma<ClusterSize>(&params_.tmaLoadSFA, barrier, shared.smem_SFA,
+          hal::issueTma<ClusterSize>(sfaDesc, barrier, shared.smem_SFA,
                                      hal::w4ScaleTmaTile<TileK, ClusterSize, true>(stage, ctaIdx, m, kFirst, expert),
                                      weightHint);
         }

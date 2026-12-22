@@ -4,6 +4,8 @@
 #ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W4A8_ROLES_CUH_
 #define MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W4A8_ROLES_CUH_
 
+#include <scal/cuda/sm100/gmem.hpp>
+
 #include "hal/pipeline.cuh"
 #include "hal/tcgen05.cuh"
 #include "kernels/sm100/collective.cuh"
@@ -36,6 +38,86 @@ MSCCLPP_DEVICE_INLINE auto makeW4A8LoadPipeline(Storage& storage, int warpIdx) {
   return pipeline;
 }
 
+// When local work hides the refresh, only publish after both layers.
+template <class KernelParams>
+constexpr bool PublishFc1Early = KernelParams::Tiles::N < 256;
+
+// Offload warps have no FC2 stores during the FC1 prologue. Stripe the
+// donor's four contiguous packed planes across them before serving stores.
+template <class Schedule, class KernelParams>
+MSCCLPP_DEVICE_INLINE void pushExpertReplica(const KernelParams& params, int warpIdx, int laneIdx) {
+  constexpr int CopyWarps = Schedule::NumWarps - Schedule::DispatchEnd;
+  static_assert(CopyWarps == 4 && UseOutputOffload<Schedule, 0, KernelParams>);
+  const int warp = warpIdx - (Schedule::NumWarps - CopyWarps);
+  auto* control = params.workspace.control;
+  const int expert = control->donateExpert;
+  if (expert < 0) return;
+  const unsigned helpers = control->helperMask;
+  const unsigned full = control->fullMask;
+  const int totalWarps = gridDim.x * CopyWarps;
+  const int tid = (blockIdx.x * CopyWarps + warp) * WARP_SIZE + laneIdx;
+  const int stride = totalWarps * WARP_SIZE;
+  auto& shadow = *params.workspace.shadow;
+  auto copy = [&](size_t planeOffset, auto& saved, const void* base) {
+    // Packed weights have dedicated allocations. Issue both stripes of a
+    // warp's read batch before testing any 32-byte sector for changes.
+    constexpr int Batch = 2;
+    constexpr int Bytes = 32;
+    static_assert(sizeof(saved) % (WARP_SIZE * Batch * Bytes) == 0);
+    const auto* src = static_cast<const uint8_t*>(base) + expert * sizeof(saved);
+#pragma unroll 1
+    for (int i = (tid - laneIdx) * Batch + laneIdx; i < int(sizeof(saved) / Bytes); i += stride * Batch) {
+      uint32_t a[Batch][8], b[Batch][8];
+#pragma unroll
+      for (int k = 0; k < Batch; ++k) {
+        const int offset = (i + k * WARP_SIZE) * Bytes;
+        scal::cuda::sm100::gmem_load_256b_u32(src + offset, a[k]);
+        if (helpers != full) scal::cuda::sm100::gmem_load_256b_u32(saved + offset, b[k]);
+      }
+#pragma unroll
+      for (int k = 0; k < Batch; ++k) {
+        unsigned delta = 0;
+        if (helpers != full) {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) delta |= a[k][j] ^ b[k][j];
+        }
+        // Compare once regardless of fan-out. New recipients need even
+        // sectors identical to the shadow; continuing ones only need deltas.
+        unsigned targets = delta ? helpers : full;
+        if (targets) {
+          const int offset = (i + k * WARP_SIZE) * Bytes;
+          scal::cuda::sm100::gmem_store_256b_u32(saved + offset, a[k]);
+#pragma unroll 1
+          do {
+            auto* dest = peerAt<SplitInbox>(params, __ffs(targets) - 1, params.symmetric.splitInbox);
+            auto* plane = reinterpret_cast<uint8_t*>(&dest->weights) + planeOffset;
+            scal::cuda::sm100::gmem_store_256b_u32(plane + offset, a[k]);
+            targets &= targets - 1;
+          } while (targets);
+        }
+      }
+    }
+  };
+  auto publish = [&](int layer) {
+    __syncwarp();
+    // The last warp acquires all stores before publishing to every helper.
+    if (laneIdx == 0 &&
+        atomicFetchAdd<int, scopeSystem>(control->copyWarpsDone + layer, 1, memoryOrderAcqRel) == totalWarps - 1) {
+      if (layer == 1) control->shadowEpoch = control->epoch;
+      for (unsigned pending = helpers; pending; pending &= pending - 1) {
+        auto* dest = peerAt<SplitInbox>(params, __ffs(pending) - 1, params.symmetric.splitInbox);
+        hal::storeRelease<uint64_t, scopeSystem>(dest->ready + layer, control->epoch);
+      }
+    }
+  };
+  copy(offsetof(SplitWeights, fc1), shadow.fc1, params.fc1.replica.packedA);
+  copy(offsetof(SplitWeights, fc1Scale), shadow.fc1Scale, params.fc1.replica.packedSFA);
+  if constexpr (PublishFc1Early<KernelParams>) publish(0);
+  copy(offsetof(SplitWeights, fc2), shadow.fc2, params.fc2.replica.packedA);
+  copy(offsetof(SplitWeights, fc2Scale), shadow.fc2Scale, params.fc2.replica.packedSFA);
+  publish(1);
+}
+
 template <class KernelParams, class Storage>
 MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& sharedStorage,
                                            typename KernelParams::Collective::Load& loadPipeline,
@@ -54,7 +136,20 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
   const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
   int taskId;
   Task task;
+  unsigned replicaReady = 0;
   while (scheduler.nextTask(taskId, task)) {
+    if constexpr (KernelParams::SplitExpert) {
+      const int layer = PublishFc1Early<KernelParams> && task.isFc1 ? 0 : 1;
+      if ((Types::LoadWarps == 1 || warpIdx == Schedule::LoadWarp) && task.tokenTile.expertIdx == 4 &&
+          !(replicaReady & (1u << layer))) {
+        auto* inbox = at<SplitInbox>(params.local, params.symmetric.splitInbox);
+        if (laneIdx == 0)
+          hal::waitAtLeast<uint64_t, scopeSystem>(inbox->ready + layer, params.workspace.control->epoch);
+        __syncwarp();
+        scal::cuda::sm100::fence_async_global();
+        replicaReady |= 1u << layer;
+      }
+    }
     const bool weightEvictNormal =
         (Types::LoadWarps == 1 || warpIdx == Schedule::LoadWarp) && task.tokenTile.weightEvictNormal();
     if (!task.isFc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
@@ -74,13 +169,13 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
       auto run = [&](auto& loop) {
         if constexpr (Types::LoadWarps == 2) {
           if (warpIdx == Schedule::LoadWarp)
-            return loop.template load<1, ActDtype>(loadPipeline, state, shared, coord, first, count,
-                                                   task.tokenTile.numTokens, weightEvictNormal);
-          return loop.template load<2, ActDtype>(loadPipeline, state, shared, coord, first, count,
-                                                 task.tokenTile.numTokens, weightEvictNormal);
+            return loop.template load<1, ActDtype, KernelParams::SplitExpert>(
+                loadPipeline, state, shared, coord, first, count, task.tokenTile.numTokens, weightEvictNormal);
+          return loop.template load<2, ActDtype, KernelParams::SplitExpert>(
+              loadPipeline, state, shared, coord, first, count, task.tokenTile.numTokens, weightEvictNormal);
         } else {
-          return loop.template load<0, ActDtype>(loadPipeline, state, shared, coord, first, count,
-                                                 task.tokenTile.numTokens, weightEvictNormal);
+          return loop.template load<0, ActDtype, KernelParams::SplitExpert>(
+              loadPipeline, state, shared, coord, first, count, task.tokenTile.numTokens, weightEvictNormal);
         }
       };
       state = task.isFc1 ? run(fc1) : run(fc2);
@@ -192,7 +287,7 @@ MSCCLPP_DEVICE_INLINE W4A8ComputeContext<KernelParams> makeW4A8ComputeContext(co
   const int intermediate = params.config.intermediate;
   const int numTokenTiles = params.workspace.control->numTokenTiles;
   const int numTasks = numTokenTiles * (numFc1Tiles<KernelParams>(intermediate) + numFc2Tiles<KernelParams>(hidden));
-  const int numLocalExperts = params.config.numExperts / params.config.worldSize;
+  const int numLocalExperts = params.executionExperts();
   return W4A8ComputeContext<KernelParams>{Mainloop(params.fc1, ctaIdx), Mainloop(params.fc2, ctaIdx), numTokenTiles,
                                           numTasks, numLocalExperts};
 }
@@ -226,7 +321,7 @@ MSCCLPP_DEVICE_INLINE void runW4A8EpilogueStage(const KernelParams& params, Stor
 }
 
 template <class Types, class RoleFn>
-MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, RoleFn&& runRole) {
+MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, bool hasNetwork, RoleFn&& runRole) {
   using Schedule = typename Types::WarpSchedule;
   if (warpIdx < Schedule::DispatchBegin) {
     // Reconfigure the complete transfer warpgroup before its load/MMA roles diverge.
@@ -244,22 +339,34 @@ MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, RoleFn&& runRole) {
     }
   } else {
     // Donate only the registers needed to fund epilogue growth; retain the remaining CTA budget on dispatch/offload
-    // warps.
+    // warps. When the network agent posts RDMA during the GEMM (W4NetAgentPosts), its warpgroup keeps
+    // W4NetAgentRegisters under its own setmaxnreg, which lets ptxas allocate the posting path, and the dispatch warps
+    // share the rest.
     using LaunchConfig = KernelLaunchConfig<WeightDtype::Mxfp4>;
-    constexpr int DispatchThreads = LaunchConfig::NumThreads - Types::EpilogueWarps * WARP_SIZE - 128;
-    constexpr int AvailDispatchRegs =
-        ((LaunchConfig::NumThreads * LaunchConfig::EntryRegisters -
-          Types::EpilogueWarps * WARP_SIZE * Types::EpilogueRegisters - 128 * Types::TransferRegisters) /
-         DispatchThreads) &
-        ~7;
-    constexpr int DispatchRoleRegisters = AvailDispatchRegs < MinTransferRegisters
-                                              ? MinTransferRegisters
-                                              : (AvailDispatchRegs > 80 ? 80 : AvailDispatchRegs);
-    if constexpr (DispatchRoleRegisters < LaunchConfig::EntryRegisters) hal::regDealloc<DispatchRoleRegisters>();
-    if (warpIdx < Schedule::DispatchEnd) {
-      runRole.template operator()<WarpRole::Dispatch>();
+    constexpr auto dispatchRegisters = [](int agentThreads) {
+      const int threads = LaunchConfig::NumThreads - Types::EpilogueWarps * WARP_SIZE - 128 - agentThreads;
+      const int budget = LaunchConfig::NumThreads * LaunchConfig::EntryRegisters -
+                         Types::EpilogueWarps * WARP_SIZE * Types::EpilogueRegisters - 128 * Types::TransferRegisters -
+                         agentThreads * W4NetAgentRegisters;
+      const int available = (budget / threads) & ~7;
+      return available > 80 ? 80 : available;
+    };
+    constexpr int AgentThreads = W4NetAgentPosts ? LaunchConfig::NumThreads - W4NetAgentWarp * WARP_SIZE : 0;
+    if (hasNetwork && W4NetAgentPosts && warpIdx >= W4NetAgentWarp) {
+      hal::regDealloc<W4NetAgentRegisters>();
+      if (warpIdx == W4NetAgentWarp) runRole.template operator()<WarpRole::NetAgentPosting>();
     } else {
-      runRole.template operator()<WarpRole::OutputOffload>();
+      if (hasNetwork && W4NetAgentPosts)
+        hal::regDealloc<dispatchRegisters(AgentThreads)>();
+      else
+        hal::regDealloc<dispatchRegisters(0)>();
+      if (warpIdx < Schedule::DispatchEnd) {
+        runRole.template operator()<WarpRole::Dispatch>();
+      } else if (hasNetwork && W4NetAgent && warpIdx == W4NetAgentWarp) {
+        runRole.template operator()<WarpRole::NetAgent>();
+      } else {
+        runRole.template operator()<WarpRole::OutputOffload>();
+      }
     }
   }
 }
@@ -280,10 +387,16 @@ MSCCLPP_DEVICE_INLINE void finishW4A8KernelStage(const KernelParams& params, Sto
     allocator.release_allocation_lock();
     allocator.free(sharedStorage.tmem, LaunchConfig::TmemColumns);
   }
+  if constexpr (!W4NetAgentPosts) {
+    // The agent could not post during the GEMM, so the serving CTA returns the source's results now.
+    if (int(blockIdx.x) < params.net.nNet && warpIdx == 0)
+      netReturnResults(params.net, blockIdx.x, params.workspace.control->epoch);
+  }
+  if (threadIdx.x == 0) netTrace(params.net, NetTrace::KernelEnd, params.workspace.control->epoch);
   if (params.config.computeOnly) return;
   if constexpr (KernelParams::WeightMxfp4 && KernelParams::Activation == ActivationDtype::Mxfp8) {
     if constexpr (KernelParams::Collective::BulkReduceCombine) {
-      if (useBulkReduceCombine(params.config)) {
+      if (useBulkReduceCombine(params)) {
         constexpr bool DeferredZero = UseOutputOffload<Schedule, 0, KernelParams>;
         joinAndCopyZeroReducedOutputs<Hidden, DeferredZero>(params, nTokens, output);
         return;

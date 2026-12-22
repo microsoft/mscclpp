@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <mscclpp/device.hpp>
 
+#include "hal/scal_compat.cuh"
 #include "hal/tcgen05.cuh"
 
 namespace mscclpp::megamoe::hal {
@@ -98,7 +99,7 @@ MSCCLPP_DEVICE_INLINE void stageArriveCta(const uint64_t* bar) {
 
 MSCCLPP_DEVICE_INLINE void stageArriveLeader(const uint64_t* bar) {
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-  scal::cuda::sm100::mbar_arrive_relaxed_cluster_leader_cta2(addr);
+  scal_compat::mbar_arrive_relaxed_cluster_leader_cta2(addr);
 }
 
 template <int ClusterSize>
@@ -108,7 +109,7 @@ MSCCLPP_DEVICE_INLINE void stageWaitRelaxed(const uint64_t* bar, uint32_t phase)
   } else {
     static_assert(ClusterSize == 2);
     const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-    scal::cuda::sm100::mbar_wait_parity_relaxed_cluster(addr, phase);
+    scal_compat::mbar_wait_parity_relaxed_cluster(addr, phase);
   }
 }
 
@@ -119,7 +120,7 @@ MSCCLPP_DEVICE_INLINE bool stageTryWaitRelaxed(const uint64_t* bar, uint32_t pha
   } else {
     static_assert(ClusterSize == 2);
     const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-    return scal::cuda::sm100::mbar_try_wait_parity_relaxed_cluster(addr, phase);
+    return scal_compat::mbar_try_wait_parity_relaxed_cluster(addr, phase);
   }
 }
 
@@ -131,7 +132,7 @@ MSCCLPP_DEVICE_INLINE void stageArriveCluster(const uint64_t* bar, uint32_t phas
   }
   stageWait(bar, phase);
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-  scal::cuda::sm100::mbar_arrive_release_cluster(addr, 0);
+  scal_compat::mbar_arrive_release_cluster(addr, 0);
 }
 
 // The leader must acquire every CTA's reads before overwriting a shared stage.
@@ -142,7 +143,7 @@ MSCCLPP_DEVICE_INLINE void stageWaitCluster(const uint64_t* bar, uint32_t phase)
   } else {
     static_assert(ClusterSize == 2);
     const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-    scal::cuda::sm100::mbar_wait_parity_acquire_cluster(addr, phase);
+    scal::cuda::sm100::mbar_wait_parity_cluster(addr, phase);
   }
 }
 

@@ -17,18 +17,14 @@
 
 namespace scal::cuda::sm100 {
 
-using sm90::cvt_bf16x2_to_e4m3x2;
-using sm90::cvt_bf16x2_to_f32x2;
-using sm90::cvt_e4m3x2_to_bf16x2;
 using sm90::cvt_e4m3x2_to_f16x2;
-using sm90::cvt_e4m3x4_to_bf16x2x2;
 using sm90::cvt_f32x2_to_bf16x2;
 using sm90::cvt_f32x2_to_e4m3x2;
-using sm90::math_div_f32_full;
 using sm90::math_ex2_f32_approx;
 using sm90::math_lg2_f32_approx;
 using sm90::math_mul_bf16x2;
 using sm90::math_rcp_f32_approx;
+using sm90::math_tanh_f32_approx;
 
 // Expand two packed UE8M0 block-scale bytes into packed BF16x2.
 __device__ __forceinline__ uint32_t cvt_ue8m0x2_to_bf16x2(uint16_t packed_ue8m0) {
@@ -66,23 +62,31 @@ __device__ __forceinline__ uint32_t cvt_e2m1x2_to_f16x2(uint8_t e2m1x2) {
   return f16x2;
 }
 
-// Widen packed FP4 E2M1x2 into packed BF16x2 (native PTX on CUDA >= 13.3, E2M1->FP16->FP32->BF16 fallback
-// on 13.0-13.2).
-__device__ __forceinline__ uint32_t cvt_e2m1x2_to_bf16x2(uint8_t e2m1x2) {
-  uint32_t bf16x2;
-#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 3)
-  const uint16_t in = static_cast<uint16_t>(e2m1x2);
-  asm("{ .reg .b8 q; mov.b16 {q, _}, %1; cvt.rn.bf16x2.e2m1x2 %0, q; }" : "=r"(bf16x2) : "h"(in));
-#else
-  const uint32_t f16x2 = cvt_e2m1x2_to_f16x2(e2m1x2);
-  float lo, hi;
-  asm("{ .reg .f16 h0, h1; mov.b32 {h0, h1}, %2; cvt.f32.f16 %0, h0; cvt.f32.f16 %1, h1; }"
-      : "=f"(lo), "=f"(hi)
-      : "r"(f16x2));
-  bf16x2 = cvt_f32x2_to_bf16x2(lo, hi);
+#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 1)
+// Convert packed BF16x2 into saturated FP8 E4M3x2 (native SM100f+, PTX 9.1 / CUDA 13.1+).
+__device__ __forceinline__ uint16_t cvt_bf16x2_to_e4m3x2(uint32_t bf16x2) {
+  uint16_t e4m3x2;
+  asm("cvt.rn.satfinite.e4m3x2.bf16x2 %0, %1;" : "=h"(e4m3x2) : "r"(bf16x2));
+  return e4m3x2;
+}
 #endif
+
+#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
+// Widen two packed FP8 E4M3 weights into packed BF16x2 (native SM100f+, PTX 9.2 / CUDA 13.2+).
+__device__ __forceinline__ uint32_t cvt_e4m3x2_to_bf16x2(uint16_t e4m3x2) {
+  uint32_t bf16x2;
+  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(bf16x2) : "h"(e4m3x2));
   return bf16x2;
 }
+
+// Widen packed FP4 E2M1x2 into packed BF16x2 (native SM100f+, PTX 9.2 / CUDA 13.2+).
+__device__ __forceinline__ uint32_t cvt_e2m1x2_to_bf16x2(uint8_t e2m1x2) {
+  const uint16_t in = static_cast<uint16_t>(e2m1x2);
+  uint32_t bf16x2;
+  asm("{ .reg .b8 q; mov.b16 {q, _}, %1; cvt.rn.bf16x2.e2m1x2 %0, q; }" : "=r"(bf16x2) : "h"(in));
+  return bf16x2;
+}
+#endif
 
 // Dual-issue packed FP32x2 fused multiply-add (a * b + c).
 template <bool Ftz = false>

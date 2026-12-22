@@ -21,6 +21,7 @@
 #define MSCCLPP_MEGAMOE_JIT_OPTIMIZATION_FLAGS_ENTRYPOINT "mscclpp_megamoe_jit_optimization_flags_v1"
 #define MSCCLPP_MEGAMOE_JIT_LAUNCH_DIRECT_ENTRYPOINT "mscclpp_megamoe_jit_launch_direct_v1"
 #define MSCCLPP_MEGAMOE_JIT_W8_TRANSFORM_STAGES_ENTRYPOINT "mscclpp_megamoe_jit_w8_transform_stages_v1"
+#define MSCCLPP_MEGAMOE_JIT_CREATE_PLAN_NET_ENTRYPOINT "mscclpp_megamoe_jit_create_plan_net_v3"
 #define MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS 1u
 #define MSCCLPP_MEGAMOE_JIT_CACHE_WEIGHTS 2u
 #define MSCCLPP_MEGAMOE_JIT_ADAPTIVE_CACHE_WEIGHTS 4u
@@ -70,7 +71,7 @@ typedef struct MegaMoeJitLayoutV1 {
   uint64_t privateBytes;
   uint64_t sharedBytes;
   int32_t ctaCount;
-  int32_t reserved;
+  int32_t reserved;  // Zero for V1; V3 network modules report their compiled rack size.
 } MegaMoeJitLayoutV1;
 
 // Status 0 is success, 1 is invalid input/configuration, 2 is a runtime error.
@@ -111,6 +112,26 @@ typedef struct MegaMoeJitApiV1 {
 
 typedef const MegaMoeJitApiV1* (*MegaMoeJitGetApiV1)(void);
 
+// Inter-rack network path of a plan (mscclpp::megamoe::NetPlan). Only exported by network specializations.
+// bufferBytes must equal the module's network layout size; channels is a device array of
+// qps * (worldSize / rackSize - 1) mscclpp::megamoe::NetChannel (device-mode GPUNetIO PortChannel handles to the rail
+// peers), by queue pair then remote rack network index; rackBases is a device array of the rackSize network workspace
+// addresses of the local rack's ranks by lane.
+typedef struct MegaMoeJitNetV3 {
+  int32_t rackSize;
+  int32_t qps;
+  int32_t chunkTokens;
+  uint64_t bufferBytes;
+  void* buffer;
+  const void* channels;
+  const uint64_t* rackBases;
+} MegaMoeJitNetV3;
+
+// MegaMoeJitApiV1::createPlan with an inter-rack network path.
+typedef int (*MegaMoeJitCreatePlanNetV3)(const MegaMoeJitConfigV1* config, void* symmetric, const uint64_t* peerBases,
+                                         void* workspace, const MegaMoeJitWeightsV1* weights,
+                                         const MegaMoeJitNetV3* net, void** plan, char* error, size_t capacity);
+
 // MegaMoeJitApiV1::launch with caller-owned BF16 input, top-k IDs, and top-k weights: the launch reads them directly
 // and fuses their workspace staging, so no separate copy precedes it. A null array selects its staged workspace copy.
 // The input must be 16-byte aligned, arrays must not alias another staging buffer, and they must stay valid until the
@@ -129,6 +150,9 @@ __attribute__((visibility("default"))) uint32_t mscclpp_megamoe_jit_optimization
 __attribute__((visibility("default"))) int mscclpp_megamoe_jit_launch_direct_v1(
     void* plan, const void* input, const uint8_t* inputScales, const int32_t* topkIds, const float* topkWeights,
     int32_t numTokens, void* output, void* stream, uint32_t* kernelEntrySignal, char* error, size_t capacity);
+__attribute__((visibility("default"))) int mscclpp_megamoe_jit_create_plan_net_v3(
+    const MegaMoeJitConfigV1* config, void* symmetric, const uint64_t* peerBases, void* workspace,
+    const MegaMoeJitWeightsV1* weights, const MegaMoeJitNetV3* net, void** plan, char* error, size_t capacity);
 #ifdef __cplusplus
 }
 #endif

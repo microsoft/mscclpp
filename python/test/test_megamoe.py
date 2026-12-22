@@ -38,6 +38,13 @@ def test_config_accepts_small_aligned_hidden(weight_dtype):
     assert _config(hidden=128, weight_dtype=weight_dtype).hidden == 128
 
 
+def test_inter_rack_is_explicit():
+    assert not _config().inter_rack
+    assert not _config(ranks_per_rack=4, weight_dtype="mxfp8").inter_rack
+    cfg = _config(world_size=144, num_experts=1152, top_k=8, ranks_per_rack=72, mxfp8_quant_fast_math=True)
+    assert cfg.inter_rack and cfg.local_experts == 8 and cfg.mxfp8_quant_fast_math
+
+
 def test_config_preserves_positional_gate_clamp():
     config = MegaMoEConfig(0, 4, 32, 4096, 4352, 64, 7, 32, 0.125)
     assert config.gate_up_clamp == 0.125
@@ -48,7 +55,15 @@ def test_config_preserves_positional_gate_clamp():
     [
         {"rank": 4},
         {"world_size": 0},
-        {"world_size": 73},
+        {"world_size": 73, "num_experts": 73},
+        {"world_size": 257, "num_experts": 257, "ranks_per_rack": 1},
+        {"world_size": 146, "num_experts": 146, "ranks_per_rack": 73},
+        {"ranks_per_rack": True},
+        {"ranks_per_rack": -1},
+        {"ranks_per_rack": 3},
+        {"ranks_per_rack": 2, "compute_only": True},
+        {"ranks_per_rack": 2, "weight_dtype": "mxfp8"},
+        {"ranks_per_rack": 2, "activation_scale": 0.5},
         {"max_tokens": 0},
         {"max_tokens": True},
         {"hidden": 0},
@@ -1196,6 +1211,28 @@ def test_perfetto_trace_export_and_phase_enum_parity(tmp_path):
     gz_path = write_perfetto_trace(trace, tmp_path / "trace.json.gz")
     with gzip.open(gz_path, "rt", encoding="utf-8") as fh:
         assert json.load(fh) == trace
+
+
+@pytest.mark.parametrize("dispatch_warps", [2, 4])
+def test_perfetto_network_agent_only_on_serving_ctas(dispatch_warps):
+    import numpy as np
+    from mscclpp.megamoe.trace import EVENT_DTYPE, TRACE_TRACKS, TRACE_WARPS_PER_CTA, to_perfetto_events
+
+    events = np.zeros((TRACE_TRACKS, 1), dtype=EVENT_DTYPE)
+    counts = np.ones(TRACE_TRACKS, dtype=np.uint32)
+    warp = 8 + dispatch_warps
+    assert warp < TRACE_WARPS_PER_CTA
+
+    def names(remote_racks):
+        trace = to_perfetto_events(events, counts, dispatch_warps=dispatch_warps, remote_racks=remote_racks)
+        return {(e["pid"], e["tid"]): e["args"]["name"] for e in trace if e["name"] == "thread_name"}
+
+    assert names(0)[0, warp] == f"W{warp:02d} OutputOffload 0"
+    network = names(1)
+    assert network[0, warp] == f"W{warp:02d} NetAgent"
+    assert network[0, warp + 1].endswith(f"Idle {warp + 1}")
+    assert network[1, warp].endswith(f"Idle {warp}")
+    assert names(2)[1, warp] == f"W{warp:02d} NetAgent"
 
 
 def test_native_w4a8_jit_perfetto_trace(tmp_path, monkeypatch):

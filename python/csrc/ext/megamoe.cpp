@@ -100,7 +100,8 @@ void register_megamoe(nb::module_& m) {
       .def_rw("combine_route_weights", &Config::combineRouteWeights)
       .def_rw("compute_only", &Config::computeOnly)
       .def_rw("swiglu_bf16_round", &Config::swigluBf16Round)
-      .def_rw("mxfp8_quant_fast_math", &Config::mxfp8QuantFastMath);
+      .def_rw("mxfp8_quant_fast_math", &Config::mxfp8QuantFastMath)
+      .def_rw("ranks_per_rack", &Config::ranksPerRack);
   nb::class_<MegaMoeContext>(m, "CppMegaMoeContext")
       .def_static(
           "create",
@@ -122,6 +123,8 @@ void register_megamoe(nb::module_& m) {
       .def_prop_ro("shared_bytes", &MegaMoeContext::sharedBytes)
       .def_prop_ro("symmetric_bytes", &MegaMoeContext::symmetricBytes)
       .def_prop_ro("private_bytes", &MegaMoeContext::privateBytes)
+      .def_prop_ro("network_bytes", &MegaMoeContext::networkBytes)
+      .def_prop_ro("ranks_per_rack", &MegaMoeContext::ranksPerRack)
       .def_prop_ro("kernel_id", &MegaMoeContext::kernelId)
       .def_prop_ro("kernel_tile_m", &MegaMoeContext::kernelTileM)
       .def_prop_ro("kernel_cluster_size", &MegaMoeContext::kernelClusterSize)

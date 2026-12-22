@@ -32,6 +32,13 @@ target_compile_options(mscclpp_megamoe PRIVATE
 )
 target_link_libraries(mscclpp_megamoe PUBLIC mscclpp PRIVATE scal::scal ${GPU_LIBRARIES} ${CMAKE_DL_LIBS})
 target_compile_definitions(mscclpp_megamoe PRIVATE MSCCLPP_USE_CUDA)
+option(MSCCLPP_MEGAMOE_INTER_RACK "Enable experimental GPUNetIO rails in MegaMoE" OFF)
+if(MSCCLPP_MEGAMOE_INTER_RACK)
+    if(NOT MSCCLPP_USE_IB OR NOT TARGET mscclpp_gpunetio_headers)
+        message(FATAL_ERROR "Inter-rack MegaMoE requires the CUDA GPUNetIO backend (MSCCLPP_USE_IB=ON).")
+    endif()
+    target_compile_definitions(mscclpp_megamoe PRIVATE MSCCLPP_MEGAMOE_INTER_RACK=1)
+endif()
 set_target_properties(mscclpp_megamoe PROPERTIES
     CUDA_ARCHITECTURES "100f-real"
     POSITION_INDEPENDENT_CODE ON
@@ -50,6 +57,7 @@ install(FILES
     hal/pipeline.cuh
     hal/primitives.cuh
     hal/quantization.cuh
+    hal/scal_compat.cuh
     hal/tcgen05.cuh
     hal/tma.cuh
     DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/hal")
@@ -72,8 +80,11 @@ install(FILES
     include/megamoe_jit.hpp
     include/megamoe_kernel.hpp
     include/megamoe_mma.cuh
+    include/megamoe_net.hpp
+    include/megamoe_net.cuh
     include/megamoe_routing.cuh
     include/megamoe_specialization.hpp
+    include/megamoe_split.cuh
     include/megamoe_tasks.cuh
     include/megamoe_trace.cuh
     DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/include")

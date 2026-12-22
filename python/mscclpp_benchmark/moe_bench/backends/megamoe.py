@@ -99,13 +99,19 @@ class MegaMoELayer(MoELayerBackend):
                 raise mm.MoEKernelProfileMismatchError(
                     "fixed_token_count=True requires equal input row counts across ranks during graph capture"
                 )
-            kernel = mm.compile_kernel(kcfg, cache_dir=cfg.cache_dir)
+            options = {"ranks_per_rack": self.mm_config.ranks_per_rack} if self.mm_config.inter_rack else {}
+            kernel = mm.compile_kernel(kcfg, cache_dir=cfg.cache_dir, **options)
             return kernel, ("moe_profile" if explicit_path else "packaged_profile")
         except (mm.MoEKernelProfileMismatchError, FileNotFoundError) as exc:
             if not cfg.autotune:
                 if explicit_path:
                     raise RuntimeError(
                         f"Explicit --moe-profile {cfg.moe_profile!r} does not match this GPU/workload: {exc}"
+                    ) from exc
+                if self.mm_config.inter_rack:
+                    raise RuntimeError(
+                        f"{exc}. Supply a compatible --moe-profile <path> for inter-rack execution, "
+                        "or omit --moe-profile to use the built-in kernel."
                     ) from exc
                 raise RuntimeError(
                     f"{exc}. Re-run with --autotune to explore policies online, or omit --moe-profile."
@@ -132,6 +138,7 @@ class MegaMoELayer(MoELayerBackend):
             activation_dtype=cfg.activation_dtype,
             activation_scale=cfg.activation_scale,
             combine_route_weights=cfg.combine_route_weights,
+            ranks_per_rack=cfg.ranks_per_rack,
         )
         device_name = (
             torch.cuda.get_device_name(self.device) if hasattr(torch, "cuda") and torch.cuda.is_available() else None
@@ -236,6 +243,7 @@ class MegaMoELayer(MoELayerBackend):
             "autotune": bool(cfg.autotune),
             "kernel_selection": kernel_selection,
             "cta_count": getattr(self.context, "cta_count", None),
+            "ranks_per_rack": getattr(self.context, "ranks_per_rack", None),
             "workspace_bytes": getattr(self.context, "workspace_bytes", None),
             "kernel_id": getattr(self.context, "kernel_id", None),
             "kernel_config": getattr(self.context, "effective_kernel_config", None),
@@ -305,6 +313,7 @@ class MegaMoELayer(MoELayerBackend):
             load_warps=eff["load_warps"],
             dispatch_warps=eff["dispatch_warps"],
             num_warps=eff["num_warps"],
+            remote_racks=self.mm_config.world_size // self.context.ranks_per_rack - 1,
         )
         all_traces = dist_ops.all_gather_object(local_trace)
         write_err: str | None = None

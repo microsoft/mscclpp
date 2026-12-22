@@ -806,6 +806,70 @@ def test_native_w4a8_configuration_selection_graph_reuse(
 
 
 @_JIT_ONLY
+@pytest.mark.parametrize("capacity,tile_n,stages", [(80, 192, 6), (320, 192, 6), (1280, 256, 5)])
+def test_native_w4a8_ep32_hybrid_graph_reuse(configuration_runtime, capacity, tile_n, stages):
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
+
+    runtime, torch = configuration_runtime, configuration_runtime.torch
+    if runtime.world != 32:
+        pytest.skip("hybrid splitting requires EP32")
+    config = replace(runtime.config(capacity, local_experts=4, top_k=8), sm_margin=32)
+    policy = W4A8KernelConfig(
+        tile_n=tile_n,
+        load_stages=stages,
+        balanced_token_tiles=True,
+        offload_output_store=True,
+        hybrid=True,
+        dispatch_chunk=2048 if tile_n == 256 else 4096,
+        dispatch_stages=2 if tile_n == 256 else 1,
+    )
+    kernel = runtime.collective(lambda: compile_kernel(policy))
+    weights = _host_weights(config)
+    tokens = 9 + runtime.rank % 4
+    with _native_case(runtime) as case:
+        context = case.create(config, weights, kernel)
+
+        def check_replica_workspace():
+            partial = capacity * config.top_k * config.hidden * 2
+            replica = sum(tensor[0].nbytes for tensor in weights)
+            assert context.workspace_bytes["symmetric"] >= partial + replica
+
+        runtime.collective(check_replica_workspace)
+        storage = _buffers(runtime, context)
+        with torch.cuda.stream(case.stream):
+            _stage(storage, _sample(config, tokens, "hot_first"))
+            _launch(context, storage, tokens, case.stream)
+        runtime.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        case.graphs.append(graph)
+        with torch.cuda.graph(graph, stream=case.stream):
+            _launch(context, storage, tokens, case.stream)
+
+        # Repeat the donor, replace every packed plane in place, go idle, then
+        # change donors. Duplicated IDs deliberately have distinct slot scores.
+        for step, pattern in enumerate(("hot_first", "hot_first", "masked", "hot_last", "hot_first", "hot_last")):
+            if step == 1:
+                for tensor in weights:
+                    tensor[0].copy_(tensor[1])
+                with torch.cuda.stream(case.stream):
+                    for plane in context.weight_views():
+                        plane[0].copy_(plane[1])
+            sample = _sample(config, tokens, pattern)
+            if step == 5:
+                # Shift load to a former helper and mask individual slots.
+                _, ids, scores = sample
+                ids[:, 0] = 0
+                ids[:, 1::2] = -1
+                scores[ids == -1] = float("nan")
+            expected = _routing_reference(config, sample, weights)
+            with torch.cuda.stream(case.stream):
+                _stage(storage, sample)
+                graph.replay()
+            case.stream.synchronize()
+            _check_output(runtime, storage, sample, expected)
+
+
+@_JIT_ONLY
 @pytest.mark.parametrize("remaining_sms", [2, 8])
 def test_native_w4a8_decode_fixed_rows_masked_graph_reuse(routing_runtime, remaining_sms):
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel

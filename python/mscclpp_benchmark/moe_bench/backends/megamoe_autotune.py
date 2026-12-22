@@ -801,7 +801,11 @@ def save_moe_profile_entry(
         section["entries"] = entries
         section["provenance"]["measured_at"] = today
 
-    _validate_profile(data)
+    # Older v1 readers reject unknown fields anywhere in the file, including retained entries.
+    for gpu in _validate_profile(data).keys() - {"version", "kind"}:
+        for row in data[gpu]["entries"]:
+            if row["config"].get("hybrid") is False:
+                del row["config"]["hybrid"]
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".tmp")
     with tmp.open("w", encoding="utf-8") as handle:
