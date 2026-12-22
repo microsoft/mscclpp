@@ -30,6 +30,11 @@ struct StageState {
       parity ^= 1u;
     }
   }
+  __host__ __device__ constexpr StageState advanced(int steps) const {
+    StageState state = *this;
+    for (int i = 0; i < steps; ++i) ++state;
+    return state;
+  }
 };
 
 template <int Slots>
@@ -314,6 +319,14 @@ struct TmaUmmaPipeline {
   MSCCLPP_DEVICE_INLINE void producerAcquire(PipelineState s, StageReady ready = StageReady::WaitAgain) {
     stageCheckRole(role_, Role::Producer);
     if (ready != StageReady::WaitDone) stageWait(&empty_[s.index()], s.phase());
+  }
+
+  // Waits until the consumer releases the step Depth steps ago, so this step can overwrite that step's slot in a
+  // Depth-slot buffer. EMPTY barriers follow steps, not buffer slots: buffers of different depths share them.
+  template <int Depth>
+  MSCCLPP_DEVICE_INLINE void producerAcquire(PipelineState s) {
+    static_assert(Depth >= 1 && Depth <= Slots);
+    producerAcquire(s.advanced(Slots - Depth));
   }
 
   MSCCLPP_DEVICE_INLINE void producerTail(PipelineState s) {

@@ -70,13 +70,16 @@ __host__ __device__ constexpr uint32_t w4Instruction(int rows, uint32_t scaleA, 
   return scal::cuda::sm100::desc_idesc_mxfp4_mxfp8(uint32_t(ClusterSize), uint32_t(rows), scaleA, scaleB);
 }
 
-template <int TileN, int TileK, int LoadStages, int ClusterSize, bool BalancedTokenTiles = false>
+template <int TileN, int TileK, int LoadStages, int ActStages, int ClusterSize, bool BalancedTokenTiles = false>
 struct W4A8Mainloop {
   static_assert(ClusterSize == 1 || ClusterSize == 2);
-  static_assert(TileN == 128 || TileN == 192 || TileN == 256);
+  static_assert(TileN == 128 || TileN == 192 || TileN == 208 || TileN == 256);
   static_assert(TileK == 128 || TileK == 256 || TileK == 512);
 
+  static constexpr int ActivationStages = ActStages;
+  static_assert(ActivationStages <= LoadStages);
   static constexpr int EffectiveTileN = effectiveTileN(TileN);
+  static constexpr int TilePitch = w4TilePitch(TileN);
   static constexpr int CtaTileN = EffectiveTileN / ClusterSize;
   static constexpr int NumSfbRowAtoms = (TileN + 127) / 128;
   static constexpr int AccumStages = numAccumStages(TileN, TileK);
@@ -106,9 +109,9 @@ struct W4A8Mainloop {
 
   struct alignas(128) TensorStorage {
     uint8_t smem_A[WeightStageBytes * LoadStages];
-    uint8_t smem_B[ActivationStageBytes * LoadStages];
+    uint8_t smem_B[ActivationStageBytes * ActivationStages];
     uint8_t smem_SFA[SfaStageBytes * LoadStages];
-    uint8_t smem_SFB[SfbStageBytes * LoadStages];
+    uint8_t smem_SFB[SfbStageBytes * ActivationStages];
   };
 
   struct MmaParams {
@@ -160,7 +163,7 @@ struct W4A8Mainloop {
   };
 
   using SubtileTmaB = std::conditional_t<
-      TileN == 256,
+      (TileN > 192),
       std::conditional_t<(EffectiveTileN > 224), SubtileActivationTmaSet<32, 64, 96, 128, 160, 192, 224>,
                          SubtileActivationTmaSet<32, 64, 96, 128, 160, 192>>,
       std::conditional_t<TileN == 192, SubtileActivationTmaSet<32, 64, 96, 128, 160>,
@@ -177,6 +180,14 @@ struct W4A8Mainloop {
     W4ScaleLayout layout_SFB;
   };
 
+  // Activation buffer slot of a pipeline step. Weights use state.index().
+  __host__ __device__ static constexpr int activationStage(const MainloopPipelineState& state) {
+    if constexpr (ActivationStages == LoadStages)
+      return state.index();
+    else
+      return int(state.completed % uint32_t(ActivationStages));
+  }
+
   const Params& params_;
   uint32_t ctaRank_;
 
@@ -188,8 +199,8 @@ struct W4A8Mainloop {
   __host__ __device__ static constexpr uint32_t sliceScaleFactorB(uint32_t scaleB, int tileBlock) {
     constexpr uint32_t ScaleAtomRows = 128u;
     constexpr uint32_t RowsPerScaleCol = 32u;
-    if constexpr (TileN % ScaleAtomRows != 0) {
-      const uint32_t rowOffsetInAtom = (uint32_t(tileBlock) * uint32_t(TileN)) % ScaleAtomRows;
+    if constexpr (TilePitch % ScaleAtomRows != 0) {
+      const uint32_t rowOffsetInAtom = (uint32_t(tileBlock) * uint32_t(TilePitch)) % ScaleAtomRows;
       return scaleB + rowOffsetInAtom / RowsPerScaleCol;
     }
     return scaleB;
@@ -253,7 +264,7 @@ struct W4A8Mainloop {
     const int expert = coord.expert;
     const int ctaIdx = int(ctaRank_);
     const int weightRow = (m * ClusterSize + ctaIdx) * 128;
-    const int activationRow = hal::activationTmaRow<TileN, ClusterSize>(n, ctaIdx, validRows);
+    const int activationRow = hal::activationTmaRow<TilePitch, ClusterSize>(n, ctaIdx, validRows);
     const auto weightHint = weightEvictNormal ? CacheHint::EvictNormal : CacheHint::EvictFirst;
     const CUtensorMap* bDesc = &params_.tmaLoadB;
     uint32_t actTxBytes = ActivationTransactionBytes;
@@ -267,10 +278,15 @@ struct W4A8Mainloop {
     const int iterations = kTiles;
     for (; kTiles > 0; --kTiles, ++kFirst) {
       auto start = traceKernelClock();
-      pipe.producerAcquire(state);
+      // Each step loads one weight stage and one activation stage. Weights may run LoadStages steps ahead of MMA,
+      // activations ActivationStages.
+      constexpr bool LoadsActivationOnly = Operands == 2;
+      constexpr int BufferDepth = LoadsActivationOnly ? ActivationStages : LoadStages;
+      pipe.template producerAcquire<BufferDepth>(state);
       waitNs += traceKernelClock() - start;
       auto* barrier = pipe.producerGetBarrier(state);
       const int stage = state.index();
+      const int actStage = activationStage(state);
       start = traceKernelClock();
       if (hal::electOneSync()) {
         if (ctaIdx == 0) hal::arriveAndExpectTx(barrier, txBytes);
@@ -288,13 +304,13 @@ struct W4A8Mainloop {
 #pragma unroll
           for (int box = 0; box < TileK / 128; ++box) {
             hal::issueTma<ClusterSize>(bDesc, barrier, shared.smem_B,
-                                       hal::dataTmaTile<TileK, CtaTileN>(stage, box, activationRow, kFirst, expert),
+                                       hal::dataTmaTile<TileK, CtaTileN>(actStage, box, activationRow, kFirst, expert),
                                        CacheHint::EvictLast);
           }
           if constexpr (ActDtype == ActivationDtype::Mxfp8) {
             hal::issueTma<ClusterSize, ClusterSize == 2>(
                 &params_.tmaLoadSFB, barrier, shared.smem_SFB,
-                hal::w4ScaleTmaTile<TileK, ClusterSize, false, TileN>(stage, ctaIdx, n, kFirst, expert),
+                hal::w4ScaleTmaTile<TileK, ClusterSize, false, TilePitch>(actStage, ctaIdx, n, kFirst, expert),
                 CacheHint::EvictLast, uint16_t((1u << ClusterSize) - 1u));
           }
         }

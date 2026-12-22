@@ -161,7 +161,8 @@ MSCCLPP_DEVICE_INLINE void runW4A8RoutingStage(const KernelParams& params, int n
 template <ActivationDtype ActDtype, class Types, class Storage>
 MSCCLPP_DEVICE_INLINE void initW4A8StaticScaleStage(Storage& sharedStorage) {
   if constexpr (ActDtype == ActivationDtype::Fp8Static) {
-    constexpr int SfbWordsPerStage = sizeof(sharedStorage.tensors.smem_SFB) / (Types::Load::Stages * sizeof(uint32_t));
+    constexpr int SfbWordsPerStage =
+        sizeof(sharedStorage.tensors.smem_SFB) / (Types::Mainloop::ActivationStages * sizeof(uint32_t));
     auto* sfbStage0 = reinterpret_cast<uint32_t*>(sharedStorage.tensors.smem_SFB);
     for (int i = threadIdx.x; i < SfbWordsPerStage; i += KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads)
       sfbStage0[i] = 0x7f7f7f7fU;

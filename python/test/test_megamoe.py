@@ -523,7 +523,10 @@ def test_native_w4a8_jit_tile_n192(tmp_path, alignment, dynamic):
 
 
 @pytest.mark.parametrize("bulk_reduce_combine", [False, True])
-def test_native_w4a8_tile_n256_and_bulk_reduce_combine_option(tmp_path, bulk_reduce_combine):
+@pytest.mark.parametrize("tile_n,load_stages,activation_stages", [(256, 6, 0), (208, 7, 6)])
+def test_native_w4a8_wide_tile_n_and_bulk_reduce_combine_option(
+    tmp_path, tile_n, load_stages, activation_stages, bulk_reduce_combine
+):
     from mscclpp import Communicator, TcpBootstrap
     from mscclpp.megamoe import MegaMoE, is_available
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
@@ -537,8 +540,9 @@ def test_native_w4a8_tile_n256_and_bulk_reduce_combine_option(tmp_path, bulk_red
     ):
         pytest.skip("requires SM100-family CUDA GPU with native MegaMoE")
     policy = W4A8KernelConfig(
-        tile_n=256,
-        load_stages=6,
+        tile_n=tile_n,
+        load_stages=load_stages,
+        activation_stages=activation_stages,
         dispatch_chunk=2048,
         dispatch_stages=2,
         balanced_token_tiles=True,
@@ -567,7 +571,8 @@ def test_native_w4a8_tile_n256_and_bulk_reduce_combine_option(tmp_path, bulk_red
     torch.manual_seed(9101)
     weights = _weights(config, device)
     context = MegaMoE(config, Communicator(bootstrap), *weights, kernel=kernel)
-    assert context.effective_kernel_config["tile_n"] == 256
+    assert context.effective_kernel_config["tile_n"] == tile_n
+    assert context.effective_kernel_config["activation_stages"] == (activation_stages or load_stages)
     assert context.effective_kernel_config["balanced_token_alignment"] == 16
     assert context.effective_kernel_config["bulk_reduce_combine"] is bulk_reduce_combine
     inputs = torch.randn((300, 5120), device=device, dtype=torch.bfloat16).mul_(0.125)
@@ -576,7 +581,7 @@ def test_native_w4a8_tile_n256_and_bulk_reduce_combine_option(tmp_path, bulk_red
     scores = torch.rand((300, 4), device=device, dtype=torch.float32)
     scores /= scores.sum(dim=-1, keepdim=True)
     output = torch.empty_like(inputs)
-    for tokens in (300, 241, 240, 33, 1, 0):
+    for tokens in (300, 241, 240, 209, 208, 33, 1, 0):
         context(inputs[:tokens], ids[:tokens], scores[:tokens], output=output[:tokens])
         torch.cuda.synchronize()
         if tokens > 0:

@@ -375,7 +375,7 @@ def test_results_kernel_profile_json_and_env(tmp_path, monkeypatch):
 
 
 def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
-    from dataclasses import asdict, dataclass
+    from dataclasses import asdict, dataclass, replace
     from mscclpp_benchmark.moe_bench.backends.megamoe import MegaMoELayer
     from mscclpp_benchmark.moe_bench.backends.megamoe_autotune import (
         DEFAULT_SM100_OPTIN_SHARED_BYTES,
@@ -412,6 +412,7 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
         spread_cluster_scheduling: bool = False
         bulk_reduce_combine: bool = False
         dynamic_scheduling: bool = False
+        activation_stages: int = 0
 
     assert estimate_w4a8_shared_bytes(_StubW4Config(tile_n=192, load_stages=6, dispatch_chunk=4096)) == 207872
     assert estimate_w4a8_shared_bytes(_StubW4Config(tile_n=192, load_stages=7, dispatch_chunk=2560)) == 232448
@@ -419,6 +420,9 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
         estimate_w4a8_shared_bytes(_StubW4Config(tile_n=256, load_stages=6, dispatch_chunk=2048, dispatch_stages=2))
         == 227328
     )
+    split = _StubW4Config(tile_n=208, load_stages=7, dispatch_chunk=2048, activation_stages=6)
+    assert estimate_w4a8_shared_bytes(split) == 223232
+    assert estimate_w4a8_shared_bytes(replace(split, activation_stages=0)) > DEFAULT_SM100_OPTIN_SHARED_BYTES
 
     for hidden in (4096, 5120, 8192, 9216):
         s1 = stage1_skeleton_candidates(_StubW4Config, hidden, fixed_token_count=True)

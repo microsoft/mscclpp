@@ -4,6 +4,7 @@
 """W4A8 cache and compile-contract tests; host cases need no GPU or compiler."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,11 @@ from mscclpp.megamoe import jit
         {"tile_k": 64},
         {"load_stages": 1},
         {"load_stages": True},
+        {"activation_stages": 1},
+        {"activation_stages": True},
+        {"load_stages": 7, "activation_stages": 8},
+        {"activation_stages": 6, "load_warps": 1},
+        {"tile_n": 208, "balanced_token_tiles": True, "balanced_token_alignment": 32},
         {"num_warps": 8},
         {"transfer_registers": 48},
         {"load_warps": 3},
@@ -83,6 +89,10 @@ def test_default_and_tuned_policies_validate():
     wide = jit.W4A8KernelConfig(tile_n=256, load_stages=5, bulk_reduce_combine=True)
     assert wide.tile_n == 256 and wide.load_stages == 5 and wide.bulk_reduce_combine is True
     assert jit.W4A8KernelConfig().bulk_reduce_combine is False
+    split = jit.W4A8KernelConfig(tile_n=208, load_stages=7, activation_stages=6)
+    assert split.balanced_token_alignment == 16
+    # The default follows load_stages when autotuning replaces it.
+    assert replace(jit.W4A8KernelConfig(load_stages=2), load_stages=7).activation_stages == 0
 
 
 def test_builtin_requires_neither_compiler_nor_gpu(monkeypatch):
@@ -158,6 +168,7 @@ def test_compile_is_cached_and_uses_every_policy_flag(compiler_fixture):
         "-DMSCCLPP_MEGAMOE_W4_TILE_N=128",
         "-DMSCCLPP_MEGAMOE_W4_TILE_K=128",
         "-DMSCCLPP_MEGAMOE_W4_LOAD_STAGES=8",
+        "-DMSCCLPP_MEGAMOE_W4_ACTIVATION_STAGES=0",
         "-DMSCCLPP_MEGAMOE_W4_NUM_WARPS=16",
         "-DMSCCLPP_MEGAMOE_W4_TRANSFER_REGISTERS=64",
         "-DMSCCLPP_MEGAMOE_W4_LOAD_WARPS=2",

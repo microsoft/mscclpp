@@ -37,14 +37,16 @@ def estimate_w4a8_shared_bytes(config: Any) -> int:
     dispatch_warps = config.dispatch_warps
     dispatch_stages = config.dispatch_stages
 
+    activation_stages = config.activation_stages or load_stages
     eff_n = 240 if tile_n == 256 else tile_n
     cta_n = eff_n // cluster_size
     num_sfb_atoms = (tile_n + 127) // 128
     scale_cols = (tile_k // 32) * (1 + num_sfb_atoms)
     accum_stages = max(1, min(3, (512 - scale_cols) // eff_n))
 
-    stage_bytes = 128 * tile_k + cta_n * tile_k + 512 * (tile_k // 128) + 512 * num_sfb_atoms * (tile_k // 128)
-    offset = _align_up(stage_bytes * load_stages, 128)
+    weight_stage_bytes = 128 * tile_k + 512 * (tile_k // 128)
+    activation_stage_bytes = cta_n * tile_k + 512 * num_sfb_atoms * (tile_k // 128)
+    offset = _align_up(weight_stage_bytes * load_stages + activation_stage_bytes * activation_stages, 128)
     offset += 16 * load_stages
     offset += 16 * accum_stages
     offset += 4
@@ -269,8 +271,8 @@ def stage1_w8a16_skeleton_candidates(
 
 
 def _balanced_variants(config: Any) -> list[Any]:
-    # W4A8 N256 uses a 240-row cap, which is not divisible by 32.
-    alignments = (16,) if config.tile_n == 256 else (32, 16)
+    # W4A8 N208 and the 240-row N256 cap are not divisible by 32.
+    alignments = (16,) if config.tile_n in (208, 256) else (32, 16)
     return [replace(config, balanced_token_tiles=True, balanced_token_alignment=a) for a in alignments]
 
 

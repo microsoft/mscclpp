@@ -1081,12 +1081,12 @@ def test_native_w4a8_cluster_occupancy_and_fixed_graph_replay(
 @_JIT_ONLY
 @pytest.mark.parametrize("adaptive_cache_weights", [False, True], ids=["static-cache", "adaptive-cache"])
 @pytest.mark.parametrize(
-    "tile_k,load_stages,load_warps,epilogue_tokens",
-    [(128, 5, 1, 16), (256, 3, 2, 32), (512, 2, 1, 16)],
-    ids=["n128-k128-loader1", "n128-k256-loader2", "n128-k512-loader1"],
+    "tile_k,load_stages,activation_stages,load_warps,epilogue_tokens",
+    [(128, 5, 0, 1, 16), (128, 5, 3, 2, 32), (256, 3, 0, 2, 32), (512, 2, 0, 1, 16)],
+    ids=["n128-k128-loader1", "n128-k128-activation3", "n128-k256-loader2", "n128-k512-loader1"],
 )
 def test_native_w4a8_cluster_variants_match(
-    routing_runtime, tile_k, load_stages, load_warps, epilogue_tokens, adaptive_cache_weights
+    routing_runtime, tile_k, load_stages, activation_stages, load_warps, epilogue_tokens, adaptive_cache_weights
 ):
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
@@ -1099,6 +1099,7 @@ def test_native_w4a8_cluster_variants_match(
                     cluster_size=cluster_size,
                     tile_k=tile_k,
                     load_stages=load_stages,
+                    activation_stages=activation_stages,
                     load_warps=load_warps,
                     num_warps=12,
                     epilogue_tokens=epilogue_tokens,
