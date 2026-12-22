@@ -15,6 +15,7 @@
 #include "../ep_quantization_reference.hpp"
 #include "../framework.hpp"
 #include "common/quantization.cuh"
+#include "config.hpp"
 
 namespace {
 
@@ -229,4 +230,48 @@ TEST(EpQuantizationTest, StaticFp8EveryFiniteBf16Value) {
   requireSm90();
   const std::string error = checkStaticFp8Quantization();
   if (!error.empty()) FAIL() << error;
+}
+
+TEST(EpThroughputPayloadTest, Mxfp8ScaleRows) {
+  using namespace mscclpp::ep;
+  constexpr size_t Rows = 5;
+  for (const int hidden : {32, 96, 128, 2080, 4352, 9216}) {
+    const ThroughputPayloadView payload(Rows, hidden, 8);
+    std::vector<uint8_t> buffer(payload.numBytes_ + 1, 0xab);
+    for (size_t row = 0; row < Rows; ++row) {
+      auto* scales = payload.scaleFactors<uint8_t>(buffer.data(), row);
+      for (int block = 0; block < hidden / 32; ++block) {
+        scales[block] = static_cast<uint8_t>(row + block);
+      }
+    }
+    const void* base = buffer.data();
+    for (size_t row = 0; row < Rows; ++row) {
+      const auto* scales = payload.scaleFactors<uint8_t>(base, row);
+      EXPECT_EQ(scales, buffer.data() + payload.scaleFactorsOffset_ + row * (hidden / 32));
+      for (int block = 0; block < hidden / 32; ++block) {
+        EXPECT_EQ(scales[block], static_cast<uint8_t>(row + block));
+      }
+    }
+    EXPECT_EQ(buffer[payload.scaleFactorsOffset_ - 1], 0xab);
+    EXPECT_EQ(buffer[payload.scaleFactorsOffset_ + Rows * (hidden / 32)], 0xab);
+  }
+}
+
+TEST(EpThroughputPayloadTest, Fp8ScaleLayoutCompatibility) {
+  using namespace mscclpp::ep;
+  constexpr size_t Rows = 5;
+  for (const int hidden : {128, 4096, 4352, 9216}) {
+    const ThroughputPayloadView payload(Rows, hidden, 8);
+    std::vector<float> buffer(payload.numBytes_ / sizeof(float));
+    for (size_t row = 0; row < Rows; ++row) {
+      auto* scales = payload.scaleFactors(buffer.data(), row);
+      EXPECT_EQ(scales, buffer.data() + payload.scaleFactorsOffset_ / sizeof(float) + row * (hidden / 128));
+      for (int block = 0; block < hidden / 128; ++block) scales[block] = static_cast<float>(row + block);
+    }
+    const void* base = buffer.data();
+    for (size_t row = 0; row < Rows; ++row) {
+      const auto* scales = payload.scaleFactors(base, row);
+      for (int block = 0; block < hidden / 128; ++block) EXPECT_EQ(scales[block], static_cast<float>(row + block));
+    }
+  }
 }

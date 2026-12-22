@@ -294,6 +294,14 @@ class MoEBenchConfig:
                 if self.comm == "deepep":
                     if layout != "rank_major":
                         raise ValueError(f"deepep --dispatch-dtype {self.dispatch_dtype} requires rank_major layout")
+                elif self.dispatch_dtype == "mxfp8_e4m3" and self.comm == "mscclpp-ep":
+                    if (self.comm_mode == "latency" and layout != "rank_major") or (
+                        self.comm_mode == "throughput" and layout not in ("token_major", "rank_major")
+                    ):
+                        raise ValueError(
+                            "mscclpp-ep --dispatch-dtype mxfp8_e4m3 requires latency rank_major "
+                            "or throughput token_major/rank_major"
+                        )
                 elif self.comm != "mscclpp-ep" or self.comm_mode != "latency" or layout != "rank_major":
                     raise ValueError(
                         f"--dispatch-dtype {self.dispatch_dtype} requires mscclpp-ep latency rank_major or deepep rank_major"

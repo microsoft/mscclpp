@@ -131,6 +131,26 @@ def test_config_validation_errors():
         (
             {
                 "compute": "none",
+                "comm": "mscclpp-ep",
+                "comm_mode": "throughput",
+                "layout": "rank_major",
+                "dispatch_dtype": "fp8_e4m3_static",
+            },
+            "mscclpp-ep latency rank_major",
+        ),
+        (
+            {
+                "compute": "none",
+                "comm": "nccl-ep",
+                "comm_mode": "throughput",
+                "graph": "none",
+                "dispatch_dtype": "mxfp8_e4m3",
+            },
+            "mscclpp-ep latency rank_major or deepep",
+        ),
+        (
+            {
+                "compute": "none",
                 "comm": "nccl-ep",
                 "comm_mode": "throughput",
                 "graph": "none",
@@ -164,6 +184,10 @@ def test_config_validation_errors():
         with pytest.raises(ValueError, match=match):
             MoEBenchConfig(**kwargs).validate()
     MoEBenchConfig(rtol=0.0, atol=0.0).validate()
+    for mode, layout in (("latency", "rank_major"), ("throughput", "token_major"), ("throughput", "rank_major")):
+        MoEBenchConfig(
+            compute="none", comm="mscclpp-ep", comm_mode=mode, layout=layout, dispatch_dtype="mxfp8_e4m3"
+        ).validate()
 
 
 @pytest.mark.parametrize("preset", ROUTING_PRESETS)
@@ -279,6 +303,17 @@ def test_reference_compare_and_simulated_gemm_output():
     assert np.allclose(simulated_gemm_output(x / 0.25, dispatch_dtype="fp8_e4m3", quant=q_b128), x, atol=1e-5)
     q_mx = SimpleNamespace(scale=None, block_scales=np.full((4, 4), 128, dtype=np.uint8))
     assert np.allclose(simulated_gemm_output(x / 2.0, dispatch_dtype="mxfp8_e4m3", quant=q_mx), x, atol=1e-5)
+
+
+@pytest.mark.parametrize("mode", ["latency", "throughput"])
+def test_mscclpp_mxfp8_reference_keeps_tiny_blocks(mode):
+    torch = pytest.importorskip("torch")
+    x = torch.full((4, 128), 2.0**-40, dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1], [1, 0], [0, -1], [1, 0]])
+    w = torch.ones((4, 2), dtype=torch.float32)
+    cfg = _cfg(compute="none", comm="mscclpp-ep", comm_mode=mode, layout="rank_major", dispatch_dtype="mxfp8_e4m3")
+    expected, _ = unfused_reference_output(cfg, x, ids, w)
+    assert torch.equal(expected[0].float(), torch.full((128,), 2.0**-39))
 
 
 def test_results_kernel_profile_json_and_env(tmp_path, monkeypatch):

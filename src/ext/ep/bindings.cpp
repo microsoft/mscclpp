@@ -136,7 +136,7 @@ NB_MODULE(mscclpp_ep_cpp, m) {
              uintptr_t streamPtr, PrepareHandle preparation) {
             return self.dispatch(DispatchRequest{ThroughputDispatchRequest{
                 .input = pointer<const void>(inputPtr),
-                .inputScales = pointer<const float>(inputScalesPtr),
+                .inputScales = pointer<const void>(inputScalesPtr),
                 .topkIdx = pointer<const int64_t>(topkIdxPtr),
                 .topkWeights = pointer<const float>(topkWeightsPtr),
                 .numTokens = numTokens,
