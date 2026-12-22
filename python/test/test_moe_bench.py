@@ -176,6 +176,18 @@ def test_config_validation_errors():
         ({"routing": "lognormal", "expert_placement": "invalid"}, "expert_placement"),
         ({"routing": "lognormal", "placement_noise": -0.1}, "placement_noise"),
         ({"routing": "balanced", "expert_placement": "balanced"}, "expert_placement='balanced'"),
+        ({"routing": "balanced", "expert_placement": "replicated"}, "expert_placement='replicated'"),
+        (
+            {"routing": "lognormal", "expert_placement": "replicated", "experts_per_rank": 1, "top_k": 1},
+            "experts_per_rank >= 2",
+        ),
+        ({"replica_fraction": 0.0}, "replica_fraction"),
+        ({"replica_fraction": 1.5}, "replica_fraction"),
+        ({"swiglu_bf16_round": True}, "only for --backend megamoe"),
+        (
+            {"backend": "megamoe", "activation_dtype": "fp8_static", "mxfp8_quant_fast_math": True},
+            "activation-dtype mxfp8",
+        ),
         ({"backend": "megamoe", "graph": "mlp"}, "megamoe"),
         ({"backend": "megamoe", "combine_mode": "direct_send"}, "direct_send"),
         ({"backend": "megamoe", "input_mode": "invalid"}, "input_mode"),
@@ -287,6 +299,27 @@ def test_ragged_volume_and_orthogonal_expert_placement():
         == sorted(ld_b15["assignments_per_expert"])
         == sorted(ld_b50["assignments_per_expert"])
     )
+
+
+@pytest.mark.parametrize("replica_fraction,max_replicas", [(0.25, 8), (0.5, 16), (1.0, 32)])
+def test_replicated_placement_shares_hot_experts(replica_fraction, max_replicas):
+    def slot_loads(**kw):
+        cfg = MoEBenchConfig(
+            world_size=32, gpus_per_node=4, tokens_per_rank=128, top_k=7, routing="lognormal", lognormal_sigma=1.3, **kw
+        )
+        ids = np.concatenate([generate_routing(cfg, r).topk_ids for r in range(cfg.world_size)])
+        assert (np.diff(np.sort(ids, axis=1), axis=1) > 0).all()
+        return np.bincount(ids.ravel(), minlength=cfg.num_experts).reshape(cfg.world_size, cfg.experts_per_rank)
+
+    balanced = slot_loads(experts_per_rank=8, expert_placement="balanced", placement_noise=0.0)
+    replicated = slot_loads(
+        experts_per_rank=9, expert_placement="replicated", placement_noise=0.0, replica_fraction=replica_fraction
+    )
+    assert replicated.sum() == balanced.sum()
+    # The last slot holds the replicas. The first eight keep every logical expert's home.
+    assert 0 < np.count_nonzero(replicated[:, 8]) <= max_replicas
+    assert replicated.sum(axis=1).max() < balanced.sum(axis=1).max()
+    assert np.count_nonzero(replicated[:, :8]) >= np.count_nonzero(balanced) - max_replicas
 
 
 def test_reference_compare_and_simulated_gemm_output():
