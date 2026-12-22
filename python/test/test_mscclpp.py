@@ -17,6 +17,8 @@ from mscclpp import (
     ErrorCode,
     DataType,
     EndpointConfig,
+    EndpointConfigIb,
+    EndpointConfigMrc,
     ExecutionPlan,
     Executor,
     Fifo,
@@ -27,6 +29,7 @@ from mscclpp import (
     PortDevice2DeviceSemaphore,
     PortChannel,
     IbMode,
+    RdmaProtocol,
     TcpBootstrap,
     Transport,
     is_nvls_supported,
@@ -51,6 +54,25 @@ from ._cpp import _ext
 from .mscclpp_mpi import MpiGroup, parametrize_mpi_groups, mpi_group
 
 ethernet_interface_name = "eth0"
+
+
+@parametrize_mpi_groups(1)
+def test_rdma_endpoint_options(mpi_group: MpiGroup):
+    group = CommGroup(mpi_group.comm)
+    slot = group.my_ib_device(0)
+    default = EndpointConfig(slot)
+    ib = EndpointConfigIb(protocol=RdmaProtocol.MRC)
+    hints = EndpointConfigMrc(qp_hint_enable=True, cc_init_rate=1048576, cc_min_rate=65536, cc_max_rate=1048576)
+    config = EndpointConfig(slot, Device(DeviceType.CPU), ib=ib, mrc=hints)
+    assert config.ib.protocol == RdmaProtocol.MRC
+    assert default.ib.protocol == RdmaProtocol.IB
+    config.ib.protocol = RdmaProtocol.IB
+    assert config.ib_protocol == RdmaProtocol.IB
+    assert ib.protocol == RdmaProtocol.MRC
+    config.mrc.cc_min_rate = 8192
+    assert config.mrc.cc_min_rate == 8192
+    assert hints.cc_min_rate == 65536
+    assert not default.mrc.qp_hint_enable
 
 
 @parametrize_mpi_groups(1)

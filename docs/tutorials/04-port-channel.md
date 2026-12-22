@@ -175,7 +175,7 @@ epConfig.ib.maxCqPollNum = 4;
 auto conn = comm.connect(epConfig, remoteRank).get();
 ```
 
-See all available InfiniBand-specific parameters in {cpp:struct}`mscclpp::EndpointConfig::Ib`.
+See the shared RDMA parameters in {cpp:struct}`mscclpp::EndpointConfig::RdmaOptions`.
 
 ## Summary and Next Steps
 

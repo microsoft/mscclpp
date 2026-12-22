@@ -4,15 +4,14 @@
 #include <endian.h>
 
 #include <array>
-#include <cstdlib>
 #include <cstring>
 #include <mscclpp/core.hpp>
 #include <sstream>
-#include <type_traits>
 
 #include "../framework.hpp"
 #include "connection.hpp"
 #include "ib.hpp"
+#include "mrc.hpp"
 #include "serialization.hpp"
 #include "utils_internal.hpp"
 
@@ -35,6 +34,7 @@ class OpaqueRdmaMemory : public mscclpp::RdmaMemory {
 
 class OpaqueRdmaEndpoint : public mscclpp::RdmaEndpoint {
  public:
+  mscclpp::RdmaProtocol protocol() const override { return mscclpp::RdmaProtocol::IB; }
   bool isLocal() const override { return true; }
   void serialize(std::vector<char>& data) const override { data.push_back('e'); }
   std::shared_ptr<mscclpp::BaseConnection> createConnection(std::shared_ptr<mscclpp::Context>, const mscclpp::Endpoint&,
@@ -88,34 +88,19 @@ TEST(TransportFlagsTest, OutputStream) {
   EXPECT_EQ(toString(mscclpp::Transport::CudaIpc | mscclpp::Transport::RDMA0 | mscclpp::Transport::Ethernet),
             std::string("{IPC, RDMA0, ETH}"));
   EXPECT_EQ(toString(mscclpp::Transport::RDMA0 | mscclpp::Transport::RDMA7), std::string("{RDMA0, RDMA7}"));
-  EXPECT_EQ(toString(mscclpp::Transport::MRC0 | mscclpp::Transport::MRC7), std::string("{MRC0, MRC7}"));
-  EXPECT_EQ(mscclpp::AllMRCTransports.count(), size_t{8});
-}
-
-TEST(RdmaProviderTest, NativeMrcClassificationAndWireLayout) {
-  using namespace mscclpp;
-  static_assert(static_cast<int>(Transport::RDMA0) == 2 && static_cast<int>(Transport::Ethernet) == 10);
-  static_assert(static_cast<int>(Transport::MRC0) == 11 && static_cast<int>(Transport::MRC7) == 18);
-  static_assert(EndpointConfig::Ib::DefaultMaxRecvWr == 1025);
-  static_assert(sizeof(detail::TransportFlagsBase) == sizeof(std::bitset<11>));
-  static_assert(std::is_same_v<IbCtx, VerbsCtx<Ib>> && std::is_same_v<MrcCtx, VerbsCtx<Mrc>>);
-  static_assert(std::is_same_v<IbProvider, VerbsProvider<Ib>> && std::is_same_v<MrcProvider, VerbsProvider<Mrc>>);
-  EXPECT_TRUE(getRdmaTransports().has(Transport::RDMA0));
-  EXPECT_TRUE(getRdmaTransports().has(Transport::MRC7));
-  EXPECT_TRUE(areRdmaTransportsCompatible(Transport::MRC0, Transport::MRC7));
-  EXPECT_FALSE(areRdmaTransportsCompatible(Transport::RDMA0, Transport::MRC0));
-  EXPECT_FALSE(areRdmaTransportsCompatible(Transport::MRC0, Transport::RDMA7));
-  EXPECT_FALSE(areRdmaTransportsCompatible(Transport::CudaIpc, Transport::MRC0));
+  EXPECT_EQ(toString(mscclpp::AllTransports),
+            std::string("{IPC, RDMA0, RDMA1, RDMA2, RDMA3, RDMA4, RDMA5, RDMA6, RDMA7, ETH}"));
 }
 
 TEST(RdmaProviderTest, ImportedNativeMrcMetadataPreservesWireBytes) {
   using namespace mscclpp;
-  IbQpInfo qp;
+  VerbsQpInfo qp;
   std::memset(&qp, 0xa5, sizeof(qp));
   qp.qpn = 123;
   qp.isGrh = true;
-  EndpointConfig config(Transport::MRC7, DeviceType::CPU);
-  config.ib.mode = EndpointConfig::Ib::Mode::HostNoAtomic;
+  EndpointConfig config(Transport::RDMA7, DeviceType::CPU);
+  config.ib.protocol = RdmaProtocol::MRC;
+  config.mrc = {true, 100, 20, 200};
   uint64_t hostHash = getHostHash() ^ 1;
   uint64_t pidHash = getPidHash();
   std::vector<char> endpointBytes;
@@ -123,82 +108,68 @@ TEST(RdmaProviderTest, ImportedNativeMrcMetadataPreservesWireBytes) {
   detail::serialize(endpointBytes, hostHash);
   detail::serialize(endpointBytes, pidHash);
   detail::serialize(endpointBytes, qp);
-  detail::serialize(endpointBytes, true);
+  detail::serialize(endpointBytes, RdmaProtocol::MRC);
   auto endpoint = Endpoint::deserialize(endpointBytes);
+  EXPECT_TRUE(endpoint.transport() == Transport::RDMA7);
+  EXPECT_TRUE(endpoint.config().ib.protocol == RdmaProtocol::MRC);
+  EXPECT_FALSE(endpoint.config().mrc.qpHintEnable);
   EXPECT_TRUE(endpoint.serialize() == endpointBytes);
   EXPECT_FALSE(RdmaTestAccess::getImpl(endpoint).rdmaEndpoint_->isLocal());
+  EXPECT_TRUE(RdmaTestAccess::getImpl(endpoint).rdmaEndpoint_->protocol() == RdmaProtocol::MRC);
   try {
-    getIbEndpoint(*RdmaTestAccess::getImpl(endpoint).rdmaEndpoint_);
+    getVerbsEndpoint<Ib>(*RdmaTestAccess::getImpl(endpoint).rdmaEndpoint_);
     FAIL() << "Native MRC metadata must not be treated as an IB endpoint";
   } catch (const Error& error) {
     EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
   }
-
-  uint64_t buffer = 0;
-  void* ptr = &buffer;
-  size_t size = sizeof(buffer);
-  TransportFlags transports = Transport::MRC7 | Transport::RDMA1;
-  int8_t count = 3;
-  std::vector<char> memoryBytes;
-  detail::serialize(memoryBytes, ptr);
-  detail::serialize(memoryBytes, size);
-  detail::serialize(memoryBytes, hostHash);
-  detail::serialize(memoryBytes, pidHash);
-  detail::serialize(memoryBytes, transports);
-  detail::serialize(memoryBytes, count);
-  for (auto transport : {Transport::MRC7, Transport::RDMA1, Transport::MRC7}) {
-    IbMrInfo mr;
-    std::memset(&mr, 0x5a, sizeof(mr));
-    mr.addr = 0x1000;
-    mr.rkey = 53;
-    detail::serialize(memoryBytes, transport);
-    detail::serialize(memoryBytes, mr);
-  }
-  auto memory = RegisteredMemory::deserialize(memoryBytes);
-  EXPECT_TRUE(memory.serialize() == memoryBytes);
-  EXPECT_EQ(memory.data(), nullptr);
 }
 
-TEST(RdmaProviderTest, NativeMrcEndpointRoutingRejectsIbFamily) {
+TEST(RdmaProviderTest, EndpointRoutingChecksPeerProtocol) {
   using namespace mscclpp;
-  auto import = [](Transport transport) {
+  auto import = [](Transport transport, RdmaProtocol protocol) {
     EndpointConfig config(transport, DeviceType::CPU);
     uint64_t hash = 1;
     std::vector<char> bytes;
     detail::serialize(bytes, config);
     detail::serialize(bytes, hash);
     detail::serialize(bytes, hash);
-    detail::serialize(bytes, IbQpInfo{});
-    detail::serialize(bytes, true);
+    detail::serialize(bytes, VerbsQpInfo{});
+    detail::serialize(bytes, protocol);
     return Endpoint::deserialize(bytes);
   };
   auto context = Context::create();
-  for (auto pair : {std::pair{Transport::MRC0, Transport::MRC7}, std::pair{Transport::MRC0, Transport::RDMA0},
-                    std::pair{Transport::RDMA0, Transport::MRC0}}) {
+  auto expectRejected = [&](const Endpoint& local, const Endpoint& remote, const char* expected) {
     try {
-      context->connect(import(pair.first), import(pair.second));
+      context->connect(local, remote);
       FAIL() << "Imported endpoints cannot construct a local connection";
     } catch (const Error& error) {
       EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
-      const char* expected = AllMRCTransports.has(pair.first) && AllMRCTransports.has(pair.second)
-                                 ? "Cannot create a connection from a remote MRC endpoint"
-                                 : "Transport mismatch";
       EXPECT_TRUE(std::string(error.what()).find(expected) != std::string::npos);
     }
-  }
+  };
+  const auto ib = import(Transport::RDMA0, RdmaProtocol::IB);
+  const auto mrc = import(Transport::RDMA0, RdmaProtocol::MRC);
+  const auto peer = import(Transport::RDMA7, RdmaProtocol::MRC);
+  expectRejected(ib, mrc, "RDMA protocol mismatch");
+  expectRejected(mrc, ib, "RDMA protocol mismatch");
+  expectRejected(ib, peer, "RDMA protocol mismatch");
+  expectRejected(mrc, peer, "Cannot create a connection from a remote MRC endpoint");
 }
 
 TEST(RdmaProviderTest, NativeMrcUnavailableIsExplicit) {
 #if !defined(MSCCLPP_USE_MRC)
   using namespace mscclpp;
   auto context = Context::create();
+  EndpointConfig config(Transport::RDMA0, DeviceType::CPU);
+  config.ib.protocol = RdmaProtocol::MRC;
   try {
-    context->createEndpoint({Transport::MRC0, DeviceType::CPU});
+    context->createEndpoint(config);
     FAIL() << "Disabled native MRC must not fall back to IB";
   } catch (const Error& error) {
     EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
     EXPECT_TRUE(std::string(error.what()).find("Native MRC support is not enabled") != std::string::npos);
   }
+  EXPECT_TRUE(RdmaTestAccess::getImpl(*context).rdmaProviders_.empty());
 #else
   SKIP_TEST() << "Native MRC support is enabled";
 #endif
@@ -263,7 +234,7 @@ TEST(LocalCommunicatorTest, RecvMemoryFromSelfBeforeSend) {
 
 TEST(RdmaProviderTest, ImportedEndpointPreservesWireBytes) {
   using namespace mscclpp;
-  IbQpInfo info;
+  VerbsQpInfo info;
   std::memset(&info, 0xa5, sizeof(info));
   info.lid = 17;
   info.linkLayer = 1;
@@ -272,9 +243,7 @@ TEST(RdmaProviderTest, ImportedEndpointPreservesWireBytes) {
   info.mtu = 4;
   info.iid = 41;
   info.isGrh = true;
-  for (auto mode :
-       {EndpointConfig::Ib::Mode::Host, EndpointConfig::Ib::Mode::HostNoAtomic, EndpointConfig::Ib::Mode::Device}) {
-    bool noAtomic = mode == EndpointConfig::Ib::Mode::HostNoAtomic;
+  for (auto mode : {EndpointConfig::Ib::Mode::Host, EndpointConfig::Ib::Mode::Device}) {
     EndpointConfig config(Transport::RDMA7, DeviceType::CPU, 13);
     config.ib.mode = mode;
     if (mode == EndpointConfig::Ib::Mode::Device) config.device = Device(DeviceType::GPU, 0);
@@ -282,15 +251,30 @@ TEST(RdmaProviderTest, ImportedEndpointPreservesWireBytes) {
     uint64_t hostHash = 43;
     uint64_t pidHash = 47;
     std::vector<char> bytes;
-    detail::serialize(bytes, config);
+    // Construct the pre-MRC IB wire header independently of the runtime EndpointConfig.
+    detail::serialize(bytes, config.transport);
+    detail::serialize(bytes, config.device);
+    detail::serialize(bytes, config.maxWriteQueueSize);
+    const auto& ib = config.ib;
+    detail::serialize(
+        bytes, std::array<int, 9>{ib.deviceIndex, ib.port, ib.gidIndex, ib.maxCqSize, ib.maxCqPollNum, ib.maxSendWr,
+                                  ib.maxRecvWr, ib.maxWrPerSend, static_cast<int>(ib.mode)});
     detail::serialize(bytes, hostHash);
     detail::serialize(bytes, pidHash);
     detail::serialize(bytes, info);
-    detail::serialize(bytes, noAtomic);
+    detail::serialize(bytes, false);
 
     auto endpoint = Endpoint::deserialize(bytes);
     EXPECT_TRUE(endpoint.serialize() == bytes);
+    EXPECT_TRUE(endpoint.config().ib.protocol == RdmaProtocol::IB);
     EXPECT_FALSE(RdmaTestAccess::getImpl(endpoint).rdmaEndpoint_->isLocal());
+    bytes.back() = 1;
+    try {
+      Endpoint::deserialize(bytes);
+      FAIL() << "Legacy non-atomic IB metadata must not be interpreted as MRC";
+    } catch (const Error& error) {
+      EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
+    }
   }
 }
 
@@ -304,24 +288,26 @@ TEST(RdmaProviderTest, SerializationOverloadDispatchesToOpaqueEndpoint) {
 
 TEST(RdmaProviderTest, DeserializationOverloadsReturnNextIterator) {
   using namespace mscclpp;
-  for (auto transport : {Transport::RDMA7, Transport::MRC7}) {
+  const auto transport = Transport::RDMA7;
+  for (auto protocol : {RdmaProtocol::IB, RdmaProtocol::MRC}) {
     std::vector<char> bytes{'p'};
-    detail::serialize(bytes, IbQpInfo{});
-    detail::serialize(bytes, transport == Transport::MRC7);
-    detail::serialize(bytes, IbMrInfo{});
+    detail::serialize(bytes, VerbsQpInfo{});
+    detail::serialize(bytes, protocol);
+    detail::serialize(bytes, VerbsMrInfo{});
     bytes.push_back('s');
 
     const auto endpointPos = bytes.cbegin() + 1;
     std::shared_ptr<RdmaEndpoint> endpoint;
     const auto memoryPos = detail::deserialize(endpointPos, EndpointConfig(transport, DeviceType::CPU), endpoint);
     EXPECT_TRUE(endpointPos == bytes.cbegin() + 1);
-    ASSERT_TRUE(memoryPos == endpointPos + sizeof(IbQpInfo) + sizeof(bool));
+    ASSERT_TRUE(memoryPos == endpointPos + sizeof(VerbsQpInfo) + sizeof(bool));
     ASSERT_NE(endpoint, nullptr);
     EXPECT_FALSE(endpoint->isLocal());
+    EXPECT_TRUE(endpoint->protocol() == protocol);
 
     std::shared_ptr<RdmaMemory> memory;
     const auto next = detail::deserialize(memoryPos, transport, memory);
-    EXPECT_TRUE(memoryPos == endpointPos + sizeof(IbQpInfo) + sizeof(bool));
+    EXPECT_TRUE(memoryPos == endpointPos + sizeof(VerbsQpInfo) + sizeof(bool));
     ASSERT_TRUE(next == bytes.cend() - 1);
     EXPECT_EQ(*next, 's');
     ASSERT_NE(memory, nullptr);
@@ -347,7 +333,7 @@ TEST(RdmaProviderTest, ImportedMemoryPreservesRecordOrderAndBytes) {
   detail::serialize(bytes, transportCount);
   uint64_t address = 0x1000;
   for (auto transport : {Transport::RDMA1, Transport::RDMA0, Transport::RDMA1}) {
-    IbMrInfo info;
+    VerbsMrInfo info;
     std::memset(&info, 0x5a, sizeof(info));
     info.addr = address;
     info.rkey = 53;
@@ -359,7 +345,7 @@ TEST(RdmaProviderTest, ImportedMemoryPreservesRecordOrderAndBytes) {
   auto memory = RegisteredMemory::deserialize(bytes);
   EXPECT_TRUE(memory.serialize() == bytes);
   EXPECT_EQ(memory.data(), nullptr);
-  const auto& firstIb1 = getIbMemory(RdmaTestAccess::getImpl(memory).getTransportInfo(Transport::RDMA1));
+  const auto& firstIb1 = getVerbsMemory(RdmaTestAccess::getImpl(memory).getTransportInfo(Transport::RDMA1));
   EXPECT_EQ(firstIb1.info().addr, uint64_t{0x1000});
   EXPECT_FALSE(firstIb1.isLocal());
 }
@@ -378,7 +364,7 @@ TEST(RdmaProviderTest, ImportedMemoryPreservesMixedIpcMetadataBytes) {
   ipc.typeFlags = GpuIpcMemHandle::Type::RuntimeIpc;
   ipc.baseSize = size;
   ipc.offsetFromBase = 0;
-  IbMrInfo mr;
+  VerbsMrInfo mr;
   std::memset(&mr, 0x5a, sizeof(mr));
   mr.addr = 0x2000;
   mr.rkey = 59;
@@ -402,7 +388,7 @@ TEST(RdmaProviderTest, ImportedMemoryPreservesMixedIpcMetadataBytes) {
   EXPECT_EQ(memory.data(), ptr);
   const auto& ipcInfo = RdmaTestAccess::getImpl(memory).getTransportInfo(Transport::CudaIpc);
   try {
-    getIbMemory(ipcInfo);
+    getVerbsMemory(ipcInfo);
     FAIL() << "Expected IB memory access to reject an IPC record";
   } catch (const Error& error) {
     EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
@@ -418,22 +404,22 @@ TEST(RdmaProviderTest, RegisteredMemoryKeepsProviderMetadataOpaque) {
   std::vector<std::weak_ptr<RdmaProvider>> providers;
   auto context = Context::create();
   // These test doubles are opaque to generic code and are never used for IB I/O.
-  for (auto transport : {Transport::MRC7, Transport::RDMA7, Transport::RDMA1, Transport::RDMA0}) {
+  for (auto transport : {Transport::RDMA7, Transport::RDMA1, Transport::RDMA0}) {
     auto provider = std::make_shared<OpaqueRdmaProvider>(transport, calls, ptr, size);
     providers.push_back(provider);
     RdmaTestAccess::getImpl(*context).rdmaProviders_.emplace(transport, std::move(provider));
   }
-  TransportFlags transports = Transport::MRC7 | Transport::RDMA7 | Transport::RDMA0 | Transport::RDMA1 |
-                              Transport::Ethernet | Transport::Unknown;
+  TransportFlags transports =
+      Transport::RDMA7 | Transport::RDMA0 | Transport::RDMA1 | Transport::Ethernet | Transport::Unknown;
   auto memory = context->registerMemory(ptr, size, transports);
-  EXPECT_TRUE(calls == (std::vector<Transport>{Transport::RDMA0, Transport::RDMA1, Transport::RDMA7, Transport::MRC7}));
+  EXPECT_TRUE(calls == (std::vector<Transport>{Transport::RDMA0, Transport::RDMA1, Transport::RDMA7}));
   EXPECT_EQ(memory.data(), ptr);
   EXPECT_EQ(memory.size(), size);
   EXPECT_EQ(memory.transports(), transports);
 
   uint64_t hostHash = getHostHash();
   uint64_t pidHash = getPidHash();
-  int8_t transportCount = 4;
+  int8_t transportCount = 3;
   std::vector<char> bytes;
   detail::serialize(bytes, ptr);
   detail::serialize(bytes, size);
@@ -465,7 +451,7 @@ TEST(RdmaProviderTest, EndpointRoutingPreservesIbDeviceCompatibility) {
     detail::serialize(bytes, hostHash);
     detail::serialize(bytes, pidHash);
     if (AllRDMATransports.has(transport)) {
-      detail::serialize(bytes, IbQpInfo{});
+      detail::serialize(bytes, VerbsQpInfo{});
       detail::serialize(bytes, false);
     }
     return Endpoint::deserialize(bytes);
@@ -497,6 +483,9 @@ TEST(RdmaProviderTest, DeviceModeRequiresGpuEndpoint) {
   if (getIBDeviceCount() == 0) {
     SKIP_TEST() << "Requires an IB device";
   }
+  if (!VerbsDevice(getIBDeviceName(Transport::RDMA0)).supportsRdmaAtomics()) {
+    SKIP_TEST() << "IB requires RDMA atomics";
+  }
   auto context = Context::create();
   EndpointConfig config(Transport::RDMA0, DeviceType::CPU);
   config.ib.mode = EndpointConfig::Ib::Mode::Device;
@@ -516,8 +505,8 @@ TEST(RdmaProviderTest, DeviceConnectionUsesProviderResources) {
     SKIP_TEST() << "Requires an IB device";
   }
   {
-    IbCtx ibContext(getIBDeviceName(Transport::RDMA0));
-    if (!ibContext.supportsRdmaAtomics()) {
+    VerbsDevice device(getIBDeviceName(Transport::RDMA0));
+    if (!device.supportsRdmaAtomics()) {
       SKIP_TEST() << "Requires an IB device with RDMA atomics";
     }
   }
@@ -542,7 +531,7 @@ TEST(RdmaProviderTest, DeviceConnectionUsesProviderResources) {
   auto buffer = detail::gpuCallocShared<uint64_t>();
   auto memory = context->registerMemory(buffer.get(), sizeof(uint64_t), Transport::RDMA0);
   auto remoteMemory = RegisteredMemory::deserialize(memory.serialize());
-  const auto& ibMemory = getIbMemory(RdmaTestAccess::getImpl(memory).getTransportInfo(Transport::RDMA0));
+  const auto& ibMemory = getVerbsMemory(RdmaTestAccess::getImpl(memory).getTransportInfo(Transport::RDMA0));
   auto localHandle = connImpl->getDeviceMemoryInfo(memory);
   auto remoteHandle = connImpl->getDeviceMemoryInfo(remoteMemory);
   EXPECT_EQ(localHandle.addr, ibMemory.info().addr);
@@ -568,6 +557,16 @@ TEST(RdmaProviderTest, LocalResourcesRetainProvider) {
   if (getIBDeviceCount() == 0) {
     SKIP_TEST() << "Requires an IB device";
   }
+  if (!VerbsDevice(getIBDeviceName(Transport::RDMA0)).supportsRdmaAtomics()) {
+    try {
+      Context::create()->createEndpoint({Transport::RDMA0, DeviceType::CPU});
+      FAIL() << "IB must not silently select non-atomic signaling";
+    } catch (const Error& error) {
+      EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
+      EXPECT_TRUE(std::string(error.what()).find("requires RDMA atomics") != std::string::npos);
+    }
+    return;
+  }
   MSCCLPP_CUDATHROW(cudaSetDevice(0));
   for (bool memoryFirst : {false, true}) {
     std::array<uint64_t, 8> buffer{};
@@ -578,8 +577,20 @@ TEST(RdmaProviderTest, LocalResourcesRetainProvider) {
     ib.maxSendWr = 16;
     ib.maxRecvWr = 8;
     ib.maxWrPerSend = 4;
-    auto endpoint = context->createEndpoint({Transport::RDMA0, DeviceType::CPU, -1, ib});
-    auto memory = context->registerMemory(buffer.data(), sizeof(buffer), Transport::RDMA0);
+    EndpointConfig config(Transport::RDMA0, DeviceType::CPU, -1, ib);
+    config.mrc = {true, -1, -1, -1};  // IB must not validate or apply native MRC hints.
+    RegisteredMemory memory;
+    if (memoryFirst) memory = context->registerMemory(buffer.data(), sizeof(buffer), config.transport);
+    auto endpoint = context->createEndpoint(config);
+    if (!memoryFirst) memory = context->registerMemory(buffer.data(), sizeof(buffer), config.transport);
+    {
+      auto other = context->createEndpoint(config);
+      const auto& first = getVerbsEndpoint<Ib>(*RdmaTestAccess::getImpl(endpoint).rdmaEndpoint_);
+      const auto& second = getVerbsEndpoint<Ib>(*RdmaTestAccess::getImpl(other).rdmaEndpoint_);
+      EXPECT_EQ(&first.device(), &second.device());
+      EXPECT_EQ(first.device().getMrcContext(), nullptr);
+      EXPECT_NE(first.qp(), second.qp());
+    }
     EXPECT_EQ(RdmaTestAccess::getImpl(*context).rdmaProviders_.size(), size_t{1});
     std::weak_ptr<RdmaProvider> provider = RdmaTestAccess::getImpl(*context).rdmaProviders_.at(Transport::RDMA0);
     std::weak_ptr<Context> outerContext = context;
@@ -601,72 +612,4 @@ TEST(RdmaProviderTest, LocalResourcesRetainProvider) {
     endpoint = Endpoint();
     EXPECT_TRUE(provider.expired());
   }
-}
-
-TEST(RdmaProviderTest, NativeMrcHostModesAndResourceLifetime) {
-#if defined(MSCCLPP_USE_MRC)
-  if (!std::getenv("MSCCLPP_TEST_NATIVE_MRC")) {
-    SKIP_TEST() << "Set MSCCLPP_TEST_NATIVE_MRC to opt in to native MRC resource tests";
-  }
-  using namespace mscclpp;
-  MSCCLPP_CUDATHROW(cudaSetDevice(0));
-  for (auto mode :
-       {EndpointConfig::Ib::Mode::Default, EndpointConfig::Ib::Mode::Host, EndpointConfig::Ib::Mode::HostNoAtomic}) {
-    std::array<uint64_t, 8> buffer{};
-    auto context = Context::create();
-    EndpointConfig config(Transport::MRC0, DeviceType::CPU);
-    config.ib.mode = mode;
-    config.ib.gidIndex = 3;
-    config.ib.maxCqSize = config.ib.maxCqPollNum = config.ib.maxRecvWr = 8;
-    config.ib.maxSendWr = 16;
-    config.ib.maxWrPerSend = 4;
-    auto endpoint = context->createEndpoint(config);
-    auto native = dynamic_cast<const MrcEndpoint*>(RdmaTestAccess::getImpl(endpoint).rdmaEndpoint_.get());
-    ASSERT_NE(native, nullptr);
-    EXPECT_TRUE(native->noAtomic());
-    EXPECT_FALSE(native->context().supportsRdmaAtomics());
-    try {
-      native->qp()->stageSendAtomicAdd(nullptr, IbMrInfo{}, 0, 0, 1, true);
-      FAIL() << "Native MRC must reject network atomics before staging a WR";
-    } catch (const Error& error) {
-      EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
-      EXPECT_TRUE(std::string(error.what()).find("Native MRC does not support network atomics") != std::string::npos);
-    }
-    auto memory = context->registerMemory(buffer.data(), sizeof(buffer), Transport::MRC0);
-    std::weak_ptr<RdmaProvider> provider = RdmaTestAccess::getImpl(*context).rdmaProviders_.at(Transport::MRC0);
-    context.reset();
-    EXPECT_FALSE(provider.expired());
-    if (mode == EndpointConfig::Ib::Mode::Host)
-      endpoint = Endpoint();
-    else
-      memory = RegisteredMemory();
-    EXPECT_FALSE(provider.expired());
-    endpoint = Endpoint();
-    memory = RegisteredMemory();
-    EXPECT_TRUE(provider.expired());
-  }
-#else
-  SKIP_TEST() << "Native MRC support is not enabled";
-#endif
-}
-
-TEST(RdmaProviderTest, NativeMrcDeviceModeRejected) {
-#if defined(MSCCLPP_USE_MRC)
-  if (!std::getenv("MSCCLPP_TEST_NATIVE_MRC")) {
-    SKIP_TEST() << "Set MSCCLPP_TEST_NATIVE_MRC to opt in to native MRC resource tests";
-  }
-  using namespace mscclpp;
-  auto context = Context::create();
-  EndpointConfig config(Transport::MRC0, DeviceType::CPU);
-  config.ib.mode = EndpointConfig::Ib::Mode::Device;
-  try {
-    context->createEndpoint(config);
-    FAIL() << "Native MRC must not use the IB GPUNetIO implementation";
-  } catch (const Error& error) {
-    EXPECT_TRUE(error.getErrorCode() == ErrorCode::InvalidUsage);
-    EXPECT_TRUE(std::string(error.what()).find("Native MRC does not support Device mode") != std::string::npos);
-  }
-#else
-  SKIP_TEST() << "Native MRC support is not enabled";
-#endif
 }

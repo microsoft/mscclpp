@@ -19,9 +19,9 @@
 namespace mscclpp {
 
 /// DOCA GPUNetIO handles opened on the protection domain of an IB device and shared by the GPUNetIO QPs created on
-/// it. Owned by the IbCtx; see IbCtx::gpuNetIoDevice().
+/// it. Owned by VerbsDevice; see VerbsDevice::gpuNetIoDevice().
 struct GpuNetIoDevice {
-  explicit GpuNetIoDevice(IbCtx& ibCtx);
+  explicit GpuNetIoDevice(const VerbsDevice& device);
   ~GpuNetIoDevice();
 
 #if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
@@ -37,15 +37,15 @@ struct GpuNetIoDevice {
 /// registered through the same Context is directly addressable by it.
 class GpuNetIoQp {
  public:
-  /// @param ibCtx The IB device context whose protection domain the QP is created on. It must outlive the QP.
-  GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex);
+  /// @param device The verbs device whose protection domain the QP is created on. It must outlive the QP.
+  GpuNetIoQp(VerbsDevice& device, int gpuId, int port, int gidIndex);
   ~GpuNetIoQp();
 
   /// Addressing info that the remote endpoint needs to connect to this QP.
-  const IbQpInfo& info() const { return info_; }
+  const VerbsQpInfo& info() const { return info_; }
 
   /// Transition the QP to RTS, connected to the given remote QP.
-  void connect(const IbQpInfo& remote);
+  void connect(const VerbsQpInfo& remote);
 
   /// The GPU-resident QP (`doca_gpu_dev_verbs_qp*`) used by device code.
   void* deviceQp() const { return deviceQp_; }
@@ -59,7 +59,7 @@ class GpuNetIoQp {
   int gpuId_ = 0;
   int port_ = 0;
   int gidIndex_ = 0;
-  IbQpInfo info_{};
+  VerbsQpInfo info_{};
 };
 
 /// A connection whose operations are posted directly by GPU threads through PortChannel device handles.

@@ -1,5 +1,5 @@
 # Copyright (c) Microsoft Corporation.
-# Licensed under the MIT license.
+# Licensed under the MIT License.
 
 target_sources(mp_unit_tests PRIVATE
     mp_unit_tests.cc
@@ -14,6 +14,11 @@ target_sources(mp_unit_tests PRIVATE
     switch_channel_perf_tests.cu
     executor_tests.cc
 )
+
+if(MSCCLPP_USE_MRC)
+    target_sources(mp_unit_tests PRIVATE mrc_tests.cc)
+    target_include_directories(mp_unit_tests SYSTEM PRIVATE ${IBVERBS_INCLUDE_DIRS})
+endif()
 
 if(TARGET mscclpp_ep)
     target_sources(mp_unit_tests PRIVATE ep_tests.cu)

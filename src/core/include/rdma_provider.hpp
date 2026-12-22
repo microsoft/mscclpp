@@ -29,6 +29,7 @@ class RdmaMemory {
 class RdmaEndpoint {
  public:
   virtual ~RdmaEndpoint() = default;
+  virtual RdmaProtocol protocol() const = 0;
   virtual bool isLocal() const = 0;
   virtual void serialize(std::vector<char>& data) const = 0;
   virtual std::shared_ptr<BaseConnection> createConnection(std::shared_ptr<Context> context, const Endpoint& local,
@@ -51,6 +52,7 @@ class RdmaProvider : public std::enable_shared_from_this<RdmaProvider> {
 TransportFlags getRdmaTransports();
 bool areRdmaTransportsCompatible(Transport local, Transport remote);
 
+void validateRdmaEndpointConfig(const EndpointConfig& config);
 std::shared_ptr<RdmaProvider> createRdmaProvider(Transport transport);
 
 namespace detail {

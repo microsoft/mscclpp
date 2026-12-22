@@ -10,17 +10,6 @@
 // clang-format on
 
 #include "logger.hpp"
-#include "mrc_hints.hpp"
-
-static int64_t readMrcHintRate(const char* name) {
-  const char* value = std::getenv(name);
-  return value ? mscclpp::detail::parseMrcHintInteger(name, value) : 0;
-}
-
-static bool readMrcHintEnable() {
-  const char* value = std::getenv("MSCCLPP_MRC_QP_HINT_ENABLE");
-  return value ? mscclpp::detail::parseMrcHintEnable(value) : false;
-}
 
 template <typename T>
 T readEnv(const std::string& envName, const T& defaultValue) {
@@ -65,7 +54,6 @@ Env::Env()
       logFile(readEnv<std::string>("MSCCLPP_LOG_FILE", "")),
       hcaDevices(readEnv<std::string>("MSCCLPP_HCA_DEVICES", "")),
       ibvSo(readEnv<std::string>("MSCCLPP_IBV_SO", "")),
-      ibvMode(readEnv<std::string>("MSCCLPP_IBV_MODE", "host")),
       hostid(readEnv<std::string>("MSCCLPP_HOSTID", "")),
       socketFamily(readEnv<std::string>("MSCCLPP_SOCKET_FAMILY", "")),
       socketIfname(readEnv<std::string>("MSCCLPP_SOCKET_IFNAME", "")),
@@ -78,11 +66,7 @@ Env::Env()
       ncclSymmetricMemory(readEnv<bool>("MSCCLPP_NCCL_SYMMETRIC_MEMORY", false)),
       forceDisableNvls(readEnv<bool>("MSCCLPP_FORCE_DISABLE_NVLS", false)),
       forceDisableGdr(readEnv<bool>("MSCCLPP_FORCE_DISABLE_GDR", false)),
-      ibGidIndex(readEnv<int>("MSCCLPP_IB_GID_INDEX", 0)),
-      mrcQpHintEnable(readMrcHintEnable()),
-      mrcCcInitRate(mrcQpHintEnable ? readMrcHintRate("MSCCLPP_MRC_CC_INIT_RATE") : 0),
-      mrcCcMinRate(mrcQpHintEnable ? readMrcHintRate("MSCCLPP_MRC_CC_MIN_RATE") : 0),
-      mrcCcMaxRate(mrcQpHintEnable ? readMrcHintRate("MSCCLPP_MRC_CC_MAX_RATE") : 0) {}
+      ibGidIndex(readEnv<int>("MSCCLPP_IB_GID_INDEX", 0)) {}
 
 std::shared_ptr<Env> env() {
   static std::shared_ptr<Env> globalEnv = std::shared_ptr<Env>(new Env());
@@ -98,7 +82,6 @@ std::shared_ptr<Env> env() {
     logEnv("MSCCLPP_LOG_FILE", globalEnv->logFile);
     logEnv("MSCCLPP_HCA_DEVICES", globalEnv->hcaDevices);
     logEnv("MSCCLPP_IBV_SO", globalEnv->ibvSo);
-    logEnv("MSCCLPP_IBV_MODE", globalEnv->ibvMode);
     logEnv("MSCCLPP_HOSTID", globalEnv->hostid);
     logEnv("MSCCLPP_SOCKET_FAMILY", globalEnv->socketFamily);
     logEnv("MSCCLPP_SOCKET_IFNAME", globalEnv->socketIfname);
@@ -112,12 +95,6 @@ std::shared_ptr<Env> env() {
     logEnv("MSCCLPP_FORCE_DISABLE_NVLS", globalEnv->forceDisableNvls);
     logEnv("MSCCLPP_FORCE_DISABLE_GDR", globalEnv->forceDisableGdr);
     logEnv("MSCCLPP_IB_GID_INDEX", globalEnv->ibGidIndex);
-    logEnv("MSCCLPP_MRC_QP_HINT_ENABLE", globalEnv->mrcQpHintEnable);
-    if (globalEnv->mrcQpHintEnable) {
-      logEnv("MSCCLPP_MRC_CC_INIT_RATE", globalEnv->mrcCcInitRate);
-      logEnv("MSCCLPP_MRC_CC_MIN_RATE", globalEnv->mrcCcMinRate);
-      logEnv("MSCCLPP_MRC_CC_MAX_RATE", globalEnv->mrcCcMaxRate);
-    }
   }
   return globalEnv;
 }

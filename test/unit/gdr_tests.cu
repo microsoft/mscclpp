@@ -210,7 +210,7 @@ __global__ void kernelCounterWait(uint64_t* counter, volatile uint64_t* ackToHos
   }
 }
 
-// Test the GDRCopy counter pattern used by HostNoAtomic mode:
+// Test the GDRCopy counter pattern used by MRC signal forwarding:
 // - GPU memory allocated via gpuCallocShared (cudaMalloc)
 // - GdrMap for BAR1 mapping
 // - CPU writes via atomicStore(relaxed) through GDRCopy BAR1 mapping

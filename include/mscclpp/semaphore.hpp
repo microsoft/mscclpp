@@ -1,5 +1,5 @@
 // Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
+// Licensed under the MIT License.
 
 #ifndef MSCCLPP_SEMAPHORE_HPP_
 #define MSCCLPP_SEMAPHORE_HPP_
@@ -70,6 +70,15 @@ class Host2HostSemaphore {
   /// @param connection The connection associated with this semaphore. Transport::CudaIpc is not allowed for
   /// Host2HostSemaphore.
   Host2HostSemaphore(Communicator& communicator, const Connection& connection);
+
+  /// Stop any notification forwarding before releasing the host token.
+  ~Host2HostSemaphore();
+
+  /// Move constructor.
+  Host2HostSemaphore(Host2HostSemaphore&&) noexcept = default;
+
+  /// Move assignment operator.
+  Host2HostSemaphore& operator=(Host2HostSemaphore&& other) noexcept;
 
   /// Returns the connection.
   /// @return The connection associated with this semaphore.

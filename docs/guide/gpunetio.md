@@ -50,8 +50,7 @@ The open-source GPUNetIO can also forward to an installed DOCA SDK (`libdoca_com
 
 - A Hopper or newer NVIDIA GPU and an RDMA NIC with a BlueFlame UAR
   (`DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_BF`). Device code must target `sm_90` or newer.
-- RDMA atomics on both sides for `accumulate`; a GPUNetIO endpoint cannot connect to an endpoint in `HostNoAtomic`
-  mode.
+- The IB protocol and RDMA atomics on both peers. Native MRC does not support GPUNetIO.
 - The local endpoint must be on a GPU (`EndpointConfig::device.type == DeviceType::GPU`).
 
 ## Usage

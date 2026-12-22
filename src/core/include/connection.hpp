@@ -1,5 +1,5 @@
 // Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
+// Licensed under the MIT License.
 
 #ifndef MSCCLPP_CONNECTION_HPP_
 #define MSCCLPP_CONNECTION_HPP_
@@ -36,20 +36,20 @@ class BaseConnection {
 
   virtual void updateAndSync(RegisteredMemory dst, uint64_t dstOffset, uint64_t* src, uint64_t newValue) = 0;
 
+  /// Signal the peer's semaphore. MRC delivers a notification instead of updating a remote word.
+  virtual void signal(const RegisteredMemory& dst, uint64_t* token) { updateAndSync(dst, 0, token, *token + 1); }
+
   virtual void accumulate(RegisteredMemory dst, uint64_t dstOffset, int64_t value) = 0;
 
   virtual void flush(int64_t timeoutUsec = -1) = 0;
 
-  /// Start signal forwarding to the given memory address.
-  /// Called by the semaphore to specify where incoming signals should be written.
-  /// @param mem Shared pointer to the GPU memory for the signal token.
+  /// Start forwarding incoming signals to the semaphore's host or GPU token.
   virtual void startSignalForwarding(std::shared_ptr<uint64_t> /*mem*/) {}
 
   /// Stop signal forwarding and release associated resources.
   virtual void stopSignalForwarding() {}
 
-  /// Whether this connection uses signal forwarding (e.g., IB host-no-atomic mode).
-  /// When true, the semaphore must allocate a separate inboundToken_ for the recv thread to write to.
+  /// Whether the connection forwards write-with-immediate notifications to the semaphore.
   /// When false, the NIC writes directly to the semaphore's registered memory (e.g., via atomics).
   virtual bool isSignalForwarding() const { return false; }
 
@@ -62,7 +62,7 @@ class BaseConnection {
   /// Create the device memory handle for a RegisteredMemory on this connection.
   virtual DeviceMemoryHandle getDeviceMemoryInfo(const RegisteredMemory& /*memory*/) const { return {}; }
 
-  /// Request a flush. Subclasses that support async flush (e.g. IBConnection) override this
+  /// Request a flush. Subclasses that support async flush (e.g. VerbsConnection) override this
   /// to be a no-op and rely on progressFlush() to drive completion via the proxy thread.
   /// The default does a blocking flush(); progressFlush() then trivially returns true.
   /// @note Only call from the proxy thread.
@@ -94,7 +94,6 @@ class BaseConnection {
  protected:
   friend class Context;
   friend class CudaIpcConnection;
-  friend class IBConnection;
   friend class EthernetConnection;
   friend class GpuNetIoConnection;
 

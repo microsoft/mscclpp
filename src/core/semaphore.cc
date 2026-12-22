@@ -1,5 +1,5 @@
 // Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
+// Licensed under the MIT License.
 
 #include <mscclpp/gpu_utils.hpp>
 #include <mscclpp/semaphore.hpp>
@@ -124,8 +124,7 @@ MSCCLPP_API_CPP Host2DeviceSemaphore::Host2DeviceSemaphore(const Semaphore& sema
   }
   auto connImpl = BaseConnection::getImpl(connection());
   if (connImpl->isSignalForwarding()) {
-    // Signal forwarding (HostNoAtomic): the receiver's recv thread polls the recv CQ for
-    // WRITE_WITH_IMM completions, then forwards the token to inboundToken_ via GDRCopy.
+    // MRC forwards WRITE_WITH_IMM completions to a separate GPU token.
     CudaDeviceGuard deviceGuard(connection().localDevice().id);
 #if defined(MSCCLPP_USE_ROCM)
     inboundToken_ = detail::gpuCallocUncachedShared<uint64_t>();
@@ -152,7 +151,7 @@ MSCCLPP_API_CPP Host2DeviceSemaphore::~Host2DeviceSemaphore() {
 MSCCLPP_API_CPP Connection& Host2DeviceSemaphore::connection() { return semaphore_.connection(); }
 
 MSCCLPP_API_CPP void Host2DeviceSemaphore::signal() {
-  connection().updateAndSync(semaphore_.remoteMemory(), 0, outboundToken_.get(), *outboundToken_ + 1);
+  BaseConnection::getImpl(connection())->signal(semaphore_.remoteMemory(), outboundToken_.get());
 }
 
 MSCCLPP_API_CPP Host2DeviceSemaphore::DeviceHandle Host2DeviceSemaphore::deviceHandle() const {
@@ -178,8 +177,7 @@ MSCCLPP_API_CPP Host2HostSemaphore::Host2HostSemaphore(const Semaphore& semaphor
   }
   auto connImpl = BaseConnection::getImpl(connection());
   if (connImpl->isSignalForwarding()) {
-    // Signal forwarding mode: tell the recv thread where to write the incoming token.
-    // Non-owning shared_ptr: Host2HostSemaphore outlives the connection, so the memory stays valid.
+    // The semaphore owns the host token and stops the receiver before releasing it.
     auto token =
         std::shared_ptr<uint64_t>(reinterpret_cast<uint64_t*>(semaphore_.localMemory().data()), [](uint64_t*) {});
     connImpl->startSignalForwarding(std::move(token));
@@ -189,10 +187,24 @@ MSCCLPP_API_CPP Host2HostSemaphore::Host2HostSemaphore(const Semaphore& semaphor
 MSCCLPP_API_CPP Host2HostSemaphore::Host2HostSemaphore(Communicator& communicator, const Connection& connection)
     : Host2HostSemaphore(buildSemaphoreFromConnection(communicator, connection)) {}
 
+MSCCLPP_API_CPP Host2HostSemaphore::~Host2HostSemaphore() {
+  if (outboundToken_) BaseConnection::getImpl(connection())->stopSignalForwarding();
+}
+
+MSCCLPP_API_CPP Host2HostSemaphore& Host2HostSemaphore::operator=(Host2HostSemaphore&& other) noexcept {
+  if (this != &other) {
+    if (outboundToken_) BaseConnection::getImpl(connection())->stopSignalForwarding();
+    semaphore_ = std::move(other.semaphore_);
+    expectedInboundToken_ = std::move(other.expectedInboundToken_);
+    outboundToken_ = std::move(other.outboundToken_);
+  }
+  return *this;
+}
+
 MSCCLPP_API_CPP Connection& Host2HostSemaphore::connection() { return semaphore_.connection(); }
 
 MSCCLPP_API_CPP void Host2HostSemaphore::signal() {
-  connection().updateAndSync(semaphore_.remoteMemory(), 0, outboundToken_.get(), *outboundToken_ + 1);
+  BaseConnection::getImpl(connection())->signal(semaphore_.remoteMemory(), outboundToken_.get());
 }
 
 MSCCLPP_API_CPP bool Host2HostSemaphore::poll() {

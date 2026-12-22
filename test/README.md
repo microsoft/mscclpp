@@ -71,6 +71,7 @@ A lightweight, GTest-like test framework with MPI support for testing MSCCL++ C+
 - Use `.cu` extension for files that contain CUDA kernel code; use `.cc` for host-only tests.
 - Each test binary needs a `main()` that calls `RUN_ALL_TESTS()`. See `unit/unit_tests_main.cc` (single-process) and `mp_unit/mp_unit_tests.cc` (multi-process with `Environment` setup).
 - Additional run options: `--filter=-Pattern` (exclude), `--exclude-perf-tests` (skip `PERF_TEST`s).
+- `mp_unit_tests` uses IB by default. With an MRC-enabled build and devices, pass `--rdma_backend=mrc` to run the same host RDMA tests with native MRC. Use `--filter=NativeMrcTest` for MRC resource tests.
 
 ### EP output correctness
 

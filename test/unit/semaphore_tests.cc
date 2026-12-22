@@ -125,6 +125,16 @@ class MetadataConnection : public mscclpp::BaseConnection {
   }
   bool device_;
 };
+
+class ForwardingConnection : public MetadataConnection {
+ public:
+  using MetadataConnection::MetadataConnection;
+  bool isSignalForwarding() const override { return true; }
+  void startSignalForwarding(std::shared_ptr<uint64_t> mem) override { target = std::move(mem); }
+  void stopSignalForwarding() override { target.reset(); }
+  void signal(const mscclpp::RegisteredMemory&, uint64_t* token) override { *target = ++(*token); }
+  std::shared_ptr<uint64_t> target;
+};
 }  // namespace
 
 class SemaphoreValidationTest : public mscclpp::test::TestCase {
@@ -151,6 +161,24 @@ TEST(SemaphoreValidationTest, PortAdmission) {
   EXPECT_TRUE(rejectsInvalidUsage([&] { PortSemaphore invalid(cpu); }));
   auto nonDevice = makeSemaphore({mscclpp::DeviceType::GPU, 0}, false);
   EXPECT_TRUE(rejectsInvalidUsage([&] { PortSemaphore invalid(nonDevice); }));
+}
+
+TEST(SemaphoreValidationTest, HostNotificationsStopBeforeTokenRelease) {
+  using namespace mscclpp;
+  auto endpoint = context->createEndpoint({Transport::Unknown, DeviceType::CPU});
+  auto impl = std::make_shared<ForwardingConnection>(context, endpoint, false);
+  Connection connection;
+  BaseConnection::getImpl(connection) = impl;
+  {
+    SemaphoreStub stub(connection);
+    Host2HostSemaphore semaphore(Semaphore(stub, stub));
+    auto moved = std::move(semaphore);
+    ASSERT_NE(impl->target, nullptr);
+    moved.signal();
+    EXPECT_TRUE(moved.poll());
+    EXPECT_FALSE(moved.poll());
+  }
+  EXPECT_EQ(impl->target, nullptr);
 }
 
 TEST(SemaphoreValidationTest, DeviceChannelOwnershipAndRegistrations) {

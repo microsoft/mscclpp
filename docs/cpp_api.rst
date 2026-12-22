@@ -57,6 +57,8 @@ Connection Setup and Memory Management
 
 .. doxygenenum:: mscclpp::Transport
 
+.. doxygenenum:: mscclpp::RdmaProtocol
+
 .. doxygenfunction:: mscclpp::connectNvlsCollective
 
 Semaphores

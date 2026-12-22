@@ -1,11 +1,12 @@
 // Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
+// Licensed under the MIT License.
 
 #ifndef MSCCLPP_CORE_HPP_
 #define MSCCLPP_CORE_HPP_
 
 #include <array>
 #include <bitset>
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <mscclpp/errors.hpp>
@@ -229,19 +230,18 @@ enum class Transport {
   IB6 [[deprecated("Use RDMA6 instead.")]] = RDMA6,  ///< Deprecated compatibility alias for RDMA6.
   IB7 [[deprecated("Use RDMA7 instead.")]] = RDMA7,  ///< Deprecated compatibility alias for RDMA7.
   Ethernet,                                          // Ethernet transport type.
-  MRC0,                                              ///< Native MRC device 0; host write/write-with-immediate only.
-  MRC1,                                              ///< Native MRC device 1; uses the same HCA index mapping as RDMA1.
-  MRC2,                                              ///< Native MRC device 2; uses the same HCA index mapping as RDMA2.
-  MRC3,                                              ///< Native MRC device 3; uses the same HCA index mapping as RDMA3.
-  MRC4,                                              ///< Native MRC device 4; uses the same HCA index mapping as RDMA4.
-  MRC5,                                              ///< Native MRC device 5; uses the same HCA index mapping as RDMA5.
-  MRC6,                                              ///< Native MRC device 6; uses the same HCA index mapping as RDMA6.
-  MRC7,                                              ///< Native MRC device 7; uses the same HCA index mapping as RDMA7.
   NumTransports,                                     // The number of transports.
 };
 
+/// RDMA protocol selected independently for each endpoint.
+/// Value 1 is reserved for legacy IB endpoint metadata.
+enum class RdmaProtocol : uint8_t {
+  IB = 0,   ///< InfiniBand verbs with RDMA atomics, including GPUNetIO Device mode.
+  MRC = 2,  ///< Native MRC host mode. Requires an MSCCLPP_USE_MRC build.
+};
+
 namespace detail {
-const size_t TransportFlagsSize = 19;
+const size_t TransportFlagsSize = 11;
 static_assert(TransportFlagsSize == static_cast<size_t>(Transport::NumTransports),
               "TransportFlagsSize must match the number of transports");
 /// Bitset for storing transport flags.
@@ -401,16 +401,15 @@ struct Device {
 
 /// Configuration for creating communication endpoints.
 struct EndpointConfig {
-  /// Verbs queue pair configuration, shared by InfiniBand (RDMA0-RDMA7) and native MRC (MRC0-MRC7).
+  /// Verbs queue pair configuration shared by IB and native MRC on RDMA0-RDMA7.
   /// Native MRC always uses host write-with-immediate signaling, even for Default or Host mode;
   /// Device mode and network atomics are unsupported. Other transports ignore these settings.
-  struct Ib {
-    /// RDMA mode for signaling, used to select between different implementations.
+  struct RdmaOptions {
+    /// Execution mode for RDMA operations. Value 2 is reserved for the retired non-atomic IB mode.
     enum class Mode {
-      Default,       // Use the MSCCLPP_IBV_MODE environment variable (or "host" if unset).
-      Host,          // Use the host stack with RDMA atomics.
-      HostNoAtomic,  // Use the host stack with write-with-immediate signaling (no RDMA atomics).
-      Device         // GPU-initiated RDMA: PortChannel device operations post work requests directly from the GPU
+      Default,     ///< Use the host implementation of the endpoint's RDMA protocol.
+      Host,        ///< Host-initiated RDMA, using IB atomics or MRC write-with-immediate.
+      Device = 3,  ///< GPU-initiated RDMA with GPUNetIO (IB only).
     };
 
     static constexpr int DefaultPort = -1;
@@ -421,7 +420,7 @@ struct EndpointConfig {
     static constexpr int DefaultMaxRecvWr = 1025;
     static constexpr int DefaultMaxWrPerSend = 64;
 
-    /// Device index. Currently ignored; use transport type (RDMA0-RDMA7 or MRC0-MRC7) to select device.
+    /// Device index. Currently ignored; use transport type (RDMA0-RDMA7) to select device.
     int deviceIndex;
     /// Port number.
     int port;
@@ -433,12 +432,14 @@ struct EndpointConfig {
     int maxCqPollNum;
     /// Maximum number of outstanding send work requests.
     int maxSendWr;
-    /// Maximum number of outstanding receive work requests (used in HostNoAtomic mode for write-with-immediate).
+    /// Maximum number of outstanding receive work requests for MRC write-with-immediate signaling.
     int maxRecvWr;
     /// Maximum number of work requests per send operation.
     int maxWrPerSend;
-    /// Signaling mode. When set to Default, uses the MSCCLPP_IBV_MODE environment variable.
+    /// Host or device execution mode.
     Mode mode;
+    /// Protocol for this endpoint. IB and native MRC can share a device and registered memory.
+    RdmaProtocol protocol;
 
     /// Constructor.
     /// @param deviceIndex Device index.
@@ -447,12 +448,15 @@ struct EndpointConfig {
     /// @param maxCqSize Maximum send completion queue size.
     /// @param maxCqPollNum Maximum send completion queue poll count.
     /// @param maxSendWr Maximum outstanding send work requests.
-    /// @param maxRecvWr Maximum outstanding receive work requests (for HostNoAtomic mode).
+    /// @param maxRecvWr Maximum outstanding receive work requests (MRC only).
     /// @param maxWrPerSend Maximum work requests per send operation.
-    /// @param mode Signaling mode (Default uses MSCCLPP_IBV_MODE env variable).
-    Ib(int deviceIndex = -1, int port = DefaultPort, int gidIndex = DefaultGidIndex, int maxCqSize = DefaultMaxCqSize,
-       int maxCqPollNum = DefaultMaxCqPollNum, int maxSendWr = DefaultMaxSendWr, int maxRecvWr = DefaultMaxRecvWr,
-       int maxWrPerSend = DefaultMaxWrPerSend, Mode mode = Mode::Default)
+    /// @param mode RDMA execution mode (defaults to host).
+    /// @param protocol RDMA protocol for the endpoint (defaults to IB).
+    RdmaOptions(int deviceIndex = -1, int port = DefaultPort, int gidIndex = DefaultGidIndex,
+                int maxCqSize = DefaultMaxCqSize, int maxCqPollNum = DefaultMaxCqPollNum,
+                int maxSendWr = DefaultMaxSendWr, int maxRecvWr = DefaultMaxRecvWr,
+                int maxWrPerSend = DefaultMaxWrPerSend, Mode mode = Mode::Default,
+                RdmaProtocol protocol = RdmaProtocol::IB)
         : deviceIndex(deviceIndex),
           port(port),
           gidIndex(gidIndex),
@@ -461,26 +465,54 @@ struct EndpointConfig {
           maxSendWr(maxSendWr),
           maxRecvWr(maxRecvWr),
           maxWrPerSend(maxWrPerSend),
-          mode(mode) {}
+          mode(mode),
+          protocol(protocol) {}
   };
 
-  /// Communication transport type (e.g., CudaIpc, RDMA0-RDMA7, MRC0-MRC7, Ethernet).
+  /// Compatibility name for the shared RDMA options.
+  using Ib = RdmaOptions;
+
+  /// Local queue pair hints for native MRC. Rates are in provider units, not bits per second.
+  /// Enabled rates must be nonnegative and fit uint32_t per queue pair. All zeros preserve provider defaults.
+  struct Mrc {
+    /// Attach a hint at queue pair initialization. When false, all rates are ignored.
+    bool qpHintEnable;
+    /// Initial congestion-control rate per queue pair.
+    int64_t ccInitRate;
+    /// Connection-wide minimum rate, divided by the number of queue pairs with integer truncation.
+    int64_t ccMinRate;
+    /// Maximum congestion-control rate per queue pair.
+    int64_t ccMaxRate;
+
+    /// Construct native MRC options, with hints disabled by default.
+    /// @param qpHintEnable Whether to attach a queue pair hint.
+    /// @param ccInitRate Initial rate per queue pair.
+    /// @param ccMinRate Minimum rate for the connection.
+    /// @param ccMaxRate Maximum rate per queue pair.
+    Mrc(bool qpHintEnable = false, int64_t ccInitRate = 0, int64_t ccMinRate = 0, int64_t ccMaxRate = 0)
+        : qpHintEnable(qpHintEnable), ccInitRate(ccInitRate), ccMinRate(ccMinRate), ccMaxRate(ccMaxRate) {}
+  };
+
+  /// Communication transport type (e.g., CudaIpc, RDMA0-RDMA7, Ethernet).
   Transport transport;
   /// Target device for the endpoint (GPU or CPU with optional device ID).
   Device device;
   /// Maximum number of write requests that can be queued (-1 for default).
   int maxWriteQueueSize;
-  /// Verbs options (used for Transport::RDMAx and Transport::MRCx).
-  Ib ib;
+  /// Shared verbs options for RDMA transports.
+  RdmaOptions ib;
+  /// Local queue pair hints, used only when ib.protocol is RdmaProtocol::MRC.
+  Mrc mrc;
 
   /// Constructs endpoint configuration with specified transport, device, and optional settings.
   /// @param transport Communication transport to use.
   /// @param device Target device for the endpoint.
   /// @param maxWriteQueueSize Maximum write queue size (-1 for system default).
-  /// @param ib IB-specific configuration.
+  /// @param ib Shared verbs configuration.
+  /// @param mrc Local native MRC queue pair hints.
   EndpointConfig(Transport transport = Transport::Unknown, Device device = DeviceType::GPU, int maxWriteQueueSize = -1,
-                 Ib ib = {})
-      : transport(transport), device(device), maxWriteQueueSize(maxWriteQueueSize), ib(ib) {}
+                 RdmaOptions ib = {}, Mrc mrc = {})
+      : transport(transport), device(device), maxWriteQueueSize(maxWriteQueueSize), ib(ib), mrc(mrc) {}
 };
 
 class Context;
@@ -660,6 +692,7 @@ class Connection {
   void write(RegisteredMemory dst, uint64_t dstOffset, RegisteredMemory src, uint64_t srcOffset, uint64_t size);
 
   /// Update an 8-byte value in a destination RegisteredMemory and synchronize the change with the remote process.
+  /// Native MRC supports semaphore notifications, not addressed updates.
   ///
   /// @param dst The destination RegisteredMemory.
   /// @param dstOffset The offset in bytes from the start of the destination RegisteredMemory.
@@ -676,8 +709,8 @@ class Connection {
   /// The addition must be a real read-modify-write at the destination, so how many concurrent
   /// writers one address allows depends on the transport:
   ///
-  /// - IB: any number of writers, via NIC atomic fetch-and-add. Throws in no-atomic mode, where
-  ///   the device has no RDMA atomics.
+  /// - IB: any number of writers, via NIC atomic fetch-and-add.
+  /// - Native MRC: throws because the protocol does not support network atomics.
   /// - Ethernet: any number of remote writers. The receiving process does the update and
   ///   serializes its connections. The destination GPU must not write the address concurrently;
   ///   such a write is lost inside the read-modify-write window.
@@ -1002,10 +1035,6 @@ extern const TransportFlags NoTransports;
 
 /// A constant TransportFlags object representing all RDMA device slots.
 extern const TransportFlags AllRDMATransports;
-
-/// A constant TransportFlags object representing all native MRC transports.
-/// Native MRC requires MSCCLPP_USE_MRC and does not interoperate with IB endpoints.
-extern const TransportFlags AllMRCTransports;
 
 /// A constant TransportFlags object representing all transports.
 extern const TransportFlags AllTransports;

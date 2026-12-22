@@ -1,43 +1,59 @@
-# Native MRC QP and congestion-control hints
+# Native MRC
 
-Build with `MSCCLPP_USE_MRC=ON` and select a native `MRC0`–`MRC7` transport.
-Hints apply only to the native MRC host backend, not IB, IB-over-shim or GPUNetIO.
-The environment is cached on the first call to `mscclpp::env()`; set these
-variables before initializing MSCCL++.
+Build with `MSCCLPP_USE_MRC=ON` as described in the [quickstart](../quickstart.md#mrc-support).
+Choose the protocol on each endpoint. `RDMA0`-`RDMA7` select devices, and
+`config.ib.protocol` selects IB (default) or native MRC. Both peers must use the
+same protocol, but their device indices can differ. A single communicator can
+use both protocols on the same device, including for buffers registered before
+either endpoint is created.
 
-| Variable | Default | Meaning |
+```cpp
+mscclpp::Communicator comm(bootstrap);
+auto memory = comm.registerMemory(buffer, bytes, mscclpp::Transport::RDMA0);
+mscclpp::EndpointConfig config(mscclpp::Transport::RDMA0);
+config.ib.protocol = mscclpp::RdmaProtocol::MRC;
+config.mrc.qpHintEnable = true;
+config.mrc.ccInitRate = 1048576;
+config.mrc.ccMinRate = 65536;
+config.mrc.ccMaxRate = 1048576;
+auto connection = comm.connect(config, peer).get();
+```
+
+```python
+import mscclpp
+
+group = mscclpp.CommGroup(mpi_comm)
+config = mscclpp.EndpointConfig(mscclpp.Transport.RDMA0)
+config.ib.protocol = mscclpp.RdmaProtocol.MRC
+config.mrc = mscclpp.EndpointConfigMrc(
+    qp_hint_enable=True, cc_init_rate=1048576, cc_min_rate=65536, cc_max_rate=1048576
+)
+connections = group.make_connection([peer], config)
+```
+
+Native MRC supports host-initiated writes and semaphore notifications using
+write-with-immediate. A connection supports one active semaphore. CUDA GPU tokens
+require GDRCopy; CPU tokens do not. Device mode, `accumulate`, and addressed
+`updateAndSync` operations are not supported. IB requires RDMA atomics and never
+switches to MRC automatically.
+
+## Queue pair hints
+
+Set `config.mrc` before creating the endpoint. Hints apply to that endpoint's
+queue pair (QP) only. The peer does not inherit them, and IB ignores them.
+
+| C++ field / Python field | Default | Meaning |
 |---|---:|---|
-| `MSCCLPP_MRC_QP_HINT_ENABLE` | `0` | `1` creates a hint for every native MRC QP and attaches it during INIT. `0` skips both QP and CC hints. |
-| `MSCCLPP_MRC_CC_INIT_RATE` | `0` | Initial CC rate, passed unchanged to each QP. |
-| `MSCCLPP_MRC_CC_MIN_RATE` | `0` | Connection-wide minimum rate, divided by the connection's QP count with integer truncation. |
-| `MSCCLPP_MRC_CC_MAX_RATE` | `0` | Maximum CC rate, passed unchanged to each QP. |
+| `qpHintEnable` / `qp_hint_enable` | `false` | Attach a hint during QP initialization. When disabled, rates are ignored. |
+| `ccInitRate` / `cc_init_rate` | `0` | Initial congestion-control rate per QP. |
+| `ccMinRate` / `cc_min_rate` | `0` | Connection-wide minimum divided by the QP count with integer truncation. |
+| `ccMaxRate` / `cc_max_rate` | `0` | Maximum rate per QP. |
 
 Rates are nonnegative decimal integers in provider-specific units, **not bits
 per second**. Effective per-QP values must fit `uint32_t`; the provider may
 impose tighter limits. NVIDIA's line-rate encoding is 1048576.
 
-For example, set `MSCCLPP_MRC_QP_HINT_ENABLE=1`,
-`MSCCLPP_MRC_CC_INIT_RATE=1048576`, `MSCCLPP_MRC_CC_MIN_RATE=65536` and
-`MSCCLPP_MRC_CC_MAX_RATE=1048576` before starting the application.
-
-The encoding matches the rebased native NCCL plugin: if any effective rate is
-nonzero, a version-1 16-byte vendor payload contains the initial, minimum and
-maximum rates with zero reserved bytes. With all rates zero, the entire vendor
-configuration remains zero, preserving provider CC defaults while topology
-hints are still enabled. With hints disabled, CC settings are not read or
-validated.
-
-Each current MSCCL++ connection owns one QP. Its hint advertises
-`num_qps_per_peer=1` and `num_send_peers=1`, so MIN_RATE division is currently by
-one. These counts describe the connection, not every connection in a process.
-
-Hint creation or INIT attachment failures fail endpoint construction; they do
-not silently discard the requested settings. Hints are released after their QP,
-including construction failure cleanup. A failed QP destruction never frees
-its attached hint. Enable `MSCCLPP_LOG_LEVEL=INFO` with the `ENV,NET` subsystems
-to see effective options and per-QP hint rates.
-
-Native MRC remains host-only, with WRITE and WRITE_WITH_IMM. Network atomics and
-Device mode are unsupported. In the tested DOCA 3.2/GPUNetIO environment, the
-previously validated SDK-first loading order is still required; hints do not
-resolve the bundled/SDK symbol collision.
+Each connection currently owns one QP and advertises one sending peer.
+All-zero rates preserve provider defaults while still allowing a topology hint.
+Invalid enabled rates or failures to create or attach a hint fail endpoint
+creation rather than silently disabling it.

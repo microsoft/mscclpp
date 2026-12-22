@@ -1,5 +1,5 @@
 // Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
+// Licensed under the MIT License.
 
 #include <nanobind/nanobind.h>
 #include <nanobind/operators.h>
@@ -114,14 +114,6 @@ void register_core(nb::module_& m) {
       .value("RDMA5", Transport::RDMA5)
       .value("RDMA6", Transport::RDMA6)
       .value("RDMA7", Transport::RDMA7)
-      .value("MRC0", Transport::MRC0)
-      .value("MRC1", Transport::MRC1)
-      .value("MRC2", Transport::MRC2)
-      .value("MRC3", Transport::MRC3)
-      .value("MRC4", Transport::MRC4)
-      .value("MRC5", Transport::MRC5)
-      .value("MRC6", Transport::MRC6)
-      .value("MRC7", Transport::MRC7)
       .value("NumTransports", Transport::NumTransports);
 
   // Reuse the RDMA enum objects so aliases retain canonical names and identity.
@@ -171,23 +163,24 @@ void register_core(nb::module_& m) {
         return ss.str();
       });
 
+  nb::enum_<RdmaProtocol>(m, "CppRdmaProtocol").value("IB", RdmaProtocol::IB).value("MRC", RdmaProtocol::MRC);
+
   nb::enum_<EndpointConfig::Ib::Mode>(m, "CppIbMode")
       .value("Default", EndpointConfig::Ib::Mode::Default)
       .value("Host", EndpointConfig::Ib::Mode::Host)
-      .value("HostNoAtomic", EndpointConfig::Ib::Mode::HostNoAtomic)
       .value("Device", EndpointConfig::Ib::Mode::Device);
 
   nb::class_<EndpointConfig::Ib>(m, "CppEndpointConfigIb")
       .def(nb::init<>())
-      .def(nb::init<int, int, int, int, int, int, int, int, EndpointConfig::Ib::Mode>(), nb::arg("device_index") = -1,
-           nb::arg("port") = EndpointConfig::Ib::DefaultPort,
+      .def(nb::init<int, int, int, int, int, int, int, int, EndpointConfig::Ib::Mode, RdmaProtocol>(),
+           nb::arg("device_index") = -1, nb::arg("port") = EndpointConfig::Ib::DefaultPort,
            nb::arg("gid_index") = EndpointConfig::Ib::DefaultGidIndex,
            nb::arg("max_cq_size") = EndpointConfig::Ib::DefaultMaxCqSize,
            nb::arg("max_cq_poll_num") = EndpointConfig::Ib::DefaultMaxCqPollNum,
            nb::arg("max_send_wr") = EndpointConfig::Ib::DefaultMaxSendWr,
            nb::arg("max_recv_wr") = EndpointConfig::Ib::DefaultMaxRecvWr,
            nb::arg("max_wr_per_send") = EndpointConfig::Ib::DefaultMaxWrPerSend,
-           nb::arg("mode") = EndpointConfig::Ib::Mode::Default)
+           nb::arg("mode") = EndpointConfig::Ib::Mode::Default, nb::arg("protocol") = RdmaProtocol::IB)
       .def_rw("device_index", &EndpointConfig::Ib::deviceIndex)
       .def_rw("port", &EndpointConfig::Ib::port)
       .def_rw("gid_index", &EndpointConfig::Ib::gidIndex)
@@ -196,7 +189,16 @@ void register_core(nb::module_& m) {
       .def_rw("max_send_wr", &EndpointConfig::Ib::maxSendWr)
       .def_rw("max_recv_wr", &EndpointConfig::Ib::maxRecvWr)
       .def_rw("max_wr_per_send", &EndpointConfig::Ib::maxWrPerSend)
-      .def_rw("mode", &EndpointConfig::Ib::mode);
+      .def_rw("mode", &EndpointConfig::Ib::mode)
+      .def_rw("protocol", &EndpointConfig::Ib::protocol);
+
+  nb::class_<EndpointConfig::Mrc>(m, "CppEndpointConfigMrc")
+      .def(nb::init<bool, int64_t, int64_t, int64_t>(), nb::arg("qp_hint_enable") = false, nb::arg("cc_init_rate") = 0,
+           nb::arg("cc_min_rate") = 0, nb::arg("cc_max_rate") = 0)
+      .def_rw("qp_hint_enable", &EndpointConfig::Mrc::qpHintEnable)
+      .def_rw("cc_init_rate", &EndpointConfig::Mrc::ccInitRate)
+      .def_rw("cc_min_rate", &EndpointConfig::Mrc::ccMinRate)
+      .def_rw("cc_max_rate", &EndpointConfig::Mrc::ccMaxRate);
 
   nb::class_<RegisteredMemory>(m, "CppRegisteredMemory")
       .def(nb::init<>())
@@ -234,11 +236,13 @@ void register_core(nb::module_& m) {
   nb::class_<EndpointConfig>(m, "CppEndpointConfig")
       .def(nb::init<>())
       .def(nb::init_implicit<Transport>(), nb::arg("transport"))
-      .def(nb::init<Transport, Device, int, EndpointConfig::Ib>(), nb::arg("transport"), nb::arg("device"),
-           nb::arg("max_write_queue_size") = -1, nb::arg("ib") = EndpointConfig::Ib{})
+      .def(nb::init<Transport, Device, int, EndpointConfig::Ib, EndpointConfig::Mrc>(), nb::arg("transport"),
+           nb::arg("device"), nb::arg("max_write_queue_size") = -1, nb::arg("ib") = EndpointConfig::Ib{},
+           nb::arg("mrc") = EndpointConfig::Mrc{})
       .def_rw("transport", &EndpointConfig::transport)
       .def_rw("device", &EndpointConfig::device)
       .def_rw("ib", &EndpointConfig::ib)
+      .def_rw("mrc", &EndpointConfig::mrc)
       .def_prop_rw(
           "ib_device_index", [](EndpointConfig& self) { return self.ib.deviceIndex; },
           [](EndpointConfig& self, int v) { self.ib.deviceIndex = v; })
@@ -266,6 +270,9 @@ void register_core(nb::module_& m) {
       .def_prop_rw(
           "ib_mode", [](EndpointConfig& self) { return self.ib.mode; },
           [](EndpointConfig& self, EndpointConfig::Ib::Mode v) { self.ib.mode = v; })
+      .def_prop_rw(
+          "ib_protocol", [](EndpointConfig& self) { return self.ib.protocol; },
+          [](EndpointConfig& self, RdmaProtocol protocol) { self.ib.protocol = protocol; })
       .def_rw("max_write_queue_size", &EndpointConfig::maxWriteQueueSize);
 
   nb::class_<Context>(m, "CppContext")
