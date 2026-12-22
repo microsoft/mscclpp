@@ -50,6 +50,7 @@ NB_MODULE(mscclpp_ep_cpp, m) {
       .def_rw("dispatch_data_type", &QuantConfig::dispatchDataType)
       .def_rw("dispatch_scale", &QuantConfig::dispatchScale)
       .def_rw("input_mode", &QuantConfig::inputMode)
+      .def_rw("mxfp8_quant_fast_math", &QuantConfig::mxfp8QuantFastMath)
       .def_rw("combine_data_type", &QuantConfig::combineDataType);
 
   nb::class_<PrepareHandle>(m, "PrepareHandle").def(nb::init<>());

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mscclpp/gpu_data_types.hpp>
 #include <mscclpp/gpu_utils.hpp>
 #include <sstream>
@@ -28,13 +29,26 @@ constexpr uint16_t Bf16MaxFiniteMagnitude = 0x7F7F;
 constexpr uint16_t Bf16Fp8E4M3Max = 0x43E0;  // 448
 
 __global__ void quantizeMxfp8Blocks(const mscclpp::bf16x8* input, mscclpp::f8_e4m3x8* output, uint8_t* scales,
-                                    int numVectors) {
+                                    int numVectors, bool fastMath) {
   const int vectorIdx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   // The four lanes of a block exit together because numVectors is a multiple of four.
   if (vectorIdx >= numVectors) return;
   uint8_t scale;
-  output[vectorIdx] = mscclpp::ep::quantizeBf16x8ToMxfp8(input[vectorIdx], scale, mscclpp::ep::getLaneId());
+  output[vectorIdx] = mscclpp::ep::quantizeBf16x8ToMxfp8(input[vectorIdx], scale, mscclpp::ep::getLaneId(), fastMath);
   if (vectorIdx % VectorsPerBlock == 0) scales[vectorIdx / VectorsPerBlock] = scale;
+}
+
+// CUDA's approximate log2 is part of the fast-math contract.
+__global__ void referenceFastMathScales(const uint16_t* input, uint8_t* scales, int blocks) {
+  const int block = blockIdx.x * blockDim.x + threadIdx.x;
+  if (block >= blocks) return;
+  float maximum = 0.0f;
+  for (int element = 0; element < Mxfp8BlockSize; ++element) {
+    maximum = fmaxf(maximum, fabsf(__uint_as_float(uint32_t(input[block * Mxfp8BlockSize + element]) << 16)));
+  }
+  float normalized = maximum * (1.0f / 448.0f);
+  if (normalized < 0x1p-126f) normalized = 0.0f;
+  scales[block] = uint8_t(fminf(fmaxf(ceilf(__log2f(normalized)), -127.0f), 127.0f) + 127.0f);
 }
 
 __global__ void quantizeStaticFp8Vectors(const mscclpp::bf16x8* input, mscclpp::f8_e4m3x8* output, int numVectors,
@@ -53,7 +67,7 @@ double bf16ToDouble(uint16_t bits) {
 }
 
 // Quantizes 32-element BF16 blocks on the GPU and compares every scale and payload byte with the host reference.
-std::string checkMxfp8Quantization(const std::vector<uint16_t>& input) {
+std::string checkMxfp8Quantization(const std::vector<uint16_t>& input, bool fastMath = false) {
   const size_t numBlocks = input.size() / Mxfp8BlockSize;
   const int numVectors = static_cast<int>(numBlocks * VectorsPerBlock);
   mscclpp::GpuBuffer<uint16_t> deviceInput(input.size());
@@ -64,13 +78,21 @@ std::string checkMxfp8Quantization(const std::vector<uint16_t>& input) {
   constexpr int Threads = 256;
   quantizeMxfp8Blocks<<<(numVectors + Threads - 1) / Threads, Threads>>>(
       reinterpret_cast<const mscclpp::bf16x8*>(deviceInput.data()),
-      reinterpret_cast<mscclpp::f8_e4m3x8*>(deviceOutput.data()), deviceScales.data(), numVectors);
+      reinterpret_cast<mscclpp::f8_e4m3x8*>(deviceOutput.data()), deviceScales.data(), numVectors, fastMath);
   MSCCLPP_CUDATHROW(cudaGetLastError());
   MSCCLPP_CUDATHROW(cudaDeviceSynchronize());
   std::vector<uint8_t> output(input.size());
   std::vector<uint8_t> scales(numBlocks);
   MSCCLPP_CUDATHROW(cudaMemcpy(output.data(), deviceOutput.data(), output.size(), cudaMemcpyDeviceToHost));
   MSCCLPP_CUDATHROW(cudaMemcpy(scales.data(), deviceScales.data(), scales.size(), cudaMemcpyDeviceToHost));
+
+  std::vector<uint8_t> fastMathScales(numBlocks);
+  if (fastMath) {
+    referenceFastMathScales<<<(numBlocks + Threads - 1) / Threads, Threads>>>(deviceInput.data(), deviceScales.data(),
+                                                                              numBlocks);
+    MSCCLPP_CUDATHROW(cudaGetLastError());
+    MSCCLPP_CUDATHROW(cudaMemcpy(fastMathScales.data(), deviceScales.data(), numBlocks, cudaMemcpyDeviceToHost));
+  }
 
   size_t mismatches = 0;
   std::ostringstream firstMismatch;
@@ -80,13 +102,15 @@ std::string checkMxfp8Quantization(const std::vector<uint16_t>& input) {
     for (int element = 0; element < Mxfp8BlockSize; ++element) {
       maxAbs = std::max(maxAbs, std::fabs(bf16ToDouble(blockInput[element])));
     }
-    const uint8_t scale = referenceScale(maxAbs);
+    const uint8_t scale = fastMath ? fastMathScales[block] : referenceScale(maxAbs);
     if (scales[block] != scale && mismatches++ == 0) {
       firstMismatch << "scale of block " << block << " (max " << maxAbs << "): expected " << int{scale} << ", got "
                     << int{scales[block]};
     }
     for (int element = 0; element < Mxfp8BlockSize; ++element) {
-      const uint8_t expected = referenceFp8E4M3(std::ldexp(bf16ToDouble(blockInput[element]), 127 - scale));
+      double value = bf16ToDouble(blockInput[element]);
+      if (fastMath && std::fabs(value) < std::numeric_limits<float>::min()) value = std::copysign(0.0, value);
+      const uint8_t expected = referenceFp8E4M3(std::ldexp(value, 127 - scale));
       const uint8_t actual = output[block * Mxfp8BlockSize + element];
       if (actual != expected && mismatches++ == 0) {
         firstMismatch << "payload of block " << block << ", element " << element << " (bf16 0x" << std::hex
@@ -229,4 +253,12 @@ TEST(EpQuantizationTest, StaticFp8EveryFiniteBf16Value) {
   requireSm90();
   const std::string error = checkStaticFp8Quantization();
   if (!error.empty()) FAIL() << error;
+}
+
+TEST(EpQuantizationTest, Mxfp8FastMath) {
+  requireSm90();
+  for (const auto& input : {everyMaximumBlocks(), unitScaleBlocks(), zeroBlocks()}) {
+    const std::string error = checkMxfp8Quantization(input, true);
+    if (!error.empty()) FAIL() << error;
+  }
 }

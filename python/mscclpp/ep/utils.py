@@ -66,6 +66,8 @@ def validate_quant(
 ) -> DispatchDataType:
     """Validate the mode-specific dispatch and combine quantization contract."""
     data_type = resolve_dispatch_data_type(quant)
+    if quant is not None and quant.mxfp8_quant_fast_math and data_type != DispatchDataType.MXFP8_E4M3:
+        raise ValueError("mxfp8_quant_fast_math requires MXFP8 dispatch")
     block_scales = None if quant is None else quant.block_scales
     scale = None if quant is None else quant.scale
     input_mode = QuantConfig.InputMode.PREQUANTIZED if quant is None else quant.input_mode

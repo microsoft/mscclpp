@@ -54,6 +54,7 @@ struct Workload {
   bool emitLocalExpertIds_ = false;
   /// Input representation for latency rank-major static FP8.
   QuantConfig::InputMode inputMode_ = QuantConfig::InputMode::PREQUANTIZED;
+  bool mxfp8QuantFastMath_ = false;
 };
 
 struct KernelConfigCache {

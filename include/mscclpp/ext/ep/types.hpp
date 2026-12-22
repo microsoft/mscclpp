@@ -88,6 +88,8 @@ struct QuantConfig {
   /// supported only with static FP8 dispatch and uses dispatchScale for
   /// dequantization.
   DispatchDataType combineDataType = DispatchDataType::BF16;
+  /// MXFP8 scale selection and normalization use CUDA fast-math arithmetic.
+  bool mxfp8QuantFastMath = false;
 };
 
 /// Arguments for throughput-mode routing preparation.
