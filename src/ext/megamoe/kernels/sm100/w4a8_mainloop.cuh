@@ -180,19 +180,12 @@ struct W4A8Mainloop {
     W4ScaleLayout layout_SFB;
   };
 
-  // The weight and activation rings share one barrier per weight stage but may wrap at different depths.
+  // Activation buffer slot of a pipeline step. Weights use state.index().
   __host__ __device__ static constexpr int activationStage(const MainloopPipelineState& state) {
     if constexpr (ActivationStages == LoadStages)
       return state.index();
     else
       return int(state.completed % uint32_t(ActivationStages));
-  }
-
-  // MMA last read this step's activation slot ActivationStages steps ago, so its release is on the barrier
-  // LoadStages - ActivationStages ahead. MMA releases stages in order, which also frees this step's own barrier.
-  __host__ __device__ static constexpr MainloopPipelineState activationReleaseState(
-      const MainloopPipelineState& state) {
-    return state.advanced(LoadStages - ActivationStages);
   }
 
   const Params& params_;
@@ -285,10 +278,9 @@ struct W4A8Mainloop {
     const int iterations = kTiles;
     for (; kTiles > 0; --kTiles, ++kFirst) {
       auto start = traceKernelClock();
-      if constexpr (Operands == 2)
-        pipe.producerAcquire(activationReleaseState(state));
-      else
-        pipe.producerAcquire(state);
+      // Each step loads one weight stage and one activation stage. Weights may run LoadStages steps ahead of MMA,
+      // activations ActivationStages.
+      pipe.template producerAcquire<Operands == 2 ? ActivationStages : LoadStages>(state);
       waitNs += traceKernelClock() - start;
       auto* barrier = pipe.producerGetBarrier(state);
       const int stage = state.index();
