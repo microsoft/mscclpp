@@ -2,16 +2,20 @@
 
 Build with `MSCCLPP_USE_MRC=ON` as described in the [quickstart](../quickstart.md#mrc-support).
 Choose the protocol on each endpoint. `RDMA0`-`RDMA7` select devices, and
-`config.ib.protocol` selects IB (default) or native MRC. Both peers must use the
+`config.rdma.protocol` selects IB (default) or native MRC. Both peers must use the
 same protocol, but their device indices can differ. A single communicator can
 use both protocols on the same device, including for buffers registered before
 either endpoint is created.
+
+In C++ and Python, `config.ib` remains an alias for `config.rdma`. Changes through
+either name affect the same options. Python also accepts the legacy `ib=` keyword
+in place of `rdma=`.
 
 ```cpp
 mscclpp::Communicator comm(bootstrap);
 auto memory = comm.registerMemory(buffer, bytes, mscclpp::Transport::RDMA0);
 mscclpp::EndpointConfig config(mscclpp::Transport::RDMA0);
-config.ib.protocol = mscclpp::RdmaProtocol::MRC;
+config.rdma.protocol = mscclpp::RdmaProtocol::MRC;
 config.mrc.qpHintEnable = true;
 config.mrc.ccInitRate = 1048576;
 config.mrc.ccMinRate = 65536;
@@ -24,7 +28,7 @@ import mscclpp
 
 group = mscclpp.CommGroup(mpi_comm)
 config = mscclpp.EndpointConfig(mscclpp.Transport.RDMA0)
-config.ib.protocol = mscclpp.RdmaProtocol.MRC
+config.rdma.protocol = mscclpp.RdmaProtocol.MRC
 config.mrc = mscclpp.EndpointConfigMrc(
     qp_hint_enable=True, cc_init_rate=1048576, cc_min_rate=65536, cc_max_rate=1048576
 )

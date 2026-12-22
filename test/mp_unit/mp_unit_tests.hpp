@@ -23,7 +23,7 @@
 #define REQUIRE_IBVERBS SKIP_TEST() << "This test requires IBVerbs that the current build does not support."
 #endif
 
-using IbMode = mscclpp::EndpointConfig::Ib::Mode;
+using IbMode = mscclpp::EndpointConfig::RdmaOptions::Mode;
 
 class MultiProcessTestEnv : public ::mscclpp::test::Environment {
  public:

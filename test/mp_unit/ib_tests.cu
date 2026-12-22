@@ -44,8 +44,8 @@ void IbPeerToPeerTest::SetUp() {
   bootstrap->allGather(supported.data(), sizeof(int));
   if (!supported[0] || !supported[1]) SKIP_TEST() << "IB requires RDMA atomics on both peers";
   mscclpp::EndpointConfig config;
-  config.ib.gidIndex = std::stoi(gEnv->args["ib_gid_index"]);
-  config.ib.maxCqPollNum = 1;
+  config.rdma.gidIndex = std::stoi(gEnv->args["ib_gid_index"]);
+  config.rdma.maxCqPollNum = 1;
   qp = std::make_shared<mscclpp::IbQp>(*ibDevice, config);
 
   qpInfo[gEnv->rank] = qp->getInfo();

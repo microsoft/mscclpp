@@ -30,32 +30,32 @@ inline void serialize(std::vector<char>& buffer, const EndpointConfig& config) {
   serialize(buffer, config.transport);
   serialize(buffer, config.device);
   serialize(buffer, config.maxWriteQueueSize);
-  serialize(buffer, config.ib.deviceIndex);
-  serialize(buffer, config.ib.port);
-  serialize(buffer, config.ib.gidIndex);
-  serialize(buffer, config.ib.maxCqSize);
-  serialize(buffer, config.ib.maxCqPollNum);
-  serialize(buffer, config.ib.maxSendWr);
-  serialize(buffer, config.ib.maxRecvWr);
-  serialize(buffer, config.ib.maxWrPerSend);
-  serialize(buffer, config.ib.mode);
+  serialize(buffer, config.rdma.deviceIndex);
+  serialize(buffer, config.rdma.port);
+  serialize(buffer, config.rdma.gidIndex);
+  serialize(buffer, config.rdma.maxCqSize);
+  serialize(buffer, config.rdma.maxCqPollNum);
+  serialize(buffer, config.rdma.maxSendWr);
+  serialize(buffer, config.rdma.maxRecvWr);
+  serialize(buffer, config.rdma.maxWrPerSend);
+  serialize(buffer, config.rdma.mode);
 }
 
 inline std::vector<char>::const_iterator deserialize(std::vector<char>::const_iterator pos, EndpointConfig& config) {
   pos = deserialize(pos, config.transport);
   pos = deserialize(pos, config.device);
   pos = deserialize(pos, config.maxWriteQueueSize);
-  pos = deserialize(pos, config.ib.deviceIndex);
-  pos = deserialize(pos, config.ib.port);
-  pos = deserialize(pos, config.ib.gidIndex);
-  pos = deserialize(pos, config.ib.maxCqSize);
-  pos = deserialize(pos, config.ib.maxCqPollNum);
-  pos = deserialize(pos, config.ib.maxSendWr);
-  pos = deserialize(pos, config.ib.maxRecvWr);
-  pos = deserialize(pos, config.ib.maxWrPerSend);
-  config.ib.protocol = RdmaProtocol::IB;
+  pos = deserialize(pos, config.rdma.deviceIndex);
+  pos = deserialize(pos, config.rdma.port);
+  pos = deserialize(pos, config.rdma.gidIndex);
+  pos = deserialize(pos, config.rdma.maxCqSize);
+  pos = deserialize(pos, config.rdma.maxCqPollNum);
+  pos = deserialize(pos, config.rdma.maxSendWr);
+  pos = deserialize(pos, config.rdma.maxRecvWr);
+  pos = deserialize(pos, config.rdma.maxWrPerSend);
+  config.rdma.protocol = RdmaProtocol::IB;
   config.mrc = {};
-  return deserialize(pos, config.ib.mode);
+  return deserialize(pos, config.rdma.mode);
 }
 
 }  // namespace mscclpp::detail

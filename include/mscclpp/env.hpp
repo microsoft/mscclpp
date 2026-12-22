@@ -110,7 +110,7 @@ class Env {
   const bool forceDisableGdr;
 
   /// Env name: `MSCCLPP_IB_GID_INDEX`. The GID index to use for IB transport.
-  /// Default is 0. Used when `EndpointConfig::Ib::gidIndex` is -1 (unspecified).
+  /// Default is 0. Used when `EndpointConfig::RdmaOptions::gidIndex` is -1 (unspecified).
   const int ibGidIndex;
 
  private:

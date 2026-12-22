@@ -44,7 +44,7 @@ struct GpuNetIoMemoryDeviceHandle {
   uint32_t key;
 };
 
-/// Device-side state of a PortChannel whose connection uses EndpointConfig::Ib::Mode::Device.
+/// Device-side state of a PortChannel whose connection uses EndpointConfig::RdmaOptions::Mode::Device.
 /// The calling GPU thread builds work requests and rings the NIC doorbell itself (DOCA GPUNetIO).
 /// Callers must make source data ready before put operations; DOCA orders queue publication.
 struct GpuNetIoDeviceHandle {

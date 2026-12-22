@@ -96,7 +96,7 @@ MSCCLPP_API_CPP Connection Context::connect(const Endpoint& localEndpoint, const
   if (localTransport == Transport::CudaIpc) {
     conn = std::make_shared<CudaIpcConnection>(shared_from_this(), localEndpoint, remoteEndpoint);
   } else if (getRdmaTransports().has(localTransport)) {
-    if (localEndpoint.config().ib.protocol != remoteEndpoint.config().ib.protocol) {
+    if (localEndpoint.config().rdma.protocol != remoteEndpoint.config().rdma.protocol) {
       THROW(CONN, Error, ErrorCode::InvalidUsage, "RDMA protocol mismatch between local and remote endpoints");
     }
     conn = localEndpoint.pimpl_->rdmaEndpoint_->createConnection(shared_from_this(), localEndpoint, remoteEndpoint);

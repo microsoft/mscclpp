@@ -499,20 +499,36 @@ struct EndpointConfig {
   Device device;
   /// Maximum number of write requests that can be queued (-1 for default).
   int maxWriteQueueSize;
-  /// Shared verbs options for RDMA transports.
-  RdmaOptions ib;
-  /// Local queue pair hints, used only when ib.protocol is RdmaProtocol::MRC.
+  /// Shared RDMA options for IB and native MRC.
+  RdmaOptions rdma;
+  /// Local queue pair hints, used only when rdma.protocol is RdmaProtocol::MRC.
   Mrc mrc;
+  /// Compatibility alias for rdma. Both names refer to this endpoint's options.
+  RdmaOptions& ib = rdma;
 
   /// Constructs endpoint configuration with specified transport, device, and optional settings.
   /// @param transport Communication transport to use.
   /// @param device Target device for the endpoint.
   /// @param maxWriteQueueSize Maximum write queue size (-1 for system default).
-  /// @param ib Shared verbs configuration.
+  /// @param rdma Shared RDMA configuration.
   /// @param mrc Local native MRC queue pair hints.
   EndpointConfig(Transport transport = Transport::Unknown, Device device = DeviceType::GPU, int maxWriteQueueSize = -1,
-                 RdmaOptions ib = {}, Mrc mrc = {})
-      : transport(transport), device(device), maxWriteQueueSize(maxWriteQueueSize), ib(ib), mrc(mrc) {}
+                 RdmaOptions rdma = {}, Mrc mrc = {})
+      : transport(transport), device(device), maxWriteQueueSize(maxWriteQueueSize), rdma(rdma), mrc(mrc) {}
+
+  /// Copy the configuration, binding ib to the copy's own RDMA options.
+  EndpointConfig(const EndpointConfig& other) noexcept
+      : EndpointConfig(other.transport, other.device, other.maxWriteQueueSize, other.rdma, other.mrc) {}
+
+  /// Assign configuration values without rebinding the compatibility alias.
+  EndpointConfig& operator=(const EndpointConfig& other) noexcept {
+    transport = other.transport;
+    device = other.device;
+    maxWriteQueueSize = other.maxWriteQueueSize;
+    rdma = other.rdma;
+    mrc = other.mrc;
+    return *this;
+  }
 };
 
 class Context;

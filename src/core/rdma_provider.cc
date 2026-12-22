@@ -17,17 +17,17 @@ bool areRdmaTransportsCompatible(Transport local, Transport remote) {
 
 void validateRdmaEndpointConfig(const EndpointConfig& config) {
   using Mode = EndpointConfig::RdmaOptions::Mode;
-  if (config.ib.mode != Mode::Default && config.ib.mode != Mode::Host && config.ib.mode != Mode::Device) {
+  if (config.rdma.mode != Mode::Default && config.rdma.mode != Mode::Host && config.rdma.mode != Mode::Device) {
     THROW(NET, Error, ErrorCode::InvalidUsage, "Unsupported RDMA execution mode");
   }
-  if (config.ib.protocol == RdmaProtocol::MRC) {
-    if (config.ib.mode == Mode::Device) {
+  if (config.rdma.protocol == RdmaProtocol::MRC) {
+    if (config.rdma.mode == Mode::Device) {
       THROW(NET, Error, ErrorCode::InvalidUsage, "Native MRC does not support Device mode");
     }
 #if !defined(MSCCLPP_USE_MRC)
     THROW(NET, Error, ErrorCode::InvalidUsage, "Native MRC support is not enabled");
 #endif
-  } else if (config.ib.protocol != RdmaProtocol::IB) {
+  } else if (config.rdma.protocol != RdmaProtocol::IB) {
     THROW(NET, Error, ErrorCode::InvalidUsage, "Unsupported RDMA protocol");
   }
 }

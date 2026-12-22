@@ -133,9 +133,9 @@ void MultiProcessTestEnv::TearDown() { MPI_Finalize(); }
 
 mscclpp::EndpointConfig MultiProcessTestEnv::rdmaEndpoint(mscclpp::Transport transport, IbMode mode) const {
   mscclpp::EndpointConfig config(transport);
-  config.ib.protocol = rdmaProtocol;
-  config.ib.mode = mode;
-  config.ib.gidIndex = std::stoi(args.at("ib_gid_index"));
+  config.rdma.protocol = rdmaProtocol;
+  config.rdma.mode = mode;
+  config.rdma.gidIndex = std::stoi(args.at("ib_gid_index"));
   return config;
 }
 

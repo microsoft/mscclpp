@@ -20,9 +20,9 @@ class NativeMrcTest : public MultiProcessTest {
     MSCCLPP_CUDATHROW(cudaSetDevice(localRank));
     config = gEnv->rdmaEndpoint(ibIdToTransport(localRank));
     config.device = mscclpp::DeviceType::CPU;
-    config.ib.maxCqSize = config.ib.maxCqPollNum = config.ib.maxRecvWr = 8;
-    config.ib.maxSendWr = 16;
-    config.ib.maxWrPerSend = 4;
+    config.rdma.maxCqSize = config.rdma.maxCqPollNum = config.rdma.maxRecvWr = 8;
+    config.rdma.maxSendWr = 16;
+    config.rdma.maxWrPerSend = 4;
   }
 
   mscclpp::EndpointConfig config;
@@ -33,7 +33,7 @@ TEST(NativeMrcTest, HostModesAndResourceLifetime) {
   for (auto mode : {IbMode::Default, IbMode::Host}) {
     std::array<uint64_t, 8> buffer{};
     auto context = Context::create();
-    config.ib.mode = mode;
+    config.rdma.mode = mode;
     config.mrc = {mode == IbMode::Host, 1048576, 65536, 1048576};
     auto memory = context->registerMemory(buffer.data(), sizeof(buffer), config.transport);
     auto endpoint = context->createEndpoint(config);
@@ -76,7 +76,7 @@ TEST(NativeMrcTest, MixedEndpointsShareDeviceAndRegistration) {
   auto memory = context->registerMemory(&buffer, sizeof(buffer), config.transport);
   const auto bytes = memory.serialize();
   auto ibConfig = config;
-  ibConfig.ib.protocol = RdmaProtocol::IB;
+  ibConfig.rdma.protocol = RdmaProtocol::IB;
   auto ib = context->createEndpoint(ibConfig);
   const auto& device = getVerbsEndpoint<Ib>(*MrcTestAccess::getImpl(ib).rdmaEndpoint_).device();
   EXPECT_EQ(device.getMrcContext(), nullptr);
@@ -86,13 +86,13 @@ TEST(NativeMrcTest, MixedEndpointsShareDeviceAndRegistration) {
   EXPECT_EQ(&device, &native.device());
   EXPECT_NE(device.getMrcContext(), nullptr);
   EXPECT_TRUE(memory.serialize() == bytes);
-  EXPECT_TRUE(Endpoint::deserialize(ib.serialize()).config().ib.protocol == RdmaProtocol::IB);
-  EXPECT_TRUE(Endpoint::deserialize(mrc.serialize()).config().ib.protocol == RdmaProtocol::MRC);
+  EXPECT_TRUE(Endpoint::deserialize(ib.serialize()).config().rdma.protocol == RdmaProtocol::IB);
+  EXPECT_TRUE(Endpoint::deserialize(mrc.serialize()).config().rdma.protocol == RdmaProtocol::MRC);
 }
 
 TEST(NativeMrcTest, DeviceModeRejected) {
   auto context = mscclpp::Context::create();
-  config.ib.mode = IbMode::Device;
+  config.rdma.mode = IbMode::Device;
   try {
     context->createEndpoint(config);
     FAIL() << "Native MRC must not use the IB GPUNetIO implementation";
@@ -107,17 +107,17 @@ TEST(NativeMrcTest, ResetReleasesQpBeforeHint) {
   VerbsDevice device(getIBDeviceName(config.transport));
   device.initMrcContext();
   using Cq = std::unique_ptr<Mrc::Cq, decltype(&Mrc::destroyCq)>;
-  Cq send(Mrc::createCq(device, config.ib.maxCqSize), Mrc::destroyCq);
-  Cq recv(Mrc::createCq(device, config.ib.maxRecvWr), Mrc::destroyCq);
+  Cq send(Mrc::createCq(device, config.rdma.maxCqSize), Mrc::destroyCq);
+  Cq recv(Mrc::createCq(device, config.rdma.maxRecvWr), Mrc::destroyCq);
   ASSERT_NE(send.get(), nullptr);
   ASSERT_NE(recv.get(), nullptr);
 
-  int port = config.ib.port;
-  device.getPortInfo(port, config.ib.gidIndex);
+  int port = config.rdma.port;
+  device.getPortInfo(port, config.rdma.gidIndex);
   config.mrc.qpHintEnable = true;
   ibv_qp_cap cap{};
-  cap.max_send_wr = config.ib.maxSendWr;
-  cap.max_recv_wr = config.ib.maxRecvWr;
+  cap.max_send_wr = config.rdma.maxSendWr;
+  cap.max_recv_wr = config.rdma.maxRecvWr;
   cap.max_send_sge = cap.max_recv_sge = 1;
   Mrc::Qp qp;
   if (!qp.create(device, send.get(), recv.get(), cap, config)) {

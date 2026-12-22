@@ -3,7 +3,7 @@
 By default, `PortChannel` operations over InfiniBand are pushed by GPU threads into a FIFO and posted to the NIC by the
 host proxy thread of a `ProxyService`. With the optional GPUNetIO backend, GPU threads build the RDMA work requests and
 ring the NIC doorbell themselves through [DOCA GPUNetIO](https://github.com/NVIDIA-DOCA/gpunetio) (GDAKI), removing
-the proxy from the data path. Select the backend per endpoint with `EndpointConfig::Ib::Mode::Device`, then
+the proxy from the data path. Select the backend per endpoint with `EndpointConfig::RdmaOptions::Mode::Device`, then
 construct the channel owner with a Device semaphore and extract a Device-typed GPU handle. Posting methods
 allocate their shared-memory WQE scratch internally.
 
@@ -24,7 +24,7 @@ The GPUNetIO license is installed to `share/licenses/mscclpp/gpunetio`.
 ## Runtime Library Loading
 
 `libmscclpp` does not link the GPUNetIO host library and does not export any `doca_*` symbol. The first
-`EndpointConfig::Ib::Mode::Device` endpoint loads it with `dlopen(RTLD_NOW | RTLD_LOCAL)`. The library is looked up
+`EndpointConfig::RdmaOptions::Mode::Device` endpoint loads it with `dlopen(RTLD_NOW | RTLD_LOCAL)`. The library is looked up
 in this order:
 
 1. `libmscclpp_gpunetio.so.<SOVERSION>` in the directory that contains `libmscclpp.so`. With the static
@@ -55,13 +55,13 @@ The open-source GPUNetIO can also forward to an installed DOCA SDK (`libdoca_com
 
 ## Usage
 
-Create the connection with `EndpointConfig::Ib::Mode::Device` and construct the `PortChannel` directly from the
+Create the connection with `EndpointConfig::RdmaOptions::Mode::Device` and construct the `PortChannel` directly from the
 semaphore and registered memories. This selects the Device backend; no `ProxyService` is needed:
 
 ```cpp
 mscclpp::EndpointConfig cfg;
 cfg.transport = mscclpp::Transport::RDMA0;
-cfg.ib.mode = mscclpp::EndpointConfig::Ib::Mode::Device;
+cfg.rdma.mode = mscclpp::EndpointConfig::RdmaOptions::Mode::Device;
 auto connection = communicator->connect(cfg, remoteRank).get();
 
 auto localMem = communicator->registerMemory(buff, bytes, mscclpp::Transport::RDMA0);
@@ -73,7 +73,7 @@ mscclpp::PortChannel channel(semaphore, remoteMem, localMem);
 auto deviceHandle = channel.deviceHandle<mscclpp::PortChannelBackend::Device>();
 ```
 
-In Python, use an `IbMode.Device` connection and the same registered memories:
+In Python, use an `RdmaMode.Device` connection and the same registered memories:
 
 ```python
 from mscclpp import PortChannel, PortDevice2DeviceSemaphore
@@ -129,7 +129,7 @@ of earlier RDMA writes on the same queue pair, so observing the updated word gua
 A plain RDMA write gives no such guarantee, even with strong ordering, because packets may be placed out of order at
 the responder.
 
-Only `port` and `gidIndex` of `EndpointConfig::Ib` are used in this mode; queue sizes are chosen by the backend.
+Only `port` and `gidIndex` of `EndpointConfig::RdmaOptions` are used in this mode; queue sizes are chosen by the backend.
 Small `put` and `putWithSignal` payloads are embedded in the work request rather than read separately by the NIC.
 
 Callers must make source data ready before `put` or `putWithSignal`, synchronizing with its producers as needed.

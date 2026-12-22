@@ -191,8 +191,8 @@ uint32_t VerbsMr::getLkey() const { return mr_->lkey; }
 
 template <typename Protocol>
 VerbsQp<Protocol>::VerbsQp(VerbsDevice& device, const EndpointConfig& config)
-    : portNum_(config.ib.port),
-      gidIndex_(config.ib.gidIndex),
+    : portNum_(config.rdma.port),
+      gidIndex_(config.rdma.gidIndex),
       sendCq_(nullptr),
       recvCq_(nullptr),
       sendWcs_(),
@@ -205,11 +205,11 @@ VerbsQp<Protocol>::VerbsQp(VerbsDevice& device, const EndpointConfig& config)
       numStagedRecv_(0),
       numPostedSignaledSend_(0),
       numStagedSignaledSend_(0),
-      maxSendCqSize_(config.ib.maxCqSize),
-      maxSendCqPollNum_(config.ib.maxCqPollNum),
-      maxSendWr_(config.ib.maxSendWr),
-      maxWrPerSend_(config.ib.maxWrPerSend),
-      maxRecvWr_(Protocol::protocol == RdmaProtocol::MRC ? config.ib.maxRecvWr : 0) {
+      maxSendCqSize_(config.rdma.maxCqSize),
+      maxSendCqPollNum_(config.rdma.maxCqPollNum),
+      maxSendWr_(config.rdma.maxSendWr),
+      maxWrPerSend_(config.rdma.maxWrPerSend),
+      maxRecvWr_(Protocol::protocol == RdmaProtocol::MRC ? config.rdma.maxRecvWr : 0) {
   if (maxSendCqSize_ <= 0 || maxSendCqPollNum_ <= 0 || maxSendWr_ <= 0 || maxWrPerSend_ <= 0 ||
       (Protocol::protocol == RdmaProtocol::MRC && maxRecvWr_ <= 0)) {
     THROW(NET, Error, ErrorCode::InvalidUsage, "Invalid RDMA queue sizes");
@@ -740,10 +740,10 @@ VerbsEndpoint<Protocol>::VerbsEndpoint(std::shared_ptr<RdmaProvider> provider, V
                                        EndpointConfig& config)
     : RdmaEndpoint(std::move(provider)), device_(&device) {
   if (config.maxWriteQueueSize <= 0) {
-    config.maxWriteQueueSize = config.ib.maxCqSize;
+    config.maxWriteQueueSize = config.rdma.maxCqSize;
   }
-  if (config.ib.gidIndex < 0) {
-    config.ib.gidIndex = env()->ibGidIndex;
+  if (config.rdma.gidIndex < 0) {
+    config.rdma.gidIndex = env()->ibGidIndex;
   }
 
   if constexpr (Protocol::protocol == RdmaProtocol::IB) {
@@ -751,11 +751,11 @@ VerbsEndpoint<Protocol>::VerbsEndpoint(std::shared_ptr<RdmaProvider> provider, V
       THROW(NET, Error, ErrorCode::InvalidUsage, "IB requires RDMA atomics, which device ", device.getDevName(),
             " does not support");
     }
-    if (config.ib.mode == EndpointConfig::RdmaOptions::Mode::Device) {
+    if (config.rdma.mode == EndpointConfig::RdmaOptions::Mode::Device) {
       if (config.device.type != DeviceType::GPU) {
         THROW(NET, Error, ErrorCode::InvalidUsage, "IB Device mode requires a GPU endpoint");
       }
-      gpuNetIoQp_ = std::make_shared<GpuNetIoQp>(device, config.device.id, config.ib.port, config.ib.gidIndex);
+      gpuNetIoQp_ = std::make_shared<GpuNetIoQp>(device, config.device.id, config.rdma.port, config.rdma.gidIndex);
       std::memcpy(&info_, &gpuNetIoQp_->info(), sizeof(info_));
       return;
     }
@@ -802,11 +802,11 @@ std::shared_ptr<BaseConnection> VerbsEndpoint<Protocol>::createConnection(std::s
 VerbsProvider::VerbsProvider(Transport transport) : device_(getIBDeviceName(transport)) {}
 
 std::shared_ptr<RdmaEndpoint> VerbsProvider::createEndpoint(EndpointConfig& config) {
-  if (config.ib.protocol == RdmaProtocol::IB) {
+  if (config.rdma.protocol == RdmaProtocol::IB) {
     return std::make_shared<IbEndpoint>(shared_from_this(), device_, config);
   }
 #if defined(MSCCLPP_USE_MRC)
-  if (config.ib.protocol == RdmaProtocol::MRC) {
+  if (config.rdma.protocol == RdmaProtocol::MRC) {
     return std::make_shared<MrcEndpoint>(shared_from_this(), device_, config);
   }
 #endif

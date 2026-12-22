@@ -147,7 +147,7 @@ void LatencyRuntimeContext::initialize() {
       remoteFutures[r] = communicator_.recvMemory(r, MemoryTag);
       for (int q = 0; q < qpsPerPeer_; ++q) {
         mscclpp::EndpointConfig rdmaConfig(rdmaTransport, {mscclpp::DeviceType::GPU, deviceId_});
-        rdmaConfig.ib.mode = mscclpp::EndpointConfig::Ib::Mode::Device;
+        rdmaConfig.rdma.mode = mscclpp::EndpointConfig::RdmaOptions::Mode::Device;
         rdmaConnectionFutures[r].push_back(communicator_.connect(rdmaConfig, r, ConnectTagBase + q));
       }
     }

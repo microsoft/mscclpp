@@ -164,7 +164,7 @@ Install an MRC-capable device, its provider SDK (`mrc.h` and `libnv_mrc.so`), an
 cmake -S . -B build -DMSCCLPP_USE_IB=ON -DMSCCLPP_USE_MRC=ON
 ```
 
-For a nonstandard SDK location, pass `-DMRC_ROOT_DIR=/path/to/sdk`. Set `config.ib.protocol = mscclpp::RdmaProtocol::MRC` on both endpoints. The default is IB. Use the native verbs library, not the MRC verbs shim. See [Native MRC](guide/mrc.md) for C++ and Python examples.
+For a nonstandard SDK location, pass `-DMRC_ROOT_DIR=/path/to/sdk`. Set `config.rdma.protocol = mscclpp::RdmaProtocol::MRC` on both endpoints. The default is IB. Use the native verbs library, not the MRC verbs shim. See [Native MRC](guide/mrc.md) for C++ and Python examples.
 
 (vscode-dev-container)=
 ## VSCode Dev Container

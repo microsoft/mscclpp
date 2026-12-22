@@ -165,32 +165,35 @@ void register_core(nb::module_& m) {
 
   nb::enum_<RdmaProtocol>(m, "CppRdmaProtocol").value("IB", RdmaProtocol::IB).value("MRC", RdmaProtocol::MRC);
 
-  nb::enum_<EndpointConfig::Ib::Mode>(m, "CppIbMode")
-      .value("Default", EndpointConfig::Ib::Mode::Default)
-      .value("Host", EndpointConfig::Ib::Mode::Host)
-      .value("Device", EndpointConfig::Ib::Mode::Device);
+  using RdmaOptions = EndpointConfig::RdmaOptions;
+  nb::enum_<RdmaOptions::Mode>(m, "CppRdmaMode")
+      .value("Default", RdmaOptions::Mode::Default)
+      .value("Host", RdmaOptions::Mode::Host)
+      .value("Device", RdmaOptions::Mode::Device);
 
-  nb::class_<EndpointConfig::Ib>(m, "CppEndpointConfigIb")
+  nb::class_<RdmaOptions>(m, "CppEndpointConfigRdma")
       .def(nb::init<>())
-      .def(nb::init<int, int, int, int, int, int, int, int, EndpointConfig::Ib::Mode, RdmaProtocol>(),
-           nb::arg("device_index") = -1, nb::arg("port") = EndpointConfig::Ib::DefaultPort,
-           nb::arg("gid_index") = EndpointConfig::Ib::DefaultGidIndex,
-           nb::arg("max_cq_size") = EndpointConfig::Ib::DefaultMaxCqSize,
-           nb::arg("max_cq_poll_num") = EndpointConfig::Ib::DefaultMaxCqPollNum,
-           nb::arg("max_send_wr") = EndpointConfig::Ib::DefaultMaxSendWr,
-           nb::arg("max_recv_wr") = EndpointConfig::Ib::DefaultMaxRecvWr,
-           nb::arg("max_wr_per_send") = EndpointConfig::Ib::DefaultMaxWrPerSend,
-           nb::arg("mode") = EndpointConfig::Ib::Mode::Default, nb::arg("protocol") = RdmaProtocol::IB)
-      .def_rw("device_index", &EndpointConfig::Ib::deviceIndex)
-      .def_rw("port", &EndpointConfig::Ib::port)
-      .def_rw("gid_index", &EndpointConfig::Ib::gidIndex)
-      .def_rw("max_cq_size", &EndpointConfig::Ib::maxCqSize)
-      .def_rw("max_cq_poll_num", &EndpointConfig::Ib::maxCqPollNum)
-      .def_rw("max_send_wr", &EndpointConfig::Ib::maxSendWr)
-      .def_rw("max_recv_wr", &EndpointConfig::Ib::maxRecvWr)
-      .def_rw("max_wr_per_send", &EndpointConfig::Ib::maxWrPerSend)
-      .def_rw("mode", &EndpointConfig::Ib::mode)
-      .def_rw("protocol", &EndpointConfig::Ib::protocol);
+      .def(nb::init<int, int, int, int, int, int, int, int, RdmaOptions::Mode, RdmaProtocol>(),
+           nb::arg("device_index") = -1, nb::arg("port") = RdmaOptions::DefaultPort,
+           nb::arg("gid_index") = RdmaOptions::DefaultGidIndex, nb::arg("max_cq_size") = RdmaOptions::DefaultMaxCqSize,
+           nb::arg("max_cq_poll_num") = RdmaOptions::DefaultMaxCqPollNum,
+           nb::arg("max_send_wr") = RdmaOptions::DefaultMaxSendWr,
+           nb::arg("max_recv_wr") = RdmaOptions::DefaultMaxRecvWr,
+           nb::arg("max_wr_per_send") = RdmaOptions::DefaultMaxWrPerSend, nb::arg("mode") = RdmaOptions::Mode::Default,
+           nb::arg("protocol") = RdmaProtocol::IB)
+      .def_rw("device_index", &RdmaOptions::deviceIndex)
+      .def_rw("port", &RdmaOptions::port)
+      .def_rw("gid_index", &RdmaOptions::gidIndex)
+      .def_rw("max_cq_size", &RdmaOptions::maxCqSize)
+      .def_rw("max_cq_poll_num", &RdmaOptions::maxCqPollNum)
+      .def_rw("max_send_wr", &RdmaOptions::maxSendWr)
+      .def_rw("max_recv_wr", &RdmaOptions::maxRecvWr)
+      .def_rw("max_wr_per_send", &RdmaOptions::maxWrPerSend)
+      .def_rw("mode", &RdmaOptions::mode)
+      .def_rw("protocol", &RdmaOptions::protocol);
+
+  m.attr("CppIbMode") = m.attr("CppRdmaMode");
+  m.attr("CppEndpointConfigIb") = m.attr("CppEndpointConfigRdma");
 
   nb::class_<EndpointConfig::Mrc>(m, "CppEndpointConfigMrc")
       .def(nb::init<bool, int64_t, int64_t, int64_t>(), nb::arg("qp_hint_enable") = false, nb::arg("cc_init_rate") = 0,
@@ -233,46 +236,48 @@ void register_core(nb::module_& m) {
       .def("local_device", &Connection::localDevice)
       .def("get_max_write_queue_size", &Connection::getMaxWriteQueueSize);
 
-  nb::class_<EndpointConfig>(m, "CppEndpointConfig")
-      .def(nb::init<>())
-      .def(nb::init_implicit<Transport>(), nb::arg("transport"))
-      .def(nb::init<Transport, Device, int, EndpointConfig::Ib, EndpointConfig::Mrc>(), nb::arg("transport"),
-           nb::arg("device"), nb::arg("max_write_queue_size") = -1, nb::arg("ib") = EndpointConfig::Ib{},
-           nb::arg("mrc") = EndpointConfig::Mrc{})
-      .def_rw("transport", &EndpointConfig::transport)
+  nb::class_<EndpointConfig> endpointConfig(m, "CppEndpointConfig");
+  endpointConfig.def(nb::init<>()).def(nb::init_implicit<Transport>(), nb::arg("transport"));
+  for (const char* keyword : {"rdma", "ib"}) {
+    endpointConfig.def(nb::init<Transport, Device, int, RdmaOptions, EndpointConfig::Mrc>(), nb::arg("transport"),
+                       nb::arg("device") = Device(DeviceType::GPU), nb::arg("max_write_queue_size") = -1,
+                       nb::arg(keyword) = RdmaOptions{}, nb::arg("mrc") = EndpointConfig::Mrc{});
+  }
+  endpointConfig.def_rw("transport", &EndpointConfig::transport)
       .def_rw("device", &EndpointConfig::device)
-      .def_rw("ib", &EndpointConfig::ib)
+      .def_rw("rdma", &EndpointConfig::rdma)
+      .def_rw("ib", &EndpointConfig::rdma)
       .def_rw("mrc", &EndpointConfig::mrc)
       .def_prop_rw(
-          "ib_device_index", [](EndpointConfig& self) { return self.ib.deviceIndex; },
-          [](EndpointConfig& self, int v) { self.ib.deviceIndex = v; })
+          "ib_device_index", [](EndpointConfig& self) { return self.rdma.deviceIndex; },
+          [](EndpointConfig& self, int v) { self.rdma.deviceIndex = v; })
       .def_prop_rw(
-          "ib_port", [](EndpointConfig& self) { return self.ib.port; },
-          [](EndpointConfig& self, int v) { self.ib.port = v; })
+          "ib_port", [](EndpointConfig& self) { return self.rdma.port; },
+          [](EndpointConfig& self, int v) { self.rdma.port = v; })
       .def_prop_rw(
-          "ib_gid_index", [](EndpointConfig& self) { return self.ib.gidIndex; },
-          [](EndpointConfig& self, int v) { self.ib.gidIndex = v; })
+          "ib_gid_index", [](EndpointConfig& self) { return self.rdma.gidIndex; },
+          [](EndpointConfig& self, int v) { self.rdma.gidIndex = v; })
       .def_prop_rw(
-          "ib_max_cq_size", [](EndpointConfig& self) { return self.ib.maxCqSize; },
-          [](EndpointConfig& self, int v) { self.ib.maxCqSize = v; })
+          "ib_max_cq_size", [](EndpointConfig& self) { return self.rdma.maxCqSize; },
+          [](EndpointConfig& self, int v) { self.rdma.maxCqSize = v; })
       .def_prop_rw(
-          "ib_max_cq_poll_num", [](EndpointConfig& self) { return self.ib.maxCqPollNum; },
-          [](EndpointConfig& self, int v) { self.ib.maxCqPollNum = v; })
+          "ib_max_cq_poll_num", [](EndpointConfig& self) { return self.rdma.maxCqPollNum; },
+          [](EndpointConfig& self, int v) { self.rdma.maxCqPollNum = v; })
       .def_prop_rw(
-          "ib_max_send_wr", [](EndpointConfig& self) { return self.ib.maxSendWr; },
-          [](EndpointConfig& self, int v) { self.ib.maxSendWr = v; })
+          "ib_max_send_wr", [](EndpointConfig& self) { return self.rdma.maxSendWr; },
+          [](EndpointConfig& self, int v) { self.rdma.maxSendWr = v; })
       .def_prop_rw(
-          "ib_max_recv_wr", [](EndpointConfig& self) { return self.ib.maxRecvWr; },
-          [](EndpointConfig& self, int v) { self.ib.maxRecvWr = v; })
+          "ib_max_recv_wr", [](EndpointConfig& self) { return self.rdma.maxRecvWr; },
+          [](EndpointConfig& self, int v) { self.rdma.maxRecvWr = v; })
       .def_prop_rw(
-          "ib_max_wr_per_send", [](EndpointConfig& self) { return self.ib.maxWrPerSend; },
-          [](EndpointConfig& self, int v) { self.ib.maxWrPerSend = v; })
+          "ib_max_wr_per_send", [](EndpointConfig& self) { return self.rdma.maxWrPerSend; },
+          [](EndpointConfig& self, int v) { self.rdma.maxWrPerSend = v; })
       .def_prop_rw(
-          "ib_mode", [](EndpointConfig& self) { return self.ib.mode; },
-          [](EndpointConfig& self, EndpointConfig::Ib::Mode v) { self.ib.mode = v; })
+          "ib_mode", [](EndpointConfig& self) { return self.rdma.mode; },
+          [](EndpointConfig& self, RdmaOptions::Mode v) { self.rdma.mode = v; })
       .def_prop_rw(
-          "ib_protocol", [](EndpointConfig& self) { return self.ib.protocol; },
-          [](EndpointConfig& self, RdmaProtocol protocol) { self.ib.protocol = protocol; })
+          "ib_protocol", [](EndpointConfig& self) { return self.rdma.protocol; },
+          [](EndpointConfig& self, RdmaProtocol protocol) { self.rdma.protocol = protocol; })
       .def_rw("max_write_queue_size", &EndpointConfig::maxWriteQueueSize);
 
   nb::class_<Context>(m, "CppContext")

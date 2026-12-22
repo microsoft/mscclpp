@@ -1,7 +1,7 @@
 # RDMA providers
 
 `RDMA0`-`RDMA7` identify devices, not protocols. Each endpoint selects IB
-(default) or native MRC through `EndpointConfig::ib.protocol`. A `Context`
+(default) or native MRC through `EndpointConfig::rdma.protocol`. A `Context`
 caches one `VerbsProvider` per device slot. IB and MRC endpoints in that context
 can use the same memory, even when it was registered before either endpoint.
 

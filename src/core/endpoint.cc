@@ -40,7 +40,7 @@ Endpoint::Impl::Impl(const std::vector<char>& serialization) {
   it = detail::deserialize(it, pidHash_);
   if (getRdmaTransports().has(config_.transport)) {
     it = detail::deserialize(it, config_, rdmaEndpoint_);
-    config_.ib.protocol = rdmaEndpoint_->protocol();
+    config_.rdma.protocol = rdmaEndpoint_->protocol();
   } else if (config_.transport == Transport::Ethernet) {
     it = detail::deserialize(it, socketAddress_);
   }

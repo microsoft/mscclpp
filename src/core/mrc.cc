@@ -142,7 +142,7 @@ MrcConnection::MrcConnection(std::shared_ptr<Context> context, const Endpoint& l
            "(e.g. Grace/GB200), use a VF with Data Direct for correct signal ordering.");
     }
   }
-  for (int i = 0; i < local.config().ib.maxRecvWr; ++i) qp_->stageRecv(/*wrId=*/0);
+  for (int i = 0; i < local.config().rdma.maxRecvWr; ++i) qp_->stageRecv(/*wrId=*/0);
   qp_->postRecv();
 }
 

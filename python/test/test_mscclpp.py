@@ -19,6 +19,7 @@ from mscclpp import (
     EndpointConfig,
     EndpointConfigIb,
     EndpointConfigMrc,
+    EndpointConfigRdma,
     ExecutionPlan,
     Executor,
     Fifo,
@@ -29,6 +30,7 @@ from mscclpp import (
     PortDevice2DeviceSemaphore,
     PortChannel,
     IbMode,
+    RdmaMode,
     RdmaProtocol,
     TcpBootstrap,
     Transport,
@@ -61,18 +63,32 @@ def test_rdma_endpoint_options(mpi_group: MpiGroup):
     group = CommGroup(mpi_group.comm)
     slot = group.my_ib_device(0)
     default = EndpointConfig(slot)
-    ib = EndpointConfigIb(protocol=RdmaProtocol.MRC)
+    rdma = EndpointConfigRdma(protocol=RdmaProtocol.MRC)
     hints = EndpointConfigMrc(qp_hint_enable=True, cc_init_rate=1048576, cc_min_rate=65536, cc_max_rate=1048576)
-    config = EndpointConfig(slot, Device(DeviceType.CPU), ib=ib, mrc=hints)
-    assert config.ib.protocol == RdmaProtocol.MRC
-    assert default.ib.protocol == RdmaProtocol.IB
+    config = EndpointConfig(slot, Device(DeviceType.CPU), rdma=rdma, mrc=hints)
+    assert config.rdma.protocol == RdmaProtocol.MRC
+    assert default.rdma.protocol == RdmaProtocol.IB
     config.ib.protocol = RdmaProtocol.IB
-    assert config.ib_protocol == RdmaProtocol.IB
-    assert ib.protocol == RdmaProtocol.MRC
+    assert config.rdma.protocol == config.ib_protocol == RdmaProtocol.IB
+    assert rdma.protocol == RdmaProtocol.MRC
     config.mrc.cc_min_rate = 8192
     assert config.mrc.cc_min_rate == 8192
     assert hints.cc_min_rate == 65536
     assert not default.mrc.qp_hint_enable
+
+
+def test_legacy_ib_options_share_rdma_settings():
+    options = EndpointConfigIb(mode=IbMode.Host)
+    config = EndpointConfig(Transport.RDMA0, Device(DeviceType.CPU), ib=options)
+    assert config.rdma.mode == RdmaMode.Host
+    config.rdma.gid_index = 5
+    assert config.ib.gid_index == config.ib_gid_index == 5
+    config.ib = EndpointConfigIb(protocol=RdmaProtocol.MRC)
+    assert config.rdma.protocol == RdmaProtocol.MRC
+    config.rdma = EndpointConfigRdma(port=3)
+    assert config.ib.port == 3
+    with pytest.raises(TypeError):
+        EndpointConfig(Transport.RDMA0, Device(DeviceType.CPU), rdma=options, ib=options)
 
 
 @parametrize_mpi_groups(1)
@@ -593,7 +609,7 @@ def test_port_channel_device_backend_api(mpi_group: MpiGroup):
         pytest.skip("Requires CUDA GPUNetIO, enabled IB tests and SM90+ on every participating rank")
     group = CommGroup(mpi_group.comm)
     config = EndpointConfig(group.my_ib_device(group.my_rank % group.nranks_per_node))
-    config.ib_mode = IbMode.Device
+    config.rdma.mode = RdmaMode.Device
     peer = 1 - group.my_rank
     connections = group.make_connection([peer], config)
     raw = group.make_semaphores(connections)[peer]
