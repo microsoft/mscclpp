@@ -24,10 +24,10 @@ struct ProblemShape {
 
 // Effective token-tile cap and TMEM accumulator stride: decouple from the 256-row workspace pitch
 // so TileN=256 retains double-buffered AccumStages=2 while fitting 2 * EffectiveTileN + scale columns <= 512.
-constexpr int effectiveTileN(int tileN) { return tileN == 256 ? (W4PolicyTileN == 208 ? 208 : 240) : tileN; }
+constexpr int effectiveTileN(int tileN) { return tileN == 256 ? 240 : tileN; }
 
 // SM10x SMs provide 512 TMEM columns per SM; place block-scaled SFA/SFB columns immediately after the
-// accumulator stages so EffectiveTileN in {208, 240} under TileN=256 retains AccumStages=2.
+// accumulator stages so EffectiveTileN in {224, 240} under TileN=256 retains AccumStages=2.
 constexpr int numAccumStages(int tileN, int tileK = 128) {
   constexpr int TmemColumns = hal::ActiveArch::TmemColumns;
   const int effN = effectiveTileN(tileN);
@@ -115,7 +115,7 @@ struct W4A8CollectiveTypesT {
   static_assert(NumWarps == 12 || NumWarps == 16);
   static_assert(LoadWarps == 1 || LoadWarps == 2);
   static_assert(EpilogueTokens == 16 || EpilogueTokens == 32);
-  static_assert(TileN_ % EpilogueTokens == 0);
+  static_assert(Tiles::N % EpilogueTokens == 0);
   static_assert(EpilogueWarps == 4 || EpilogueWarps == 8);
   static_assert(EpilogueRegisters >= 128 && EpilogueRegisters <= 224 && EpilogueRegisters % 8 == 0);
   static_assert(TransferRegisters >= 32 && TransferRegisters <= 128 && TransferRegisters % 32 == 0);

@@ -150,9 +150,10 @@ static_assert(!(W8CacheWeights && W8AdaptiveCacheWeights), "Static and adaptive 
 
 constexpr int W4ClusterSize = MSCCLPP_MEGAMOE_W4_CLUSTER_SIZE;
 constexpr int W4TileM = 128 * W4ClusterSize;
-// N208 tiles hold at most 208 rows but keep the N256 row pitch and scale layout.
-constexpr int W4PolicyTileN = MSCCLPP_MEGAMOE_W4_TILE_N;
-constexpr int W4TileN = W4PolicyTileN == 208 ? 256 : W4PolicyTileN;
+constexpr int W4TileN = MSCCLPP_MEGAMOE_W4_TILE_N;
+// Workspace rows between consecutive token tiles. A tile must start on a 32-row boundary of a 128-row scale block,
+// so N208 uses the N256 pitch.
+constexpr int w4TilePitch(int tileN) { return tileN == 208 ? 256 : tileN; }
 constexpr int W4TileK = MSCCLPP_MEGAMOE_W4_TILE_K;
 constexpr int W4LoadStages = MSCCLPP_MEGAMOE_W4_LOAD_STAGES;
 // Zero selects one activation stage per weight stage.
@@ -176,10 +177,10 @@ constexpr int W4BalancedTokenAlignment = MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_ALIGN
 constexpr bool W4OffloadOutputStore = MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE != 0;
 constexpr bool W4SpreadClusterScheduling = MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING != 0;
 constexpr bool W4BulkReduceCombine = MSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE != 0;
-constexpr int W4TokenStride = W4TileN < 64 ? 64 : W4TileN;
+constexpr int W4TokenStride = w4TilePitch(W4TileN) < 64 ? 64 : w4TilePitch(W4TileN);
 
 static_assert(W4ClusterSize == 1 || W4ClusterSize == 2);
-static_assert(W4TileN == 128 || W4TileN == 192 || W4TileN == 256,
+static_assert(W4TileN == 128 || W4TileN == 192 || W4TileN == 208 || W4TileN == 256,
               "MegaMoE W4A8 supports N128, N192, N208, and N256 upper bounds with runtime row sizing");
 static_assert(W4TileK == 128 || W4TileK == 256 || W4TileK == 512);
 static_assert(W4LoadStages >= 2 && W4LoadStages <= 10);
@@ -204,7 +205,7 @@ static_assert(MSCCLPP_MEGAMOE_W4_EXPERT_MAJOR_TASKS == 0 || MSCCLPP_MEGAMOE_W4_E
 static_assert(MSCCLPP_MEGAMOE_W4_CACHE_WEIGHTS == 0 || MSCCLPP_MEGAMOE_W4_CACHE_WEIGHTS == 1);
 static_assert(MSCCLPP_MEGAMOE_W4_ADAPTIVE_CACHE_WEIGHTS == 0 || MSCCLPP_MEGAMOE_W4_ADAPTIVE_CACHE_WEIGHTS == 1);
 static_assert(MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES == 0 || MSCCLPP_MEGAMOE_W4_BALANCED_TOKEN_TILES == 1);
-static_assert(W4BalancedTokenAlignment == 16 || (W4BalancedTokenAlignment == 32 && W4TileN != 256));
+static_assert(W4BalancedTokenAlignment == 16 || (W4BalancedTokenAlignment == 32 && W4TileN <= 192));
 static_assert(MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE == 0 || MSCCLPP_MEGAMOE_W4_OFFLOAD_OUTPUT_STORE == 1);
 static_assert(MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING == 0 || MSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING == 1);
 static_assert(MSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING == 0 || MSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING == 1);
@@ -219,7 +220,7 @@ template <int TileN_ = W4TileN, int TileK_ = W4TileK>
 struct TileConfig {
   static constexpr int ClusterSize = W4ClusterSize;
   static constexpr int M = W4TileM;
-  static constexpr int N = TileN_;
+  static constexpr int N = w4TilePitch(TileN_);
   static constexpr int K = TileK_;
   static constexpr int TokenStride = N < 64 ? 64 : N;
   static constexpr int CtaM = M / ClusterSize;
