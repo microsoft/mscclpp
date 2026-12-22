@@ -161,29 +161,36 @@ GdrMap::GdrMap(std::shared_ptr<void> gpuMem, int deviceId) : pimpl_(std::make_un
   unsigned long pageOffset = gpuAddr - alignedAddr;
   pimpl_->mappedSize = GPU_PAGE_SIZE;
 
-  // Pin the GPU memory for GDRCopy BAR1 mapping. Try GDR_PIN_FLAG_FORCE_PCIE first for optimal
-  // ordering on platforms that support it (e.g., GB200). Fall back to flags=0 if FORCE_PCIE is
-  // not supported. Both paths work correctly: CPU writes via atomicStore, GPU reads via
-  // system-scope acquire.
-  int ret =
-      gdr_pin_buffer_v2(pimpl_->ctx->handle(), alignedAddr, pimpl_->mappedSize, GDR_PIN_FLAG_FORCE_PCIE, &pimpl_->mh);
+  // On coherent GPUs the default NVLink-C2C mapping is not ordered with NIC PCIe writes.
+  int coherent = 0;
+  MSCCLPP_CUDATHROW(cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, deviceId));
+  int ret = detail::pinGdrBuffer(coherent, [&](bool forcePcie) {
+    const auto flags = forcePcie ? GDR_PIN_FLAG_FORCE_PCIE : GDR_PIN_FLAG_DEFAULT;
+    return gdr_pin_buffer_v2(pimpl_->ctx->handle(), alignedAddr, pimpl_->mappedSize, flags, &pimpl_->mh);
+  });
   if (ret != 0) {
-    ret = gdr_pin_buffer_v2(pimpl_->ctx->handle(), alignedAddr, pimpl_->mappedSize, 0, &pimpl_->mh);
-    if (ret != 0) {
-      // ENOTTY (25) here means the loaded gdrdrv kernel module doesn't recognise the v2 ioctl
-      // — GdrContext's version gate normally catches that earlier, so reaching here implies
-      // a real allocator or driver problem.
-      THROW(GPU, Error, ErrorCode::InternalError, "gdr_pin_buffer_v2 failed (ret=", ret, ") for addr ", (void*)gpuAddr,
-            "; gdrdrv ", pimpl_->ctx->driverMajor(), ".", pimpl_->ctx->driverMinor(),
-            ". If ret==25 (ENOTTY), the kernel module is too old; otherwise ensure the GPU memory is "
-            "allocated with cudaMalloc (not cuMemCreate/cuMemMap).");
-    }
+    THROW(GPU, Error, ErrorCode::InternalError, "gdr_pin_buffer_v2 failed (ret=", ret, ") for addr ", (void*)gpuAddr,
+          "; gdrdrv ", pimpl_->ctx->driverMajor(), ".", pimpl_->ctx->driverMinor(),
+          coherent ? ". FORCE_PCIE is required for NIC ordering; check BAR1 capacity and driver support."
+                   : ". If ret==25 (ENOTTY), the kernel module is too old; otherwise ensure the GPU memory is "
+                     "allocated with cudaMalloc (not cuMemCreate/cuMemMap).");
   }
 
   ret = gdr_map(pimpl_->ctx->handle(), pimpl_->mh, &pimpl_->barPtr, pimpl_->mappedSize);
   if (ret != 0) {
     (void)gdr_unpin_buffer(pimpl_->ctx->handle(), pimpl_->mh);
     THROW(GPU, Error, ErrorCode::InternalError, "gdr_map failed (ret=", ret, ") for addr ", (void*)gpuAddr);
+  }
+
+  if (coherent) {
+    gdr_info_v2_t info{};
+    ret = gdr_get_info_v2(pimpl_->ctx->handle(), pimpl_->mh, &info);
+    if (ret != 0 || (info.mapping_type != GDR_MAPPING_TYPE_WC && info.mapping_type != GDR_MAPPING_TYPE_DEVICE)) {
+      (void)gdr_unmap(pimpl_->ctx->handle(), pimpl_->mh, pimpl_->barPtr, pimpl_->mappedSize);
+      (void)gdr_unpin_buffer(pimpl_->ctx->handle(), pimpl_->mh);
+      THROW(GPU, Error, ErrorCode::InternalError, "Cannot verify PCIe BAR1 mapping (gdr_get_info_v2 ret=", ret,
+            ", type=", static_cast<int>(info.mapping_type), "); check FORCE_PCIE support.");
+    }
   }
 
   pimpl_->hostDstPtr = reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(pimpl_->barPtr) + pageOffset);
