@@ -1,5 +1,5 @@
 // Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
+// Licensed under the MIT License.
 
 #ifndef MSCCLPP_ENV_HPP_
 #define MSCCLPP_ENV_HPP_
@@ -52,12 +52,6 @@ class Env {
   /// Env name: `MSCCLPP_IBV_SO`. The path to the libibverbs shared library to use. If unset, it will use the
   /// default libibverbs library found in the system.
   const std::string ibvSo;
-
-  /// Env name: `MSCCLPP_IBV_MODE`. Selects the IB stack implementation for PortChannel.
-  /// Allowed values:
-  /// - "host": use the host stack with RDMA atomics (default).
-  /// - "host-no-atomic": use the host stack with write-with-immediate signaling (no RDMA atomics).
-  const std::string ibvMode;
 
   /// Env name: `MSCCLPP_HOSTID`. A string that uniquely identifies the host. If unset, it will use the hostname.
   /// This is used to determine whether the host is the same across different processes.
@@ -116,7 +110,7 @@ class Env {
   const bool forceDisableGdr;
 
   /// Env name: `MSCCLPP_IB_GID_INDEX`. The GID index to use for IB transport.
-  /// Default is 0. Used when `EndpointConfig::Ib::gidIndex` is -1 (unspecified).
+  /// Default is 0. Used when `EndpointConfig::RdmaOptions::gidIndex` is -1 (unspecified).
   const int ibGidIndex;
 
  private:

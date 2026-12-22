@@ -37,7 +37,7 @@
         If you don't want to build Python module, you need to set `-DMSCCLPP_BUILD_PYTHON_BINDINGS=OFF` in your `cmake` command (see details in [Install from Source](#install-from-source)).
     * (Optional, for benchmarks) MPI
     * (Optional, for NVIDIA platforms) [GDRCopy](https://github.com/NVIDIA/gdrcopy) >= 2.5.1
-        * GDRCopy is required for IB `HostNoAtomic` mode, which uses CPU-side signal forwarding to GPU memory via BAR1 mappings. This mode is used on platforms where RDMA atomics are not available (e.g., when using Data Direct Virtual Functions).
+        * Native MRC requires GDRCopy to forward notifications to CUDA GPU memory through BAR1 mappings. IB requires RDMA atomics.
         * Install GDRCopy from source or via packages. See the [GDRCopy installation guide](https://github.com/NVIDIA/gdrcopy#installation).
 * Others
     * For RDMA (InfiniBand or RoCE) support on NVIDIA platforms, [GPUDirect RDMA](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-operator-rdma.html#gpudirect-rdma-and-gpudirect-storage) should be supported by the system. See the detailed prerequisites from [this NVIDIA documentation](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-operator-rdma.html#common-prerequisites).
@@ -158,39 +158,13 @@ shim, for a meaningful comparison.
 
 MSCCL++ supports execution over **Multi-path Reliable Connection (MRC)**, which enables the use of multiple network paths to improve bandwidth utilization and resilience.
 
-To enable MRC support, you must configure both the **build-time** and **runtime** environments as described below.
-
----
-
-### 1. Install MRC Verbs Shim
-
-MSCCL++ relies on a custom verbs shim library that intercepts standard `libibverbs` calls and redirects them to an MRC-enabled implementation.
-
-- Install the [MRC verbs shim library](https://github.com/microsoft/mrc-verbs-shim-lib) on all nodes in the cluster.
-- Ensure that the underlying system has MRC support enabled.
-
----
-
-### 2. Build MSCCL++ with MRC Enabled
-
-Enable MRC support during the build by adding the following CMake option:
+Install an MRC-capable device, its provider SDK (`mrc.h` and `libnv_mrc.so`), and the verbs development headers. Enable native MRC when configuring MSCCL++:
 
 ```bash
--DMSCCLPP_USE_MRC=ON
+cmake -S . -B build -DMSCCLPP_USE_IB=ON -DMSCCLPP_USE_MRC=ON
 ```
 
-This configures MSCCL++ to use the MRC-enabled verbs layer at runtime.
-
-### 3. Configure Runtime Environment
-
-At runtime, set `MRC_SHIM_HOME` to your MRC verbs shim install directory and pass these environment variables to override the default RDMA libraries:
-
-```bash
--x MSCCLPP_IBV_SO=${MRC_SHIM_HOME}/libibverbs.so
--x LD_LIBRARY_PATH=${MRC_SHIM_HOME}/mrc-header-lib:$LD_LIBRARY_PATH
--x VMRC_LIBMRC_SO=/opt/mellanox/doca/lib/aarch64-linux-gnu/libnv_mrc.so
--x VMRC_LIBIBVERBS_SO=/lib/aarch64-linux-gnu/libibverbs.so.1
-```
+For a nonstandard SDK location, pass `-DMRC_ROOT_DIR=/path/to/sdk`. Set `config.rdma.protocol = mscclpp::RdmaProtocol::MRC` on both endpoints. The default is IB. Use the native verbs library, not the MRC verbs shim. See [Native MRC](guide/mrc.md) for C++ and Python examples.
 
 (vscode-dev-container)=
 ## VSCode Dev Container

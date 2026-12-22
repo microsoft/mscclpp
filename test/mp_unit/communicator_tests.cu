@@ -51,8 +51,10 @@ void CommunicatorTestBase::connectMesh(bool useIpc, bool useIb, bool useEthernet
       if ((rankToNode(i) == rankToNode(gEnv->rank)) && useIpc) {
         connectionFutures[i] = communicator->connect(mscclpp::Transport::CudaIpc, i);
       } else if (useIb) {
-        connectionFutures[i] = communicator->connect(ibTransport, i);
-        cpuConnectionFutures[i] = communicator->connect({ibTransport, mscclpp::DeviceType::CPU}, i);
+        auto config = gEnv->rdmaEndpoint(ibTransport);
+        connectionFutures[i] = communicator->connect(config, i);
+        config.device = mscclpp::DeviceType::CPU;
+        cpuConnectionFutures[i] = communicator->connect(config, i);
       } else if (useEthernet) {
         connectionFutures[i] = communicator->connect(mscclpp::Transport::Ethernet, i);
         cpuConnectionFutures[i] = communicator->connect({mscclpp::Transport::Ethernet, mscclpp::DeviceType::CPU}, i);

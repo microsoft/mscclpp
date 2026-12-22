@@ -24,10 +24,8 @@ int rankToNode(int rank) {
 }
 
 mscclpp::Transport ibIdToTransport(int id) {
-  mscclpp::Transport rdmaTransports[] = {
-      mscclpp::Transport::RDMA0, mscclpp::Transport::RDMA1, mscclpp::Transport::RDMA2, mscclpp::Transport::RDMA3,
-      mscclpp::Transport::RDMA4, mscclpp::Transport::RDMA5, mscclpp::Transport::RDMA6, mscclpp::Transport::RDMA7};
-  return rdmaTransports[id];
+  if (id < 0 || id >= 8) throw std::runtime_error("RDMA device index must be in [0, 7]");
+  return static_cast<mscclpp::Transport>(static_cast<int>(mscclpp::Transport::RDMA0) + id);
 }
 
 MultiProcessTestEnv::MultiProcessTestEnv(int argc, const char** argv) : argc(argc), argv(argv) {}
@@ -39,6 +37,7 @@ static std::unordered_map<std::string, std::string> parseArgs(int argc, const ch
        << "Options:\n"
        << "  --ip_port=<ip>:<port>    IP and port for MPI to connect to. Default: " << gDefaultIpPort << "\n"
        << "  --ib_gid_index=<index>   InfiniBand GID index. Default: 0\n"
+       << "  --rdma_backend=ib|mrc    Select the protocol for RDMA test endpoints (default: ib).\n"
        << "  -h                       Show this help message and exit.\n";
     std::cout << ss.str();
   };
@@ -48,6 +47,7 @@ static std::unordered_map<std::string, std::string> parseArgs(int argc, const ch
   // Default values
   options["ip_port"] = gDefaultIpPort;
   options["ib_gid_index"] = "0";
+  options["rdma_backend"] = "ib";
 
   auto setKV = [&](const std::string& k, const std::string& v) {
     if (!k.empty()) options[k] = v;
@@ -122,9 +122,22 @@ void MultiProcessTestEnv::SetUp() {
 
   // parse the command line arguments
   args = parseArgs(argc, argv);
+  if (args.at("rdma_backend") == "mrc") {
+    rdmaProtocol = mscclpp::RdmaProtocol::MRC;
+  } else if (args.at("rdma_backend") != "ib") {
+    throw std::runtime_error("--rdma_backend must be ib or mrc");
+  }
 }
 
 void MultiProcessTestEnv::TearDown() { MPI_Finalize(); }
+
+mscclpp::EndpointConfig MultiProcessTestEnv::rdmaEndpoint(mscclpp::Transport transport, IbMode mode) const {
+  mscclpp::EndpointConfig config(transport);
+  config.rdma.protocol = rdmaProtocol;
+  config.rdma.mode = mode;
+  config.rdma.gidIndex = std::stoi(args.at("ib_gid_index"));
+  return config;
+}
 
 void MultiProcessTest::TearDown() {
   // Wait for all ranks to finish the previous test

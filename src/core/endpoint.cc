@@ -18,6 +18,7 @@ Endpoint::Impl::Impl(const EndpointConfig& config, Context::Impl& contextImpl)
     MSCCLPP_CUDATHROW(cudaGetDevice(&(config_.device.id)));
   }
   if (getRdmaTransports().has(config_.transport)) {
+    validateRdmaEndpointConfig(config_);
     rdmaEndpoint_ = contextImpl.getRdmaProvider(config_.transport)->createEndpoint(config_);
   } else if (config_.transport == Transport::Ethernet) {
     // Configuring Ethernet Interfaces
@@ -39,6 +40,7 @@ Endpoint::Impl::Impl(const std::vector<char>& serialization) {
   it = detail::deserialize(it, pidHash_);
   if (getRdmaTransports().has(config_.transport)) {
     it = detail::deserialize(it, config_, rdmaEndpoint_);
+    config_.rdma.protocol = rdmaEndpoint_->protocol();
   } else if (config_.transport == Transport::Ethernet) {
     it = detail::deserialize(it, socketAddress_);
   }

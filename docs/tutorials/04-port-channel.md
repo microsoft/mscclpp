@@ -162,20 +162,19 @@ The `PortChannel` methods would have the following behavior in terms of InfiniBa
 - `poll()`: Non-blocking version of `wait()`, checks the CQ for the signal.
 - `flush()`: Ensures the CQ is drained and all previous operations are completed.
 
-The example code does not pass InfiniBand-specific parameters in the endpoint configuration for simplicity, which can be done like the following example:
+The example uses the default RDMA queue settings. To override them, set `epConfig.rdma` before connecting:
 
 ```cpp
 mscclpp::EndpointConfig epConfig;
 epConfig.transport = mscclpp::Transport::RDMA0;
 epConfig.device = {mscclpp::DeviceType::GPU, 0}; // GPU 0
-// InfiniBand-specific parameters
-epConfig.ib.maxCqSize = 8192;
-epConfig.ib.maxCqPollNum = 4;
+epConfig.rdma.maxCqSize = 8192;
+epConfig.rdma.maxCqPollNum = 4;
 // Create an endpoint and establish a connection
 auto conn = comm.connect(epConfig, remoteRank).get();
 ```
 
-See all available InfiniBand-specific parameters in {cpp:struct}`mscclpp::EndpointConfig::Ib`.
+See the shared RDMA parameters in {cpp:struct}`mscclpp::EndpointConfig::RdmaOptions`.
 
 ## Summary and Next Steps
 

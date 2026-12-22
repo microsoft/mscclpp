@@ -32,8 +32,8 @@ namespace mscclpp {
 
 #if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
 
-GpuNetIoDevice::GpuNetIoDevice(IbCtx& ibCtx) {
-  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_dev_open(ibCtx.getPd(), &dev_));
+GpuNetIoDevice::GpuNetIoDevice(const VerbsDevice& device) {
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_dev_open(device.getPd(), &dev_));
 }
 
 GpuNetIoDevice::~GpuNetIoDevice() {
@@ -82,18 +82,18 @@ struct QpAttrDeleter {
 
 }  // namespace
 
-GpuNetIoDevice& IbCtx::gpuNetIoDevice() {
+GpuNetIoDevice& VerbsDevice::gpuNetIoDevice() {
   if (!gpuNetIoDevice_) gpuNetIoDevice_ = std::make_unique<GpuNetIoDevice>(*this);
   return *gpuNetIoDevice_;
 }
 
-GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
+GpuNetIoQp::GpuNetIoQp(VerbsDevice& device, int gpuId, int port, int gidIndex)
     : gpuId_(gpuId), gidIndex_(gidIndex < 0 ? 0 : gidIndex) {
-  if (!ibCtx.supportsRdmaAtomics()) {
+  if (!device.supportsRdmaAtomics()) {
     THROW(NET, Error, ErrorCode::InvalidUsage, "IB Device mode requires RDMA atomics, which device ",
-          ibCtx.getDevName(), " does not support");
+          device.getDevName(), " does not support");
   }
-  info_ = ibCtx.getPortInfo(port, gidIndex_);
+  info_ = device.getPortInfo(port, gidIndex_);
   port_ = port;
 
   int major = 0;
@@ -103,11 +103,11 @@ GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
   }
 
   CudaDeviceGuard deviceGuard(gpuId_);
-  device_ = &ibCtx.gpuNetIoDevice();
+  device_ = &device.gpuNetIoDevice();
   doca_gpu_verbs_qp_init_attr_hl attr{};
   attr.gpu_dev = device_->gpu(gpuId_);
   attr.net_dev = device_->dev_;
-  attr.ibpd = ibCtx.getPd();
+  attr.ibpd = device.getPd();
   attr.sq_nwqe = 1024;
   attr.nic_handler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_BF;
   attr.mreg_type = DOCA_GPUNETIO_VERBS_MEM_REG_TYPE_DEFAULT;
@@ -127,7 +127,7 @@ GpuNetIoQp::~GpuNetIoQp() {
   }
 }
 
-void GpuNetIoQp::connect(const IbQpInfo& remote) {
+void GpuNetIoQp::connect(const VerbsQpInfo& remote) {
   doca_verbs_ah_attr_t* ah = nullptr;
   MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_ah_attr_create(device_->dev_, &ah));
   std::unique_ptr<doca_verbs_ah_attr_t, AhAttrDeleter> ahGuard(ah);
@@ -195,18 +195,18 @@ void GpuNetIoQp::connect(const IbQpInfo& remote) {
 
 #else  // !defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
 
-GpuNetIoDevice::GpuNetIoDevice(IbCtx&) {}
+GpuNetIoDevice::GpuNetIoDevice(const VerbsDevice&) {}
 
 GpuNetIoDevice::~GpuNetIoDevice() = default;
 
-GpuNetIoQp::GpuNetIoQp(IbCtx&, int, int, int) {
+GpuNetIoQp::GpuNetIoQp(VerbsDevice&, int, int, int) {
   THROW(NET, Error, ErrorCode::InvalidUsage,
         "IB Device mode is unavailable: MSCCL++ was built without GPUNetIO (requires CUDA and InfiniBand)");
 }
 
 GpuNetIoQp::~GpuNetIoQp() = default;
 
-void GpuNetIoQp::connect(const IbQpInfo&) {}
+void GpuNetIoQp::connect(const VerbsQpInfo&) {}
 
 #endif  // !defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
 
@@ -215,15 +215,11 @@ GpuNetIoConnection::GpuNetIoConnection(std::shared_ptr<Context> context, const E
     : BaseConnection(context, localEndpoint),
       transport_(localEndpoint.transport()),
       remoteTransport_(remoteEndpoint.transport()),
-      qp_(getIbEndpoint(*getImpl(localEndpoint).rdmaEndpoint_).gpuNetIoQp()) {
+      qp_(getVerbsEndpoint<Ib>(*getImpl(localEndpoint).rdmaEndpoint_).gpuNetIoQp()) {
   if (!qp_) {
     THROW(CONN, Error, ErrorCode::InvalidUsage, "local endpoint was not created in IB Device mode");
   }
-  const auto& remoteIb = getIbEndpoint(*getImpl(remoteEndpoint).rdmaEndpoint_);
-  if (remoteIb.noAtomic()) {
-    THROW(CONN, Error, ErrorCode::InvalidUsage,
-          "IB Device mode signals with RDMA atomics; the remote endpoint must not use IB HostNoAtomic mode");
-  }
+  const auto& remoteIb = getVerbsEndpoint<Ib>(*getImpl(remoteEndpoint).rdmaEndpoint_);
   qp_->connect(remoteIb.info());
   CudaDeviceGuard deviceGuard(localEndpoint.device().id);
   atomicFetchBuff_ = detail::gpuCallocShared<uint64_t>();
@@ -249,7 +245,7 @@ void GpuNetIoConnection::accumulate(RegisteredMemory, uint64_t, int64_t) {
 void GpuNetIoConnection::flush(int64_t) { THROW(CONN, Error, ErrorCode::InvalidUsage, kGpuNetIoHostOpError); }
 
 DeviceBackendHandle GpuNetIoConnection::getDeviceBackendInfo() const {
-  const auto& fetchMemory = getIbMemory(getImpl(atomicFetchMem_).getTransportInfo(transport_));
+  const auto& fetchMemory = getVerbsMemory(getImpl(atomicFetchMem_).getTransportInfo(transport_));
 
   DeviceBackendHandle handle = {};
   handle.qp = qp_->deviceQp();
@@ -262,11 +258,11 @@ DeviceBackendHandle GpuNetIoConnection::getDeviceBackendInfo() const {
 DeviceMemoryHandle GpuNetIoConnection::getDeviceMemoryInfo(const RegisteredMemory& memory) const {
   const auto& impl = getImpl(memory);
   if (impl.transports.has(transport_)) {
-    const auto& ibMemory = getIbMemory(impl.getTransportInfo(transport_));
+    const auto& ibMemory = getVerbsMemory(impl.getTransportInfo(transport_));
     if (ibMemory.isLocal()) return {ibMemory.info().addr, htobe32(ibMemory.mr()->getLkey())};
   }
   if (impl.transports.has(remoteTransport_)) {
-    const auto& ibMemory = getIbMemory(impl.getTransportInfo(remoteTransport_));
+    const auto& ibMemory = getVerbsMemory(impl.getTransportInfo(remoteTransport_));
     if (!ibMemory.isLocal()) return {ibMemory.info().addr, htobe32(ibMemory.info().rkey)};
   }
   THROW(CONN, Error, ErrorCode::InvalidUsage, "RegisteredMemory does not support this transport");

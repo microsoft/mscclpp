@@ -1,5 +1,5 @@
 # Copyright (c) Microsoft Corporation.
-# Licensed under the MIT license.
+# Licensed under the MIT License.
 
 """MSCCL++ Python API."""
 
@@ -28,7 +28,11 @@ from ._mscclpp import (
     CppConnection as Connection,
     connect_nvls_collective,
     CppEndpointConfig as EndpointConfig,
+    CppEndpointConfigRdma as EndpointConfigRdma,
     CppEndpointConfigIb as EndpointConfigIb,
+    CppEndpointConfigMrc as EndpointConfigMrc,
+    CppRdmaProtocol as RdmaProtocol,
+    CppRdmaMode as RdmaMode,
     CppIbMode as IbMode,
     CppFifo as Fifo,
     CppSemaphore as Semaphore,
@@ -64,7 +68,11 @@ __all__ = [
     "Connection",
     "connect_nvls_collective",
     "EndpointConfig",
+    "EndpointConfigRdma",
     "EndpointConfigIb",
+    "EndpointConfigMrc",
+    "RdmaProtocol",
+    "RdmaMode",
     "IbMode",
     "ErrorCode",
     "Fifo",

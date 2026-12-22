@@ -16,45 +16,6 @@
 #include "mp_unit_tests.hpp"
 #include "utils_internal.hpp"
 
-// Skip the current test if the given IB mode will require GDRCopy on CUDA but it is unavailable.
-// On CUDA, HostNoAtomic requires GDRCopy for BAR1 signal forwarding. When IbMode::Host or
-// IbMode::Default is used and the IB device does not support RDMA atomics, the endpoint falls
-// back to no-atomic mode, which also requires GDRCopy.
-// On ROCm, no-atomic mode uses direct volatile writes and does not need GDRCopy.
-#if defined(MSCCLPP_USE_CUDA)
-inline void requireGdrForIbMode(IbMode mode, mscclpp::Transport ibTransport) {
-  if (mscclpp::gdrEnabled()) return;  // GDRCopy available — nothing to skip.
-  if (mode == IbMode::HostNoAtomic) {
-    SKIP_TEST() << "HostNoAtomic requires GDRCopy on CUDA: " << mscclpp::gdrStatusMessage();
-  }
-  // For Host/Default modes: check whether the IB device lacks RDMA atomics,
-  // which would cause an automatic fallback to no-atomic mode.
-  if (mode == IbMode::Host || mode == IbMode::Default) {
-    std::string devName = mscclpp::getIBDeviceName(ibTransport);
-    mscclpp::IbCtx ibCtx(devName);
-    if (!ibCtx.supportsRdmaAtomics()) {
-      SKIP_TEST() << "IB device " << devName
-                  << " lacks RDMA atomics; Host mode falls back to HostNoAtomic which requires GDRCopy: "
-                  << mscclpp::gdrStatusMessage();
-    }
-  }
-}
-#define REQUIRE_GDR_FOR_IB_MODE(mode) requireGdrForIbMode((mode), ibTransport)
-
-inline void requireGdrForHostNoAtomicCollective(int firstRank, int secondRank) {
-  bool participates = gEnv->rank == firstRank || gEnv->rank == secondRank;
-  int localReady = (!participates || mscclpp::gdrEnabled()) ? 1 : 0;
-  int allReady = 0;
-  MPI_Allreduce(&localReady, &allReady, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-  if (!allReady) {
-    SKIP_TEST() << "HostNoAtomic rejection requires GDRCopy on every participating CUDA rank";
-  }
-}
-#else
-#define REQUIRE_GDR_FOR_IB_MODE(mode)  // No extra requirements on non-CUDA platforms.
-inline void requireGdrForHostNoAtomicCollective(int, int) {}
-#endif
-
 inline void requireCudaIpcRankZeroPeers(int lastPeer) {
   uint64_t localHost = mscclpp::getHostHash();
   std::vector<uint64_t> hosts(gEnv->worldSize);
@@ -82,11 +43,11 @@ inline void requireCudaIpcRankZeroPeers(int lastPeer) {
 #define REQUIRE_CUDA_IPC_AVAILABLE requireCudaIpcRankZeroPeers(/*lastPeer=*/1)
 
 inline void requireIbRdmaAtomics(mscclpp::Transport ibTransport) {
+  if (gEnv->rdmaProtocol != mscclpp::RdmaProtocol::IB) SKIP_TEST() << "Requires the IB protocol";
   int localSupport = 0;
   try {
-    std::string devName = mscclpp::getIBDeviceName(ibTransport);
-    mscclpp::IbCtx ibCtx(devName);
-    localSupport = ibCtx.supportsRdmaAtomics() ? 1 : 0;
+    mscclpp::VerbsDevice device(mscclpp::getIBDeviceName(ibTransport));
+    localSupport = device.supportsRdmaAtomics() ? 1 : 0;
   } catch (...) {
     // Treat an unavailable or unusable local IB device as lacking atomic support. The collective
     // below then makes every rank skip together.
@@ -94,8 +55,18 @@ inline void requireIbRdmaAtomics(mscclpp::Transport ibTransport) {
   int allSupport = 0;
   MPI_Allreduce(&localSupport, &allSupport, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   if (!allSupport) {
-    SKIP_TEST() << "Positive IB accumulate tests require RDMA atomic support on every rank";
+    SKIP_TEST() << "IB requires RDMA atomics on every rank";
   }
+}
+
+inline void requireHostRdma(mscclpp::Transport transport) {
+  if (gEnv->rdmaProtocol == mscclpp::RdmaProtocol::IB) return requireIbRdmaAtomics(transport);
+#if defined(MSCCLPP_DEVICE_CUDA)
+  int localReady = gEnv->rank >= 2 || mscclpp::gdrEnabled();
+  int allReady = 0;
+  MPI_Allreduce(&localReady, &allReady, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (!allReady) SKIP_TEST() << "MRC GPU signaling requires GDRCopy on both CUDA peers";
+#endif
 }
 
 template <typename Func>
@@ -151,9 +122,7 @@ void PortChannelOneToOneTest::setupMeshConnections(std::vector<TestPortChannel>&
       // gate themselves with REQUIRE_CUDA_IPC_AVAILABLE; we always request CudaIpc here when asked.
       cfg.transport = mscclpp::Transport::CudaIpc;
     } else if (useIb) {
-      cfg.transport = ibTransport;
-      cfg.ib.gidIndex = std::stoi(gEnv->args["ib_gid_index"]);
-      cfg.ib.mode = ibMode;
+      cfg = gEnv->rdmaEndpoint(ibTransport, ibMode);
     } else if (useEthernet) {
       cfg.transport = mscclpp::Transport::Ethernet;
     }
@@ -422,7 +391,7 @@ TEST(PortChannelOneToOneTest, PingPong) {
 
 TEST(PortChannelOneToOneTest, PingPongIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testPingPong(PingPongTestParams{
       .useIPC = false, .useIB = true, .useEthernet = false, .waitWithPoll = false, .ibMode = IbMode::Host});
 }
@@ -499,7 +468,7 @@ TEST(PortChannelOneToOneTest, PingPongWithPoll) {
 
 TEST(PortChannelOneToOneTest, PingPongIbHostModeWithPoll) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testPingPong(PingPongTestParams{
       .useIPC = false, .useIB = true, .useEthernet = false, .waitWithPoll = true, .ibMode = IbMode::Host});
 }
@@ -512,16 +481,9 @@ PERF_TEST(PortChannelOneToOneTest, PingPongPerf) {
 
 PERF_TEST(PortChannelOneToOneTest, PingPongPerfIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testPingPongPerf(PingPongTestParams{
       .useIPC = false, .useIB = true, .useEthernet = false, .waitWithPoll = false, .ibMode = IbMode::Host});
-}
-
-PERF_TEST(PortChannelOneToOneTest, PingPongPerfIbHostNoAtomicMode) {
-  REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
-  testPingPongPerf(PingPongTestParams{
-      .useIPC = false, .useIB = true, .useEthernet = false, .waitWithPoll = false, .ibMode = IbMode::HostNoAtomic});
 }
 
 PERF_TEST(PortChannelOneToOneTest, PingPongPerfEthernet) {
@@ -697,7 +659,7 @@ TEST(PortChannelOneToOneTest, PacketPingPong) {
 
 TEST(PortChannelOneToOneTest, PacketPingPongIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testPacketPingPong(true, IbMode::Host);
 }
 
@@ -708,27 +670,8 @@ PERF_TEST(PortChannelOneToOneTest, PacketPingPongPerf) {
 
 PERF_TEST(PortChannelOneToOneTest, PacketPingPongPerfIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testPacketPingPongPerf(true, IbMode::Host);
-}
-
-PERF_TEST(PortChannelOneToOneTest, PacketPingPongPerfIbHostNoAtomicMode) {
-  REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
-  testPacketPingPongPerf(true, IbMode::HostNoAtomic);
-}
-
-TEST(PortChannelOneToOneTest, PingPongIbHostNoAtomicMode) {
-  REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
-  testPingPong(PingPongTestParams{
-      .useIPC = false, .useIB = true, .useEthernet = false, .waitWithPoll = false, .ibMode = IbMode::HostNoAtomic});
-}
-
-TEST(PortChannelOneToOneTest, PacketPingPongIbHostNoAtomicMode) {
-  REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
-  testPacketPingPong(true, IbMode::HostNoAtomic);
 }
 
 // Bandwidth test: bidirectional bulk transfer matching the tutorial pattern.
@@ -803,16 +746,9 @@ PERF_TEST(PortChannelOneToOneTest, Bandwidth) {
 
 PERF_TEST(PortChannelOneToOneTest, BandwidthIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testBandwidth(PingPongTestParams{
       .useIPC = false, .useIB = true, .useEthernet = false, .waitWithPoll = false, .ibMode = IbMode::Host});
-}
-
-PERF_TEST(PortChannelOneToOneTest, BandwidthIbHostNoAtomicMode) {
-  REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
-  testBandwidth(PingPongTestParams{
-      .useIPC = false, .useIB = true, .useEthernet = false, .waitWithPoll = false, .ibMode = IbMode::HostNoAtomic});
 }
 
 // The high-word coefficients do not cancel: correct net = 2*2^32+4 per writer thread. Reconstructing
@@ -933,12 +869,8 @@ void PortChannelOneToOneTest::testAccumulateRejected(mscclpp::Transport transpor
   if (participates) {
     const int peer = 1 - gEnv->rank;
     auto buff = mscclpp::GpuBuffer<int64_t>(1).memory();
-    mscclpp::EndpointConfig cfg;
-    cfg.transport = transport;
-    if (transport != mscclpp::Transport::CudaIpc) {
-      cfg.ib.gidIndex = std::stoi(gEnv->args["ib_gid_index"]);
-      cfg.ib.mode = ibMode;
-    }
+    auto cfg = mscclpp::AllRDMATransports.has(transport) ? gEnv->rdmaEndpoint(transport, ibMode)
+                                                         : mscclpp::EndpointConfig(transport);
     auto connFuture = communicator->connect(cfg, peer);
     auto localMem = communicator->registerMemory(buff.get(), sizeof(int64_t), transport);
     communicator->sendMemory(localMem, peer, tag);
@@ -977,7 +909,6 @@ TEST(PortChannelOneToOneTest, AccumulateCudaIpcRejected) {
 TEST(PortChannelOneToOneTest, AccumulateIb) {
   REQUIRE_IBVERBS;
   requireIbRdmaAtomics(ibTransport);
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
   testAccumulate(false, true, false, IbMode::Host);
 }
 
@@ -1026,10 +957,11 @@ TEST(PortChannelOneToOneTest, AccumulateEthernetRejectsInvalidTargets) {
   }
 }
 
-TEST(PortChannelOneToOneTest, AccumulateIbHostNoAtomicRejected) {
+TEST(PortChannelOneToOneTest, AccumulateMrcRejected) {
   REQUIRE_IBVERBS;
-  requireGdrForHostNoAtomicCollective(/*firstRank=*/0, /*secondRank=*/1);
-  testAccumulateRejected(ibTransport, IbMode::HostNoAtomic, /*tag=*/77, "not supported in IB no-atomic mode",
+  if (gEnv->rdmaProtocol != mscclpp::RdmaProtocol::MRC) SKIP_TEST() << "Requires --rdma_backend=mrc";
+  requireHostRdma(ibTransport);
+  testAccumulateRejected(ibTransport, IbMode::Host, /*tag=*/77, "not supported by native MRC",
                          /*checkHugeOffset=*/true);
 }
 
@@ -1110,10 +1042,7 @@ void PortChannelOneToOneTest::setupMultiQpChannels(int numQps, size_t elemsPerCh
     sendBuffs[q] = mscclpp::GpuBuffer<int>(elemsPerChan).memory();
     localMems[q] = communicator->registerMemory(sendBuffs[q].get(), elemsPerChan * sizeof(int), ibTransport);
 
-    mscclpp::EndpointConfig cfg;
-    cfg.transport = ibTransport;
-    cfg.ib.gidIndex = std::stoi(gEnv->args["ib_gid_index"]);
-    cfg.ib.mode = ibMode;
+    auto cfg = gEnv->rdmaEndpoint(ibTransport, ibMode);
 
     connFutures[q] = communicator->connect(cfg, peer, tagBase + q);
     communicator->sendMemory(localMems[q], peer, tagBase + numQps + q);
@@ -1198,50 +1127,32 @@ void PortChannelOneToOneTest::testMultiQpBandwidth(IbMode ibMode, int numQps, Co
 
 PERF_TEST(PortChannelOneToOneTest, SingleQpBandwidthIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testMultiQpBandwidth(IbMode::Host, /*numQps=*/1);
 }
 
 PERF_TEST(PortChannelOneToOneTest, TwoQpBandwidthIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testMultiQpBandwidth(IbMode::Host, /*numQps=*/2);
 }
 
 PERF_TEST(PortChannelOneToOneTest, MultiQpBandwidthIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testMultiQpBandwidth(IbMode::Host, /*numQps=*/4);
 }
 
 PERF_TEST(PortChannelOneToOneTest, MultiQpBandwidthIbHostModeTwoThreadsPerQp) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testMultiQpBandwidth(IbMode::Host, /*numQps=*/4, Concurrency::Exclusive, /*threadsPerQp=*/2);
 }
 
-PERF_TEST(PortChannelOneToOneTest, SingleQpBandwidthIbHostNoAtomicMode) {
+PERF_TEST(PortChannelOneToOneTest, ThreeQpBandwidthIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
-  testMultiQpBandwidth(IbMode::HostNoAtomic, /*numQps=*/1);
-}
-
-PERF_TEST(PortChannelOneToOneTest, TwoQpBandwidthIbHostNoAtomicMode) {
-  REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
-  testMultiQpBandwidth(IbMode::HostNoAtomic, /*numQps=*/2);
-}
-
-PERF_TEST(PortChannelOneToOneTest, ThreeQpBandwidthIbHostNoAtomicMode) {
-  REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
-  testMultiQpBandwidth(IbMode::HostNoAtomic, /*numQps=*/3);
-}
-
-PERF_TEST(PortChannelOneToOneTest, MultiQpBandwidthIbHostNoAtomicMode) {
-  REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
-  testMultiQpBandwidth(IbMode::HostNoAtomic, /*numQps=*/4);
+  requireHostRdma(ibTransport);
+  testMultiQpBandwidth(IbMode::Host, /*numQps=*/3);
 }
 
 // Multi-QP flush-stress kernel: blockDim.x / numQps threads per QP, each putting an equal slice of the QP's payload
@@ -1326,44 +1237,26 @@ void PortChannelOneToOneTest::testMultiQpFlushStress(IbMode ibMode, int numQps, 
 
 PERF_TEST(PortChannelOneToOneTest, SingleQpFlushStressIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testMultiQpFlushStress(IbMode::Host, /*numQps=*/1);
 }
 
 PERF_TEST(PortChannelOneToOneTest, TwoQpFlushStressIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testMultiQpFlushStress(IbMode::Host, /*numQps=*/2);
 }
 
 PERF_TEST(PortChannelOneToOneTest, MultiQpFlushStressIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testMultiQpFlushStress(IbMode::Host, /*numQps=*/4);
 }
 
 PERF_TEST(PortChannelOneToOneTest, MultiQpFlushStressIbHostModeTwoThreadsPerQp) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testMultiQpFlushStress(IbMode::Host, /*numQps=*/4, Concurrency::Exclusive, /*threadsPerQp=*/2);
-}
-
-PERF_TEST(PortChannelOneToOneTest, SingleQpFlushStressIbHostNoAtomicMode) {
-  REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
-  testMultiQpFlushStress(IbMode::HostNoAtomic, /*numQps=*/1);
-}
-
-PERF_TEST(PortChannelOneToOneTest, TwoQpFlushStressIbHostNoAtomicMode) {
-  REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
-  testMultiQpFlushStress(IbMode::HostNoAtomic, /*numQps=*/2);
-}
-
-PERF_TEST(PortChannelOneToOneTest, MultiQpFlushStressIbHostNoAtomicMode) {
-  REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::HostNoAtomic);
-  testMultiQpFlushStress(IbMode::HostNoAtomic, /*numQps=*/4);
 }
 
 // Same-channel concurrent-flush kernel: N GPU threads on the same PortChannel each call
@@ -1438,7 +1331,7 @@ void PortChannelOneToOneTest::testSameChanConcurrentFlush(IbMode ibMode, Concurr
 
 TEST(PortChannelOneToOneTest, SameChanConcurrentFlushIbHostMode) {
   REQUIRE_IBVERBS;
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
+  requireHostRdma(ibTransport);
   testSameChanConcurrentFlush(IbMode::Host);
 }
 
@@ -1482,9 +1375,7 @@ void PortChannelFanInTest::testFanIn(bool useIPC, bool useIb, bool useEthernet, 
   if (useIPC) {
     cfg.transport = mscclpp::Transport::CudaIpc;
   } else if (useIb) {
-    cfg.transport = ibTransport;
-    cfg.ib.gidIndex = std::stoi(gEnv->args["ib_gid_index"]);
-    cfg.ib.mode = ibMode;
+    cfg = gEnv->rdmaEndpoint(ibTransport, ibMode);
   } else {
     cfg.transport = mscclpp::Transport::Ethernet;
   }
@@ -1581,7 +1472,6 @@ TEST(PortChannelFanInTest, AccumulateCudaIpc) {
 TEST(PortChannelFanInTest, AccumulateIb) {
   REQUIRE_IBVERBS;
   requireIbRdmaAtomics(ibTransport);
-  REQUIRE_GDR_FOR_IB_MODE(IbMode::Host);
   testFanIn(false, true, false, IbMode::Host);
 }
 

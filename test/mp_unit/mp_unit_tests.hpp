@@ -23,18 +23,22 @@
 #define REQUIRE_IBVERBS SKIP_TEST() << "This test requires IBVerbs that the current build does not support."
 #endif
 
+using IbMode = mscclpp::EndpointConfig::RdmaOptions::Mode;
+
 class MultiProcessTestEnv : public ::mscclpp::test::Environment {
  public:
   MultiProcessTestEnv(int argc, const char** argv);
 
   void SetUp();
   void TearDown();
+  mscclpp::EndpointConfig rdmaEndpoint(mscclpp::Transport transport, IbMode mode = IbMode::Default) const;
 
   const int argc;
   const char** argv;
   int rank;
   int worldSize;
   int nRanksPerNode;
+  mscclpp::RdmaProtocol rdmaProtocol = mscclpp::RdmaProtocol::IB;
   std::unordered_map<std::string, std::string> args;
 };
 
@@ -84,17 +88,14 @@ class IbPeerToPeerTest : public IbTestBase {
 
   void stageSendAtomicAdd(uint64_t wrId, uint64_t dstOffset, uint64_t addVal, bool signaled);
 
-  void stageSendWriteWithImm(uint32_t size, uint64_t wrId, uint64_t srcOffset, uint64_t dstOffset, bool signaled,
-                             unsigned int immData);
-
   std::shared_ptr<mscclpp::TcpBootstrap> bootstrap;
-  std::shared_ptr<mscclpp::IbCtx> ibCtx;
+  std::unique_ptr<mscclpp::VerbsDevice> ibDevice;
   std::shared_ptr<mscclpp::IbQp> qp;
-  std::shared_ptr<const mscclpp::IbMr> mr;
+  std::shared_ptr<const mscclpp::VerbsMr> mr;
   size_t bufSize;
 
-  std::array<mscclpp::IbQpInfo, 2> qpInfo;
-  std::array<mscclpp::IbMrInfo, 2> mrInfo;
+  std::array<mscclpp::VerbsQpInfo, 2> qpInfo;
+  std::array<mscclpp::VerbsMrInfo, 2> mrInfo;
 };
 
 class CommunicatorTestBase : public MultiProcessTest {
@@ -140,7 +141,6 @@ class CommunicatorTest : public CommunicatorTestBase {
 template <class T>
 using DeviceHandle = mscclpp::DeviceHandle<T>;
 
-using IbMode = mscclpp::EndpointConfig::Ib::Mode;
 using Concurrency = mscclpp::PortChannelDeviceHandle<>::Concurrency;
 using TestPortChannel = mscclpp::PortChannel;
 
