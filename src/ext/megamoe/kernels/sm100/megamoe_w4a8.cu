@@ -25,7 +25,8 @@ extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_w4_trace_c
 }
 #endif
 
-template <int Hidden, int Intermediate, bool FixedTokenCount = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8>
+template <int Hidden, int Intermediate, bool FixedTokenCount = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8,
+          bool Split = false, bool Waves = false>
 __global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
                              1) void megaMoeW4A8(__grid_constant__ const W4A8Parameters parameters, int nTokens,
                                                  __bfloat16* output, uint32_t* kernelEntrySignal, const void* input,
@@ -39,7 +40,7 @@ __global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
 
   extern __shared__ __align__(1024) char rawSharedStorage[];
   auto& sharedStorage = *reinterpret_cast<typename Parameters::SharedStorage*>(rawSharedStorage);
-  auto params = makeKernelView<Hidden, Intermediate, ActDtype>(parameters);
+  auto params = makeKernelView<Hidden, Intermediate, ActDtype, Split, Waves>(parameters);
   const KernelThreadLocation threadLoc = makeKernelThreadLocation<Parameters::Tiles::ClusterSize>();
 
   // 1. Signal kernel entry and initialize pipelines, TMEM, and dispatch barriers.
@@ -52,11 +53,17 @@ __global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
   initW4A8StaticScaleStage<ActDtype, Types>(sharedStorage);
 
   // 3. Execute warp-specialized roles.
-  dispatchW4A8WarpRole<Types>(threadLoc.warpIdx, [&]<WarpRole Role>() {
+  dispatchW4A8WarpRole<Types>(threadLoc.warpIdx, params.net.nNet != 0, [&]<WarpRole Role>() {
     if constexpr (Role == WarpRole::Dispatch) {
       runDispatchRole<Hidden, Types::DispatchChunk, Types::DispatchStages>(params, sharedStorage, threadLoc.warpIdx,
                                                                            nTokens, input, inputScales, scores);
+    } else if constexpr (Role == WarpRole::NetAgent || Role == WarpRole::NetAgentPosting) {
+      // CTA i < nNet serves the rail peer of remote rack i: an idle warp past the dispatch warps runs its network
+      // agent during the GEMM, which also returns the source's results when its warpgroup can post.
+      if (int(blockIdx.x) < params.net.nNet)
+        netAgent(params.net, blockIdx.x, params.workspace.control->epoch, Role == WarpRole::NetAgentPosting);
     } else if constexpr (Role == WarpRole::OutputOffload) {
+      if constexpr (Split) pushExpertReplica<Schedule>(params, threadLoc.warpIdx, threadLoc.laneIdx);
       runOutputStoreOffloadRole<Schedule>(params, sharedStorage, threadLoc.warpIdx, threadLoc.laneIdx, Hidden, output,
                                           nTokens);
     } else if constexpr (Role == WarpRole::Scheduler) {
@@ -97,6 +104,13 @@ W4A8KernelEntry w4a8KernelEntry(const Config& config, bool capturing) {
                                       registerW4A8Kernel<4096, 5120>(), registerW4A8Kernel<4096, 6656>(),
                                       registerW4A8Kernel<5120, 2688>(), registerW4A8Kernel<8192, 4096>(),
                                       registerW4A8Kernel<9216, 4096>(), registerW4A8Kernel<9216, 4608>()};
+#if MSCCLPP_MEGAMOE_W4_HYBRID
+  if (useSplitExpert(config)) {
+    if (config.maxTokens <= WaveSplitMaxTokens)
+      return megaMoeW4A8<4096, 6656, false, ActivationDtype::Mxfp8, true, true>;
+    return megaMoeW4A8<4096, 6656, false, ActivationDtype::Mxfp8, true>;
+  }
+#endif
   const bool staticFp8 = config.activationDtype == ActivationDtype::Fp8Static;
   for (const auto& kernel : kernels) {
     if (kernel.matches(config))

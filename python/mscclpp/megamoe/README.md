@@ -4,8 +4,8 @@
 # MegaMoE
 
 MegaMoE is an SM100-family routed SwiGLU expert implementation with BF16
-inputs/outputs and CUDA IPC communication. It supports two weight/activation
-precision modes:
+inputs/outputs and CUDA IPC communication within each NVLink fabric. It supports
+two weight/activation precision modes:
 
 - **W4A8** (`weight_dtype="mxfp4"`, default): packed MXFP4 weights with
   dynamically quantized MXFP8 (`activation_dtype="mxfp8"`) or static-scaled FP8
@@ -17,10 +17,10 @@ precision modes:
 
 - NVIDIA SM100-family GPU
 - CUDA toolkit and `nvcc` 13.0 or newer
-- One rank per GPU in the same active NVLink fabric
+- One rank per GPU in the same active NVLink fabric by default (up to 72 ranks)
 
-Build with `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON`. Builds and runtime JIT compilation
-require only CUDA 13.0+.
+Build with `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON`. Single-fabric execution does not require
+InfiniBand. Set `-DMSCCLPP_USE_IB=OFF` to build without it.
 
 ## Weights and configuration
 
@@ -81,6 +81,84 @@ Optional numerical alignment flags on `MegaMoEConfig` (both default to `False`):
   `(254 - code) << 23` inverse scales and FTZ normalization multiplies, and clear
   E2M1 magnitude `0.5` weights at E8M0 scale code `1` (`±2^-127` FP32 subnormals)
   to signed zero during packing.
+
+## Experimental inter-rack execution
+
+Keep `ranks_per_rack=0` (default) for one fabric. It never selects InfiniBand
+automatically. For multiple racks, build with `-DMSCCLPP_MEGAMOE_INTER_RACK=ON`
+and `-DMSCCLPP_USE_IB=ON`. Each rank needs
+[GPUNetIO](../../../docs/guide/gpunetio.md), GPUDirect RDMA and an
+atomic-capable NIC. GPU ordinal *i* uses RDMA device *i* (0–7);
+`MSCCLPP_HCA_DEVICES` controls the device list.
+
+Set `ranks_per_rack` to the number of ranks in each active NVLink fabric.
+Use equal contiguous rank blocks (1–72 ranks each, at most 256 total).
+Construction checks NVML fabric IDs and rejects missing, mixed or repeated
+fabrics. For example, on **two distinct 72-rank fabrics**:
+
+```python
+config = MegaMoEConfig(
+    rank=rank, world_size=144, ranks_per_rack=72, max_tokens=128,
+    hidden=4096, intermediate=6656, num_experts=1152, top_k=8,
+)
+```
+
+Use routed W4A8 with MXFP8 activations, not static FP8, W8A16 or
+`compute_only`. The builtin policy reserves a spare warp after dispatch.
+Custom policies must leave at least one such warp and cannot use output
+offload (including implicit offload with `tile_k >= 256` when the warp
+layout permits it). Leave more than three resident CTAs per remote rack.
+Pass a compatible policy directly to `MegaMoE`, or precompile it with
+`compile_kernel(policy, ranks_per_rack=config.ranks_per_rack)`.
+Network JIT requires the GPUNetIO headers and a matching rack size.
+
+Ranks with equal positions in different racks exchange token rows and
+routes over InfiniBand. Each remote rack returns a weighted BF16 sum per
+token, which adds rounding error compared with single-rack execution.
+With `combine_route_weights=True`, only local-rack routes defer weighting
+to the final combine. The network path uses a separate combine rather than
+`bulk_reduce_combine`. Inspect `moe.ranks_per_rack` for the validated size
+and `moe.workspace_bytes["network"]` for the extra bytes on multiple racks.
+
+Set these environment variables consistently before construction:
+
+| Variable | Default | Meaning |
+| --- | ---: | --- |
+| `MSCCLPP_MEGAMOE_NET_QPS` | 4 | Queue pairs per remote rack (1–8) |
+| `MSCCLPP_MEGAMOE_NET_CHUNK_TOKENS` | 64 | Maximum tokens per transfer (1–1048576) |
+| `MSCCLPP_MEGAMOE_NET_LOCAL_LEAD` | 50 | Local experts scheduled first (0–100%) |
+| `MSCCLPP_MEGAMOE_NET_MAX_MERGED_TILES` | 3 | Greedy merge limit in tiles (0–1048576) |
+
+## Split busy experts on one fabric
+
+For skewed routing, set `hybrid=True` in a W4A8 policy or its profile entry. This lets less busy
+ranks process some rows of a busy expert. The decision depends on the current routes, including
+during graph replay. It does not change the input tensors or the packed weight format.
+
+Use 32 ranks, four experts per rank, top-8, hidden size 4096, intermediate size 6656 and MXFP8
+activations. Leave `compute_only` and `combine_route_weights` off. Splitting is available at
+`max_tokens` 80, 160, 320, 640 and 1280. Other single-fabric workloads, including capacity 40,
+use the ordinary kernel. Eligible contexts reserve about 83 MiB per rank for expert copies,
+plus space for an extra set of token tiles. Inter-rack execution rejects hybrid policies.
+
+Pass a policy like this as `kernel=` on every rank:
+
+```python
+from mscclpp.megamoe.jit import W4A8KernelConfig
+
+policy = W4A8KernelConfig(
+    hybrid=True, tile_n=192, load_stages=6, balanced_token_tiles=True,
+    offload_output_store=True,
+)
+```
+
+Use static scheduling, variable token counts, two CTAs, two loaders and K128. Keep the default
+warp counts and leave `expert_major_tasks` and `bulk_reduce_combine` off. For N256, use
+`tile_n=256`, `load_stages=5`, `dispatch_chunk=2048` and `dispatch_stages=2`.
+
+In a level-1 diagnostic trace, the first warp of CTA 0 reports `HelperRows` on the `Routing`
+event for split-capable launches. It gives borrowed rows over total rows assigned to this rank.
+Use an untraced build for timing.
 
 ## Load an existing JSON profile
 
@@ -149,9 +227,10 @@ Set `dynamic_scheduling=True` in `W4A8KernelConfig` or `W8A16KernelConfig` to
 let each cluster claim routed GEMM tasks from a GPU-local counter. A dedicated
 warp resolves each task once and shares its 16-byte descriptor with the
 consumer warps through a two-slot queue. The default is static grid-stride
-scheduling. With either scheduler, routed W4A8 and W8A16 interleave FC1 and
-FC2 tasks for sufficiently large batches with at least four dispatch warps.
-Smaller batches and local/shared experts keep sequential task ordering.
+scheduling. With either scheduler, single-fabric routed W4A8 interleaves FC1
+and FC2 tasks for sufficiently large batches with at least four dispatch warps.
+W8A16, smaller single-fabric batches and local/shared experts keep sequential
+task ordering.
 
 JIT environment variables:
 
@@ -196,9 +275,10 @@ torchrun --standalone --nproc-per-node=4 -m mscclpp_benchmark.moe_bench \
 ```
 
 With `--moe-profile profiles.json` alone, a missing file or unmatched workload
-is an error. Add `--autotune --moe-profile-out profiles.json` to search on a
-miss and save the result for the next run. Omit both `--moe-profile` and
-`--autotune` to benchmark the built-in kernel.
+is an error. On one fabric, add `--autotune --moe-profile-out profiles.json`
+to search on a miss and save the result for the next run. For inter-rack
+execution, supply a compatible profile or use the built-in kernel. Omit
+both `--moe-profile` and `--autotune` to benchmark the built-in kernel.
 
 Use `--routing` (`balanced`, `zipf`, `zipf_skewed`, `hot_experts`, or
 `lognormal` with `--lognormal-sigma`

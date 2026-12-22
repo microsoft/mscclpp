@@ -17,6 +17,7 @@
 #include "hal/primitives.cuh"
 #include "hal/tcgen05.cuh"
 #include "megamoe_kernel.hpp"
+#include "megamoe_net.cuh"
 #include "megamoe_trace.cuh"
 
 namespace mscclpp::megamoe {
@@ -59,16 +60,79 @@ struct KernelLaunchConfig<WeightDtype::Mxfp8, Local> {
 
 constexpr uint64_t BulkReduceRingDepth = 2;
 
+// With an inter-rack path, the first idle warp past the dispatch warps runs the network agent (megamoe_net.cuh).
+constexpr int W4NetAgentWarp = W4A8WarpSchedule::DispatchEnd;
+constexpr bool W4NetAgent = NetCompiled && W4NetAgentWarp < W4NumWarps;
+// When the idle warps past the dispatch warps form whole warpgroups that can keep W4NetAgentRegisters, enough for
+// GPUNetIO posting, the agent also returns results during the GEMM; otherwise its CTA returns them afterwards.
+constexpr int W4NetAgentRegisters = KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
+constexpr bool W4NetAgentPosts =
+    W4NetAgent && !W4OffloadOutputStore && W4NetAgentWarp % 4 == 0 &&
+    W4EpilogueWarps * 32 * W4EpilogueRegisters + 128 * W4TransferRegisters +
+            W4DispatchWarps * 32 * MinTransferRegisters + (W4NumWarps - W4NetAgentWarp) * 32 * W4NetAgentRegisters <=
+        KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads * KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
+
+template <class Schedule, int LocalMode, class KernelParams>
+constexpr bool UseOutputOffload =
+    (LocalMode == 0) && KernelParams::WeightMxfp4 &&
+    (KernelParams::Tiles::K >= 256 || KernelParams::Collective::OffloadOutputStore) &&
+    (KernelParams::Collective::DispatchWarps >= 4) && (KernelParams::Collective::EpilogueTokens == 32) &&
+    ((Schedule::EpilogueEnd - Schedule::EpilogueBegin) == 4) && ((Schedule::NumWarps - Schedule::DispatchEnd) >= 4);
+
 struct Control {
   uint64_t epoch;
   int numTokenTiles;
   uint32_t residentGridSyncState;
   int slotDirtyTokens[BulkReduceRingDepth];
   uint32_t nextTask;
+  int netFirstTileIdx;
+  int netEndTileIdx;
+  int donateExpert;
+  static constexpr int MaxHelpers = 6;
+  unsigned helperStart[MaxHelpers];  // suffix row << 5 | rank; unused entries are zero
+  int copyWarpsDone[2];
+  unsigned helperMask;
+  unsigned fullMask;
+  uint64_t shadowEpoch;
 };
+
+// The peer replica and donor's private shadow have identical packed layouts,
+// including the scale bytes consumed directly by W4ScaleLayout.
+struct alignas(128) SplitWeights {
+  static constexpr int Plane = 4096 * 6656;
+  uint8_t fc1[Plane];
+  uint8_t fc1Scale[Plane / 16];
+  uint8_t fc2[Plane / 2];
+  uint8_t fc2Scale[Plane / 32];
+};
+
+struct alignas(256) SplitInbox {
+  static constexpr int MaxRows = 8192;
+  uint32_t loads[32];
+  uint64_t ready[2];
+  alignas(128) uint32_t routes[MaxRows];
+  SplitWeights weights;
+};
+
+// With an inter-rack path, each local expert's rows form two segments: rows of sources in the local rack, then rows of
+// network sources. Segment s holds local expert s % nLocalExperts (megamoe_net.hpp).
+__host__ __device__ constexpr int routeSegments(int nLocalExperts, bool net) {
+  return net ? 2 * nLocalExperts : nLocalExperts;
+}
+
+// Route segment at layout position `position`: tiles and dispatch take the local-rack segments of the first
+// `leadExperts` experts, then every network segment, then the remaining local-rack segments. The lead covers the
+// arrival of the network rows, after which the network rows go through FC1 and FC2 first, so their rack partial sums
+// leave while the local-rack rows run (SequentialTaskSchedulePolicy). `netExperts` is 0 without a network path.
+__host__ __device__ constexpr int routeSegmentAt(int position, int leadExperts, int netExperts) {
+  if (!netExperts || position < leadExperts) return position;
+  if (position < leadExperts + netExperts) return netExperts + position - leadExperts;
+  return position - netExperts;
+}
 
 // Routing exchanges a rank's routes in chunks of one route per kernel thread; even an empty batch has one chunk.
 constexpr int RouteChunk = KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads;
+static_assert(RouteChunk >= NetMinRouteChunk && RouteChunk <= NetMaxRouteChunk);
 
 __host__ __device__ constexpr int numRouteChunks(int routes) {
   return routes > RouteChunk ? routes / RouteChunk + (routes % RouteChunk != 0) : 1;
@@ -231,6 +295,7 @@ struct Workspace {
   uint8_t* hiddenActivations;
   uint8_t* hiddenScales;
   int numPoolRows;
+  SplitWeights* shadow;
 };
 
 template <class Tiles>
@@ -376,8 +441,11 @@ struct alignas(1024) KernelSharedStorage<WeightDtype::Mxfp8, Types> {
   std::conditional_t<Types::LocalExpert, EmptyStorage, DispatchStorage<Types>> dispatch;
 };
 
-template <class Types, bool Borrowed = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8>
+template <class Types, bool Borrowed = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8, bool Split = false,
+          bool Waves = false>
 struct KernelParameters {
+  static constexpr bool SplitExpert = Split;
+  static constexpr bool WaveSplit = Waves;
   template <class T>
   using Resource = std::conditional_t<Borrowed, const T&, T>;
   using Collective = Types;
@@ -388,6 +456,9 @@ struct KernelParameters {
   static constexpr bool WeightMxfp4 = Types::WeightMxfp4;
   static constexpr bool LocalExpert = Types::LocalExpert;
   static constexpr ActivationDtype Activation = ActDtype;
+  // Virtual expert 4 participates in dispatch and both task streams, never in route ownership.
+  MSCCLPP_DEVICE_INLINE int executionExperts() const { return Split ? 5 : config.numExperts / config.worldSize; }
+
   Config config;
   Resource<SymmetricLayout> symmetric;
   Resource<Workspace> workspace;
@@ -398,6 +469,7 @@ struct KernelParameters {
   Resource<hal::TaskDivmod> stepTaskDivisor;
   Resource<typename Types::Mainloop::Params> fc1;
   Resource<typename Types::Mainloop::Params> fc2;
+  Resource<NetDevice> net;
 };
 
 struct KernelThreadLocation {
@@ -420,12 +492,13 @@ MSCCLPP_DEVICE_INLINE void signalKernelEntry(uint32_t* kernelEntrySignal) {
   }
 }
 
-template <int Hidden, int Intermediate, ActivationDtype ActDtype = ActivationDtype::Bf16, class KernelParams>
+template <int Hidden, int Intermediate, ActivationDtype ActDtype = ActivationDtype::Bf16, bool Split = false,
+          bool Waves = false, class KernelParams>
 MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
   Config configuration = parameters.config;
   configuration.hidden = Hidden;
   configuration.intermediate = Intermediate;
-  using View = KernelParameters<typename KernelParams::Collective, true, ActDtype>;
+  using View = KernelParameters<typename KernelParams::Collective, true, ActDtype, Split, Waves>;
   return View{configuration,
               parameters.symmetric,
               parameters.workspace,
@@ -435,13 +508,23 @@ MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
               parameters.fc2TaskDivisor,
               parameters.stepTaskDivisor,
               parameters.fc1,
-              parameters.fc2};
+              parameters.fc2,
+              parameters.net};
 }
 
 // Routing scratch words ahead of the cached routes: four per-expert arrays, two per-rank arrays, a batch of
 // RouteSegmentBatch segment bounds and bases, and three CTA words, rounded up to an even count so the 8-byte cached
 // routes stay aligned.
 constexpr int RouteSegmentBatch = WARP_SIZE;
+
+MSCCLPP_DEVICE_INLINE int warpInclusivePrefixSum(int value, int laneIdx) {
+#pragma unroll
+  for (int distance = 1; distance < WARP_SIZE; distance *= 2) {
+    const int other = __shfl_up_sync(0xffffffff, value, distance);
+    if (laneIdx >= distance) value += other;
+  }
+  return value;
+}
 
 __host__ __device__ constexpr size_t numRoutingScratchHeaderInts(int localExperts, int worldSize) {
   return (4 * size_t(localExperts) + 2 * size_t(worldSize) + 2 * RouteSegmentBatch + 3 + 1) / 2 * 2;
@@ -469,6 +552,12 @@ __host__ __device__ constexpr bool useBulkReduceCombine(const Config& c) {
          c.weightDtype == WeightDtype::Mxfp4 && c.activationDtype == ActivationDtype::Mxfp8;
 }
 
+// The inter-rack path adds the rack partial sums in the standalone combine, so it never uses the bulk-reduce combine.
+template <class KernelParams>
+__host__ __device__ constexpr bool useBulkReduceCombine(const KernelParams& params) {
+  return !params.net.nNet && useBulkReduceCombine(params.config);
+}
+
 // Synchronizes the resident grid and waits until all peer ranks have completed their partial-output stores for this
 // epoch. Returns false for follower CTAs without downstream work so they can exit early after the grid barrier.
 template <class KernelParams>
@@ -481,7 +570,8 @@ MSCCLPP_DEVICE_INLINE bool syncPeerPartialOutputs(const KernelParams& params, bo
   }
   const uint64_t epoch = params.workspace.control->epoch;
   if (blockIdx.x == 0) {
-    if (threadIdx.x < params.config.worldSize && threadIdx.x != params.config.rank) {
+    // Network peers return their results over the rail instead (megamoe_net.hpp).
+    if (threadIdx.x < params.config.worldSize && threadIdx.x != params.config.rank && !params.net.isNet(threadIdx.x)) {
       signalAndWait(params, threadIdx.x);
     }
     __syncthreads();

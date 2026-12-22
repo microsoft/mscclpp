@@ -112,6 +112,13 @@ def test_registry_cli_defaults_and_comm_blocks():
         gpus_per_node=8,
     )
     assert mm_alias.moe_profile == "p.json" and mm_alias.moe_profile_out == "o.json"
+    assert mm.ranks_per_rack == 0
+    rails = config_from_args(
+        p.parse_args("--backend megamoe --ranks-per-rack 72 --moe-profile p.json".split()),
+        world_size=144,
+        gpus_per_node=4,
+    )
+    assert rails.ranks_per_rack == 72 and rails.moe_profile == "p.json"
 
 
 def test_config_validation_errors():
@@ -189,6 +196,10 @@ def test_config_validation_errors():
             "finite positive",
         ),
         ({"backend": "megamoe", "bootstrap_retries": 0}, "bootstrap_retries"),
+        ({"backend": "megamoe", "world_size": 8, "gpus_per_node": 4, "ranks_per_rack": 3}, "ranks_per_rack"),
+        ({"backend": "megamoe", "ranks_per_rack": 73}, "ranks_per_rack"),
+        ({"backend": "megamoe", "world_size": 8, "ranks_per_rack": 4, "autotune": True}, "--autotune"),
+        ({"ranks_per_rack": 1}, "--backend megamoe"),
         ({"backend": "unfused", "trace_out": "trace.json.gz"}, "--backend megamoe"),
         ({"backend": "unfused", "autotune": True, "moe_profile_out": "out.json"}, "--backend megamoe"),
         ({"backend": "megamoe", "autotune": False, "moe_profile_out": "out.json"}, "requires --autotune"),
@@ -681,7 +692,9 @@ def test_megamoe_w8a16_autotune_candidates_and_search():
         MoEKernelProfileMismatchError=_W8Mismatch,
     )
     layer = MegaMoELayer(_cfg(backend="megamoe", weight_dtype="mxfp8", activation_dtype="bf16", autotune=True), 0, None)
-    layer.mm_config = SimpleNamespace(is_w8a16=True, combine_route_weights=False, world_size=4, num_experts=32, top_k=7)
+    layer.mm_config = SimpleNamespace(
+        is_w8a16=True, combine_route_weights=False, world_size=4, num_experts=32, top_k=7, inter_rack=False
+    )
     assert layer._resolve_kernel(mm_w8_miss, "NVIDIA GB200") == (None, "needs_autotune")
 
     w8_hit_cfg = _StubW8Config(tile_n=192, load_stages=4, transform_stages=2)
@@ -719,7 +732,7 @@ def test_ragged_graph_cannot_reuse_fixed_token_profile():
         MoEKernelProfileMismatchError=ValueError,
     )
     layer = MegaMoELayer(cfg, 0, None)
-    layer.mm_config = SimpleNamespace(is_w8a16=True, combine_route_weights=False, world_size=32)
+    layer.mm_config = SimpleNamespace(is_w8a16=True, combine_route_weights=False, world_size=32, inter_rack=False)
     with pytest.raises(RuntimeError, match="equal input row counts"):
         layer._resolve_kernel(mm, "NVIDIA GB200")
     layer.config = replace(cfg, autotune=True)

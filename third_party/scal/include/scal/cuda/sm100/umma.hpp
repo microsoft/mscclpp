@@ -88,8 +88,7 @@ __host__ __device__ __forceinline__ constexpr uint32_t desc_idesc_nvf4(uint32_t 
          ((tmem_sfb >> 26) & 0x00000030u);
 }
 static_assert(desc_idesc_nvf4(1u, 128u, 0u, 0u) == 0x08200480u, "desc_idesc_nvf4 1-CTA bitfield mismatch");
-static_assert(desc_idesc_nvf4(2u, 128u, 2u << 30, 2u << 30) == 0x502004a0u,
-              "desc_idesc_nvf4 2-CTA sf_id bitfield mismatch");
+static_assert(desc_idesc_nvf4(2u, 128u, 0u, 0u) == 0x10200480u, "desc_idesc_nvf4 2-CTA block16 bitfield mismatch");
 
 // Operand format codes for kind::f8f6f4 idesc (bits [7:9] for A, [10:12] for B).
 inline constexpr uint32_t kUmmaFmtE4m3 = 0u;
@@ -143,7 +142,8 @@ __device__ __forceinline__ void utccp_cp_32x128b(uint32_t tmem_addr, uint64_t sm
   SCAL_EXPECT((tmem_addr >> 16) < 128u && (tmem_addr & 0xffffu) <= 508u);
   SCAL_EXPECT(smem_desc != 0ull);
   if constexpr (CtaGroup == 2) {
-    SCAL_EXPECT((cluster_rank() & 1u) == 0u);
+    SCAL_EXPECT((cluster_rank() & 1u) == 0u &&
+                (::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
   }
   SCAL_PERTURB_POINT();
   if constexpr (CtaGroup == 1) {
@@ -162,7 +162,8 @@ __device__ __forceinline__ void utccp_cp_128x128b(uint32_t tmem_addr, uint64_t s
   SCAL_EXPECT((tmem_addr >> 16) < 128u && (tmem_addr & 0xffffu) <= 508u);
   SCAL_EXPECT(smem_desc != 0ull);
   if constexpr (CtaGroup == 2) {
-    SCAL_EXPECT((cluster_rank() & 1u) == 0u);
+    SCAL_EXPECT((cluster_rank() & 1u) == 0u &&
+                (::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
   }
   SCAL_PERTURB_POINT();
   if constexpr (CtaGroup == 1) {
@@ -183,7 +184,8 @@ __device__ __forceinline__ void umma_mma_sp_bf16(uint32_t tmem_d, uint64_t desc_
   SCAL_EXPECT(desc_a != 0ull && desc_b != 0ull);
   SCAL_EXPECT(idesc != 0u);
   if constexpr (CtaGroup == 2) {
-    SCAL_EXPECT((cluster_rank() & 1u) == 0u);
+    SCAL_EXPECT((cluster_rank() & 1u) == 0u &&
+                (::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
   }
   SCAL_PERTURB_POINT();
   const uint32_t zero = 0u;
@@ -220,7 +222,8 @@ __device__ __forceinline__ void umma_mma_mxfp4_mxfp8(uint32_t tmem_d, uint64_t d
   SCAL_EXPECT(((tmem_sfa >> 16) & 0x3fffu) < 128u && (tmem_sfa & 0xffffu) < 512u &&
               ((tmem_sfb >> 16) & 0x3fffu) < 128u && (tmem_sfb & 0xffffu) < 512u);
   if constexpr (CtaGroup == 2) {
-    SCAL_EXPECT((cluster_rank() & 1u) == 0u);
+    SCAL_EXPECT((cluster_rank() & 1u) == 0u &&
+                (::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
   }
   SCAL_PERTURB_POINT();
   if constexpr (CtaGroup == 1) {
@@ -255,8 +258,11 @@ __device__ __forceinline__ void umma_mma_mxf4(uint32_t tmem_d, uint64_t desc_a, 
   SCAL_EXPECT(idesc != 0u);
   SCAL_EXPECT(((tmem_sfa >> 16) & 0x3fffu) < 128u && (tmem_sfa & 0xffffu) < 512u &&
               ((tmem_sfb >> 16) & 0x3fffu) < 128u && (tmem_sfb & 0xffffu) < 512u);
+  SCAL_EXPECT((((idesc >> 29u) & 3u) == 0u || ((idesc >> 29u) & 3u) == 2u) &&
+              (((idesc >> 4u) & 3u) == 0u || ((idesc >> 4u) & 3u) == 2u));
   if constexpr (CtaGroup == 2) {
-    SCAL_EXPECT((cluster_rank() & 1u) == 0u);
+    SCAL_EXPECT((cluster_rank() & 1u) == 0u &&
+                (::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
   }
   SCAL_PERTURB_POINT();
   if constexpr (CtaGroup == 1) {
@@ -291,8 +297,10 @@ __device__ __forceinline__ void umma_mma_nvf4(uint32_t tmem_d, uint64_t desc_a, 
   SCAL_EXPECT(idesc != 0u);
   SCAL_EXPECT(((tmem_sfa >> 16) & 0x3fffu) < 128u && (tmem_sfa & 0xffffu) < 512u &&
               ((tmem_sfb >> 16) & 0x3fffu) < 128u && (tmem_sfb & 0xffffu) < 512u);
+  SCAL_EXPECT(((idesc >> 29u) & 3u) == 0u && ((idesc >> 4u) & 3u) == 0u);
   if constexpr (CtaGroup == 2) {
-    SCAL_EXPECT((cluster_rank() & 1u) == 0u);
+    SCAL_EXPECT((cluster_rank() & 1u) == 0u &&
+                (::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
   }
   SCAL_PERTURB_POINT();
   if constexpr (CtaGroup == 1) {
@@ -326,7 +334,8 @@ __device__ __forceinline__ void umma_mma_f8f6f4_ss(uint32_t tmem_d, uint64_t des
   SCAL_EXPECT(desc_a != 0ull && desc_b != 0ull);
   SCAL_EXPECT(idesc != 0u);
   if constexpr (CtaGroup == 2) {
-    SCAL_EXPECT((cluster_rank() & 1u) == 0u);
+    SCAL_EXPECT((cluster_rank() & 1u) == 0u &&
+                (::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
   }
   SCAL_PERTURB_POINT();
   const uint32_t zero = 0u;
@@ -361,7 +370,8 @@ __device__ __forceinline__ void umma_mma_f8f6f4_ts(uint32_t tmem_d, uint32_t tme
   SCAL_EXPECT(desc_b != 0ull);
   SCAL_EXPECT(idesc != 0u);
   if constexpr (CtaGroup == 2) {
-    SCAL_EXPECT((cluster_rank() & 1u) == 0u);
+    SCAL_EXPECT((cluster_rank() & 1u) == 0u &&
+                (::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
   }
   SCAL_PERTURB_POINT();
   if constexpr (CtaGroup == 1) {
@@ -395,7 +405,8 @@ __device__ __forceinline__ void umma_mma_bf16_ts(uint32_t tmem_d, uint32_t tmem_
   SCAL_EXPECT(desc_b != 0ull);
   SCAL_EXPECT(idesc != 0u);
   if constexpr (CtaGroup == 2) {
-    SCAL_EXPECT((cluster_rank() & 1u) == 0u);
+    SCAL_EXPECT((cluster_rank() & 1u) == 0u &&
+                (::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
   }
   SCAL_PERTURB_POINT();
   const uint32_t zero = 0u;
@@ -430,7 +441,8 @@ __device__ __forceinline__ void umma_mma_bf16_ss(uint32_t tmem_d, uint64_t desc_
   SCAL_EXPECT(desc_a != 0ull && desc_b != 0ull);
   SCAL_EXPECT(idesc != 0u);
   if constexpr (CtaGroup == 2) {
-    SCAL_EXPECT((cluster_rank() & 1u) == 0u);
+    SCAL_EXPECT((cluster_rank() & 1u) == 0u &&
+                (::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
   }
   SCAL_PERTURB_POINT();
   if constexpr (CtaGroup == 1) {
@@ -462,7 +474,8 @@ __device__ __forceinline__ void umma_commit(uint32_t mbar_smem_addr, uint16_t ct
   SCAL_EXPECT_SINGLE_LANE();
   SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
   if constexpr (CtaGroup == 2) {
-    SCAL_EXPECT((cluster_rank() & 1u) == 0u);
+    SCAL_EXPECT((cluster_rank() & 1u) == 0u &&
+                (::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
   }
   SCAL_PERTURB_POINT();
   if constexpr (CtaGroup == 1 && !Mcast) {
@@ -471,7 +484,7 @@ __device__ __forceinline__ void umma_commit(uint32_t mbar_smem_addr, uint16_t ct
     asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(mbar_smem_addr)
                  : "memory");
   } else if constexpr (CtaGroup == 1 && Mcast) {
-    SCAL_EXPECT(cta_mask != 0u);
+    SCAL_EXPECT(::scal::detail::mcast_mask_valid(cta_mask));
     asm volatile(
         "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%0], %1;" ::"r"(
             mbar_smem_addr),
@@ -483,7 +496,7 @@ __device__ __forceinline__ void umma_commit(uint32_t mbar_smem_addr, uint16_t ct
     asm volatile("tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(mbar_smem_addr)
                  : "memory");
   } else {
-    SCAL_EXPECT(cta_mask != 0u);
+    SCAL_EXPECT(::scal::detail::mcast_mask_valid(cta_mask));
     asm volatile(
         "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%0], %1;" ::"r"(
             mbar_smem_addr),

@@ -27,6 +27,7 @@ using cuda::mbar_arrive_cta;
 using cuda::mbar_arrive_noinc_cta;
 using cuda::mbar_init_cta;
 using cuda::mbar_inval_cta;
+using cuda::warp_sync;
 
 // Elect one active lane in a warp (elect.sync is not .aligned in PTX ISA 9.5).
 __device__ __forceinline__ bool warp_elect() {
@@ -114,16 +115,60 @@ __device__ __forceinline__ void fence_async_smem_cluster() {
   asm volatile("fence.proxy.async.shared::cluster;" ::: "memory");
 }
 
+// Uni-directional async::generic proxy fences at cluster scope (PTX ISA 9.5 §9.7.15.4).
+__device__ __forceinline__ void fence_async_acquire_cluster() {
+  SCAL_PERTURB_POINT();
+  asm volatile("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;" ::: "memory");
+}
+
+__device__ __forceinline__ void fence_async_release_cluster() {
+  SCAL_PERTURB_POINT();
+  asm volatile("fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;" ::: "memory");
+}
+
 // Order generic global writes before async proxy global reads (TMA load).
 __device__ __forceinline__ void fence_async_global() { asm volatile("fence.proxy.async.global;" ::: "memory"); }
 
-// Publish generic tensormap writes to the tensormap proxy at system scope.
+// Publish generic tensormap writes to the tensormap proxy (.cta / .cluster / .gpu / .sys scope).
+__device__ __forceinline__ void fence_tmap_release_cta() {
+  SCAL_PERTURB_POINT();
+  asm volatile("fence.proxy.tensormap::generic.release.cta;" ::: "memory");
+}
+
+__device__ __forceinline__ void fence_tmap_release_cluster() {
+  SCAL_PERTURB_POINT();
+  asm volatile("fence.proxy.tensormap::generic.release.cluster;" ::: "memory");
+}
+
+__device__ __forceinline__ void fence_tmap_release_gpu() {
+  SCAL_PERTURB_POINT();
+  asm volatile("fence.proxy.tensormap::generic.release.gpu;" ::: "memory");
+}
+
 __device__ __forceinline__ void fence_tmap_release_sys() {
   SCAL_PERTURB_POINT();
   asm volatile("fence.proxy.tensormap::generic.release.sys;" ::: "memory");
 }
 
-// Acquire published 128-byte tensormap descriptor into the tensormap proxy at system scope.
+// Acquire published 128-byte tensormap descriptor into the tensormap proxy (.cta / .cluster / .gpu / .sys scope).
+__device__ __forceinline__ void fence_tmap_acquire_cta(const void* tmap_ptr) {
+  SCAL_EXPECT_PTR_ALIGNED(tmap_ptr, 64u);
+  SCAL_PERTURB_POINT();
+  asm volatile("fence.proxy.tensormap::generic.acquire.cta [%0], 128;" ::"l"(tmap_ptr) : "memory");
+}
+
+__device__ __forceinline__ void fence_tmap_acquire_cluster(const void* tmap_ptr) {
+  SCAL_EXPECT_PTR_ALIGNED(tmap_ptr, 64u);
+  SCAL_PERTURB_POINT();
+  asm volatile("fence.proxy.tensormap::generic.acquire.cluster [%0], 128;" ::"l"(tmap_ptr) : "memory");
+}
+
+__device__ __forceinline__ void fence_tmap_acquire_gpu(const void* tmap_ptr) {
+  SCAL_EXPECT_PTR_ALIGNED(tmap_ptr, 64u);
+  SCAL_PERTURB_POINT();
+  asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" ::"l"(tmap_ptr) : "memory");
+}
+
 __device__ __forceinline__ void fence_tmap_acquire_sys(const void* tmap_ptr) {
   SCAL_EXPECT_PTR_ALIGNED(tmap_ptr, 64u);
   SCAL_PERTURB_POINT();
@@ -148,16 +193,16 @@ __device__ __forceinline__ void mbar_arrive_tx_cta(uint32_t mbar_smem_addr, uint
                : "memory");
 }
 
-// Release to the target CTA's mbarrier with cluster scope.
-__device__ __forceinline__ void mbar_arrive_release_cluster(uint32_t mbar_smem_addr, uint32_t target_cta_rank) {
+// Remote-CTA cluster arrival on a peer CTA's mbarrier via mapa.shared::cluster.
+__device__ __forceinline__ void mbar_arrive_peer(uint32_t mbar_smem_addr, uint32_t target_cta_rank) {
   SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
-  SCAL_EXPECT(target_cta_rank < 16u);
+  SCAL_EXPECT(target_cta_rank < ::scal::detail::cluster_size());
   SCAL_PERTURB_POINT();
   asm volatile(
       "{\n\t"
       ".reg .b32 rem_addr;\n\t"
       "mapa.shared::cluster.u32 rem_addr, %0, %1;\n\t"
-      "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [rem_addr];\n\t"
+      "mbarrier.arrive.shared::cluster.b64 _, [rem_addr];\n\t"
       "}" ::"r"(mbar_smem_addr),
       "r"(target_cta_rank)
       : "memory");
@@ -166,7 +211,8 @@ __device__ __forceinline__ void mbar_arrive_release_cluster(uint32_t mbar_smem_a
 // Predicated remote-CTA expect-tx arrival via mapa.shared::cluster.
 __device__ __forceinline__ void mbar_arrive_tx_peer(uint32_t mbar_smem_addr, uint32_t target_cta_rank,
                                                     uint32_t tx_bytes, uint32_t pred) {
-  SCAL_EXPECT(pred == 0u || ((mbar_smem_addr & 7u) == 0u && target_cta_rank < 16u && tx_bytes <= 0xfffffu));
+  SCAL_EXPECT(pred == 0u || ((mbar_smem_addr & 7u) == 0u && target_cta_rank < ::scal::detail::cluster_size() &&
+                             tx_bytes <= 0xfffffu));
   if (pred != 0u) {
     SCAL_PERTURB_POINT();
   }
@@ -191,23 +237,6 @@ __device__ __forceinline__ bool mbar_try_wait_parity_cta(uint32_t mbar_smem_addr
       "{\n\t"
       ".reg .pred p;\n\t"
       "mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n\t"
-      "selp.b32 %0, 1, 0, p;\n\t"
-      "}"
-      : "=r"(ready)
-      : "r"(mbar_smem_addr), "r"(phase)
-      : "memory");
-  return ready != 0u;
-}
-
-// Non-blocking parity try-wait with relaxed cluster scope (for pipelines ordered via tcgen05 fences).
-__device__ __forceinline__ bool mbar_try_wait_parity_relaxed_cluster(uint32_t mbar_smem_addr, uint32_t phase) {
-  SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
-  SCAL_EXPECT((phase & ~1u) == 0u);
-  uint32_t ready;
-  asm volatile(
-      "{\n\t"
-      ".reg .pred p;\n\t"
-      "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 p, [%1], %2;\n\t"
       "selp.b32 %0, 1, 0, p;\n\t"
       "}"
       : "=r"(ready)
@@ -252,33 +281,55 @@ __device__ __forceinline__ void mbar_wait_parity_cta(uint32_t mbar_smem_addr, ui
       : "memory");
 }
 
-// Wait on the local mbarrier and acquire releases from all CTAs in the cluster.
-__device__ __forceinline__ void mbar_wait_parity_acquire_cluster(uint32_t mbar_smem_addr, uint32_t phase) {
+// Non-blocking cluster-acquire parity try-wait for cross-CTA pipeline lookahead.
+__device__ __forceinline__ bool mbar_try_wait_parity_cluster(uint32_t mbar_smem_addr, uint32_t phase) {
   SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
   SCAL_EXPECT((phase & ~1u) == 0u);
-  constexpr uint32_t kTimeoutNs = 0x989680u;  // 10,000,000 ns suspend hint
+  uint32_t ready;
   asm volatile(
       "{\n\t"
       ".reg .pred p;\n\t"
-      "LAB_WAIT:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, %2;\n\t"
-      "@!p bra LAB_WAIT;\n\t"
-      "}" ::"r"(mbar_smem_addr),
-      "r"(phase), "r"(kTimeoutNs)
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%1], %2;\n\t"
+      "selp.b32 %0, 1, 0, p;\n\t"
+      "}"
+      : "=r"(ready)
+      : "r"(mbar_smem_addr), "r"(phase)
       : "memory");
+  return ready != 0u;
 }
 
-// Wait on the local mbarrier with relaxed cluster scope (for pipelines ordered via tcgen05 fences).
-__device__ __forceinline__ void mbar_wait_parity_relaxed_cluster(uint32_t mbar_smem_addr, uint32_t phase) {
+// Non-blocking cluster-acquire parity test-wait without sleeping/yielding.
+__device__ __forceinline__ bool mbar_test_wait_parity_cluster(uint32_t mbar_smem_addr, uint32_t phase,
+                                                              uint32_t pred = 1u) {
+  SCAL_EXPECT(pred == 0u || ((mbar_smem_addr & 7u) == 0u && (phase & ~1u) == 0u));
+  uint32_t ready = 0u;
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p_ready;\n\t"
+      ".reg .pred p_en;\n\t"
+      "setp.ne.u32 p_en, %3, 0;\n\t"
+      "@p_en mbarrier.test_wait.parity.acquire.cluster.shared::cta.b64 p_ready, [%1], %2;\n\t"
+      "@p_en selp.b32 %0, 1, 0, p_ready;\n\t"
+      "}"
+      : "+r"(ready)
+      : "r"(mbar_smem_addr), "r"(phase), "r"(pred)
+      : "memory");
+  return ready != 0u;
+}
+
+// Blocking cluster-acquire parity wait with 10 ms suspend-hint timeout.
+__device__ __forceinline__ void mbar_wait_parity_cluster(uint32_t mbar_smem_addr, uint32_t phase) {
   SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
   SCAL_EXPECT((phase & ~1u) == 0u);
   constexpr uint32_t kTimeoutNs = 0x989680u;  // 10,000,000 ns suspend hint
   asm volatile(
       "{\n\t"
       ".reg .pred p;\n\t"
-      "LAB_WAIT:\n\t"
-      "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 p, [%0], %1, %2;\n\t"
-      "@!p bra LAB_WAIT;\n\t"
+      "LAB_WAIT_CLUSTER:\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, %2;\n\t"
+      "@p bra DONE_CLUSTER;\n\t"
+      "bra LAB_WAIT_CLUSTER;\n\t"
+      "DONE_CLUSTER:\n\t"
       "}" ::"r"(mbar_smem_addr),
       "r"(phase), "r"(kTimeoutNs)
       : "memory");
@@ -288,14 +339,12 @@ __device__ __forceinline__ void mbar_wait_parity_relaxed_cluster(uint32_t mbar_s
 template <uint32_t RegCount>
 __device__ __forceinline__ void reg_inc_wg() {
   static_assert(RegCount >= 24 && RegCount <= 256 && RegCount % 8 == 0);
-  SCAL_EXPECT_WARP_CONVERGENT();
   asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(RegCount));
 }
 
 template <uint32_t RegCount>
 __device__ __forceinline__ void reg_dec_wg() {
   static_assert(RegCount >= 24 && RegCount <= 256 && RegCount % 8 == 0);
-  SCAL_EXPECT_WARP_CONVERGENT();
   asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(RegCount));
 }
 

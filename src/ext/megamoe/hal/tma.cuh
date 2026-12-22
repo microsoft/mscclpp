@@ -17,6 +17,7 @@
 #include <type_traits>
 
 #include "hal/arch.cuh"
+#include "hal/scal_compat.cuh"
 
 namespace mscclpp::megamoe::hal {
 
@@ -180,7 +181,7 @@ MSCCLPP_DEVICE_INLINE void issueTma(const void* globalSrc, const uint64_t* barri
                                     uint32_t bytes, TmaCacheHint hint) {
   const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(static_cast<uint8_t*>(smem) + offsetBytes));
   const uint32_t mbar = static_cast<uint32_t>(__cvta_generic_to_shared(barrier));
-  scal::cuda::sm100::tma_load_1d_cta(dst, globalSrc, bytes, mbar, static_cast<uint64_t>(hint));
+  scal_compat::tma_load_1d_cta(dst, globalSrc, bytes, mbar, static_cast<uint64_t>(hint));
 }
 
 #endif  // defined(__CUDACC__)

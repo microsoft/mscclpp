@@ -48,7 +48,34 @@ struct Config {
   bool computeOnly = false;
   bool swigluBf16Round = false;
   bool mxfp8QuantFastMath = false;
+  // Zero retains the single-fabric path. A smaller explicit rack uses GPUNetIO rails.
+  int ranksPerRack = 0;
 };
+
+constexpr bool interRack(const Config& c) { return c.ranksPerRack > 0 && c.ranksPerRack < c.worldSize; }
+
+struct NetPlan;
+
+// Explicit JIT opt-in. A mismatched policy must fail at build time rather than silently losing replica producers.
+#ifndef MSCCLPP_MEGAMOE_W4_HYBRID
+#define MSCCLPP_MEGAMOE_W4_HYBRID 0
+#endif
+constexpr bool W4Hybrid = MSCCLPP_MEGAMOE_W4_HYBRID != 0;
+static_assert(
+    !W4Hybrid ||
+        (W4BalancedTokenTiles && !W4FixedTokenCount && W4OffloadOutputStore && W4ClusterSize == 2 && W4LoadWarps == 2 &&
+         W4TileK == 128 && !W4BulkReduceCombine && (W4TileN == 192 || W4TileN == 256) && !W4ExpertMajorTasks &&
+         !useDynamicScheduling(WeightDtype::Mxfp4) && W4NumWarps - W4A8WarpSchedule::DispatchEnd == 4),
+    "Hybrid EP32 requires balanced, ragged static N192/256 K128 with two loaders, four offload warps and slot combine");
+
+constexpr int WaveSplitMaxTokens = 160;
+constexpr bool useSplitExpert(const Config& c) {
+  return W4Hybrid && !interRack(c) && c.weightDtype == WeightDtype::Mxfp4 &&
+         c.activationDtype == ActivationDtype::Mxfp8 && !c.computeOnly && !c.combineRouteWeights && c.worldSize == 32 &&
+         c.numExperts == 128 && c.topK == 8 && c.hidden == 4096 && c.intermediate == 6656 &&
+         (c.maxTokens == 80 || c.maxTokens == WaveSplitMaxTokens || c.maxTokens == 320 || c.maxTokens == 640 ||
+          c.maxTokens == 1280);
+}
 
 struct SymmetricLayout {
   size_t bytes = 0;
@@ -66,6 +93,7 @@ struct SymmetricLayout {
   size_t routedInputReady = 0;
   size_t routingHeaders = 0;
   size_t routingPackets = 0;
+  size_t splitInbox = 0;
 };
 
 struct Weights {
@@ -95,8 +123,10 @@ struct KernelPlan;
 
 // All allocations and imported peer mappings must outlive this plan and every
 // queued launch. Create outside CUDA Graph capture; initialize workspaces to zero.
+// Peer bases of network peers are unused. A null or single-rack network plan keeps every peer on NVLink.
 std::shared_ptr<KernelPlan> createKernelPlan(const Config& config, void* symmetricBase, const uint64_t* devicePeerBases,
-                                             void* privateWorkspace, const Weights& weights);
+                                             void* privateWorkspace, const Weights& weights,
+                                             const NetPlan* net = nullptr);
 int kernelPlanCtaCount(const KernelPlan& plan);
 size_t kernelPlanSharedBytes(const KernelPlan& plan);
 void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, const int32_t* ids, const float* scores,

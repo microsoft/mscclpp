@@ -48,6 +48,8 @@ from mscclpp.megamoe import jit
         {"spread_cluster_scheduling": 1},
         {"dynamic_scheduling": 1},
         {"bulk_reduce_combine": 1},
+        {"hybrid": 1},
+        {"hybrid": True},
         {"cluster_size": 0},
         {"cluster_size": 3},
         {"cluster_size": True},
@@ -56,6 +58,24 @@ from mscclpp.megamoe import jit
 def test_w4a8_kernel_config_rejects_invalid(fields):
     with pytest.raises(ValueError):
         jit.W4A8KernelConfig(**fields)
+
+
+@pytest.mark.parametrize("tile_n,stages", [(192, 6), (256, 5)])
+def test_hybrid_requires_live_replica_producers(tile_n, stages):
+    fields = dict(tile_n=tile_n, load_stages=stages, balanced_token_tiles=True, hybrid=True)
+    for invalid in (
+        dict(),
+        dict(offload_output_store=True, dynamic_scheduling=True),
+        dict(offload_output_store=True, bulk_reduce_combine=True),
+        dict(epilogue_warps=8, transfer_registers=96, epilogue_registers=168),
+    ):
+        with pytest.raises(ValueError, match="hybrid"):
+            jit.W4A8KernelConfig(**fields, **invalid)
+    policy = jit.W4A8KernelConfig(**fields, offload_output_store=True)
+    assert "-DMSCCLPP_MEGAMOE_W4_HYBRID=1" in jit._compile_definitions(policy)
+    with pytest.raises(ValueError, match="single NVLink fabric"):
+        jit.compile_kernel(policy, ranks_per_rack=16)
+    assert jit.W4A8KernelConfig().hybrid is False
 
 
 def test_default_and_tuned_policies_validate():
@@ -135,6 +155,18 @@ def _tuned(**overrides):
     return jit.W4A8KernelConfig(**values)
 
 
+def test_inter_rack_compile_is_opt_in_and_cache_separated(compiler_fixture):
+    cache, commands, package = compiler_fixture
+    (package / "include/doca_gpunetio_device.h").write_text("fixture")
+    local = jit.compile_kernel(_tuned(), cache_dir=cache)
+    assert "-DUSE_IBVERBS" not in commands[0]
+    network = jit.compile_kernel(_tuned(), cache_dir=cache, ranks_per_rack=72)
+    assert network.key != local.key
+    assert "-DUSE_IBVERBS" in commands[4] and "-DMSCCLPP_MEGAMOE_JIT_RACK_SIZE=72" in commands[4]
+    assert jit.load_cached_kernel(network.key, cache_dir=cache).cache_hit
+    assert jit.compile_kernel(_tuned(), cache_dir=cache, ranks_per_rack=36).key != network.key
+
+
 def test_compile_is_cached_and_uses_every_policy_flag(compiler_fixture):
     cache, commands, _ = compiler_fixture
     config = _tuned(
@@ -177,6 +209,7 @@ def test_compile_is_cached_and_uses_every_policy_flag(compiler_fixture):
         "-DMSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING=0",
         "-DMSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING=0",
         "-DMSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE=0",
+        "-DMSCCLPP_MEGAMOE_W4_HYBRID=0",
         "-DMSCCLPP_MEGAMOE_W4_CLUSTER_SIZE=2",
     }
     for command in commands[:-1]:

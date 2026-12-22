@@ -26,11 +26,64 @@ __device__ __forceinline__ void tma_prefetch(const void* tmap_ptr) {
   asm volatile("prefetch.tensormap [%0];" ::"l"(addr) : "memory");
 }
 
-// Prefetch a 2D tensor tile into L2 cache ahead of TMA loads.
+// Linear L2 cache hint (PTX 9.5 §9.7.10.28.4.3): no guaranteed prefetch or synchronization.
+// The global source must be 16-byte aligned and the byte count a multiple of 16.
+__device__ __forceinline__ void tma_prefetch_1d_l2(const void* global_src, uint32_t bytes) {
+  SCAL_EXPECT_PTR_ALIGNED(global_src, 16u);
+  SCAL_EXPECT((bytes & 15u) == 0u);
+  SCAL_PERTURB_POINT();
+  asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(global_src), "r"(bytes) : "memory");
+}
+
+// Prefetch 2D/3D/4D tensor tiles into L2 cache ahead of TMA loads (optional L2::cache_hint).
 __device__ __forceinline__ void tma_prefetch_2d_l2(const void* tmap_ptr, int32_t c0, int32_t c1) {
   SCAL_EXPECT_PTR_ALIGNED(tmap_ptr, 64u);
   const uint64_t tmap = reinterpret_cast<uint64_t>(tmap_ptr);
   asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];" ::"l"(tmap), "r"(c0), "r"(c1)
+               : "memory");
+}
+
+__device__ __forceinline__ void tma_prefetch_2d_l2_hint(const void* tmap_ptr, int32_t c0, int32_t c1,
+                                                        uint64_t cache_hint) {
+  SCAL_EXPECT_PTR_ALIGNED(tmap_ptr, 64u);
+  const uint64_t tmap = reinterpret_cast<uint64_t>(tmap_ptr);
+  asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile.L2::cache_hint [%0, {%1, %2}], %3;" ::"l"(tmap),
+               "r"(c0), "r"(c1), "l"(cache_hint)
+               : "memory");
+}
+
+__device__ __forceinline__ void tma_prefetch_3d_l2(const void* tmap_ptr, int32_t c0, int32_t c1, int32_t c2) {
+  SCAL_EXPECT_PTR_ALIGNED(tmap_ptr, 64u);
+  const uint64_t tmap = reinterpret_cast<uint64_t>(tmap_ptr);
+  asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile [%0, {%1, %2, %3}];" ::"l"(tmap), "r"(c0), "r"(c1),
+               "r"(c2)
+               : "memory");
+}
+
+__device__ __forceinline__ void tma_prefetch_3d_l2_hint(const void* tmap_ptr, int32_t c0, int32_t c1, int32_t c2,
+                                                        uint64_t cache_hint) {
+  SCAL_EXPECT_PTR_ALIGNED(tmap_ptr, 64u);
+  const uint64_t tmap = reinterpret_cast<uint64_t>(tmap_ptr);
+  asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile.L2::cache_hint [%0, {%1, %2, %3}], %4;" ::"l"(tmap),
+               "r"(c0), "r"(c1), "r"(c2), "l"(cache_hint)
+               : "memory");
+}
+
+__device__ __forceinline__ void tma_prefetch_4d_l2(const void* tmap_ptr, int32_t c0, int32_t c1, int32_t c2,
+                                                   int32_t c3) {
+  SCAL_EXPECT_PTR_ALIGNED(tmap_ptr, 64u);
+  const uint64_t tmap = reinterpret_cast<uint64_t>(tmap_ptr);
+  asm volatile("cp.async.bulk.prefetch.tensor.4d.L2.global.tile [%0, {%1, %2, %3, %4}];" ::"l"(tmap), "r"(c0), "r"(c1),
+               "r"(c2), "r"(c3)
+               : "memory");
+}
+
+__device__ __forceinline__ void tma_prefetch_4d_l2_hint(const void* tmap_ptr, int32_t c0, int32_t c1, int32_t c2,
+                                                        int32_t c3, uint64_t cache_hint) {
+  SCAL_EXPECT_PTR_ALIGNED(tmap_ptr, 64u);
+  const uint64_t tmap = reinterpret_cast<uint64_t>(tmap_ptr);
+  asm volatile("cp.async.bulk.prefetch.tensor.4d.L2.global.tile.L2::cache_hint [%0, {%1, %2, %3, %4}], %5;" ::"l"(tmap),
+               "r"(c0), "r"(c1), "r"(c2), "r"(c3), "l"(cache_hint)
                : "memory");
 }
 
@@ -45,20 +98,6 @@ __device__ __forceinline__ void tma_load_1d_cta(uint32_t smem_dst, const void* g
   asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(smem_dst),
                "l"(global_src), "r"(bytes), "r"(mbar_smem_addr)
                : "memory");
-}
-
-__device__ __forceinline__ void tma_load_1d_cta(uint32_t smem_dst, const void* global_src, uint32_t bytes,
-                                                uint32_t mbar_smem_addr, uint64_t l2_hint) {
-  SCAL_EXPECT_ALIGNED(smem_dst, 16u);
-  SCAL_EXPECT_PTR_ALIGNED(global_src, 16u);
-  SCAL_EXPECT((bytes & 15u) == 0u);
-  SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
-  SCAL_PERTURB_POINT();
-  asm volatile(
-      "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;" ::"r"(
-          smem_dst),
-      "l"(global_src), "r"(bytes), "r"(mbar_smem_addr), "l"(l2_hint)
-      : "memory");
 }
 
 // 1D bulk TMA store (SMEM -> global/peer, 16-byte aligned; call after fence_async_smem_cta(), track via commit/wait).
@@ -79,6 +118,16 @@ __device__ __forceinline__ void tma_reduce_add_1d_bf16_cta(void* global_dst, uin
   SCAL_EXPECT((bytes & 15u) == 0u);
   SCAL_PERTURB_POINT();
   asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.noftz.bf16 [%0], [%1], %2;" ::"l"(global_dst),
+               "r"(smem_src), "r"(bytes)
+               : "memory");
+}
+
+__device__ __forceinline__ void tma_reduce_add_1d_f16_cta(void* global_dst, uint32_t smem_src, uint32_t bytes) {
+  SCAL_EXPECT_PTR_ALIGNED(global_dst, 16u);
+  SCAL_EXPECT_ALIGNED(smem_src, 16u);
+  SCAL_EXPECT((bytes & 15u) == 0u);
+  SCAL_PERTURB_POINT();
+  asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.noftz.f16 [%0], [%1], %2;" ::"l"(global_dst),
                "r"(smem_src), "r"(bytes)
                : "memory");
 }
@@ -122,6 +171,17 @@ __device__ __forceinline__ void tma_store_3d_cta(const void* tmap_ptr, uint32_t 
   const uint64_t tmap = reinterpret_cast<uint64_t>(tmap_ptr);
   asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];" ::"l"(tmap),
                "r"(smem_src), "r"(c0), "r"(c1), "r"(c2)
+               : "memory");
+}
+
+__device__ __forceinline__ void tma_store_4d_cta(const void* tmap_ptr, uint32_t smem_src, int32_t c0, int32_t c1,
+                                                 int32_t c2, int32_t c3) {
+  SCAL_EXPECT_PTR_ALIGNED(tmap_ptr, 64u);
+  SCAL_EXPECT_ALIGNED(smem_src, 16u);
+  SCAL_PERTURB_POINT();
+  const uint64_t tmap = reinterpret_cast<uint64_t>(tmap_ptr);
+  asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];" ::"l"(tmap),
+               "r"(smem_src), "r"(c0), "r"(c1), "r"(c2), "r"(c3)
                : "memory");
 }
 
@@ -228,6 +288,47 @@ __device__ __forceinline__ void tma_replace_box_cta(uint32_t tmap_smem_addr, uin
   asm volatile("tensormap.replace.tile.box_dim.shared::cta.b1024.b32 [%0], %1, %2;" ::"r"(tmap_smem_addr), "n"(Dim),
                "r"(new_box)
                : "memory");
+}
+
+// Warp-convergent (.sync.aligned) 128-byte tensormap copy SMEM -> global + tensormap::generic release fence.
+__device__ __forceinline__ void tma_cp_fence_cta(void* gmem_tmap, uint32_t smem_tmap) {
+  SCAL_EXPECT_PTR_ALIGNED(gmem_tmap, 128u);
+  SCAL_EXPECT_ALIGNED(smem_tmap, 128u);
+  asm volatile(
+      "tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.cta.sync.aligned [%0], [%1], 128;" ::"l"(
+          gmem_tmap),
+      "r"(smem_tmap)
+      : "memory");
+}
+
+__device__ __forceinline__ void tma_cp_fence_cluster(void* gmem_tmap, uint32_t smem_tmap) {
+  SCAL_EXPECT_PTR_ALIGNED(gmem_tmap, 128u);
+  SCAL_EXPECT_ALIGNED(smem_tmap, 128u);
+  asm volatile(
+      "tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.cluster.sync.aligned [%0], [%1], "
+      "128;" ::"l"(gmem_tmap),
+      "r"(smem_tmap)
+      : "memory");
+}
+
+__device__ __forceinline__ void tma_cp_fence_gpu(void* gmem_tmap, uint32_t smem_tmap) {
+  SCAL_EXPECT_PTR_ALIGNED(gmem_tmap, 128u);
+  SCAL_EXPECT_ALIGNED(smem_tmap, 128u);
+  asm volatile(
+      "tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned [%0], [%1], 128;" ::"l"(
+          gmem_tmap),
+      "r"(smem_tmap)
+      : "memory");
+}
+
+__device__ __forceinline__ void tma_cp_fence_sys(void* gmem_tmap, uint32_t smem_tmap) {
+  SCAL_EXPECT_PTR_ALIGNED(gmem_tmap, 128u);
+  SCAL_EXPECT_ALIGNED(smem_tmap, 128u);
+  asm volatile(
+      "tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.sys.sync.aligned [%0], [%1], 128;" ::"l"(
+          gmem_tmap),
+      "r"(smem_tmap)
+      : "memory");
 }
 
 // Seal prior bulk_group TMA stores into one commit group for pipelined read-completion waits.

@@ -40,6 +40,7 @@ _W4A8_OPTIONAL_CONFIG = (
     "spread_cluster_scheduling",
     "bulk_reduce_combine",
     "dynamic_scheduling",
+    "hybrid",
 )
 _W8A16_OPTIONAL_CONFIG = (
     "fixed_token_count",
