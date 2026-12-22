@@ -459,10 +459,13 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
 
     for hidden in (4096, 5120, 8192, 9216):
         s1 = stage1_skeleton_candidates(_StubW4Config, hidden, fixed_token_count=True)
-        assert {c.tile_n for c in s1} == {128, 192, 256}
+        assert {c.tile_n for c in s1} == {128, 192, 208, 256}
         assert all(estimate_w4a8_shared_bytes(c) <= DEFAULT_SM100_OPTIN_SHARED_BYTES for c in s1)
         assert any(c.tile_n == 192 and c.load_stages == 7 for c in s1)
         assert any(c.tile_n == 256 and c.load_stages == 6 and c.dispatch_stages == 2 for c in s1)
+        assert any((c.tile_n, c.load_stages, c.activation_stages) == (208, 7, 6) for c in s1)
+        assert all(c.activation_stages == 0 or c.activation_stages < c.load_stages for c in s1)
+        assert len({format_kernel_label(c) for c in s1}) == len(s1)
     assert any(
         c.tile_n == 192 and c.load_stages == 7 and c.dispatch_chunk == 2560
         for c in stage1_skeleton_candidates(_StubW4Config, 5120, fixed_token_count=True)
@@ -479,6 +482,9 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
     assert len(s2_wide) == 15
     assert {c.balanced_token_alignment for c in s2_wide if c.balanced_token_tiles} == {16}
     assert {c.dynamic_scheduling for c in s2_wide} == {False, True}
+    runner_ups = [replace(split, dispatch_chunk=4096), _StubW4Config(tile_n=256, load_stages=6)]
+    s2_multi = stage2_scheduler_candidates(_StubW4Config(tile_n=192, load_stages=7), runner_ups=runner_ups)
+    assert {(c.tile_n, c.load_stages, c.activation_stages) for c in s2_multi} == {(192, 7, 0), (208, 7, 6), (256, 6, 0)}
     s3 = stage3_cache_candidates(_StubW4Config(tile_n=256, load_stages=6, dispatch_chunk=2048, dispatch_stages=2))
     assert len(s3) == 5 and all(not c.bulk_reduce_combine for c in s3)
     assert all(not (c.cache_weights and c.adaptive_cache_weights) for c in s3)
