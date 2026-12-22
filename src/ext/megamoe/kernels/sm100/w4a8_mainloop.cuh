@@ -280,7 +280,9 @@ struct W4A8Mainloop {
       auto start = traceKernelClock();
       // Each step loads one weight stage and one activation stage. Weights may run LoadStages steps ahead of MMA,
       // activations ActivationStages.
-      pipe.template producerAcquire<Operands == 2 ? ActivationStages : LoadStages>(state);
+      constexpr bool LoadsActivationOnly = Operands == 2;
+      constexpr int BufferDepth = LoadsActivationOnly ? ActivationStages : LoadStages;
+      pipe.template producerAcquire<BufferDepth>(state);
       waitNs += traceKernelClock() - start;
       auto* barrier = pipe.producerGetBarrier(state);
       const int stage = state.index();
