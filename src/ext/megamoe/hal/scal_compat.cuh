@@ -9,11 +9,9 @@
 
 namespace mscclpp::megamoe::hal::scal_compat {
 
-// Keep the downstream instructions from MSCCL++ 9566309f outside the unmodified
-// chhwang/scal bfda09c69156e32ab14699dda687336a956d94bb snapshot (0.3.0 candidate).
-// Retire each binding when SCAL exposes the same qualifiers and operands.
+// Keep these bindings local until SCAL exposes the same instruction qualifiers and operands.
 
-// #1022: raw bulk weight loads must carry the caller's L2 policy.
+// Raw bulk weight loads must carry the caller's L2 policy.
 __device__ __forceinline__ void tma_load_1d_cta(uint32_t smem_dst, const void* global_src, uint32_t bytes,
                                                 uint32_t mbar_smem_addr, uint64_t l2_hint) {
   SCAL_EXPECT_ALIGNED(smem_dst, 16u);
@@ -28,7 +26,7 @@ __device__ __forceinline__ void tma_load_1d_cta(uint32_t smem_dst, const void* g
       : "memory");
 }
 
-// #1029: relaxed arrivals/waits rely on the surrounding tcgen05 fences.
+// Relaxed arrivals and waits rely on the surrounding tcgen05 fences.
 __device__ __forceinline__ void mbar_arrive_relaxed_cluster_leader_cta2(uint32_t mbar_smem_addr) {
   SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
   const uint32_t leader_addr = mbar_smem_addr & 0xfeffffffu;
@@ -82,7 +80,7 @@ __device__ __forceinline__ void mbar_arrive_release_cluster(uint32_t mbar_smem_a
       : "memory");
 }
 
-// #1026: preserve the non-FTZ SwiGLU instructions and packed lane order.
+// Preserve the non-FTZ SwiGLU instructions and packed lane order.
 __device__ __forceinline__ void cvt_bf16x2_to_f32x2(uint32_t bf16x2, float& lo, float& hi) {
   asm("{ .reg .b16 b0, b1; mov.b32 {b0, b1}, %2; cvt.f32.bf16 %0, b0; cvt.f32.bf16 %1, b1; }"
       : "=f"(lo), "=f"(hi)
