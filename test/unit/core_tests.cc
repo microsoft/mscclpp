@@ -86,6 +86,32 @@ TEST(GpuImmediateProtocolTest, AcknowledgmentWindowAndWrap) {
   EXPECT_TRUE(Handle::shouldAcknowledgeProgress(5 + Handle::acknowledgmentCreditBatch, 5));
 }
 
+TEST(GpuImmediateProtocolTest, CompactTargetFollowsHandleSnapshot) {
+  using Handle = mscclpp::detail::GpuNetIoImmediateDeviceHandle;
+  const mscclpp::detail::ImmediateRegion first[] = {{0x1000, 8, 1}};
+  const mscclpp::detail::ImmediateRegion both[] = {first[0], {0x2000, 8, 2}};
+  Handle oldHandle{}, refreshed{};
+  oldHandle.regions = first;
+  oldHandle.regionCount = 1;
+  refreshed.regions = both;
+  refreshed.regionCount = 2;
+  mscclpp::detail::ImmediateMailbox state{};
+  EXPECT_FALSE(oldHandle.validateCompactTarget(state));
+  ASSERT_TRUE(refreshed.validateReceiveTarget(state, 0x2000, 2, 1));
+  EXPECT_FALSE(oldHandle.validateCompactTarget(state));
+  const mscclpp::detail::ImmediateRegion replacement{0x2000, 8, 3};
+  Handle rekeyed = oldHandle;
+  rekeyed.regions = &replacement;
+  EXPECT_FALSE(rekeyed.validateCompactTarget(state));
+  EXPECT_TRUE(refreshed.validateCompactTarget(state));
+
+  ASSERT_TRUE(oldHandle.validateReceiveTarget(state, 0x1000, 1, 1));
+  EXPECT_TRUE(refreshed.validateCompactTarget(state));
+  ASSERT_TRUE(refreshed.validateReceiveTarget(state, 0x2000, 2, 3));
+  EXPECT_TRUE(oldHandle.validateCompactTarget(state));
+  EXPECT_EQ(state.receiveTarget, 0x1000);
+}
+
 TEST(GpuImmediateProtocolTest, SendCqPublishBatchAndBackpressure) {
   using Handle = mscclpp::detail::GpuNetIoImmediateDeviceHandle;
   EXPECT_EQ(Handle::sendCqPublishBatch(1024), 64ULL);

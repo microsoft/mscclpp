@@ -47,6 +47,8 @@ static_assert(offsetof(ImmediateCommand, delta) == 16);
 static_assert(offsetof(ImmediateCommand, key) == 24);
 static_assert(sizeof(ImmediateCommand) == 32);
 
+struct ImmediateRegion;
+
 struct alignas(64) ImmediateMailbox {
   static constexpr uint64_t commandWindow = 64;
   // Hot per-iteration mutable state packed into the first 64-byte cache line.
@@ -62,6 +64,8 @@ struct alignas(64) ImmediateMailbox {
   alignas(64) uint64_t transmitTarget;
   uint64_t receiveTarget;
   uint32_t transmitKey;
+  uint32_t receiveKey;
+  const ImmediateRegion* receiveRegions;
   // NIC DMA command ring isolated on its own 64-byte cache-line boundary.
   alignas(64) ImmediateCommand receive[commandWindow];
 };
@@ -144,6 +148,29 @@ struct GpuNetIoImmediateDeviceHandle {
   static constexpr uint64_t compactWindow = ImmediateMailbox::commandWindow;
   static constexpr uint64_t commandWindow = ImmediateMailbox::commandWindow;
   static constexpr uint64_t acknowledgmentCreditBatch = commandWindow / 2;
+
+  MSCCLPP_HOST_DEVICE_INLINE bool validateReceiveTarget(ImmediateMailbox& state, uint64_t target, uint32_t key,
+                                                        uint64_t delta) const {
+    for (uint32_t index = 0; index < regionCount; ++index) {
+      const auto& region = regions[index];
+      if (region.key == key && target >= region.address && target - region.address <= region.bytes &&
+          sizeof(uint64_t) <= region.bytes - (target - region.address)) {
+        if (delta == 1) {
+          state.receiveTarget = target;
+          state.receiveKey = key;
+          state.receiveRegions = regions;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  MSCCLPP_HOST_DEVICE_INLINE bool validateCompactTarget(ImmediateMailbox& state) const {
+    // The mailbox is shared, but each handle retains its own immutable registration snapshot.
+    return state.receiveTarget != 0 &&
+           (state.receiveRegions == regions || validateReceiveTarget(state, state.receiveTarget, state.receiveKey, 1));
+  }
 
   MSCCLPP_HOST_DEVICE_INLINE static bool shouldAcknowledgeProgress(uint64_t received, uint64_t acknowledgmentSent) {
     return received != acknowledgmentSent && received - acknowledgmentSent >= acknowledgmentCreditBatch;
@@ -633,17 +660,8 @@ struct GpuNetIoImmediateDeviceHandle {
     immediateRequire(state->received != UINT64_MAX && sequence == expectedSequence &&
                          (immediate & sequenceMask) == (sequence & sequenceMask) && target % sizeof(uint64_t) == 0,
                      "Immediate accumulation command sequence/alignment mismatch");
-    bool allowed = false;
-    for (uint32_t index = 0; index < regionCount; ++index) {
-      const auto region = regions[index];
-      if (region.key == targetKey && target >= region.address && target - region.address <= region.bytes &&
-          sizeof(uint64_t) <= region.bytes - (target - region.address)) {
-        allowed = true;
-        break;
-      }
-    }
-    immediateRequire(allowed, "Immediate accumulation target is not registered");
-    if (delta == 1) state->receiveTarget = target;
+    immediateRequire(validateReceiveTarget(*state, target, targetKey, delta),
+                     "Immediate accumulation target is not registered");
     applyAccumulation(state, target, delta, sequence, maxSpinCount);
   }
 
@@ -654,9 +672,10 @@ struct GpuNetIoImmediateDeviceHandle {
       receiveCommand(q, ticket, immediate, shouldPublish, maxSpinCount);
     } else if (tag == compactTag) {
       const bool hasPayload = (immediate & noPayloadFlag) == 0;
-      immediateRequire(state->receiveTarget != 0 && state->received != UINT64_MAX &&
+      immediateRequire(state->received != UINT64_MAX &&
                            (immediate & signalSequenceMask) == ((state->received + 1) & signalSequenceMask),
-                       "Immediate compact accumulation sequence/binding mismatch");
+                       "Immediate compact accumulation sequence mismatch");
+      immediateRequire(validateCompactTarget(*state), "Immediate compact accumulation target is not registered");
       if (!implicitVisibility && hasPayload) {
         ensureReceiveDmaVisible(q, ticket, state, shouldPublish, maxSpinCount);
       } else if (__builtin_expect(shouldPublish, 0)) {
