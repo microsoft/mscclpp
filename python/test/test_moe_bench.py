@@ -176,6 +176,18 @@ def test_config_validation_errors():
         ({"routing": "lognormal", "expert_placement": "invalid"}, "expert_placement"),
         ({"routing": "lognormal", "placement_noise": -0.1}, "placement_noise"),
         ({"routing": "balanced", "expert_placement": "balanced"}, "expert_placement='balanced'"),
+        ({"routing": "balanced", "expert_placement": "replicated"}, "expert_placement='replicated'"),
+        (
+            {"routing": "lognormal", "expert_placement": "replicated", "experts_per_rank": 1, "top_k": 1},
+            "experts_per_rank >= 2",
+        ),
+        ({"replica_fraction": 0.0}, "replica_fraction"),
+        ({"replica_fraction": 1.5}, "replica_fraction"),
+        ({"swiglu_bf16_round": True}, "only for --backend megamoe"),
+        (
+            {"backend": "megamoe", "activation_dtype": "fp8_static", "mxfp8_quant_fast_math": True},
+            "activation-dtype mxfp8",
+        ),
         ({"backend": "megamoe", "graph": "mlp"}, "megamoe"),
         ({"backend": "megamoe", "combine_mode": "direct_send"}, "direct_send"),
         ({"backend": "megamoe", "input_mode": "invalid"}, "input_mode"),
@@ -287,6 +299,27 @@ def test_ragged_volume_and_orthogonal_expert_placement():
         == sorted(ld_b15["assignments_per_expert"])
         == sorted(ld_b50["assignments_per_expert"])
     )
+
+
+@pytest.mark.parametrize("replica_fraction,max_replicas", [(0.25, 8), (0.5, 16), (1.0, 32)])
+def test_replicated_placement_shares_hot_experts(replica_fraction, max_replicas):
+    def slot_loads(**kw):
+        cfg = MoEBenchConfig(
+            world_size=32, gpus_per_node=4, tokens_per_rank=128, top_k=7, routing="lognormal", lognormal_sigma=1.3, **kw
+        )
+        ids = np.concatenate([generate_routing(cfg, r).topk_ids for r in range(cfg.world_size)])
+        assert (np.diff(np.sort(ids, axis=1), axis=1) > 0).all()
+        return np.bincount(ids.ravel(), minlength=cfg.num_experts).reshape(cfg.world_size, cfg.experts_per_rank)
+
+    balanced = slot_loads(experts_per_rank=8, expert_placement="balanced", placement_noise=0.0)
+    replicated = slot_loads(
+        experts_per_rank=9, expert_placement="replicated", placement_noise=0.0, replica_fraction=replica_fraction
+    )
+    assert replicated.sum() == balanced.sum()
+    # The last slot holds the replicas. The first eight keep every logical expert's home.
+    assert 0 < np.count_nonzero(replicated[:, 8]) <= max_replicas
+    assert replicated.sum(axis=1).max() < balanced.sum(axis=1).max()
+    assert np.count_nonzero(replicated[:, :8]) >= np.count_nonzero(balanced) - max_replicas
 
 
 def test_reference_compare_and_simulated_gemm_output():
@@ -426,10 +459,13 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
 
     for hidden in (4096, 5120, 8192, 9216):
         s1 = stage1_skeleton_candidates(_StubW4Config, hidden, fixed_token_count=True)
-        assert {c.tile_n for c in s1} == {128, 192, 256}
+        assert {c.tile_n for c in s1} == {128, 192, 208, 256}
         assert all(estimate_w4a8_shared_bytes(c) <= DEFAULT_SM100_OPTIN_SHARED_BYTES for c in s1)
         assert any(c.tile_n == 192 and c.load_stages == 7 for c in s1)
         assert any(c.tile_n == 256 and c.load_stages == 6 and c.dispatch_stages == 2 for c in s1)
+        assert any((c.tile_n, c.load_stages, c.activation_stages) == (208, 7, 6) for c in s1)
+        assert all(c.activation_stages == 0 or c.activation_stages < c.load_stages for c in s1)
+        assert len({format_kernel_label(c) for c in s1}) == len(s1)
     assert any(
         c.tile_n == 192 and c.load_stages == 7 and c.dispatch_chunk == 2560
         for c in stage1_skeleton_candidates(_StubW4Config, 5120, fixed_token_count=True)
@@ -446,6 +482,9 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
     assert len(s2_wide) == 15
     assert {c.balanced_token_alignment for c in s2_wide if c.balanced_token_tiles} == {16}
     assert {c.dynamic_scheduling for c in s2_wide} == {False, True}
+    runner_ups = [replace(split, dispatch_chunk=4096), _StubW4Config(tile_n=256, load_stages=6)]
+    s2_multi = stage2_scheduler_candidates(_StubW4Config(tile_n=192, load_stages=7), runner_ups=runner_ups)
+    assert {(c.tile_n, c.load_stages, c.activation_stages) for c in s2_multi} == {(192, 7, 0), (208, 7, 6), (256, 6, 0)}
     s3 = stage3_cache_candidates(_StubW4Config(tile_n=256, load_stages=6, dispatch_chunk=2048, dispatch_stages=2))
     assert len(s3) == 5 and all(not c.bulk_reduce_combine for c in s3)
     assert all(not (c.cache_weights and c.adaptive_cache_weights) for c in s3)

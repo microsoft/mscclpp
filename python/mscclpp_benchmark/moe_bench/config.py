@@ -22,6 +22,7 @@ ROUTING_PRESETS = (
     "intra_node_heavy",
     "cross_node_heavy",
 )
+EXPERT_PLACEMENTS = ("default", "balanced", "replicated")
 SUPPORTED_UNFUSED_LAYOUTS = {
     "mscclpp-ep": {"latency": ("expert_major", "rank_major"), "throughput": ("token_major", "rank_major")},
     "nccl-ep": {"latency": ("expert_major", "rank_major"), "throughput": ("token_major", "expert_major")},
@@ -75,6 +76,7 @@ class MoEBenchConfig:
     volume: str = "uniform"
     expert_placement: str = "default"
     placement_noise: float = 0.15
+    replica_fraction: float = 0.5
     zipf_alpha: float = 1.2
     lognormal_sigma: float = 0.85
     hot_mass: float = 0.8
@@ -96,6 +98,8 @@ class MoEBenchConfig:
     gate_up_clamp: float = -1.0
     input_mode: str = "staged"
     combine_route_weights: bool = False
+    swiglu_bf16_round: bool = False
+    mxfp8_quant_fast_math: bool = False
     activation_scale: float | None = None
     cache_dir: str | None = None
     moe_profile: str | None = None
@@ -161,8 +165,8 @@ class MoEBenchConfig:
             raise ValueError(f"top_k ({self.top_k}) must be in [1, {self.num_experts}]")
         if self.routing not in ROUTING_PRESETS or self.volume not in ("uniform", "ragged"):
             raise ValueError("Invalid routing preset or volume mode")
-        if self.expert_placement not in ("default", "balanced"):
-            raise ValueError(f"expert_placement must be 'default' or 'balanced'; got {self.expert_placement!r}")
+        if self.expert_placement not in EXPERT_PLACEMENTS:
+            raise ValueError(f"expert_placement must be one of {EXPERT_PLACEMENTS}; got {self.expert_placement!r}")
         if (
             isinstance(self.placement_noise, bool)
             or not isinstance(self.placement_noise, (int, float))
@@ -170,16 +174,27 @@ class MoEBenchConfig:
             or self.placement_noise < 0.0
         ):
             raise ValueError(f"placement_noise must be finite and >= 0; got {self.placement_noise!r}")
-        if self.expert_placement == "balanced" and self.routing not in (
+        if self.expert_placement != "default" and self.routing not in (
             "zipf",
             "zipf_skewed",
             "hot_experts",
             "lognormal",
         ):
             raise ValueError(
-                f"expert_placement='balanced' is supported only for popularity-profile presets "
+                f"expert_placement={self.expert_placement!r} is supported only for popularity-profile presets "
                 f"(zipf, zipf_skewed, hot_experts, lognormal); got routing={self.routing!r}"
             )
+        if (
+            isinstance(self.replica_fraction, bool)
+            or not isinstance(self.replica_fraction, (int, float))
+            or not 0.0 < self.replica_fraction <= 1.0
+        ):
+            raise ValueError(f"replica_fraction must be in (0, 1]; got {self.replica_fraction!r}")
+        if self.expert_placement == "replicated":
+            if self.world_size < 2 or self.experts_per_rank < 2:
+                raise ValueError("expert_placement='replicated' requires world_size >= 2 and experts_per_rank >= 2")
+            if self.world_size * (self.experts_per_rank - 1) < self.top_k:
+                raise ValueError("expert_placement='replicated' leaves fewer distinct experts than top_k")
         if not (
             math.isfinite(self.zipf_alpha)
             and self.zipf_alpha >= 0
@@ -245,6 +260,8 @@ class MoEBenchConfig:
 
         if self.trace_out is not None and self.backend != "megamoe":
             raise ValueError("--trace-out is supported only for --backend megamoe")
+        if (self.swiglu_bf16_round or self.mxfp8_quant_fast_math) and self.backend != "megamoe":
+            raise ValueError("--swiglu-bf16-round and --mxfp8-quant-fast-math are supported only for --backend megamoe")
         if self.moe_profile_out is not None:
             if self.backend != "megamoe":
                 raise ValueError("--moe-profile-out is supported only for --backend megamoe")
@@ -355,6 +372,8 @@ class MoEBenchConfig:
                     f"Unsupported megamoe dtype pair ({self.weight_dtype!r}, {self.activation_dtype!r}); "
                     f"supported: {valid_pairs}"
                 )
+            if self.mxfp8_quant_fast_math and self.activation_dtype != "mxfp8":
+                raise ValueError("--mxfp8-quant-fast-math requires --activation-dtype mxfp8")
             if self.activation_scale is not None:
                 if self.activation_dtype != "fp8_static":
                     raise ValueError("activation_scale is valid only when activation_dtype='fp8_static'")
@@ -384,15 +403,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--volume", choices=("uniform", "ragged"), default="uniform")
     p.add_argument(
         "--expert-placement",
-        choices=("default", "balanced"),
+        choices=EXPERT_PLACEMENTS,
         default="default",
-        help="Expert-to-rank placement for skewed popularity profiles (balanced uses noisy LPT packing)",
+        help="Expert-to-rank placement for skewed popularity profiles. balanced uses noisy LPT packing; replicated "
+        "also reserves the last slot of --experts-per-rank for a replica that takes load off the busiest ranks",
     )
     p.add_argument(
         "--placement-noise",
         type=float,
         default=0.15,
-        help="Log-normal load estimation noise sigma for --expert-placement balanced (0 = ideal packing)",
+        help="Log-normal load estimation noise sigma for --expert-placement balanced/replicated (0 = ideal packing)",
+    )
+    p.add_argument(
+        "--replica-fraction",
+        type=float,
+        default=0.5,
+        help="Largest fraction of ranks holding a replica for --expert-placement replicated",
     )
     p.add_argument("--zipf-alpha", type=float, default=1.2)
     p.add_argument("--lognormal-sigma", type=float, default=0.85)
@@ -419,6 +445,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gate-up-clamp", type=float, default=-1.0)
     p.add_argument("--input-mode", choices=("staged", "direct"), default="staged")
     p.add_argument("--combine-route-weights", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument(
+        "--swiglu-bf16-round",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="MegaMoE: round SwiGLU inputs and outputs through BF16, matching the trainer",
+    )
+    p.add_argument(
+        "--mxfp8-quant-fast-math",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="MegaMoE W4A8: use the trainer's fast-math MXFP8 activation scales",
+    )
     p.add_argument("--activation-scale", type=float, default=None)
     p.add_argument("--cache-dir", default=None)
     p.add_argument(

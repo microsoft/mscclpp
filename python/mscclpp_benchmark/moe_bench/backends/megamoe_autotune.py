@@ -11,7 +11,7 @@ import gc
 import json
 from pathlib import Path
 import statistics
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 DEFAULT_SM100_OPTIN_SHARED_BYTES = 232448
 _DISPATCH_CHUNKS = (4096, 3072, 2560, 2048, 1024, 512)
@@ -159,6 +159,15 @@ def _best_chunk_config(
     return best
 
 
+def _split_stage_config(base: Any, max_shared_bytes: int) -> Any | None:
+    """Add one weight stage to ``base``, giving up as few activation stages as needed to fit SMEM."""
+    for stages in range(base.load_stages, 1, -1):
+        cand = replace(base, load_stages=base.load_stages + 1, activation_stages=stages)
+        if estimate_shared_bytes(cand) <= max_shared_bytes:
+            return cand
+    return None
+
+
 def _dedupe(items: list[Any]) -> list[Any]:
     seen: set[Any] = set()
     out: list[Any] = []
@@ -176,7 +185,7 @@ def stage1_skeleton_candidates(
     fixed_token_count: bool,
     max_shared_bytes: int = DEFAULT_SM100_OPTIN_SHARED_BYTES,
 ) -> list[Any]:
-    """Generate SMEM-pruned core tile/pipeline skeletons covering N128, N192, and N256 (Eff240)."""
+    """Generate SMEM-pruned core tile/pipeline skeletons covering N128, N192, N208, and N256 (Eff240)."""
     common = dict(hidden=hidden, fixed_token_count=fixed_token_count, max_shared_bytes=max_shared_bytes)
     raw = [
         config_cls(),
@@ -187,10 +196,15 @@ def stage1_skeleton_candidates(
         _best_chunk_config(
             config_cls, tile_n=192, tile_k=128, dispatch_warps=4, dispatch_stages=1, prefer_large_chunk=True, **common
         ),
+        _best_chunk_config(
+            config_cls, tile_n=208, tile_k=128, dispatch_warps=4, dispatch_stages=1, prefer_large_chunk=True, **common
+        ),
         _best_chunk_config(config_cls, tile_n=256, tile_k=128, dispatch_warps=4, dispatch_stages=2, **common),
         _best_chunk_config(config_cls, tile_n=256, tile_k=128, dispatch_warps=4, dispatch_stages=1, **common),
     ]
-    return _dedupe(raw)
+    # N128 already fits eight stages of both rings; only wider tiles are short of weight stages.
+    wide = [c for c in raw if c is not None and c.tile_n > 128]
+    return _dedupe(raw + [_split_stage_config(c, max_shared_bytes) for c in wide])
 
 
 def _best_w8a16_chunk_config(
@@ -279,9 +293,9 @@ def _balanced_variants(config: Any) -> list[Any]:
 def stage2_scheduler_candidates(
     winner: Any,
     *,
-    runner_up: Any | None = None,
+    runner_ups: Sequence[Any] = (),
 ) -> list[Any]:
-    """Enumerate all valid scheduler flag combinations on top of ``winner``."""
+    """Enumerate all valid scheduler flag combinations on ``winner`` and the usual best ones on ``runner_ups``."""
     variants = [replace(winner, balanced_token_tiles=False), *_balanced_variants(winner)]
     if hasattr(winner, "offload_output_store") and _supports_offload(winner):
         variants = [replace(c, offload_output_store=off) for c in variants for off in (False, True)]
@@ -291,7 +305,7 @@ def stage2_scheduler_candidates(
         for spr in (False, True)
         for dyn in (False, True)
     ]
-    if runner_up is not None and runner_up.tile_n != winner.tile_n:
+    for runner_up in runner_ups:
         if hasattr(runner_up, "offload_output_store"):
             runner_up = replace(runner_up, offload_output_store=_supports_offload(runner_up))
         cands.extend(
@@ -335,7 +349,7 @@ def format_kernel_label(config: Any) -> str:
         parts = [
             f"N{config.tile_n}",
             f"k{config.tile_k}",
-            f"s{config.load_stages}",
+            f"s{config.load_stages}" + (f"/{config.activation_stages}" if config.activation_stages else ""),
             f"dc{config.dispatch_chunk}",
             f"dw{config.dispatch_warps}",
             f"ds{config.dispatch_stages}",
@@ -395,15 +409,14 @@ def run_staged_search(
         kind = "W8A16" if is_w8a16 else "W4A8"
         raise RuntimeError(f"MegaMoE autotune failed: no valid {kind} candidate succeeded in stage 1")
 
-    best1 = ok1[0]
-    runner_up_cfg = None
-    for rec in ok1[1:]:
-        if rec["_config"].tile_n != best1["_config"].tile_n:
-            if rec["median_us"] <= best1["median_us"] * (1.0 + runner_up_margin):
-                runner_up_cfg = rec["_config"]
-            break
+    # Tile sizes rank differently once the scheduler flags are on, so keep the best config of every close one.
+    best_per_tile: dict[int, Any] = {}
+    for rec in ok1:
+        if rec["median_us"] <= ok1[0]["median_us"] * (1.0 + runner_up_margin):
+            best_per_tile.setdefault(rec["_config"].tile_n, rec["_config"])
+    winner, *runner_ups = best_per_tile.values()
 
-    s2 = stage2_scheduler_candidates(best1["_config"], runner_up=runner_up_cfg)
+    s2 = stage2_scheduler_candidates(winner, runner_ups=runner_ups)
     _run_stage(2, s2)
     best2 = _ok_sorted()[0]
 

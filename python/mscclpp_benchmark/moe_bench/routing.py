@@ -96,11 +96,10 @@ def _scale_counts(weights: list[float], total_routes: int, cap: int) -> list[int
     return counts
 
 
-def _profile_weights(cfg: MoEBenchConfig) -> list[float]:
+def _profile_weights(cfg: MoEBenchConfig, local_e: int) -> list[float]:
     rng = random.Random(cfg.seed + cfg.frame)
-    local_e = cfg.experts_per_rank
     if cfg.routing == "lognormal":
-        return [math.exp(rng.gauss(0.0, cfg.lognormal_sigma)) for _ in range(cfg.num_experts)]
+        return [math.exp(rng.gauss(0.0, cfg.lognormal_sigma)) for _ in range(local_e * cfg.world_size)]
     weights: list[float] = []
     for r in range(cfg.world_size):
         if cfg.routing == "hot_experts":
@@ -149,31 +148,69 @@ def _locality_ids(
     return out
 
 
-def _balanced_expert_permutation(
+def _plan_replicas(est: np.ndarray, homes: list[list[int]], max_replicas: int) -> dict[int, tuple[int, float]]:
+    """Copy experts from the busiest ranks to the idlest ones, moving just enough load to level each pair.
+
+    Returns ``{rank: (expert, fraction of its load served by the replica)}`` with at most one replica per rank and
+    per expert. Stops at ``max_replicas`` or when the busiest rank has nothing left to share.
+    """
+    loads = [float(est[experts].sum()) for experts in homes]
+    plan: dict[int, tuple[int, float]] = {}
+    copied: set[int] = set()
+    while len(plan) < max_replicas:
+        src = max(range(len(homes)), key=loads.__getitem__)
+        free = [r for r in range(len(homes)) if r != src and r not in plan]
+        sources = [e for e in homes[src] if e not in copied and est[e] > 0]
+        if not free or not sources:
+            break
+        dst = min(free, key=loads.__getitem__)
+        expert = max(sources, key=est.__getitem__)
+        moved = min((loads[src] - loads[dst]) / 2, float(est[expert]))
+        if moved <= 0.0:
+            break
+        plan[dst] = (expert, moved / float(est[expert]))
+        copied.add(expert)
+        loads[src] -= moved
+        loads[dst] += moved
+    return plan
+
+
+def _place_experts(
     loads_per_expert: list[int] | list[float],
     world_size: int,
     experts_per_rank: int,
     seed: int,
     frame: int,
     placement_noise: float,
-) -> np.ndarray:
-    """Return a bijection mapping logical expert IDs to LPT-balanced physical expert IDs."""
+    max_replicas: int = 0,
+) -> tuple[np.ndarray, dict[int, tuple[int, float]]]:
+    """Map logical experts to LPT-balanced physical slots using noisy load estimates.
+
+    Returns the home slot of every expert and ``{expert: (replica slot, fraction of its load)}``. Replicas use the
+    last slot of a rank, which ``max_replicas > 0`` reserves on every rank.
+    """
     rng = np.random.default_rng(np.random.SeedSequence([seed, 4, frame]))
     w = np.asarray(loads_per_expert, dtype=np.float64)
     est = w * np.exp(rng.normal(0.0, placement_noise, size=w.size)) if placement_noise > 0.0 else w
+    home_slots = experts_per_rank - int(max_replicas > 0)
     buckets: list[list[int]] = [[] for _ in range(world_size)]
     loads = [0.0] * world_size
     for idx in np.argsort(-est, kind="stable").tolist():
-        dst = min((r for r in range(world_size) if len(buckets[r]) < experts_per_rank), key=loads.__getitem__)
+        dst = min((r for r in range(world_size) if len(buckets[r]) < home_slots), key=loads.__getitem__)
         buckets[dst].append(idx)
         loads[dst] += float(est[idx])
+    plan = _plan_replicas(est, buckets, max_replicas)
     expert_map = np.empty(w.size, dtype=np.int64)
+    replicas: dict[int, tuple[int, float]] = {}
     for out_rank, src_bucket in enumerate(rng.permutation(world_size).tolist()):
         slots = buckets[src_bucket]
         rng.shuffle(slots)
         for local_slot, logical_id in enumerate(slots):
             expert_map[logical_id] = out_rank * experts_per_rank + local_slot
-    return expert_map
+        if src_bucket in plan:
+            expert, fraction = plan[src_bucket]
+            replicas[expert] = (out_rank * experts_per_rank + home_slots, fraction)
+    return expert_map, replicas
 
 
 def generate_routing(config: MoEBenchConfig, rank: int) -> RoutingPlan:
@@ -188,20 +225,22 @@ def generate_routing(config: MoEBenchConfig, rank: int) -> RoutingPlan:
 
     if kind in ("zipf", "zipf_skewed", "hot_experts", "lognormal"):
         total = sum(counts_by_rank)
-        exp_counts = _scale_counts(_profile_weights(config), total * top_k, total)
-        all_ids = (
-            np.repeat(np.arange(experts, dtype=np.int64), np.asarray(exp_counts, dtype=np.int64))
-            .reshape(top_k, total)
-            .T
-        )
+        replicated = config.expert_placement == "replicated"
+        max_replicas = max(1, round(world * config.replica_fraction)) if replicated else 0
+        exp_counts = _scale_counts(_profile_weights(config, le - int(replicated)), total * top_k, total)
+        route_ids = np.repeat(np.arange(len(exp_counts), dtype=np.int64), np.asarray(exp_counts, dtype=np.int64))
+        if config.expert_placement != "default":
+            expert_map, replicas = _place_experts(
+                exp_counts, world, le, config.seed, config.frame, config.placement_noise, max_replicas
+            )
+            ends = np.cumsum(exp_counts)
+            route_ids = expert_map[route_ids]
+            for expert, (slot, fraction) in replicas.items():
+                route_ids[ends[expert] - round(exp_counts[expert] * fraction) : ends[expert]] = slot
+        all_ids = route_ids.reshape(top_k, total).T
         perm = np.random.default_rng(np.random.SeedSequence([config.seed, 2, config.frame])).permutation(total)
         start = sum(counts_by_rank[:rank])
         rank_ids = all_ids[perm][start : start + n].copy()
-        if config.expert_placement == "balanced":
-            expert_map = _balanced_expert_permutation(
-                exp_counts, world, le, config.seed, config.frame, config.placement_noise
-            )
-            rank_ids = expert_map[rank_ids]
     else:
         rng = np.random.default_rng(np.random.SeedSequence([config.seed, 2, config.frame, rank]))
         owner = np.arange(experts) // le
