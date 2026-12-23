@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
 
 #include "gpunetio_wrapper.hpp"
 
@@ -99,4 +99,4 @@ const GpuNetIo::Table& GpuNetIo::table() {
 
 }  // namespace mscclpp
 
-#endif  // defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#endif  // defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)

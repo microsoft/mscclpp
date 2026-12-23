@@ -52,11 +52,17 @@ SemaphoreStub::Impl::Impl(const Connection& connection) : connection_(connection
       THROW(CONN, Error, ErrorCode::InvalidUsage, "Local GPU ID is not provided");
     }
     CudaDeviceGuard deviceGuard(localDevice.id);
-    token_ = gpuCallocToken(connection_.context());
+    if (BaseConnection::getImpl(connection_)->isImmediateBackend()) {
+      token_ = detail::gpuCallocShared<uint64_t>(sizeof(detail::ImmediateMailbox) / sizeof(uint64_t));
+    } else {
+      token_ = gpuCallocToken(connection_.context());
+    }
   } else {
     THROW(CONN, Error, ErrorCode::InvalidUsage, "Unsupported local device type");
   }
-  idMemory_ = std::move(connection_.context()->registerMemory(token_.get(), sizeof(uint64_t), connection_.transport()));
+  const size_t bytes =
+      BaseConnection::getImpl(connection_)->isImmediateBackend() ? sizeof(detail::ImmediateMailbox) : sizeof(uint64_t);
+  idMemory_ = std::move(connection_.context()->registerMemory(token_.get(), bytes, connection_.transport()));
 }
 
 SemaphoreStub::Impl::Impl(const RegisteredMemory& idMemory, const Device& device)
@@ -123,6 +129,12 @@ MSCCLPP_API_CPP Host2DeviceSemaphore::Host2DeviceSemaphore(const Semaphore& sema
     THROW(CONN, Error, ErrorCode::InvalidUsage, "Local endpoint device type of Host2DeviceSemaphore should be GPU");
   }
   auto connImpl = BaseConnection::getImpl(connection());
+  if (connImpl->isImmediateBackend()) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage,
+          "Host2DeviceSemaphore does not support DeviceNoAtomic connections; use PortDevice2DeviceSemaphore with "
+          "BasePortChannel::deviceHandle<PortChannelBackend::DeviceNoAtomic>() or "
+          "PortChannel::deviceHandle<PortChannelBackend::DeviceNoAtomic>()");
+  }
   if (connImpl->isSignalForwarding()) {
     // Signal forwarding (HostNoAtomic): the receiver's recv thread polls the recv CQ for
     // WRITE_WITH_IMM completions, then forwards the token to inboundToken_ via GDRCopy.
@@ -177,6 +189,9 @@ MSCCLPP_API_CPP Host2HostSemaphore::Host2HostSemaphore(const Semaphore& semaphor
     THROW(CONN, Error, ErrorCode::InvalidUsage, "Local endpoint device type of Host2HostSemaphore should be CPU");
   }
   auto connImpl = BaseConnection::getImpl(connection());
+  if (connImpl->isImmediateBackend()) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "Host2HostSemaphore does not support DeviceNoAtomic connections");
+  }
   if (connImpl->isSignalForwarding()) {
     // Signal forwarding mode: tell the recv thread where to write the incoming token.
     // Non-owning shared_ptr: Host2HostSemaphore outlives the connection, so the memory stays valid.
@@ -219,6 +234,12 @@ MSCCLPP_API_CPP MemoryDevice2DeviceSemaphore::MemoryDevice2DeviceSemaphore(const
     THROW(CONN, Error, ErrorCode::InvalidUsage,
           "Local endpoint device type of MemoryDevice2DeviceSemaphore should be GPU");
   }
+  if (BaseConnection::getImpl(connection())->isImmediateBackend()) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage,
+          "MemoryDevice2DeviceSemaphore does not support DeviceNoAtomic connections; use PortDevice2DeviceSemaphore "
+          "with BasePortChannel::deviceHandle<PortChannelBackend::DeviceNoAtomic>() or "
+          "PortChannel::deviceHandle<PortChannelBackend::DeviceNoAtomic>()");
+  }
 }
 
 MSCCLPP_API_CPP MemoryDevice2DeviceSemaphore::MemoryDevice2DeviceSemaphore(Communicator& communicator,
@@ -250,8 +271,13 @@ MSCCLPP_API_CPP PortDevice2DeviceSemaphore::PortDevice2DeviceSemaphore(const Sem
   if (remoteInboundToken_.addr == 0 || remoteInboundToken_.addr % sizeof(uint64_t) != 0) {
     THROW(CONN, Error, ErrorCode::InvalidUsage, "remote semaphore token is not addressable in PortChannel device mode");
   }
+  if (conn->isImmediateBackend() && (semaphore_.localMemory().size() != sizeof(detail::ImmediateMailbox) ||
+                                     semaphore_.remoteMemory().size() != sizeof(detail::ImmediateMailbox))) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires matching command mailboxes");
+  }
   CudaDeviceGuard deviceGuard(connection().localDevice().id);
-  expectedInboundToken_ = detail::gpuCallocUnique<uint64_t>();
+  expectedInboundToken_ = detail::gpuCallocUnique<uint64_t>(conn->isImmediateBackend() ? 2 : 1);
+  conn->bindDeviceSemaphore();
 }
 
 MSCCLPP_API_CPP PortDevice2DeviceSemaphore::PortDevice2DeviceSemaphore(Communicator& communicator,
@@ -262,11 +288,31 @@ MSCCLPP_API_CPP Connection& PortDevice2DeviceSemaphore::connection() { return se
 
 MSCCLPP_API_CPP PortDevice2DeviceSemaphore::DeviceHandle PortDevice2DeviceSemaphore::deviceHandle() const {
   if (!expectedInboundToken_) THROW(CONN, Error, ErrorCode::InvalidUsage, "PortDevice2DeviceSemaphore was moved from");
+  if (BaseConnection::getImpl(const_cast<Semaphore&>(semaphore_).connection())->isImmediateBackend()) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage,
+          "PortDevice2DeviceSemaphore::deviceHandle() is not supported for DeviceNoAtomic; use "
+          "BasePortChannel::deviceHandle<PortChannelBackend::DeviceNoAtomic>() or "
+          "PortChannel::deviceHandle<PortChannelBackend::DeviceNoAtomic>()");
+  }
   PortDevice2DeviceSemaphore::DeviceHandle device;
   device.inboundToken = reinterpret_cast<uint64_t*>(semaphore_.localMemory().data());
   device.expectedInboundToken = expectedInboundToken_.get();
   device.remoteInboundToken = remoteInboundToken_;
   return device;
+}
+
+MSCCLPP_API_CPP detail::GpuNetIoImmediateDeviceHandle PortDevice2DeviceSemaphore::immediateDeviceHandle() {
+  if (!expectedInboundToken_) THROW(CONN, Error, ErrorCode::InvalidUsage, "PortDevice2DeviceSemaphore was moved from");
+  auto& conn = BaseConnection::getImpl(connection());
+  if (semaphore_.localMemory().size() != sizeof(detail::ImmediateMailbox) ||
+      semaphore_.remoteMemory().size() != sizeof(detail::ImmediateMailbox)) {
+    THROW(CONN, Error, ErrorCode::InvalidUsage, "DeviceNoAtomic requires matching command mailboxes");
+  }
+  auto handle = conn->getImmediateBackendInfo();
+  handle.counters = expectedInboundToken_.get();
+  handle.localControl = conn->getDeviceMemoryInfo(semaphore_.localMemory());
+  handle.remoteControl = remoteInboundToken_;
+  return handle;
 }
 
 }  // namespace mscclpp

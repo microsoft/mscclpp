@@ -4,7 +4,7 @@
 #ifndef MSCCLPP_GPUNETIO_WRAPPER_HPP_
 #define MSCCLPP_GPUNETIO_WRAPPER_HPP_
 
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
 
 #include <utility>
 
@@ -51,6 +51,6 @@ struct GpuNetIo {
 
 }  // namespace mscclpp
 
-#endif  // defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
+#endif  // defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
 
 #endif  // MSCCLPP_GPUNETIO_WRAPPER_HPP_

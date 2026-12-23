@@ -27,6 +27,7 @@ from mscclpp import (
     PortDevice2DeviceSemaphore,
     PortChannel,
     IbMode,
+    ReceiveVisibility,
     TcpBootstrap,
     Transport,
     is_nvls_supported,
@@ -523,7 +524,7 @@ def test_port_channel_binding_defaults():
     assert isinstance(PortDevice2DeviceSemaphore.DeviceHandle().raw, bytes)
     for owner_type in (native.CppBasePortChannel, PortChannel):
         owner = owner_type()
-        for method in (owner.device_handle, owner.device_backend_handle):
+        for method in (owner.device_handle, owner.device_backend_handle, owner.device_no_atomic_handle):
             with pytest.raises(native.Error) as caught:
                 method()
             assert caught.value.args[0] == int(ErrorCode.InvalidUsage)
@@ -548,27 +549,34 @@ def test_port_channel_host_backend_api(mpi_group: MpiGroup):
     del caught
     base = service.base_port_channel(service.add_semaphore(raw))
     assert isinstance(base.device_handle(), native.CppBasePortChannelDeviceHandle)
-    with pytest.raises(native.Error) as caught:
-        base.device_backend_handle()
-    assert caught.value.args[0] == int(ErrorCode.InvalidUsage)
-    del caught
+    for method in (base.device_backend_handle, base.device_no_atomic_handle):
+        with pytest.raises(native.Error) as caught:
+            method()
+        assert caught.value.args[0] == int(ErrorCode.InvalidUsage)
+        del caught
     for channel in channels.values():
         handle = channel.device_handle()
         assert isinstance(handle, native.CppPortChannelDeviceHandle)
         assert isinstance(handle.raw, bytes)
-        with pytest.raises(native.Error) as caught:
-            channel.device_backend_handle()
-        assert caught.value.args[0] == int(ErrorCode.InvalidUsage)
-        del caught
+        for method in (channel.device_backend_handle, channel.device_no_atomic_handle):
+            with pytest.raises(native.Error) as caught:
+                method()
+            assert caught.value.args[0] == int(ErrorCode.InvalidUsage)
+            del caught
 
 
 @parametrize_mpi_groups(2)
 def test_port_channel_device_backend_api(mpi_group: MpiGroup):
     from mscclpp import _mscclpp as native
 
-    local_support = not is_hip and os.environ.get("MSCCLPP_DISABLE_IB_TESTS", "0") == "0" and is_bulk_supported()
+    local_support = (
+        not is_hip
+        and not getattr(native, "gpunetio_sdk_enabled", False)
+        and os.environ.get("MSCCLPP_DISABLE_IB_TESTS", "0") == "0"
+        and is_bulk_supported()
+    )
     if not all(mpi_group.comm.allgather(local_support)):
-        pytest.skip("Requires CUDA GPUNetIO, enabled IB tests and SM90+ on every participating rank")
+        pytest.skip("Requires OSS CUDA GPUNetIO, enabled IB tests and SM90+ on every participating rank")
     group = CommGroup(mpi_group.comm)
     config = EndpointConfig(group.my_ib_device(group.my_rank % group.nranks_per_node))
     config.ib_mode = IbMode.Device
@@ -600,7 +608,97 @@ def test_port_channel_device_backend_api(mpi_group: MpiGroup):
             owner.device_handle()
         assert caught.value.args[0] == int(ErrorCode.InvalidUsage)
         del caught
+        with pytest.raises(native.Error) as caught:
+            owner.device_no_atomic_handle()
+        assert caught.value.args[0] == int(ErrorCode.InvalidUsage)
+        del caught
     group.barrier()
+
+
+def test_receive_visibility_config_api():
+    from mscclpp import _mscclpp as native
+
+    config = EndpointConfig(Transport.RDMA0)
+    assert config.ib_receive_visibility == ReceiveVisibility.Explicit
+    config.ib_mode = IbMode.DeviceNoAtomic
+    config.ib_receive_visibility = ReceiveVisibility.Implicit
+    assert config.ib_receive_visibility == ReceiveVisibility.Implicit
+    config.ib_mode = IbMode.Host
+    with pytest.raises(native.Error, match="Implicit receive visibility requires") as caught:
+        native.CppContext.create().create_endpoint(config)
+    assert caught.value.args[0] == int(ErrorCode.InvalidUsage)
+
+
+@parametrize_mpi_groups(2)
+def test_port_channel_device_no_atomic_api(mpi_group: MpiGroup):
+    from mscclpp import _mscclpp as native
+
+    local_support = (
+        not is_hip
+        and getattr(native, "gpunetio_sdk_enabled", False)
+        and os.environ.get("MSCCLPP_DISABLE_IB_TESTS", "0") == "0"
+        and is_bulk_supported()
+    )
+    if not all(mpi_group.comm.allgather(local_support)):
+        pytest.skip("Requires SDK CUDA GPUNetIO, enabled IB tests and SM90+ on every participating rank")
+    group = CommGroup(mpi_group.comm)
+    peer = 1 - group.my_rank
+    data_direct_supported = True
+    probe_error = None
+    try:
+        probe_config = EndpointConfig(group.my_ib_device(group.my_rank % group.nranks_per_node))
+        probe_config.ib_mode = IbMode.DeviceNoAtomic
+        native.CppContext.create().create_endpoint(probe_config)
+    except Exception as err:
+        if (
+            isinstance(err, native.Error)
+            and err.args[0] == int(ErrorCode.InvalidUsage)
+            and "requires an mlx5 Data Direct protection domain" in str(err)
+        ):
+            data_direct_supported = False
+        else:
+            probe_error = f"rank {group.my_rank}: {err!r}"
+    results = mpi_group.comm.allgather((data_direct_supported, probe_error))
+    errors = [error for _, error in results if error]
+    if errors:
+        pytest.fail("; ".join(errors))
+    if not all(supported for supported, _ in results):
+        pytest.skip("Requires an mlx5 Data Direct protection domain on every participating rank")
+    for visibility in (ReceiveVisibility.Explicit, ReceiveVisibility.Implicit):
+        config = EndpointConfig(group.my_ib_device(group.my_rank % group.nranks_per_node))
+        config.ib_mode = IbMode.DeviceNoAtomic
+        config.ib_receive_visibility = visibility
+        connections = group.make_connection([peer], config)
+        raw = group.make_semaphores(connections)[peer]
+        for legacy_sem in (Host2DeviceSemaphore, MemoryDevice2DeviceSemaphore):
+            with pytest.raises(native.Error) as caught:
+                legacy_sem(raw)
+            assert caught.value.args[0] == int(ErrorCode.InvalidUsage)
+            del caught
+        semaphore = PortDevice2DeviceSemaphore(raw)
+        with pytest.raises(native.Error) as caught:
+            semaphore.device_handle()
+        assert caught.value.args[0] == int(ErrorCode.InvalidUsage)
+        del caught
+        memory = GpuBuffer(8, dtype=np.int32)
+        regions = group.register_tensor_with_connections(memory, connections)
+        base = native.CppBasePortChannel(semaphore)
+        bound = PortChannel(semaphore, regions[peer], regions[group.my_rank])
+        del semaphore, raw, regions
+        for owner, handle_type in (
+            (base, native.CppBasePortChannelDeviceNoAtomicHandle),
+            (bound, native.CppPortChannelDeviceNoAtomicHandle),
+        ):
+            handle = owner.device_no_atomic_handle()
+            assert isinstance(handle, handle_type)
+            assert isinstance(handle.raw, bytes)
+            assert len(handle.raw) == len(handle_type().raw)
+            for wrong in (owner.device_handle, owner.device_backend_handle):
+                with pytest.raises(native.Error) as caught:
+                    wrong()
+                assert caught.value.args[0] == int(ErrorCode.InvalidUsage)
+                del caught
+        group.barrier()
 
 
 @parametrize_mpi_groups(2, 4, 8, 16)

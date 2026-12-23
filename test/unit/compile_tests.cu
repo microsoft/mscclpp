@@ -32,10 +32,14 @@ __global__ void kernelScopeHandleTypes() {
                                mscclpp::BasePortChannelDeviceHandle<Backend::Host>>);
   static_assert(std::is_same_v<mscclpp::DeviceHandle<mscclpp::BasePortChannel, Backend::Device>,
                                mscclpp::BasePortChannelDeviceHandle<Backend::Device>>);
+  static_assert(std::is_same_v<mscclpp::DeviceHandle<mscclpp::BasePortChannel, Backend::DeviceNoAtomic>,
+                               mscclpp::BasePortChannelDeviceHandle<Backend::DeviceNoAtomic>>);
   static_assert(std::is_same_v<mscclpp::DeviceHandle<mscclpp::PortChannel, Backend::Host>,
                                mscclpp::PortChannelDeviceHandle<Backend::Host>>);
   static_assert(std::is_same_v<mscclpp::DeviceHandle<mscclpp::PortChannel, Backend::Device>,
                                mscclpp::PortChannelDeviceHandle<Backend::Device>>);
+  static_assert(std::is_same_v<mscclpp::DeviceHandle<mscclpp::PortChannel, Backend::DeviceNoAtomic>,
+                               mscclpp::PortChannelDeviceHandle<Backend::DeviceNoAtomic>>);
   (void)channels;
 }
 
@@ -62,6 +66,11 @@ static_assert(matchesExtraction<const mscclpp::BasePortChannel&, mscclpp::BasePo
 static_assert(matchesExtraction<mscclpp::PortChannel, mscclpp::PortChannelDeviceHandle<Backend::Host>, Backend::Host>);
 static_assert(matchesExtraction<const mscclpp::PortChannel&&, mscclpp::PortChannelDeviceHandle<Backend::Device>,
                                 Backend::Device>);
+static_assert(
+    matchesExtraction<const mscclpp::BasePortChannel&, mscclpp::BasePortChannelDeviceHandle<Backend::DeviceNoAtomic>,
+                      Backend::DeviceNoAtomic>);
+static_assert(matchesExtraction<const mscclpp::PortChannel&&, mscclpp::PortChannelDeviceHandle<Backend::DeviceNoAtomic>,
+                                Backend::DeviceNoAtomic>);
 
 template <class T>
 constexpr bool rejectsFixedSelectors =
@@ -71,7 +80,7 @@ template <class T>
 constexpr bool rejectsPortSelectors =
     rejectsExtraction<T> && rejectsExtraction<T, 0> && rejectsExtraction<T, true> &&
     rejectsExtraction<T, OtherBackend::Host> && rejectsExtraction<T, static_cast<Backend>(-1)> &&
-    rejectsExtraction<T, static_cast<Backend>(2)> && rejectsExtraction<T, Backend::Host, Backend::Device>;
+    rejectsExtraction<T, static_cast<Backend>(3)> && rejectsExtraction<T, Backend::Host, Backend::Device>;
 static_assert(rejectsFixedSelectors<mscclpp::BaseMemoryChannel>);
 static_assert(rejectsFixedSelectors<mscclpp::MemoryChannel>);
 static_assert(rejectsFixedSelectors<mscclpp::SwitchChannel>);
@@ -160,15 +169,25 @@ using Backend = mscclpp::PortChannelBackend;
 using HostHandle = mscclpp::PortChannelDeviceHandle<>;
 using DeviceHandle = mscclpp::PortChannelDeviceHandle<Backend::Device>;
 using DeviceBase = mscclpp::BasePortChannelDeviceHandle<Backend::Device>;
+using DeviceNoAtomicHandle = mscclpp::PortChannelDeviceHandle<Backend::DeviceNoAtomic>;
+using DeviceNoAtomicBase = mscclpp::BasePortChannelDeviceHandle<Backend::DeviceNoAtomic>;
 using C = HostHandle::Concurrency;
 constexpr HostHandle defaultHost;
 constexpr DeviceHandle defaultDevice;
+constexpr DeviceNoAtomicHandle defaultDeviceNoAtomic;
 constexpr mscclpp::BasePortChannelDeviceHandle<> defaultHostBase;
 constexpr DeviceBase defaultDeviceBase;
-static_assert(defaultHost.src_ == 0 && defaultDevice.srcMemory_.addr == 0);
+constexpr DeviceNoAtomicBase defaultDeviceNoAtomicBase;
+static_assert(defaultHost.src_ == 0 && defaultDevice.srcMemory_.addr == 0 &&
+              defaultDeviceNoAtomic.srcMemory_.addr == 0);
 static_assert(defaultHostBase.semaphoreId_ == 0 && defaultDeviceBase.device_.qp == nullptr);
+static_assert(std::is_standard_layout_v<DeviceNoAtomicBase>);
+static_assert(std::is_trivially_copyable_v<DeviceNoAtomicBase>);
+static_assert(std::is_trivially_copyable_v<DeviceNoAtomicHandle>);
 static_assert(!std::is_assignable_v<mscclpp::BasePortChannelDeviceHandle<>&, DeviceBase>);
 static_assert(!std::is_assignable_v<DeviceBase&, mscclpp::BasePortChannelDeviceHandle<>>);
+static_assert(!std::is_assignable_v<DeviceBase&, DeviceNoAtomicBase>);
+static_assert(!std::is_assignable_v<DeviceNoAtomicBase&, DeviceBase>);
 
 template <class Handle>
 concept HasCombinedPut = requires(Handle channel) { channel.putWithAccumulate(0, 0, 8, 0, 1); };
@@ -176,13 +195,16 @@ template <class Handle>
 concept HasMemoryIdPut = requires(Handle channel) {
   channel.put(mscclpp::MemoryId{}, uint64_t{}, mscclpp::MemoryId{}, uint64_t{}, uint64_t{});
 };
-static_assert(!HasCombinedPut<HostHandle> && HasCombinedPut<DeviceHandle>);
-static_assert(HasMemoryIdPut<mscclpp::BasePortChannelDeviceHandle<>> && !HasMemoryIdPut<DeviceBase>);
+static_assert(!HasCombinedPut<HostHandle> && HasCombinedPut<DeviceHandle> && HasCombinedPut<DeviceNoAtomicHandle>);
+static_assert(HasMemoryIdPut<mscclpp::BasePortChannelDeviceHandle<>> && !HasMemoryIdPut<DeviceBase> &&
+              !HasMemoryIdPut<DeviceNoAtomicBase>);
 
 __constant__ HostHandle constantHost;
 __constant__ DeviceHandle constantDevice;
+__constant__ DeviceNoAtomicHandle constantDeviceNoAtomic;
 __constant__ mscclpp::BasePortChannelDeviceHandle<> constantHostBase;
 __constant__ DeviceBase constantDeviceBase;
+__constant__ DeviceNoAtomicBase constantDeviceNoAtomicBase;
 
 // Compiled but not launched by the test runner; these operations require live channels.
 template <class Handle>
@@ -190,13 +212,41 @@ __global__ void portAlgorithm(Handle channel) {
   channel.putWithSignal(0, 8);
   channel.flush();
 }
-void explicitExtraction(const mscclpp::PortChannel& host, const mscclpp::PortChannel& device) {
+void explicitExtraction(const mscclpp::PortChannel& host, const mscclpp::PortChannel& device,
+                        const mscclpp::PortChannel& deviceNoAtomic) {
   portAlgorithm<<<1, 1>>>(host.deviceHandle<Backend::Host>());
   portAlgorithm<<<1, 1>>>(device.deviceHandle<Backend::Device>());
+  portAlgorithm<<<1, 1>>>(deviceNoAtomic.deviceHandle<Backend::DeviceNoAtomic>());
 }
-void genericExtraction(const mscclpp::PortChannel& host, const mscclpp::PortChannel& device) {
+void genericExtraction(const mscclpp::PortChannel& host, const mscclpp::PortChannel& device,
+                       const mscclpp::PortChannel& deviceNoAtomic) {
   portAlgorithm<<<1, 1>>>(mscclpp::deviceHandle<Backend::Host>(host));
   portAlgorithm<<<1, 1>>>(mscclpp::deviceHandle<Backend::Device>(device));
+  portAlgorithm<<<1, 1>>>(mscclpp::deviceHandle<Backend::DeviceNoAtomic>(deviceNoAtomic));
+}
+
+__global__ void deviceNoAtomicCapabilities(DeviceNoAtomicBase base, DeviceNoAtomicHandle bound,
+                                           mscclpp::DeviceMemoryHandle dst, mscclpp::DeviceMemoryHandle src) {
+  base.put<C::Exclusive>(dst, 0, src, 0, 8);
+  base.put<C::Exclusive>(dst, src, 0, 8);
+  base.putWithSignal<C::Exclusive>(dst, 0, src, 0, 8);
+  base.putWithSignal<C::Exclusive>(dst, src, 0, 8);
+  base.putWithSignalAndFlush<C::Exclusive>(dst, 0, src, 0, 8);
+  base.putWithSignalAndFlush<C::Exclusive>(dst, src, 0, 8);
+  base.accumulate<C::Exclusive>(dst, 0, 1);
+  base.putWithAccumulate<C::Exclusive>(dst, 0, src, 0, 8, dst, 0, 1);
+  bound.putWithSignalAndFlush<C::Exclusive>(0, 0, 8);
+  bound.putWithSignalAndFlush<C::Exclusive>(0, 8);
+  bound.putWithAccumulate<C::Exclusive>(0, 0, 8, 0, 1);
+  bound.accumulate<C::Exclusive>(0, 1);
+  bound.signal<C::Exclusive>();
+  bound.flush<C::Exclusive>();
+  bound.flushAccumulates<C::Exclusive>();
+  (void)bound.progress();
+  (void)bound.poll();
+  bound.wait();
+  if (bound.waitWithoutFlush()) bound.completeReceiveVisibility();
+  (void)bound.consistencyDomain();
 }
 
 template <C Mode, uint32_t Capacity>

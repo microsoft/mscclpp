@@ -13,7 +13,7 @@
 #include "atomic_device.hpp"
 #endif
 
-#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
 #include <doca_gpunetio_device.h>
 
 #include "bulk_device.hpp"
@@ -27,7 +27,7 @@ struct alignas(64) GpuNetIoWqeSlot {
   uint64_t storage[8];
 };
 
-#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && MSCCLPP_BULK_AVAILABLE
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK) && MSCCLPP_BULK_AVAILABLE
 template <uint32_t MaxExclusiveThreadsPerBlock>
 MSCCLPP_DEVICE_INLINE doca_gpu_dev_verbs_wqe* gpuNetIoWqeSlot(uint32_t slotIdx) {
   static_assert(MaxExclusiveThreadsPerBlock > 0 && MaxExclusiveThreadsPerBlock <= 1024);
@@ -43,7 +43,10 @@ struct GpuNetIoMemoryDeviceHandle {
   uint64_t addr;
   /// Local key (local regions) or remote key (remote regions), in network byte order.
   uint32_t key;
+  /// Non-zero when the region resides on the connection's local GPU and can be read inline by GPU threads.
+  uint32_t inlineable;
 };
+static_assert(sizeof(GpuNetIoMemoryDeviceHandle) == 16);
 
 /// Device-side state of a PortChannel whose connection uses EndpointConfig::Ib::Mode::Device.
 /// The calling GPU thread builds work requests and rings the NIC doorbell itself (DOCA GPUNetIO).
@@ -78,7 +81,7 @@ struct GpuNetIoDeviceHandle {
                                  [[maybe_unused]] uint64_t srcOffset, [[maybe_unused]] uint64_t size,
                                  [[maybe_unused]] int slotIdx = -1) {
     static_assert(MaxExclusiveThreadsPerBlock <= 1024, "At most 1024 exclusive threads per block are supported");
-#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
     putImpl<docaConcurrency<Mode>(), MaxExclusiveThreadsPerBlock>(dst, dstOffset, src, srcOffset, size, slotIdx);
 #else
     MSCCLPP_ASSERT_DEVICE(false, "GPUNetIO is not enabled");
@@ -100,7 +103,7 @@ struct GpuNetIoDeviceHandle {
                                         [[maybe_unused]] uint64_t dstOffset, [[maybe_unused]] int64_t value,
                                         [[maybe_unused]] int slotIdx = -1) {
     static_assert(MaxExclusiveThreadsPerBlock <= 1024, "At most 1024 exclusive threads per block are supported");
-#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
     const uint64_t addr = dst.addr + dstOffset;
     MSCCLPP_ASSERT_DEVICE(addr % sizeof(uint64_t) == 0, "accumulate address must be 8-byte aligned");
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
@@ -149,7 +152,7 @@ struct GpuNetIoDeviceHandle {
                                                [[maybe_unused]] uint64_t accOffset, [[maybe_unused]] int64_t value,
                                                [[maybe_unused]] int slotIdx = -1) {
     static_assert(MaxExclusiveThreadsPerBlock <= 1024, "At most 1024 exclusive threads per block are supported");
-#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
     const uint64_t accAddr = acc.addr + accOffset;
     MSCCLPP_ASSERT_DEVICE(accAddr % sizeof(uint64_t) == 0, "putWithAccumulate address must be 8-byte aligned");
     if (size == 0 || size > DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE) {
@@ -161,15 +164,16 @@ struct GpuNetIoDeviceHandle {
     constexpr auto sharing = docaConcurrency<Mode>();
     const uint64_t dstAddr = dst.addr + dstOffset;
     const uint64_t srcAddr = src.addr + srcOffset;
+    const bool allowInline = src.inlineable != 0;
     const uint32_t resolvedSlotIdx = resolveSlotIndex(slotIdx);
     if (useBlueFlame<sharing, MaxExclusiveThreadsPerBlock>(size, resolvedSlotIdx)) {
       submitPutWithAccumulateBlueFlame<sharing, MaxExclusiveThreadsPerBlock>(
-          q, dstAddr, dst.key, srcAddr, src.key, size, accAddr, acc.key, value, resolvedSlotIdx);
+          q, dstAddr, dst.key, srcAddr, src.key, size, allowInline, accAddr, acc.key, value, resolvedSlotIdx);
     } else {
       const auto index =
           doca_gpu_dev_verbs_reserve_wq_slots<sharing, DOCA_GPUNETIO_VERBS_QP_SQ, DOCA_GPUNETIO_VERBS_CQ_64B>(q, 2);
-      submitPutWithAccumulateDb<sharing>(q, index, dstAddr, dst.key, srcAddr, src.key, size, accAddr, acc.key,
-                                         atomicFetchAddr, atomicFetchKey, value);
+      submitPutWithAccumulateDb<sharing>(q, index, dstAddr, dst.key, srcAddr, src.key, size, allowInline, accAddr,
+                                         acc.key, atomicFetchAddr, atomicFetchKey, value);
     }
 #else
     MSCCLPP_ASSERT_DEVICE(false, "GPUNetIO is not enabled");
@@ -181,7 +185,7 @@ struct GpuNetIoDeviceHandle {
   /// @tparam Mode Caller concurrency scope supplied by the PortChannel device handle.
   template <auto Mode>
   MSCCLPP_DEVICE_INLINE void flush([[maybe_unused]] int64_t maxSpinCount) {
-#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
     auto* q = static_cast<doca_gpu_dev_verbs_qp*>(qp);
     constexpr auto sharing = docaConcurrency<Mode>();
     const uint64_t ticket = doca_gpu_dev_verbs_atomic_read<uint64_t, sharing>(&q->sq_rsvd_index);
@@ -199,7 +203,7 @@ struct GpuNetIoDeviceHandle {
   }
 
  private:
-#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS)
+#if defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
   template <auto Mode>
   MSCCLPP_HOST_DEVICE_INLINE static constexpr doca_gpu_dev_verbs_resource_sharing_mode docaConcurrency() {
     using Concurrency = decltype(Mode);
@@ -250,23 +254,25 @@ struct GpuNetIoDeviceHandle {
       return;
     }
 
+    const bool allowInline = src.inlineable != 0;
     const uint32_t resolvedSlotIdx = resolveSlotIndex(slotIdx);
     if (useBlueFlame<Sharing, MaxExclusiveThreadsPerBlock>(size, resolvedSlotIdx)) {
       submitPutBlueFlame<Sharing, MaxExclusiveThreadsPerBlock>(q, dst.addr + dstOffset, dst.key, src.addr + srcOffset,
-                                                               src.key, size, resolvedSlotIdx);
+                                                               src.key, size, allowInline, resolvedSlotIdx);
     } else {
       const auto index =
           doca_gpu_dev_verbs_reserve_wq_slots<Sharing, DOCA_GPUNETIO_VERBS_QP_SQ, DOCA_GPUNETIO_VERBS_CQ_64B>(q, 1);
-      submitPutDb<Sharing>(q, index, dst.addr + dstOffset, dst.key, src.addr + srcOffset, src.key, size);
+      submitPutDb<Sharing>(q, index, dst.addr + dstOffset, dst.key, src.addr + srcOffset, src.key, size, allowInline);
     }
   }
 
   template <doca_gpu_dev_verbs_resource_sharing_mode Sharing, uint32_t MaxExclusiveThreadsPerBlock>
   MSCCLPP_DEVICE_INLINE void submitPutBlueFlame(doca_gpu_dev_verbs_qp* q, uint64_t dstAddr, uint32_t dstKey,
-                                                uint64_t srcAddr, uint32_t srcKey, uint64_t size, uint32_t slotIdx) {
+                                                uint64_t srcAddr, uint32_t srcKey, uint64_t size, bool allowInline,
+                                                uint32_t slotIdx) {
     withWqeSlot<Sharing, MaxExclusiveThreadsPerBlock>(
         q, 1, slotIdx, [&](doca_gpu_dev_verbs_wqe* sharedWqe, uint64_t index) {
-          prepareWriteWqe(q, sharedWqe, index, dstAddr, dstKey, srcAddr, srcKey, size);
+          prepareWriteWqe(q, sharedWqe, index, dstAddr, dstKey, srcAddr, srcKey, size, allowInline);
           copyWqeToGlobal(doca_gpu_dev_verbs_get_wqe_ptr(q, index), sharedWqe);
           doca_gpu_dev_verbs_mark_wqes_ready<Sharing>(q, index, index);
           submitPreparedFromShared<Sharing>(q, index, sharedWqe);
@@ -275,9 +281,10 @@ struct GpuNetIoDeviceHandle {
 
   template <doca_gpu_dev_verbs_resource_sharing_mode Sharing>
   __device__ __noinline__ static void submitPutDb(doca_gpu_dev_verbs_qp* q, uint64_t index, uint64_t dstAddr,
-                                                  uint32_t dstKey, uint64_t srcAddr, uint32_t srcKey, uint64_t size) {
+                                                  uint32_t dstKey, uint64_t srcAddr, uint32_t srcKey, uint64_t size,
+                                                  bool allowInline) {
     auto* wqePtr = doca_gpu_dev_verbs_get_wqe_ptr(q, index);
-    prepareWriteWqe(q, wqePtr, index, dstAddr, dstKey, srcAddr, srcKey, size);
+    prepareWriteWqe(q, wqePtr, index, dstAddr, dstKey, srcAddr, srcKey, size, allowInline);
     doca_gpu_dev_verbs_mark_wqes_ready<Sharing>(q, index, index);
     submitDb<Sharing>(q, index + 1);
   }
@@ -285,11 +292,11 @@ struct GpuNetIoDeviceHandle {
   template <doca_gpu_dev_verbs_resource_sharing_mode Sharing, uint32_t MaxExclusiveThreadsPerBlock>
   MSCCLPP_DEVICE_INLINE void submitPutWithAccumulateBlueFlame(doca_gpu_dev_verbs_qp* q, uint64_t dstAddr,
                                                               uint32_t dstKey, uint64_t srcAddr, uint32_t srcKey,
-                                                              uint64_t size, uint64_t accAddr, uint32_t accKey,
-                                                              int64_t value, uint32_t slotIdx) {
+                                                              uint64_t size, bool allowInline, uint64_t accAddr,
+                                                              uint32_t accKey, int64_t value, uint32_t slotIdx) {
     withWqeSlot<Sharing, MaxExclusiveThreadsPerBlock>(
         q, 2, slotIdx, [&](doca_gpu_dev_verbs_wqe* sharedWqe, uint64_t index) {
-          prepareWriteWqe(q, sharedWqe, index, dstAddr, dstKey, srcAddr, srcKey, size);
+          prepareWriteWqe(q, sharedWqe, index, dstAddr, dstKey, srcAddr, srcKey, size, allowInline);
           copyWqeToGlobal(doca_gpu_dev_verbs_get_wqe_ptr(q, index), sharedWqe);
       // Ring the write by itself so that the NIC takes both WQEs through BlueFlame.
 #if MSCCLPP_BULK_AVAILABLE
@@ -308,12 +315,13 @@ struct GpuNetIoDeviceHandle {
   template <doca_gpu_dev_verbs_resource_sharing_mode Sharing>
   __device__ __noinline__ static void submitPutWithAccumulateDb(doca_gpu_dev_verbs_qp* q, uint64_t index,
                                                                 uint64_t dstAddr, uint32_t dstKey, uint64_t srcAddr,
-                                                                uint32_t srcKey, uint64_t size, uint64_t accAddr,
-                                                                uint32_t accKey, uint64_t atomicFetchAddr,
-                                                                uint32_t atomicFetchKey, int64_t value) {
+                                                                uint32_t srcKey, uint64_t size, bool allowInline,
+                                                                uint64_t accAddr, uint32_t accKey,
+                                                                uint64_t atomicFetchAddr, uint32_t atomicFetchKey,
+                                                                int64_t value) {
     auto* wqe0 = doca_gpu_dev_verbs_get_wqe_ptr(q, index);
     auto* wqe1 = doca_gpu_dev_verbs_get_wqe_ptr(q, index + 1);
-    prepareWriteWqe(q, wqe0, index, dstAddr, dstKey, srcAddr, srcKey, size);
+    prepareWriteWqe(q, wqe0, index, dstAddr, dstKey, srcAddr, srcKey, size, allowInline);
     doca_gpu_dev_verbs_wqe_prepare_atomic(q, wqe1, index + 1, DOCA_GPUNETIO_IB_MLX5_OPCODE_ATOMIC_FA,
                                           DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE, accAddr, accKey, atomicFetchAddr,
                                           atomicFetchKey, sizeof(uint64_t), static_cast<uint64_t>(value), 0);
@@ -332,8 +340,9 @@ struct GpuNetIoDeviceHandle {
 
   MSCCLPP_DEVICE_INLINE static void prepareWriteWqe(doca_gpu_dev_verbs_qp* q, doca_gpu_dev_verbs_wqe* wqePtr,
                                                     uint16_t wqeIdx, uint64_t dstAddr, uint32_t dstKey,
-                                                    uint64_t srcAddr, uint32_t srcKey, uint64_t size) {
-    if (size <= DOCA_GPUNETIO_VERBS_MAX_INLINE_SIZE) {
+                                                    uint64_t srcAddr, uint32_t srcKey, uint64_t size,
+                                                    bool allowInline) {
+    if (allowInline && size <= DOCA_GPUNETIO_VERBS_MAX_INLINE_SIZE) {
       // Inline copies the payload into the WQE; the NIC does not DMA-read the original source buffer.
       doca_gpu_dev_verbs_wqe_prepare_write_inl(q, wqePtr, wqeIdx, DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE, dstAddr,
                                                dstKey, srcAddr, size);
@@ -390,7 +399,7 @@ struct GpuNetIoDeviceHandle {
     }
 #endif
   }
-#endif  // defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS)
+#endif  // defined(MSCCLPP_DEVICE_CUDA) && defined(USE_IBVERBS) && !defined(MSCCLPP_GPUNETIO_SDK)
 #endif  // defined(MSCCLPP_DEVICE_COMPILE)
 };
 

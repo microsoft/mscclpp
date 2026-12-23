@@ -35,8 +35,12 @@ if(MSCCLPP_USE_IB)
     if(MSCCLPP_USE_CUDA)
         # Only the GPUNetIO headers are used at build time; libmscclpp_gpunetio is dlopen'ed at runtime.
         target_link_libraries(mscclpp_obj PUBLIC mscclpp_gpunetio_headers)
-        target_compile_definitions(mscclpp_obj PRIVATE
-            MSCCLPP_GPUNETIO_LIB_NAME="$<TARGET_SONAME_FILE_NAME:mscclpp_gpunetio>")
+        if(MSCCLPP_GPUNETIO_SDK)
+            target_link_libraries(mscclpp_obj PRIVATE ${MSCCLPP_DOCA_SDK_LIBRARIES})
+        else()
+            target_compile_definitions(mscclpp_obj PRIVATE
+                MSCCLPP_GPUNETIO_LIB_NAME="$<TARGET_SONAME_FILE_NAME:mscclpp_gpunetio>")
+        endif()
     endif()
 endif()
 
@@ -70,14 +74,17 @@ endif()
 # libmscclpp
 add_library(mscclpp SHARED)
 target_link_libraries(mscclpp PUBLIC mscclpp_obj)
-if(MSCCLPP_USE_IB AND MSCCLPP_USE_CUDA)
+if(MSCCLPP_USE_IB AND MSCCLPP_USE_CUDA AND NOT MSCCLPP_GPUNETIO_SDK)
     add_dependencies(mscclpp mscclpp_gpunetio)
 endif()
 set_target_properties(mscclpp PROPERTIES VERSION ${MSCCLPP_VERSION} SOVERSION ${MSCCLPP_SOVERSION})
+if(MSCCLPP_GPUNETIO_SDK)
+    set_target_properties(mscclpp PROPERTIES INSTALL_RPATH_USE_LINK_PATH ON)
+endif()
 
 add_library(mscclpp_static STATIC)
 target_link_libraries(mscclpp_static PUBLIC mscclpp_obj)
-if(MSCCLPP_USE_IB AND MSCCLPP_USE_CUDA)
+if(MSCCLPP_USE_IB AND MSCCLPP_USE_CUDA AND NOT MSCCLPP_GPUNETIO_SDK)
     add_dependencies(mscclpp_static mscclpp_gpunetio)
     # With the static library, libmscclpp_gpunetio is looked up next to the consumer binary rather than next to
     # libmscclpp. Add the build-tree directory to the consumer's runtime search path so that dlopen() finds it.
@@ -88,7 +95,7 @@ set_target_properties(mscclpp_static PROPERTIES VERSION ${MSCCLPP_VERSION} SOVER
 
 install(TARGETS mscclpp
     LIBRARY DESTINATION ${INSTALL_PREFIX}/lib)
-if(MSCCLPP_USE_IB AND MSCCLPP_USE_CUDA)
+if(MSCCLPP_USE_IB AND MSCCLPP_USE_CUDA AND NOT MSCCLPP_GPUNETIO_SDK)
     # Installed next to libmscclpp, where the runtime loader looks for it first.
     install(TARGETS mscclpp_gpunetio
         LIBRARY DESTINATION ${INSTALL_PREFIX}/lib)

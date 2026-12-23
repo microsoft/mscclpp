@@ -322,8 +322,11 @@ FetchContent_Declare(json
 )
 FetchContent_MakeAvailable(json)
 
+option(MSCCLPP_GPUNETIO_SDK "Use the DOCA SDK ABI instead of embedded OSS GPUNetIO (opt-in)" OFF)
 if(MSCCLPP_USE_IB AND MSCCLPP_USE_CUDA AND NOT MSCCLPP_USE_ROCM)
     include(GpuNetIo)
+elseif(MSCCLPP_GPUNETIO_SDK)
+    message(FATAL_ERROR "MSCCLPP_GPUNETIO_SDK=ON requires MSCCLPP_USE_IB=ON, CUDA, and MSCCLPP_USE_ROCM=OFF")
 endif()
 
 if("${INSTALL_PREFIX}" STREQUAL "")
