@@ -25,6 +25,19 @@ TEST(GdrStatusTest, EnabledConsistentWithStatus) {
   EXPECT_EQ(mscclpp::gdrEnabled(), mscclpp::gdrStatus() == mscclpp::GdrStatus::Ok);
 }
 
+TEST(GdrStatusTest, CoherentPinFailureDoesNotRetry) {
+  std::string attempts;
+  auto pin = [&](bool forcePcie) {
+    attempts += forcePcie ? 'F' : 'D';
+    return forcePcie ? 12 : 0;
+  };
+  EXPECT_EQ(mscclpp::detail::pinGdrBuffer(true, pin), 12);
+  EXPECT_EQ(attempts, "F");
+  attempts.clear();
+  EXPECT_EQ(mscclpp::detail::pinGdrBuffer(false, pin), 0);
+  EXPECT_EQ(attempts, "FD");
+}
+
 // GdrMap tests — only run when GDRCopy is available
 
 class GdrMapTest : public ::mscclpp::test::TestCase {
