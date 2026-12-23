@@ -20,8 +20,41 @@ namespace ep {
 
 inline constexpr size_t BufferAlignmentBytes = 128;
 inline constexpr int MaxNumTopk = 16;
+inline constexpr int MaxSingleDomainRanks = 64;
+inline constexpr int MaxNumRanks = 128;
 
-inline constexpr bool isSupportedRanks(int numRanks) { return numRanks > 0 && numRanks <= 64; }
+inline constexpr int MaxQpsPerPeer = 4;
+inline constexpr int HierarchicalMaxForwardBlocks = 16;
+inline constexpr int HierarchicalMaxProduceGroups = 4;
+// Hierarchical kernels assign one warp lane per remote domain.
+inline constexpr int HierarchicalMaxDomains = 32;
+inline constexpr int HierarchicalMaxRemoteDomains = HierarchicalMaxDomains - 1;
+// Per-block BlueFlame WQE slots of hierarchical gateways: connection c posts QP q from slot c * numQpsPerPeer + q.
+inline constexpr int HierarchicalMaxWqeSlots = HierarchicalMaxRemoteDomains * MaxQpsPerPeer;
+
+inline constexpr bool isSupportedRanks(int numRanks, bool hierarchical = false) {
+  return numRanks > 0 && numRanks <= (hierarchical ? MaxNumRanks : MaxSingleDomainRanks);
+}
+
+// Hierarchical EP splits ranks into equal, contiguous IPC domains. Inter-domain traffic flows only between rail peers,
+// i.e. ranks with the same local index in different domains.
+inline constexpr bool isSupportedHierarchicalTopology(int numRanks, int numRanksPerIpcDomain) {
+  return numRanksPerIpcDomain > 0 && numRanksPerIpcDomain <= MaxSingleDomainRanks && numRanks > numRanksPerIpcDomain &&
+         numRanks <= MaxNumRanks && numRanks % numRanksPerIpcDomain == 0 &&
+         numRanks / numRanksPerIpcDomain <= HierarchicalMaxDomains;
+}
+
+MSCCLPP_HOST_DEVICE_INLINE constexpr bool isHierarchical(int numRanks, int numRanksPerIpcDomain,
+                                                         DispatchLayout outputLayout) {
+#if (defined(MSCCLPP_USE_CUDA) || defined(MSCCLPP_DEVICE_CUDA)) && defined(USE_IBVERBS)
+  return numRanksPerIpcDomain < numRanks && outputLayout == DispatchLayout::RANK_MAJOR;
+#else
+  (void)numRanks;
+  (void)numRanksPerIpcDomain;
+  (void)outputLayout;
+  return false;
+#endif
+}
 
 template <typename dtype_t>
 MSCCLPP_HOST_DEVICE_INLINE constexpr dtype_t configCellDiv(dtype_t a, dtype_t b) {
@@ -32,6 +65,93 @@ template <typename dtype_t>
 MSCCLPP_HOST_DEVICE_INLINE constexpr dtype_t configAlign(dtype_t a, dtype_t b) {
   return configCellDiv<dtype_t>(a, b) * b;
 }
+
+// Inter-domain (hierarchical) dispatch RDMA payload layout per compact remote token:
+//
+//   [data: ElementType[hidden]]
+//   [optional scales: uint8_t[hidden / 32], padded to 16 bytes for TMA]
+//   [expertIds: int[topk]]
+//   [topkWeights: float[topk]]
+//   [dstSlots: int[topk] (compact token index on each destination rank)]
+//
+// Each token payload is 128-byte aligned (BufferAlignmentBytes) for TMA bulkLoad.
+struct InterDomainDispatchPayload {
+  int* expertIds_;
+  float* topkWeights_;
+  int* dstSlots_;
+
+  MSCCLPP_HOST_DEVICE_INLINE static constexpr size_t payloadBytes(int hidden, size_t elementBytes = sizeof(uint16_t),
+                                                                  size_t scaleBytes = 0) {
+    return configAlign<size_t>(static_cast<size_t>(hidden) * elementBytes + scaleBytes, 16);
+  }
+
+  MSCCLPP_HOST_DEVICE_INLINE static constexpr size_t stride(int hidden, int topk,
+                                                            size_t elementBytes = sizeof(uint16_t),
+                                                            size_t scaleBytes = 0) {
+    const size_t metadataBytes = static_cast<size_t>(topk) * (sizeof(int) + sizeof(float) + sizeof(int));
+    return configAlign<size_t>(payloadBytes(hidden, elementBytes, scaleBytes) + metadataBytes, BufferAlignmentBytes);
+  }
+
+  MSCCLPP_HOST_DEVICE_INLINE InterDomainDispatchPayload(void* token, int hidden, int topk,
+                                                        size_t elementBytes = sizeof(uint16_t), size_t scaleBytes = 0)
+      : expertIds_(
+            reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(token) + payloadBytes(hidden, elementBytes, scaleBytes))),
+        topkWeights_(reinterpret_cast<float*>(expertIds_ + topk)),
+        dstSlots_(reinterpret_cast<int*>(topkWeights_ + topk)) {}
+};
+
+// Per-(token, topk) cached routing metadata written by hierarchical dispatch and read by hierarchical combine.
+struct HierarchicalCombineRoute {
+  int expertIdx;
+  int dstSlot;
+  float weight;
+};
+
+// Per-remote-domain dispatch header. nTokensPerRank is indexed by the destination rank's local index within the
+// receiving domain.
+struct alignas(BufferAlignmentBytes) InterDomainDispatchHeader {
+  mscclpp::LL8Packet nRemoteTokens;
+  mscclpp::LL8Packet nTokensPerRank[MaxSingleDomainRanks];
+
+  MSCCLPP_HOST_DEVICE_INLINE mscclpp::LL8Packet* packets() { return &nRemoteTokens; }
+  MSCCLPP_HOST_DEVICE_INLINE const mscclpp::LL8Packet* packets() const { return &nRemoteTokens; }
+
+  MSCCLPP_HOST_DEVICE_INLINE static constexpr size_t nPackets(int nRanksPerDomain) {
+    return static_cast<size_t>(1 + nRanksPerDomain);
+  }
+};
+static_assert(offsetof(InterDomainDispatchHeader, nTokensPerRank) == sizeof(mscclpp::LL8Packet));
+
+// Private dispatch state. Per-remote-domain entries are indexed by connection (see
+// HierarchicalDeviceContext::connectionDomain); chunkReadySignals is laid out as [connection][chunk].
+struct HierarchicalDispatchScratch {
+  int nCompletedForwarders[HierarchicalMaxRemoteDomains];
+  int forwardComplete[HierarchicalMaxRemoteDomains];
+  int nRemoteTokens[HierarchicalMaxRemoteDomains];
+  int chunkReadySignals[1];
+
+  MSCCLPP_HOST_DEVICE_INLINE static constexpr size_t numInts(int maxTokensPerRank, int nTokensPerChunk,
+                                                             int nConnections) {
+    return offsetof(HierarchicalDispatchScratch, chunkReadySignals) / sizeof(int) +
+           static_cast<size_t>(nConnections) * static_cast<size_t>(configCellDiv(maxTokensPerRank, nTokensPerChunk));
+  }
+};
+
+constexpr int HierarchicalDispatchControlChanId = 0;
+
+// Symmetric control state, one block per connection (remote domain). RDMA writes to a rail peer target the sender's own
+// block at HierarchicalDeviceContext::reverseConnIdx(), which the symmetric offset maps to the peer's block for the
+// sender.
+struct alignas(BufferAlignmentBytes) HierarchicalDispatchControl {
+  uint64_t qpSignals[MaxQpsPerPeer];
+  uint64_t completionSignal;
+  InterDomainDispatchHeader sendHeader;
+  InterDomainDispatchHeader recvHeader;
+};
+
+struct alignas(BufferAlignmentBytes) HierarchicalCombineControl {
+  uint64_t qpSignals[MaxQpsPerPeer];
+};
 
 using Bf16 = typename mscclpp::bf16x2::ElementType;
 using Fp8E4M3 = typename mscclpp::f8_e4m3x2::ElementType;
@@ -167,8 +287,7 @@ struct LatencyPayloadView {
 };
 
 MSCCLPP_HOST_DEVICE_INLINE size_t rankMajorTopkIdsOffset(int numRanks, int numExperts) {
-  return configAlign<size_t>(static_cast<size_t>(numRanks + numExperts) * sizeof(mscclpp::LL8Packet),
-                             BufferAlignmentBytes);
+  return configAlign<size_t>(static_cast<size_t>(numRanks + numExperts) * sizeof(uint64_t), BufferAlignmentBytes);
 }
 
 MSCCLPP_HOST_DEVICE_INLINE size_t rankMajorTopkWeightsOffset(int numRanks, int numExperts, int maxTokensPerRank,
@@ -187,6 +306,18 @@ MSCCLPP_HOST_DEVICE_INLINE size_t rankMajorTokenOffset(int numRanks, int numExpe
 
 struct LatencyStorageLayout {
   size_t totalBytes_;
+  // Hierarchical regions hold one send and one recv buffer per connection (remote domain), laid out as
+  // [send buffers][recv buffers][controls]; *BufferBytes_ is the size of one connection's buffer.
+  size_t hierarchicalDispatchBufferBytes_ = 0;
+  size_t hierarchicalCombineBufferBytes_ = 0;
+  void* hierarchicalDispatchSendBuffer_ = nullptr;
+  void* hierarchicalDispatchRecvBuffer_ = nullptr;
+  HierarchicalDispatchControl* hierarchicalDispatchControl_ = nullptr;
+  // Indexed by source rank; written over IPC by the gateway that forwards that source's tokens into this domain.
+  uint32_t* hierarchicalDispatchPayloadReady_ = nullptr;
+  void* hierarchicalCombineSendBuffer_ = nullptr;
+  void* hierarchicalCombineRecvBuffer_ = nullptr;
+  HierarchicalCombineControl* hierarchicalCombineControl_ = nullptr;
   void* dispatchRecvBuffer_ = nullptr;
   // Rank-major expert input or expert-major receive staging.
   void* combineBuffer_ = nullptr;
@@ -195,8 +326,10 @@ struct LatencyStorageLayout {
   void* rankMajorScalesBuffer_ = nullptr;
   void* dispatchOutputBuffer_ = nullptr;
 
-  LatencyStorageLayout(void* symmetricBuffer, int maxTokensPerRank, int hidden, int numRanks, int numExperts,
-                       int numTopk, DispatchLayout outputLayout, CombineMode combineMode) {
+  LatencyStorageLayout(void* symmetricBuffer, int maxTokensPerRank, int hidden, int numRanks, int numRanksPerIpcDomain,
+                       int numExperts, int numTopk, DispatchLayout outputLayout, CombineMode combineMode,
+                       mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32) {
+    const bool hierarchical = isHierarchical(numRanks, numRanksPerIpcDomain, outputLayout);
     const bool rankMajor = outputLayout == DispatchLayout::RANK_MAJOR;
     const bool rankMajorDirectSend = rankMajor && combineMode == CombineMode::DIRECT_SEND;
     const bool rankMajorLocalReduce = rankMajor && combineMode == CombineMode::RANK_LOCAL_REDUCE;
@@ -233,6 +366,28 @@ struct LatencyStorageLayout {
     totalBytes_ = alignedDispatchRecvBufferBytes + alignedCombineBufferBytes +
                   (rankMajor ? 0 : configAlign<size_t>(dispatchOutputBytes, BufferAlignmentBytes));
 
+    const size_t nRemoteDomains = hierarchical ? static_cast<size_t>(numRanks / numRanksPerIpcDomain - 1) : 0;
+    const size_t hierarchicalDispatchOffset = totalBytes_;
+    hierarchicalDispatchBufferBytes_ =
+        hierarchical ? static_cast<size_t>(maxTokensPerRank) * InterDomainDispatchPayload::stride(hidden, numTopk) : 0;
+    const size_t hierarchicalDispatchControlOffset =
+        hierarchicalDispatchOffset + 2 * nRemoteDomains * hierarchicalDispatchBufferBytes_;
+    const size_t hierarchicalPayloadReadyOffset =
+        hierarchicalDispatchControlOffset + nRemoteDomains * sizeof(HierarchicalDispatchControl);
+    if (hierarchical) {
+      totalBytes_ = hierarchicalPayloadReadyOffset +
+                    configAlign<size_t>(static_cast<size_t>(numRanks) * sizeof(uint32_t), BufferAlignmentBytes);
+    }
+    const size_t hierarchicalCombineOffset = totalBytes_;
+    const size_t hierarchicalCombineElemBytes =
+        combineInterDomainDtype == mscclpp::DataType::BFLOAT16 ? sizeof(Bf16) : sizeof(float);
+    hierarchicalCombineBufferBytes_ =
+        hierarchical
+            ? configAlign<size_t>(static_cast<size_t>(maxTokensPerRank) * hidden * hierarchicalCombineElemBytes,
+                                  BufferAlignmentBytes)
+            : 0;
+    totalBytes_ += nRemoteDomains * (2 * hierarchicalCombineBufferBytes_ + sizeof(HierarchicalCombineControl));
+
     if (symmetricBuffer != nullptr) {
       auto* base = reinterpret_cast<uint8_t*>(symmetricBuffer);
       dispatchRecvBuffer_ = base;
@@ -242,15 +397,29 @@ struct LatencyStorageLayout {
       dispatchOutputBuffer_ = rankMajor ? base + rankMajorTokenOffsetBytes
                                         : base + alignedDispatchRecvBufferBytes + alignedCombineBufferBytes;
       combineBuffer_ = base + alignedDispatchRecvBufferBytes;
+      if (hierarchical) {
+        hierarchicalDispatchSendBuffer_ = base + hierarchicalDispatchOffset;
+        hierarchicalDispatchRecvBuffer_ =
+            base + hierarchicalDispatchOffset + nRemoteDomains * hierarchicalDispatchBufferBytes_;
+        hierarchicalDispatchControl_ =
+            reinterpret_cast<HierarchicalDispatchControl*>(base + hierarchicalDispatchControlOffset);
+        hierarchicalDispatchPayloadReady_ = reinterpret_cast<uint32_t*>(base + hierarchicalPayloadReadyOffset);
+        hierarchicalCombineSendBuffer_ = base + hierarchicalCombineOffset;
+        hierarchicalCombineRecvBuffer_ =
+            base + hierarchicalCombineOffset + nRemoteDomains * hierarchicalCombineBufferBytes_;
+        hierarchicalCombineControl_ = reinterpret_cast<HierarchicalCombineControl*>(
+            base + hierarchicalCombineOffset + 2 * nRemoteDomains * hierarchicalCombineBufferBytes_);
+      }
     }
   }
 };
 
-inline size_t latencyStorageSize(int maxTokensPerRank, int hidden, int numRanks, int numExperts, int numTopk,
-                                 DispatchLayout outputLayout, CombineMode combineMode) {
-  const auto numBytes =
-      LatencyStorageLayout(nullptr, maxTokensPerRank, hidden, numRanks, numExperts, numTopk, outputLayout, combineMode)
-          .totalBytes_;
+inline size_t latencyStorageSize(int maxTokensPerRank, int hidden, int numRanks, int numRanksPerIpcDomain,
+                                 int numExperts, int numTopk, DispatchLayout outputLayout, CombineMode combineMode,
+                                 mscclpp::DataType combineInterDomainDtype = mscclpp::DataType::FLOAT32) {
+  const auto numBytes = LatencyStorageLayout(nullptr, maxTokensPerRank, hidden, numRanks, numRanksPerIpcDomain,
+                                             numExperts, numTopk, outputLayout, combineMode, combineInterDomainDtype)
+                            .totalBytes_;
   return configAlign<size_t>(numBytes, BufferAlignmentBytes);
 }
 

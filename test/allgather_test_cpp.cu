@@ -381,12 +381,16 @@ int main(int argc, const char* argv[]) {
   if (parsedArgs.find("kernel") != parsedArgs.end()) {
     kernelNum = std::stoi(parsedArgs["kernel"]);
   }
-  char* ip_port = NULL;
-  if (parsedArgs.find("ip_port") == parsedArgs.end()) {
+  const char* ip_port = nullptr;
+  if (parsedArgs.find("ip_port") != parsedArgs.end()) {
+    ip_port = parsedArgs["ip_port"].c_str();
+  }
+#ifndef MSCCLPP_USE_MPI_FOR_TESTS
+  if (ip_port == nullptr) {
     printUsage(argv[0], isMpi);
     exit(-1);
   }
-  ip_port = (char*)parsedArgs["ip_port"].c_str();
+#endif
 
   int cudaNum = rankToLocalRank(rank);
   CUDACHECK(cudaSetDevice(cudaNum));
@@ -402,7 +406,16 @@ int main(int argc, const char* argv[]) {
   try {
     if (rank == 0) printf("Initializing MSCCL++\n");
     auto bootstrap = std::make_shared<mscclpp::TcpBootstrap>(rank, world_size);
-    bootstrap->initialize(ip_port);
+    if (ip_port != nullptr) {
+      bootstrap->initialize(ip_port);
+    } else {
+#ifdef MSCCLPP_USE_MPI_FOR_TESTS
+      mscclpp::UniqueId uniqueId;
+      if (rank == 0) uniqueId = bootstrap->createUniqueId();
+      MPI_Bcast(&uniqueId, sizeof(uniqueId), MPI_BYTE, 0, MPI_COMM_WORLD);
+      bootstrap->initialize(uniqueId);
+#endif
+    }
     mscclpp::Communicator comm(bootstrap);
     mscclpp::ProxyService proxyService;
 

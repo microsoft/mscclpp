@@ -13,15 +13,8 @@
 
 #include "connection.hpp"
 #include "context.hpp"
+#include "gpunetio_wrapper.hpp"
 #include "ib.hpp"
-
-#if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
-extern "C" {
-#include "host/doca_gpunetio.h"
-#include "host/doca_gpunetio_high_level.h"
-#include "host/doca_verbs.h"
-}
-#endif
 
 namespace mscclpp {
 
