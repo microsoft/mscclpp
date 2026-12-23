@@ -10,7 +10,6 @@
 #include <scal/cuda/sm100/alu.hpp>
 
 #include "hal/arch.cuh"
-#include "hal/scal_compat.cuh"
 
 namespace mscclpp::megamoe::hal {
 
@@ -26,9 +25,9 @@ MSCCLPP_DEVICE_INLINE float2 swigluPair(float2 gate, float2 up) {
 }
 
 MSCCLPP_DEVICE_INLINE float2 roundToBf16Pair(float2 values) {
-  uint32_t packed = scal::cuda::sm100::cvt_f32x2_to_bf16x2(values.x, values.y);
-  float lo, hi;
-  scal_compat::cvt_bf16x2_to_f32x2(packed, lo, hi);
+  const uint32_t packed = scal::cuda::sm100::cvt_f32x2_to_bf16x2(values.x, values.y);
+  const float lo = scal::cuda::sm100::cvt_bf16_to_f32(uint16_t(packed));
+  const float hi = scal::cuda::sm100::cvt_bf16_to_f32(uint16_t(packed >> 16));
   return make_float2(lo, hi);
 }
 
@@ -43,8 +42,8 @@ MSCCLPP_DEVICE_INLINE float2 swigluPairBf16Round(float2 gate, float2 up) {
   float2 denominator = make_float2(scal::cuda::sm100::math_ex2_f32_approx(exponent.x),
                                    scal::cuda::sm100::math_ex2_f32_approx(exponent.y));
   denominator = __fadd2_rn(denominator, make_float2(1.0f, 1.0f));
-  float2 sigmoid = make_float2(scal_compat::math_rcp_f32_approx_noftz(denominator.x),
-                               scal_compat::math_rcp_f32_approx_noftz(denominator.y));
+  float2 sigmoid = make_float2(scal::cuda::sm100::math_rcp_f32_approx_noftz(denominator.x),
+                               scal::cuda::sm100::math_rcp_f32_approx_noftz(denominator.y));
   float2 silu = __fmul2_rn(gate, sigmoid);
   return roundToBf16Pair(__fmul2_rn(up, silu));
 }
@@ -54,11 +53,11 @@ MSCCLPP_DEVICE_INLINE float2 swigluPairBf16Exact(float2 gate, float2 up) {
   up = roundToBf16Pair(ftzF32Pair(up));
   float2 negGate = scal::cuda::sm100::math_sub_f32x2<false>(make_float2(0.0f, 0.0f), gate);
   float2 exponent = __fmul2_rn(negGate, make_float2(1.4426950408889634f, 1.4426950408889634f));
-  float2 power = make_float2(scal_compat::math_ex2_f32_approx_noftz(exponent.x),
-                             scal_compat::math_ex2_f32_approx_noftz(exponent.y));
+  float2 power = make_float2(scal::cuda::sm100::math_ex2_f32_approx_noftz(exponent.x),
+                             scal::cuda::sm100::math_ex2_f32_approx_noftz(exponent.y));
   float2 denominator = __fadd2_rn(power, make_float2(1.0f, 1.0f));
-  float2 sigmoid = make_float2(scal_compat::math_div_f32_full(1.0f, denominator.x),
-                               scal_compat::math_div_f32_full(1.0f, denominator.y));
+  float2 sigmoid = make_float2(scal::cuda::sm100::math_div_f32_full(1.0f, denominator.x),
+                               scal::cuda::sm100::math_div_f32_full(1.0f, denominator.y));
   float2 silu = __fmul2_rn(sigmoid, gate);
   return __fmul2_rn(up, silu);
 }

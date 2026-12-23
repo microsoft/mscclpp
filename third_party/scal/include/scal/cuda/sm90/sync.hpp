@@ -208,6 +208,36 @@ __device__ __forceinline__ void mbar_arrive_peer(uint32_t mbar_smem_addr, uint32
       : "memory");
 }
 
+// Signal the target CTA's mbarrier without ordering memory accesses.
+__device__ __forceinline__ void mbar_arrive_relaxed_cluster(uint32_t mbar_smem_addr, uint32_t target_cta_rank) {
+  SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
+  SCAL_EXPECT(target_cta_rank < ::scal::detail::cluster_size());
+  SCAL_PERTURB_POINT();
+  asm volatile(
+      "{\n\t"
+      ".reg .b32 rem_addr;\n\t"
+      "mapa.shared::cluster.u32 rem_addr, %0, %1;\n\t"
+      "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [rem_addr];\n\t"
+      "}" ::"r"(mbar_smem_addr),
+      "r"(target_cta_rank)
+      : "memory");
+}
+
+// Publish prior accesses with a cluster-scope release to the target CTA's mbarrier.
+__device__ __forceinline__ void mbar_arrive_release_cluster(uint32_t mbar_smem_addr, uint32_t target_cta_rank) {
+  SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
+  SCAL_EXPECT(target_cta_rank < ::scal::detail::cluster_size());
+  SCAL_PERTURB_POINT();
+  asm volatile(
+      "{\n\t"
+      ".reg .b32 rem_addr;\n\t"
+      "mapa.shared::cluster.u32 rem_addr, %0, %1;\n\t"
+      "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [rem_addr];\n\t"
+      "}" ::"r"(mbar_smem_addr),
+      "r"(target_cta_rank)
+      : "memory");
+}
+
 // Predicated remote-CTA expect-tx arrival via mapa.shared::cluster.
 __device__ __forceinline__ void mbar_arrive_tx_peer(uint32_t mbar_smem_addr, uint32_t target_cta_rank,
                                                     uint32_t tx_bytes, uint32_t pred) {
@@ -330,6 +360,39 @@ __device__ __forceinline__ void mbar_wait_parity_cluster(uint32_t mbar_smem_addr
       "@p bra DONE_CLUSTER;\n\t"
       "bra LAB_WAIT_CLUSTER;\n\t"
       "DONE_CLUSTER:\n\t"
+      "}" ::"r"(mbar_smem_addr),
+      "r"(phase), "r"(kTimeoutNs)
+      : "memory");
+}
+
+// Check the local mbarrier once. The thread may suspend; success does not acquire memory.
+__device__ __forceinline__ bool mbar_try_wait_parity_relaxed_cluster(uint32_t mbar_smem_addr, uint32_t phase) {
+  SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
+  SCAL_EXPECT((phase & ~1u) == 0u);
+  uint32_t ready;
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 p, [%1], %2;\n\t"
+      "selp.b32 %0, 1, 0, p;\n\t"
+      "}"
+      : "=r"(ready)
+      : "r"(mbar_smem_addr), "r"(phase)
+      : "memory");
+  return ready != 0u;
+}
+
+// Wait for phase completion without acquire ordering. The 10 ms hint applies to each attempt.
+__device__ __forceinline__ void mbar_wait_parity_relaxed_cluster(uint32_t mbar_smem_addr, uint32_t phase) {
+  SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
+  SCAL_EXPECT((phase & ~1u) == 0u);
+  constexpr uint32_t kTimeoutNs = 0x989680u;
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "LAB_WAIT_RELAXED_CLUSTER:\n\t"
+      "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 p, [%0], %1, %2;\n\t"
+      "@!p bra LAB_WAIT_RELAXED_CLUSTER;\n\t"
       "}" ::"r"(mbar_smem_addr),
       "r"(phase), "r"(kTimeoutNs)
       : "memory");

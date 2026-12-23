@@ -24,6 +24,7 @@ using sm90::tma_cp_fence_cta;
 using sm90::tma_cp_fence_gpu;
 using sm90::tma_cp_fence_sys;
 using sm90::tma_load_1d_cta;
+using sm90::tma_load_1d_hint_cta;
 using sm90::tma_load_4d_im2col;
 using sm90::tma_prefetch;
 using sm90::tma_prefetch_1d_l2;

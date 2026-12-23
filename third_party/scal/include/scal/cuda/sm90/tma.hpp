@@ -100,6 +100,21 @@ __device__ __forceinline__ void tma_load_1d_cta(uint32_t smem_dst, const void* g
                : "memory");
 }
 
+// Same CTA-local bulk load with a caller-supplied L2 eviction policy hint.
+__device__ __forceinline__ void tma_load_1d_hint_cta(uint32_t smem_dst, const void* global_src, uint32_t bytes,
+                                                     uint32_t mbar_smem_addr, uint64_t l2_hint) {
+  SCAL_EXPECT_ALIGNED(smem_dst, 16u);
+  SCAL_EXPECT_PTR_ALIGNED(global_src, 16u);
+  SCAL_EXPECT((bytes & 15u) == 0u);
+  SCAL_EXPECT_ALIGNED(mbar_smem_addr, 8u);
+  SCAL_PERTURB_POINT();
+  asm volatile(
+      "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+      "[%0], [%1], %2, [%3], %4;" ::"r"(smem_dst),
+      "l"(global_src), "r"(bytes), "r"(mbar_smem_addr), "l"(l2_hint)
+      : "memory");
+}
+
 // 1D bulk TMA store (SMEM -> global/peer, 16-byte aligned; call after fence_async_smem_cta(), track via commit/wait).
 __device__ __forceinline__ void tma_store_1d_cta(void* global_dst, uint32_t smem_src, uint32_t bytes) {
   SCAL_EXPECT_PTR_ALIGNED(global_dst, 16u);

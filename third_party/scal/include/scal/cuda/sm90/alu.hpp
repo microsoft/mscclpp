@@ -14,10 +14,15 @@
 
 namespace scal::cuda::sm90 {
 
+using cuda::cvt_bf16_to_f32;
+using cuda::cvt_f16_to_f32;
 using cuda::cvt_f32x2_to_bf16x2;
+using cuda::math_div_f32_full;
 using cuda::math_ex2_f32_approx;
+using cuda::math_ex2_f32_approx_noftz;
 using cuda::math_lg2_f32_approx;
 using cuda::math_rcp_f32_approx;
+using cuda::math_rcp_f32_approx_noftz;
 using cuda::math_tanh_f32_approx;
 
 // Convert two FP32 values into packed saturated FP8 E4M3x2 (lo in low byte, hi in high byte).

@@ -50,7 +50,6 @@ install(FILES
     hal/pipeline.cuh
     hal/primitives.cuh
     hal/quantization.cuh
-    hal/scal_compat.cuh
     hal/tcgen05.cuh
     hal/tma.cuh
     DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/hal")
