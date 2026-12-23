@@ -4,8 +4,8 @@
 # MegaMoE
 
 MegaMoE is an SM100-family routed SwiGLU expert implementation with BF16
-inputs/outputs and CUDA IPC communication within each NVLink fabric. It supports
-two weight/activation precision modes:
+inputs/outputs and CUDA IPC communication. It supports two weight/activation
+precision modes:
 
 - **W4A8** (`weight_dtype="mxfp4"`, default): packed MXFP4 weights with
   dynamically quantized MXFP8 (`activation_dtype="mxfp8"`) or static-scaled FP8
@@ -17,12 +17,10 @@ two weight/activation precision modes:
 
 - NVIDIA SM100-family GPU (compute capability 10.0, 10.3 or 10.7)
 - CUDA toolkit and `nvcc` 13.0 or newer
-- One rank per GPU in the same active NVLink fabric by default (up to 72 ranks)
+- One rank per GPU in the same active NVLink fabric (up to 72 ranks)
 
-Build with `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON`. Single-fabric execution does not require
-InfiniBand. Set `-DMSCCLPP_USE_IB=OFF` to build without it. For uneven routing,
-you can [split busy experts on one fabric](#split-busy-experts-on-one-fabric).
-To connect multiple fabrics, see [Inter-rack execution](#inter-rack-execution).
+Build with `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON`. For uneven routing, you can
+[split busy experts on one fabric](#split-busy-experts-on-one-fabric).
 
 ## Weights and configuration
 
@@ -58,7 +56,7 @@ fc1, fc1_scale = quantize_mxfp4(fc1_fp32)
 fc2, fc2_scale = quantize_mxfp4(fc2_fp32)
 ```
 
-By default, every rank uses the built-in kernel on one fabric. Construct the context
+By default, every rank uses the built-in kernel. Construct the context
 collectively outside CUDA Graph capture. Use the same configuration and policy
 on all ranks except for `rank`:
 
@@ -104,9 +102,9 @@ Splitting requires all of the following:
   The actual number of input rows can vary by rank and call.
 
 An eligible hybrid context reserves about **83 MiB per rank** for expert copies
-plus extra token workspace, even if no work moves. Other valid single-fabric W4A8
-workloads, including capacity 40, run without splitting or that reservation.
-W8A16 and [inter-rack execution](#inter-rack-execution) reject hybrid policies.
+plus extra token workspace, even if no work moves. Other valid W4A8 workloads,
+including capacity 40, run without splitting or that reservation.
+W8A16 rejects hybrid policies.
 
 On each rank, select the local GPU and use its weights for four experts.
 Pass the same policy to `MegaMoE` with your 32-rank communicator before graph
@@ -202,8 +200,7 @@ moe = MegaMoE(config, communicator, fc1, fc1_scale, fc2, fc2_scale, kernel=kerne
 W4A8 accepts `tile_n=128` (default), `192` or `256`. You can also configure
 `load_stages`, `dispatch_chunk` (including `2560`), `balanced_token_tiles`,
 `offload_output_store`, `spread_cluster_scheduling` and `bulk_reduce_combine`.
-[Hybrid](#split-busy-experts-on-one-fabric) and [inter-rack](#inter-rack-execution)
-policies have additional constraints.
+[Hybrid policies](#split-busy-experts-on-one-fabric) have additional constraints.
 
 For W4A8 and W8A16, set `balanced_token_tiles=True` and
 `balanced_token_alignment=16` or `32` to align the non-final token tiles of a
@@ -213,7 +210,7 @@ alignment. Saved profiles include the selected alignment.
 
 W4A8 and W8A16 use static scheduling by default. Set `dynamic_scheduling=True`
 to assign work as resources become available. With either scheduler,
-single-fabric routed W4A8 can overlap FC1 and FC2 on large batches when
+routed W4A8 can overlap FC1 and FC2 on large batches when
 `dispatch_warps >= 4`. W8A16 runs FC1 and FC2 sequentially.
 
 JIT environment variables:
@@ -258,15 +255,15 @@ torchrun --standalone --nproc-per-node=4 -m mscclpp_benchmark.moe_bench \
 ```
 
 Omit both `--moe-profile` and `--autotune` for the built-in kernel. A missing
-profile or unmatched workload is an error without autotuning. On one fabric,
-add `--autotune --moe-profile-out profiles.json` to search on a miss and save
-the result. For multiple racks, use a compatible profile or the built-in kernel.
+profile or unmatched workload is an error without autotuning.
+Add `--autotune --moe-profile-out profiles.json` to search on a miss and save
+the result.
 
 Use `--routing` (`balanced`, `zipf`, `zipf_skewed`, `hot_experts`, or
 `lognormal` with `--lognormal-sigma` and `--expert-placement balanced`)
 to compare routing distributions. Use `--activation-dtype fp8_static` with
 optional `--activation-scale` for static FP8 activations and FP8 combine,
-or `--weight-dtype mxfp8 --activation-dtype bf16` for W8A16. On one fabric,
+or `--weight-dtype mxfp8 --activation-dtype bf16` for W8A16.
 `--combine-route-weights` applies routing weights during combine and
 disables expert splitting.
 
@@ -275,68 +272,3 @@ compiling a non-default JIT policy and pass `--trace-out trace.json.gz`.
 Open the file in `ui.perfetto.dev`. Use an untraced build for timing.
 See [MegaMoE benchmark options](../../mscclpp_benchmark/moe_bench/README.md#megamoe-options)
 for profile selection, capacity and report fields.
-
-## Inter-rack execution
-
-Use InfiniBand to connect distinct NVLink fabrics. This is **off by default**:
-`ranks_per_rack=0` or `ranks_per_rack=world_size` requires a single fabric.
-MegaMoE never switches to InfiniBand automatically.
-
-- In addition to the [standard requirements](#requirements), build with
-  `-DMSCCLPP_MEGAMOE_INTER_RACK=ON` and `-DMSCCLPP_USE_IB=ON`. Each rank needs
-  [GPUNetIO](../../../docs/guide/gpunetio.md#requirements), GPUDirect RDMA and
-  a NIC with RDMA atomics. GPU ordinal *i* selects RDMA device *i* (0–7).
-  Use `MSCCLPP_HCA_DEVICES` to specify a comma-separated device list in GPU order.
-- Set the same positive `ranks_per_rack` on every rank. It must divide `world_size`
-  and be smaller than it. Use at most 72 ranks per rack and 256 ranks total.
-  Each contiguous rank block must occupy one distinct active NVLink fabric.
-  If construction rejects the topology, check NVML fabric readiness and rank order.
-- Use routed W4A8 with MXFP8 activations. Static FP8, W8A16, `compute_only` and
-  `hybrid` are not supported. The upper limit is 32,768 experts per rank;
-  the selected kernel's memory requirements can lower it.
-
-For example, on two fabrics with ranks 0–15 and 16–31, start with the built-in
-kernel. Use the same weights and routing format as in the single-fabric example.
-
-```python
-from mscclpp.megamoe import MegaMoE, MegaMoEConfig
-
-config = MegaMoEConfig(
-    rank=rank, world_size=32, ranks_per_rack=16, max_tokens=320,
-    hidden=4096, intermediate=6656, num_experts=128, top_k=8,
-)
-moe = MegaMoE(config, communicator, fc1, fc1_scale, fc2, fc2_scale)
-```
-
-Check `moe.ranks_per_rack` for the validated size (`world_size` on one fabric).
-Only multi-rack contexts report `moe.workspace_bytes["network"]`, the extra
-memory in bytes.
-
-**Rounding:** Each remote rack returns a weighted BF16 sum per token. Results can
-differ from single-fabric execution. With `combine_route_weights=True`, only local
-routes defer weighting to the final combine. `bulk_reduce_combine` has no effect
-across racks.
-
-### Custom policies and settings
-
-Pass a compatible policy as `kernel=` or precompile it with
-`compile_kernel(policy, ranks_per_rack=config.ranks_per_rack)`. Network JIT requires
-the GPUNetIO headers. Recompile for a different rack size. If construction rejects
-a custom policy, omit `kernel=` or check these limits:
-
-- Set `offload_output_store=False` and ensure
-  `num_warps > epilogue_warps + 4 + dispatch_warps`. With the default warp
-  counts and `epilogue_tokens=32`, use `tile_k=128`. Larger K tiles implicitly
-  enable output offload, which inter-rack execution rejects.
-- Each rank needs more than three resident thread blocks (CTAs) per remote rack.
-  If too few fit, reduce `sm_margin` or use fewer racks.
-
-Set these optional variables consistently before construction. Set the merge limit
-to zero to keep local and remote rows separate when using greedy tiling.
-
-| Variable | Default | Meaning |
-| --- | ---: | --- |
-| `MSCCLPP_MEGAMOE_NET_QPS` | 4 | Queue pairs per remote rack (1–8) |
-| `MSCCLPP_MEGAMOE_NET_CHUNK_TOKENS` | 64 | Maximum rows per transfer (1–1,048,576) |
-| `MSCCLPP_MEGAMOE_NET_LOCAL_LEAD` | 50 | Share of experts with local rows first (0–100%) |
-| `MSCCLPP_MEGAMOE_NET_MAX_MERGED_TILES` | 3 | Greedy merge limit in tiles (0–1,048,576) |

@@ -6,13 +6,9 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdlib>
 #include <cstring>
-#include <iterator>
 #include <limits>
 #include <mscclpp/gpu_utils.hpp>
-#include <mscclpp/port_channel.hpp>
-#include <mscclpp/utils.hpp>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -21,7 +17,6 @@
 #include "hal/arch.cuh"
 #include "megamoe.hpp"
 #include "megamoe_jit.hpp"
-#include "megamoe_net.hpp"
 
 namespace mscclpp::megamoe {
 namespace {
@@ -141,8 +136,6 @@ struct JitModule {
   MegaMoeJitLaunchDirectV1 launchDirect = nullptr;
   WeightDtype weightDtype = WeightDtype::Mxfp4;
   int transformStages = 0;
-  // Absent from modules built before inter-rack support; required only by inter-rack contexts.
-  MegaMoeJitCreatePlanNetV3 createPlanNet = nullptr;
   bool fixedTokenCount = false;
   uint32_t optimizationFlags = 0;
 
@@ -217,9 +210,6 @@ struct JitModule {
     const char* launchError = dlerror();
     if (launchError || !launchDirect)
       throw std::invalid_argument("MegaMoE JIT module is missing the direct launch entrypoint; recompile it");
-    createPlanNet =
-        reinterpret_cast<MegaMoeJitCreatePlanNetV3>(dlsym(handle, MSCCLPP_MEGAMOE_JIT_CREATE_PLAN_NET_ENTRYPOINT));
-    (void)dlerror();
     if (!api->preflight || !api->packWeights || !api->createPlan || !api->destroyPlan || !api->launch)
       throw std::invalid_argument("MegaMoE JIT module has an incomplete function table");
     this->api = api;
@@ -246,12 +236,8 @@ size_t product(std::initializer_list<size_t> factors) {
   return result;
 }
 
-int netQueuePairs();
-
 struct RankInfo {
-  std::array<int, 14> config;
-  int netQps = 1;
-  int chunkTokens = DefaultNetChunkTokens;
+  std::array<int, 13> config;
   std::array<int, 23> specialization;
   char kernelId[MSCCLPP_MEGAMOE_JIT_ID_CAPACITY]{};
   size_t symmetricBytes = 0;
@@ -277,16 +263,11 @@ RankInfo rankInfo(const Config& c, int device) {
                  int(c.combineRouteWeights),
                  int(c.computeOnly),
                  int(c.swigluBf16Round),
-                 int(c.mxfp8QuantFastMath),
-                 c.ranksPerRack};
-  if (interRack(c)) {
-    info.netQps = netQueuePairs();
-    info.chunkTokens = netChunkTokensFromEnv();
-  }
+                 int(c.mxfp8QuantFastMath)};
   info.gateUpClamp = c.gateUpClamp;
   if (c.worldSize == 1) return info;
   if (nvmlInit_v2() != NVML_SUCCESS)
-    throw std::runtime_error("MegaMoE requires NVML to verify the NVLink rack topology");
+    throw std::runtime_error("MegaMoE requires NVML to verify that all peers share an NVLink fabric");
   struct NvmlGuard {
     ~NvmlGuard() { (void)nvmlShutdown(); }
   } guard;
@@ -313,57 +294,28 @@ RankInfo rankInfo(const Config& c, int device) {
   return info;
 }
 
-// Every rank checks the same gathered configuration and NVML partition before any exchange.
-int validatePeers(const std::shared_ptr<Communicator>& comm, const Config& c, const RankInfo& info) {
+void validatePeers(const std::shared_ptr<Communicator>& comm, const Config& c, const RankInfo& info) {
   std::vector<RankInfo> peers(c.worldSize);
   peers[c.rank] = info;
   comm->bootstrap()->allGather(peers.data(), sizeof(RankInfo));
   const auto& local = peers[c.rank];
   for (int rank = 0; rank < c.worldSize; ++rank) {
     const auto& peer = peers[rank];
-    if (peer.config != local.config || peer.gateUpClamp != local.gateUpClamp || peer.netQps != local.netQps ||
-        peer.chunkTokens != local.chunkTokens)
+    if (peer.config != local.config || peer.gateUpClamp != local.gateUpClamp)
       throw std::invalid_argument("MegaMoE configurations must match on every rank (except rank)");
     if (peer.specialization != local.specialization ||
         std::memcmp(peer.kernelId, local.kernelId, sizeof(local.kernelId)) ||
         peer.symmetricBytes != local.symmetricBytes || peer.privateBytes != local.privateBytes)
       throw std::invalid_argument(
           "MegaMoE kernel IDs, specialization metadata, and workspace sizes must match on every rank");
+    if (c.worldSize > 1 && (!peer.fabricReady || !local.fabricReady || peer.cliqueId != local.cliqueId ||
+                            std::memcmp(peer.fabricUuid, local.fabricUuid, sizeof(local.fabricUuid))))
+      throw std::invalid_argument(
+          "MegaMoE requires all peers in one active NVLink fabric; PCIe/IB peers are unsupported");
     for (int previous = 0; previous < rank; ++previous)
       if (!std::strcmp(peer.gpuUuid, peers[previous].gpuUuid))
         throw std::invalid_argument("MegaMoE requires exactly one rank per GPU");
   }
-  auto sameFabric = [&](int a, int b) {
-    const auto& x = peers[a];
-    const auto& y = peers[b];
-    return x.fabricReady && y.fabricReady && x.cliqueId == y.cliqueId &&
-           !std::memcmp(x.fabricUuid, y.fabricUuid, sizeof(x.fabricUuid));
-  };
-  const int rackSize = c.ranksPerRack ? c.ranksPerRack : c.worldSize;
-  validateRackFabrics(c.worldSize, rackSize, sameFabric);
-  return rackSize;
-}
-
-Transport netTransport(int device) {
-  static constexpr Transport IBs[] = {Transport::RDMA0, Transport::RDMA1, Transport::RDMA2, Transport::RDMA3,
-                                      Transport::RDMA4, Transport::RDMA5, Transport::RDMA6, Transport::RDMA7};
-  const int count = std::min(getIBDeviceCount(), int(std::size(IBs)));
-  if (count <= 0) throw std::runtime_error("MegaMoE inter-rack execution requires an InfiniBand device");
-  // As elsewhere in MSCCL++, GPU i uses IB device i; MSCCLPP_HCA_DEVICES remaps the devices.
-  if (device < 0 || device >= count)
-    throw std::runtime_error("MegaMoE requires a corresponding InfiniBand device for each GPU");
-  return IBs[device];
-}
-
-// Queue pairs per network peer; every rank must use the same value.
-int netQueuePairs() {
-  const char* value = std::getenv("MSCCLPP_MEGAMOE_NET_QPS");
-  if (!value || !*value) return DefaultNetQps;
-  char* end = nullptr;
-  long qps = std::strtol(value, &end, 10);
-  if (*end || qps < 1 || qps > MaxNetQps)
-    throw std::invalid_argument("MSCCLPP_MEGAMOE_NET_QPS must be an integer in [1, 8]");
-  return int(qps);
 }
 
 bool overlaps(const void* a, size_t aBytes, const void* b, size_t bBytes) {
@@ -408,20 +360,6 @@ struct MegaMoeContext::Impl {
   std::shared_ptr<KernelPlan> plan;
   std::shared_ptr<JitModule> module;
   std::unique_ptr<JitPlan> jitPlan;
-  // Inter-rack network path; empty when every peer shares the local rack.
-  int rackSize = 1;
-  int netQps = 1;
-  NetLayout netLayout;
-  std::unique_ptr<GpuBuffer<char>> netBuffer;
-  RegisteredMemory netMemory;
-  RegisteredMemory netIpc;
-  std::vector<RegisteredMemory> netPeerMemories;
-  std::vector<Connection> netConnections;
-  // Network workspaces of the local rack's ranks by lane, mapped over CUDA IPC.
-  std::shared_ptr<uint64_t> netRackBases;
-  // Device-mode (GPUNetIO) port channels; they own the semaphores and keep the memories alive for their handles.
-  std::vector<PortChannel> netPortChannels;
-  std::shared_ptr<NetChannel> netChannels;
 
   ~Impl() {
     if (device < 0) return;
@@ -435,14 +373,6 @@ struct MegaMoeContext::Impl {
     plan.reset();
     jitPlan.reset();
     module.reset();
-    netChannels.reset();
-    netRackBases.reset();
-    netPortChannels.clear();
-    netConnections.clear();
-    netPeerMemories.clear();
-    netMemory = RegisteredMemory{};
-    netIpc = RegisteredMemory{};
-    netBuffer.reset();
     connections.clear();
     peerMemories.clear();
     localMemory = RegisteredMemory{};
@@ -486,8 +416,6 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
         throw std::invalid_argument(p.module->weightDtype == WeightDtype::Mxfp8
                                         ? "MegaMoE W8A16 JIT module requires weightDtype=Mxfp8"
                                         : "MegaMoE W4A8 JIT module requires weightDtype=Mxfp4");
-      if (interRack(c) != (p.module->createPlanNet != nullptr))
-        throw std::invalid_argument("MegaMoE JIT module does not match inter-rack mode; recompile for this topology");
       p.kernelId = p.module->api->kernelId;
       const auto config = jitConfig(c);
       MegaMoeJitLayoutV1 layout{};
@@ -512,7 +440,7 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
       p.resources = KernelResources{layout.ctaCount, p.device, size_t(layout.sharedBytes)};
       if (!p.layout.bytes || !p.workspaceBytes || !p.resources.sharedBytes ||
           p.resources.ctas < p.module->api->clusterSize || p.resources.ctas % p.module->api->clusterSize ||
-          layout.reserved != (interRack(c) ? c.ranksPerRack : 0))
+          layout.reserved)
         throw std::invalid_argument("MegaMoE JIT preflight returned invalid workspace or occupancy metadata");
     }
     info = rankInfo(c, p.device);
@@ -543,19 +471,9 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
     info.symmetricBytes = p.layout.bytes;
     info.privateBytes = p.workspaceBytes;
   });
-  p.rackSize = validatePeers(comm, c, info);
-  p.netLayout = getNetLayout(c, p.rackSize);
-  p.netQps = info.netQps;
-  const int rackBegin = c.rank / p.rackSize * p.rackSize;
-  auto isNet = [&](int rank) { return rank < rackBegin || rank >= rackBegin + p.rackSize; };
-  // Over IB a rank reaches only its rail peers: the ranks of its lane in the other racks.
-  auto isRail = [&](int rank) { return isNet(rank) && rank % p.rackSize == c.rank % p.rackSize; };
-  const int localRack = c.rank / p.rackSize;
-  const int nNet = c.worldSize / p.rackSize - 1;
-  auto rackIndex = [&](int rank) { return rank / p.rackSize < localRack ? rank / p.rackSize : rank / p.rackSize - 1; };
+  validatePeers(comm, c, info);
   p.communicator = comm;
   Weights packed{};
-  Transport railTransport = Transport::Unknown;
   collectiveCheck(comm, "allocation and weight packing", [&] {
     p.symmetric = std::make_unique<GpuBuffer<char>>(p.layout.bytes);
     p.workspace = mscclpp::detail::gpuCallocShared<char>(p.workspaceBytes);
@@ -563,13 +481,6 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
     p.kernelEntrySignal = mscclpp::detail::gpuCallocShared<uint32_t>(1);
     MSCCLPP_CUDATHROW(cudaEventCreateWithFlags(&p.startResetEvent, cudaEventDisableTiming));
     p.localMemory = p.communicator->registerMemory(p.symmetric->data(), p.layout.bytes, Transport::CudaIpc);
-    if (p.netLayout.bytes) {
-      p.netBuffer = std::make_unique<GpuBuffer<char>>(p.netLayout.bytes);
-      railTransport = netTransport(p.device);
-      // Export only the required transport. Cross-rack deserialization must not try to map a foreign IPC handle.
-      p.netMemory = p.communicator->registerMemory(p.netBuffer->data(), p.netLayout.bytes, railTransport);
-      p.netIpc = p.communicator->registerMemory(p.netBuffer->data(), p.netLayout.bytes, Transport::CudaIpc);
-    }
     size_t localExperts = c.numExperts / c.worldSize;
     const size_t valuesPerByte = c.weightDtype == WeightDtype::Mxfp4 ? 2 : 1;
     const std::array<size_t, 4> sizes{
@@ -585,135 +496,47 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
     MSCCLPP_CUDATHROW(cudaStreamSynchronize(stream));
   });
   std::vector<std::shared_future<RegisteredMemory>> memoryFutures;
-  std::vector<std::shared_future<RegisteredMemory>> netRackFutures(nNet ? c.worldSize : 0);
   std::vector<std::shared_future<Connection>> connectionFutures;
-  // Extra queue pairs to each network peer, [qp - 1][rank].
-  std::vector<std::vector<std::shared_future<Connection>>> extraConnectionFutures(p.netQps - 1);
-  std::vector<std::shared_future<Semaphore>> semaphoreFutures;
   std::vector<uint64_t> peerPointers;
   collectiveCheck(comm, "peer exchange setup", [&] {
     p.peerMemories.resize(c.worldSize);
     p.peerMemories[c.rank] = p.localMemory;
-    if (nNet) p.netPeerMemories.resize(c.worldSize);
     memoryFutures.resize(c.worldSize);
     connectionFutures.resize(c.worldSize);
     peerPointers.resize(c.worldSize);
     for (int rank = 0; rank < c.worldSize; ++rank) {
       if (rank == c.rank) continue;
-      if (isNet(rank)) {
-        if (!isRail(rank)) continue;
-        EndpointConfig endpoint;
-        endpoint.transport = railTransport;
-        endpoint.ib.mode = EndpointConfig::Ib::Mode::Device;
-        connectionFutures[rank] = p.communicator->connect(endpoint, rank, BootstrapTag + 2);
-        for (auto& futures : extraConnectionFutures) {
-          futures.resize(c.worldSize);
-          futures[rank] = p.communicator->connect(endpoint, rank, BootstrapTag + 2);
-        }
-        p.communicator->sendMemory(p.netMemory, rank, BootstrapTag + 3);
-        memoryFutures[rank] = p.communicator->recvMemory(rank, BootstrapTag + 3);
-        continue;
-      }
       connectionFutures[rank] = p.communicator->connect(Transport::CudaIpc, rank, BootstrapTag);
       p.communicator->sendMemory(p.localMemory, rank, BootstrapTag + 1);
       memoryFutures[rank] = p.communicator->recvMemory(rank, BootstrapTag + 1);
-      if (p.netLayout.bytes) {
-        p.communicator->sendMemory(p.netIpc, rank, BootstrapTag + 5);
-        netRackFutures[rank] = p.communicator->recvMemory(rank, BootstrapTag + 5);
-      }
     }
   });
-  std::vector<std::vector<std::shared_future<Semaphore>>> extraSemaphoreFutures(
-      p.netQps - 1, std::vector<std::shared_future<Semaphore>>(c.worldSize));
   collectiveCheck(comm, "peer mapping", [&] {
-    if (nNet) semaphoreFutures.resize(c.worldSize);
     for (int rank = 0; rank < c.worldSize; ++rank) {
-      if (isNet(rank) && !isRail(rank)) {
-        peerPointers[rank] = 0;
-        continue;
-      }
-      if (isNet(rank)) {
-        p.netConnections.push_back(connectionFutures[rank].get());
-        p.netPeerMemories[rank] = memoryFutures[rank].get();
-        if (p.netPeerMemories[rank].size() != p.netLayout.bytes)
-          throw std::runtime_error("MegaMoE could not register a matching network peer workspace");
-        semaphoreFutures[rank] = p.communicator->buildSemaphore(p.netConnections.back(), rank, BootstrapTag + 4);
-        for (int qp = 1; qp < p.netQps; ++qp) {
-          p.netConnections.push_back(extraConnectionFutures[qp - 1][rank].get());
-          extraSemaphoreFutures[qp - 1][rank] =
-              p.communicator->buildSemaphore(p.netConnections.back(), rank, BootstrapTag + 4);
-        }
-        peerPointers[rank] = 0;
-        continue;
-      }
       if (rank != c.rank) {
         p.connections.push_back(connectionFutures[rank].get());
         p.peerMemories[rank] = memoryFutures[rank].get();
-        if (p.netLayout.bytes) {
-          p.netPeerMemories[rank] = netRackFutures[rank].get();
-          if (!p.netPeerMemories[rank].data() || p.netPeerMemories[rank].size() != p.netLayout.bytes)
-            throw std::runtime_error("MegaMoE could not map a matching CudaIpc peer network workspace");
-        }
       }
       if (!p.peerMemories[rank].data() || p.peerMemories[rank].size() != p.layout.bytes)
         throw std::runtime_error("MegaMoE could not map a matching CudaIpc peer workspace");
       peerPointers[rank] = reinterpret_cast<uint64_t>(p.peerMemories[rank].data());
     }
   });
-  if (p.netLayout.bytes) {
-    collectiveCheck(comm, "network channel setup", [&] {
-      std::vector<NetChannel> channels(size_t(p.netQps) * nNet);
-      for (int qp = 0; qp < p.netQps; ++qp) {
-        for (int rank = 0; rank < c.worldSize; ++rank) {
-          if (!isRail(rank)) continue;
-          auto semaphore = std::make_shared<PortDevice2DeviceSemaphore>(
-              (qp ? extraSemaphoreFutures[qp - 1][rank] : semaphoreFutures[rank]).get());
-          p.netPortChannels.emplace_back(semaphore, p.netPeerMemories[rank], p.netMemory);
-          channels[size_t(qp) * nNet + rackIndex(rank)] =
-              p.netPortChannels.back().deviceHandle<PortChannelBackend::Device>();
-        }
-      }
-      p.netChannels = mscclpp::detail::gpuCallocShared<NetChannel>(channels.size());
-      MSCCLPP_CUDATHROW(cudaMemcpyAsync(p.netChannels.get(), channels.data(), channels.size() * sizeof(NetChannel),
-                                        cudaMemcpyHostToDevice, stream));
-      std::vector<uint64_t> rackBases(p.rackSize);
-      for (int lane = 0; lane < p.rackSize; ++lane) {
-        const int rank = rackBegin + lane;
-        rackBases[lane] =
-            reinterpret_cast<uint64_t>(rank == c.rank ? p.netBuffer->data() : p.netPeerMemories[rank].data());
-      }
-      p.netRackBases = mscclpp::detail::gpuCallocShared<uint64_t>(p.rackSize);
-      MSCCLPP_CUDATHROW(cudaMemcpyAsync(p.netRackBases.get(), rackBases.data(), rackBases.size() * sizeof(uint64_t),
-                                        cudaMemcpyHostToDevice, stream));
-      MSCCLPP_CUDATHROW(cudaStreamSynchronize(stream));
-    });
-  }
   collectiveCheck(comm, "plan creation", [&] {
     MSCCLPP_CUDATHROW(cudaMemcpyAsync(p.peerBases.get(), peerPointers.data(), c.worldSize * sizeof(uint64_t),
                                       cudaMemcpyHostToDevice, stream));
     MSCCLPP_CUDATHROW(cudaStreamSynchronize(stream));
-    const NetPlan net{p.rackSize,           p.netBuffer ? p.netBuffer->data() : nullptr,
-                      p.netChannels.get(),  p.netQps,
-                      p.netRackBases.get(), info.chunkTokens};
     if (p.module) {
       p.jitPlan = std::make_unique<JitPlan>(p.module);
       const auto config = jitConfig(c);
       const auto weights = jitWeights(packed);
       char error[ErrorCapacity]{};
-      if (p.module->createPlanNet) {
-        const MegaMoeJitNetV3 jitNet{net.rackSize, net.qps,      net.chunkTokens, p.netLayout.bytes,
-                                     net.buffer,   net.channels, net.rackBases};
-        checkJit(p.module->createPlanNet(&config, p.symmetric->data(), p.peerBases.get(), p.workspace.get(), &weights,
-                                         &jitNet, &p.jitPlan->handle, error, sizeof(error)),
-                 error, "plan creation");
-      } else {
-        checkJit(p.module->api->createPlan(&config, p.symmetric->data(), p.peerBases.get(), p.workspace.get(), &weights,
-                                           &p.jitPlan->handle, error, sizeof(error)),
-                 error, "plan creation");
-      }
+      checkJit(p.module->api->createPlan(&config, p.symmetric->data(), p.peerBases.get(), p.workspace.get(), &weights,
+                                         &p.jitPlan->handle, error, sizeof(error)),
+               error, "plan creation");
       if (!p.jitPlan->handle) throw std::runtime_error("MegaMoE JIT module returned a null plan");
     } else {
-      p.plan = createKernelPlan(c, p.symmetric->data(), p.peerBases.get(), p.workspace.get(), packed, &net);
+      p.plan = createKernelPlan(c, p.symmetric->data(), p.peerBases.get(), p.workspace.get(), packed);
       p.resources.ctas = kernelPlanCtaCount(*p.plan);
       p.resources.sharedBytes = kernelPlanSharedBytes(*p.plan);
     }
@@ -735,8 +558,6 @@ int MegaMoeContext::ctaCount() const { return impl_->resources.ctas; }
 size_t MegaMoeContext::sharedBytes() const { return impl_->resources.sharedBytes; }
 size_t MegaMoeContext::symmetricBytes() const { return impl_->layout.bytes; }
 size_t MegaMoeContext::privateBytes() const { return impl_->workspaceBytes; }
-int MegaMoeContext::ranksPerRack() const { return impl_->rackSize; }
-size_t MegaMoeContext::networkBytes() const { return impl_->netLayout.bytes; }
 const std::string& MegaMoeContext::kernelId() const { return impl_->kernelId; }
 int MegaMoeContext::kernelTileM() const {
   if (impl_->module) return impl_->module->api->tileM;
@@ -839,7 +660,6 @@ bool MegaMoeContext::kernelDynamicScheduling() const {
   return useDynamicScheduling(config().weightDtype);
 }
 bool MegaMoeContext::kernelBulkReduceCombine() const {
-  if (interRack(config())) return false;
   if (impl_->module) return (impl_->module->optimizationFlags & MSCCLPP_MEGAMOE_JIT_BULK_REDUCE_COMBINE) != 0;
   return config().weightDtype == WeightDtype::Mxfp4 ? W4BulkReduceCombine : false;
 }

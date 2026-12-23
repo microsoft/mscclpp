@@ -27,20 +27,17 @@ template <class KernelParams>
 MSCCLPP_DEVICE_INLINE void rebaseRouteTags(const KernelParams& params, uint64_t epoch) {
   if ((epoch & 0x7fffffffu) != 0) return;
   const int routes = params.config.maxTokens * params.config.topK;
-  auto reset = [&](void* base, size_t offset, int count) {
-    auto* packets = at<mscclpp::LL8Packet>(base, offset);
+  auto reset = [&](size_t offset, int count) {
+    auto* packets = at<mscclpp::LL8Packet>(params.local, offset);
     for (int i = blockIdx.x * KernelParams::ThreadCount + threadIdx.x; i < count;
          i += gridDim.x * KernelParams::ThreadCount)
       packets[i].write(0, uint32_t(epoch - 1));
   };
-  reset(params.local, params.symmetric.routingHeaders, params.config.worldSize * numRouteChunks(routes));
-  reset(params.local, params.symmetric.routingPackets, params.config.worldSize * routes);
-  if (params.net.nNet)
-    reset(params.net.base, params.net.layout.weights, (params.config.worldSize - params.net.rackSize) * routes);
+  reset(params.symmetric.routingHeaders, params.config.worldSize * numRouteChunks(routes));
+  reset(params.symmetric.routingPackets, params.config.worldSize * routes);
   auto* state = &params.workspace.control->residentGridSyncState;
   hal::syncResidentGrid(state, gridDim.x);
-  if (blockIdx.x == 0 && threadIdx.x < params.config.worldSize && threadIdx.x != params.config.rank &&
-      !params.net.isNet(threadIdx.x))
+  if (blockIdx.x == 0 && threadIdx.x < params.config.worldSize && threadIdx.x != params.config.rank)
     signalAndWait(params, threadIdx.x);
   hal::syncResidentGrid(state, gridDim.x);
 }

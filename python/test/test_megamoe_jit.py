@@ -73,8 +73,6 @@ def test_hybrid_requires_live_replica_producers(tile_n, stages):
             jit.W4A8KernelConfig(**fields, **invalid)
     policy = jit.W4A8KernelConfig(**fields, offload_output_store=True)
     assert "-DMSCCLPP_MEGAMOE_W4_HYBRID=1" in jit._compile_definitions(policy)
-    with pytest.raises(ValueError, match="single NVLink fabric"):
-        jit.compile_kernel(policy, ranks_per_rack=16)
     assert jit.W4A8KernelConfig().hybrid is False
 
 
@@ -153,18 +151,6 @@ def _tuned(**overrides):
     values = {"load_stages": 7}
     values.update(overrides)
     return jit.W4A8KernelConfig(**values)
-
-
-def test_inter_rack_compile_is_opt_in_and_cache_separated(compiler_fixture):
-    cache, commands, package = compiler_fixture
-    (package / "include/doca_gpunetio_device.h").write_text("fixture")
-    local = jit.compile_kernel(_tuned(), cache_dir=cache)
-    assert "-DUSE_IBVERBS" not in commands[0]
-    network = jit.compile_kernel(_tuned(), cache_dir=cache, ranks_per_rack=72)
-    assert network.key != local.key
-    assert "-DUSE_IBVERBS" in commands[4] and "-DMSCCLPP_MEGAMOE_JIT_RACK_SIZE=72" in commands[4]
-    assert jit.load_cached_kernel(network.key, cache_dir=cache).cache_hit
-    assert jit.compile_kernel(_tuned(), cache_dir=cache, ranks_per_rack=36).key != network.key
 
 
 def test_compile_is_cached_and_uses_every_policy_flag(compiler_fixture):

@@ -89,9 +89,7 @@ class TraceRecorder:
         return events, counts
 
 
-def warp_role_name(
-    warp_idx, *, kernel_kind="w4", epilogue_warps=4, load_warps=2, dispatch_warps=4, num_warps=16, remote_racks=0, cta=0
-):
+def warp_role_name(warp_idx, *, kernel_kind="w4", epilogue_warps=4, load_warps=2, dispatch_warps=4, num_warps=16):
     if kernel_kind == "w8":
         if warp_idx < 4:
             return f"Epilogue {warp_idx}"
@@ -120,8 +118,6 @@ def warp_role_name(
     if dispatch_begin <= warp_idx < dispatch_end:
         return f"Dispatch {warp_idx - dispatch_begin}"
     if dispatch_end <= warp_idx < num_warps:
-        if remote_racks:
-            return "NetAgent" if warp_idx == dispatch_end and cta < remote_racks else f"Idle {warp_idx}"
         return f"OutputOffload {warp_idx - dispatch_end}"
     return f"Idle {warp_idx}"
 
@@ -155,7 +151,6 @@ def to_perfetto_events(
     dispatch_warps=4,
     num_warps=16,
     base_ts_ns=None,
-    remote_racks=0,
 ):
     """Convert raw `(events, counts)` from one rank into Chrome/Perfetto trace events."""
     if base_ts_ns is None:
@@ -181,8 +176,6 @@ def to_perfetto_events(
                 load_warps=load_warps,
                 dispatch_warps=dispatch_warps,
                 num_warps=num_warps,
-                remote_racks=remote_racks,
-                cta=cta,
             )
             out.append(
                 {"ph": "M", "pid": pid, "tid": warp, "name": "thread_name", "args": {"name": f"W{warp:02d} {role}"}}

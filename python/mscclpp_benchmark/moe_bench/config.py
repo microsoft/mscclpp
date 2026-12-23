@@ -116,7 +116,6 @@ class MoEBenchConfig:
     rtol: float | None = None
     atol: float | None = None
     json_output: str | None = None
-    ranks_per_rack: int = 0
 
     @property
     def num_experts(self) -> int:
@@ -244,10 +243,6 @@ class MoEBenchConfig:
         if self.routing in ("intra_node_heavy", "cross_node_heavy") and self.world_size <= self.gpus_per_node:
             raise ValueError(f"routing={self.routing!r} requires multiple nodes (world_size > gpus_per_node)")
 
-        if type(self.ranks_per_rack) is not int or not 0 <= self.ranks_per_rack <= 72:
-            raise ValueError("ranks_per_rack must be an integer in [0, 72]")
-        if self.ranks_per_rack and self.backend != "megamoe":
-            raise ValueError("--ranks-per-rack applies only to --backend megamoe")
         if self.trace_out is not None and self.backend != "megamoe":
             raise ValueError("--trace-out is supported only for --backend megamoe")
         if self.moe_profile_out is not None:
@@ -348,16 +343,6 @@ class MoEBenchConfig:
                 if self.hidden % 128 or self.intermediate % 128:
                     raise ValueError("flashinfer compute requires hidden and intermediate divisible by 128")
         elif self.backend == "megamoe":
-            rack_size = self.ranks_per_rack or self.world_size
-            if self.world_size > 256 or rack_size > 72 or self.world_size % rack_size:
-                raise ValueError("MegaMoE requires world_size <= 256 and ranks_per_rack <= 72 dividing world_size")
-            if rack_size < self.world_size:
-                if (self.weight_dtype, self.activation_dtype) != ("mxfp4", "mxfp8"):
-                    raise ValueError("inter-rack MegaMoE requires MXFP4 weights and MXFP8 activations")
-                if self.autotune:
-                    raise ValueError(
-                        "inter-rack MegaMoE requires a compatible --moe-profile or builtin; omit --autotune"
-                    )
             if self.graph == "mlp":
                 raise ValueError("megamoe backend does not support --graph mlp; use layer or none")
             if self.combine_mode != "rank_local_reduce":
@@ -436,12 +421,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--combine-route-weights", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--activation-scale", type=float, default=None)
     p.add_argument("--cache-dir", default=None)
-    p.add_argument(
-        "--ranks-per-rack",
-        type=int,
-        default=0,
-        help="MegaMoE ranks per contiguous, distinct NVLink fabric (0 = single rack)",
-    )
     p.add_argument(
         "--moe-profile",
         "--w4-profile",

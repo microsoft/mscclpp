@@ -15,8 +15,8 @@ pip install -e ".[moe-flashinfer]"   # adds FlashInfer + CUTLASS DSL MXFP8/MXFP4
 Runtime requirements by adapter:
 - **MSCCL++ EP (`--comm mscclpp-ep`)**: build MSCCL++ with `-DMSCCLPP_BUILD_EXT_EP=ON`; requires SM90+ GPUs in one CUDA IPC / MNNVL domain.
 - **[MegaMoE](../../mscclpp/megamoe/README.md) (`--backend megamoe`)**: build with
-  `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON` for SM100-family GPUs. The default uses the built-in kernel
-  on one NVLink fabric. See [MegaMoE options](#megamoe-options) for profiles and multiple racks.
+  `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON` for SM100-family GPUs in one NVLink fabric.
+  The built-in kernel is the default. See [MegaMoE options](#megamoe-options) for profiles.
 - **FlashInfer compute (`--compute flashinfer`)**: Blackwell SM100+ GPUs, CUDA >= 13.0, and `hidden` / `intermediate` divisible by 128 (MXFP8 activations, MXFP4 weights).
 - **NCCL-EP (`--comm nccl-ep`)**: install `nccl4py` (`nccl.core` / `nccl.ep`) separately; throughput mode requires even `capacity_tokens` and `--graph mlp` or `--graph none`.
 - **DeepEP (`--comm deepep`)**: install `deep_ep` (DeepEP V2.5 `EPBuffer`) separately; ignores `--comm-mode`, defaults to `rank_major` layout (supports `rank_major` and `expert_major`), maps scalar `--comm-blocks N` to `num_sms`, and requires `EP_DISABLE_GIN=1` (default) for `--graph layer`.
@@ -107,7 +107,6 @@ Same-GPU: 26.0% | Same-node: 100.0% | Idle receivers: 0 | Busiest: rank 1 (1.07x
 | `--moe-profile-out` (`--w4-profile-out`) | `None` | Save the selected MegaMoE profile. |
 | `--trace-out`, `--cache-dir` | `None`, `None` | MegaMoE trace file and JIT cache directory. |
 | `--bootstrap-port`, `--bootstrap-retries` | `None`, `3` | MegaMoE port and attempts (≥1). |
-| `--ranks-per-rack` | `0` | Ranks per NVLink fabric for MegaMoE. Zero requires one fabric. |
 | `--autotune` / `--no-autotune` | `false` | Tune FlashInfer or search MegaMoE policies on a miss. |
 | `--graph`, `--graph-batch`, `--graph-timing` | `layer`, `10`, `isolated` | `graph` in `{none, mlp, layer}` (`mlp` is rejected for `megamoe`, `deepep`, and `mscclpp-ep` latency `expert_major` FP8); `steady-state` requires `--graph layer` |
 | `--warmup`, `--iterations`, `--seed` | `10`, `50`, `42` | `warmup >= 0`, `iterations >= 1` |
@@ -131,8 +130,8 @@ For routed `--backend megamoe` workloads, choose one of these paths:
 - Pass `--moe-profile` alone for packaged profiles or `--moe-profile profiles.json` for your own
   [exact-match profile](../../mscclpp/megamoe/README.md#load-an-existing-json-profile).
   A missing file or unmatched workload stops the run unless you enable autotuning.
-- On one fabric, `--autotune` checks the specified or packaged profile first and searches on a
-  miss. Add `--moe-profile-out profiles.json` to save or replace the selected entry. This requires
+- `--autotune` checks the specified or packaged profile first and searches on a miss.
+  Add `--moe-profile-out profiles.json` to save or replace the selected entry. This requires
   `--autotune` and a negative `--gate-up-clamp`. Use a separate path for `--json-output`.
 
 To [split busy experts](../../mscclpp/megamoe/README.md#split-busy-experts-on-one-fabric),
@@ -149,16 +148,9 @@ GB200 entry for `max_tokens=320`, set `"hybrid": true` in `config`. Pass these o
 
 With unequal row counts, `--graph layer` requires `fixed_token_count=false`.
 
-For [inter-rack MegaMoE](../../mscclpp/megamoe/README.md#inter-rack-execution), pass
-`--ranks-per-rack` and omit `--autotune`. Use the built-in W4A8/MXFP8 kernel or a compatible
-non-hybrid profile. Each remote rack returns a weighted BF16 sum, so results can differ from
-single-fabric execution. `--combine-route-weights` defers weighting only for local-rack routes.
-
 In the JSON report, `metadata.kernel_selection` identifies the built-in kernel (`builtin_aot`),
 a packaged or explicit profile (`packaged_profile` or `moe_profile`), or an online search
-(`autotuned`). Check `metadata.kernel_id` for the selected kernel. `metadata.ranks_per_rack`
-gives the validated size, equal to the world size on one fabric. Only multi-rack runs report
-`metadata.workspace_bytes.network` in bytes.
+(`autotuned`). Check `metadata.kernel_id` for the selected kernel.
 
 Traffic and expert loads describe the original routing, not rows processed by helpers.
 For a [diagnostic trace](../../mscclpp/megamoe/README.md#benchmark), use `--trace-out` with a

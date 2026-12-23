@@ -321,7 +321,7 @@ MSCCLPP_DEVICE_INLINE void runW4A8EpilogueStage(const KernelParams& params, Stor
 }
 
 template <class Types, class RoleFn>
-MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, bool hasNetwork, RoleFn&& runRole) {
+MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, RoleFn&& runRole) {
   using Schedule = typename Types::WarpSchedule;
   if (warpIdx < Schedule::DispatchBegin) {
     // Reconfigure the complete transfer warpgroup before its load/MMA roles diverge.
@@ -339,34 +339,22 @@ MSCCLPP_DEVICE_INLINE void dispatchW4A8WarpRole(int warpIdx, bool hasNetwork, Ro
     }
   } else {
     // Donate only the registers needed to fund epilogue growth; retain the remaining CTA budget on dispatch/offload
-    // warps. When the network agent posts RDMA during the GEMM (W4NetAgentPosts), its warpgroup keeps
-    // W4NetAgentRegisters under its own setmaxnreg, which lets ptxas allocate the posting path, and the dispatch warps
-    // share the rest.
+    // warps.
     using LaunchConfig = KernelLaunchConfig<WeightDtype::Mxfp4>;
-    constexpr auto dispatchRegisters = [](int agentThreads) {
-      const int threads = LaunchConfig::NumThreads - Types::EpilogueWarps * WARP_SIZE - 128 - agentThreads;
-      const int budget = LaunchConfig::NumThreads * LaunchConfig::EntryRegisters -
-                         Types::EpilogueWarps * WARP_SIZE * Types::EpilogueRegisters - 128 * Types::TransferRegisters -
-                         agentThreads * W4NetAgentRegisters;
-      const int available = (budget / threads) & ~7;
-      return available > 80 ? 80 : available;
-    };
-    constexpr int AgentThreads = W4NetAgentPosts ? LaunchConfig::NumThreads - W4NetAgentWarp * WARP_SIZE : 0;
-    if (hasNetwork && W4NetAgentPosts && warpIdx >= W4NetAgentWarp) {
-      hal::regDealloc<W4NetAgentRegisters>();
-      if (warpIdx == W4NetAgentWarp) runRole.template operator()<WarpRole::NetAgentPosting>();
+    constexpr int DispatchThreads = LaunchConfig::NumThreads - Types::EpilogueWarps * WARP_SIZE - 128;
+    constexpr int AvailDispatchRegs =
+        ((LaunchConfig::NumThreads * LaunchConfig::EntryRegisters -
+          Types::EpilogueWarps * WARP_SIZE * Types::EpilogueRegisters - 128 * Types::TransferRegisters) /
+         DispatchThreads) &
+        ~7;
+    constexpr int DispatchRoleRegisters = AvailDispatchRegs < MinTransferRegisters
+                                              ? MinTransferRegisters
+                                              : (AvailDispatchRegs > 80 ? 80 : AvailDispatchRegs);
+    if constexpr (DispatchRoleRegisters < LaunchConfig::EntryRegisters) hal::regDealloc<DispatchRoleRegisters>();
+    if (warpIdx < Schedule::DispatchEnd) {
+      runRole.template operator()<WarpRole::Dispatch>();
     } else {
-      if (hasNetwork && W4NetAgentPosts)
-        hal::regDealloc<dispatchRegisters(AgentThreads)>();
-      else
-        hal::regDealloc<dispatchRegisters(0)>();
-      if (warpIdx < Schedule::DispatchEnd) {
-        runRole.template operator()<WarpRole::Dispatch>();
-      } else if (hasNetwork && W4NetAgent && warpIdx == W4NetAgentWarp) {
-        runRole.template operator()<WarpRole::NetAgent>();
-      } else {
-        runRole.template operator()<WarpRole::OutputOffload>();
-      }
+      runRole.template operator()<WarpRole::OutputOffload>();
     }
   }
 }
@@ -387,16 +375,10 @@ MSCCLPP_DEVICE_INLINE void finishW4A8KernelStage(const KernelParams& params, Sto
     allocator.release_allocation_lock();
     allocator.free(sharedStorage.tmem, LaunchConfig::TmemColumns);
   }
-  if constexpr (!W4NetAgentPosts) {
-    // The agent could not post during the GEMM, so the serving CTA returns the source's results now.
-    if (int(blockIdx.x) < params.net.nNet && warpIdx == 0)
-      netReturnResults(params.net, blockIdx.x, params.workspace.control->epoch);
-  }
-  if (threadIdx.x == 0) netTrace(params.net, NetTrace::KernelEnd, params.workspace.control->epoch);
   if (params.config.computeOnly) return;
   if constexpr (KernelParams::WeightMxfp4 && KernelParams::Activation == ActivationDtype::Mxfp8) {
     if constexpr (KernelParams::Collective::BulkReduceCombine) {
-      if (useBulkReduceCombine(params)) {
+      if (useBulkReduceCombine(params.config)) {
         constexpr bool DeferredZero = UseOutputOffload<Schedule, 0, KernelParams>;
         joinAndCopyZeroReducedOutputs<Hidden, DeferredZero>(params, nTokens, output);
         return;

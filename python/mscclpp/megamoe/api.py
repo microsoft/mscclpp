@@ -20,8 +20,7 @@ class MegaMoEConfig:
 
     ``intermediate`` is the post-SwiGLU width. Experts are assigned in contiguous
     ``num_experts // world_size`` blocks. ``sm_margin`` reserves SMs, not a fraction:
-    32 on a 152-SM GB200 permits at most 120 persistent CTAs. Set ``ranks_per_rack``
-    only for equal, contiguous NVLink fabrics. Zero requires a single fabric.
+    32 on a 152-SM GB200 permits at most 120 persistent CTAs.
     """
 
     rank: int
@@ -40,7 +39,6 @@ class MegaMoEConfig:
     compute_only: bool = False
     swiglu_bf16_round: bool = False
     mxfp8_quant_fast_math: bool = False
-    ranks_per_rack: int = 0
 
     def __post_init__(self):
         for name in (
@@ -52,16 +50,12 @@ class MegaMoEConfig:
             "num_experts",
             "top_k",
             "sm_margin",
-            "ranks_per_rack",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2**31 - 1:
                 raise ValueError(f"{name} must be a nonnegative 32-bit integer")
-        if not 1 <= self.world_size <= 256 or not self.rank < self.world_size:
-            raise ValueError("world_size must be in [1, 256] and rank in [0, world_size)")
-        rack_size = self.ranks_per_rack or self.world_size
-        if rack_size > 72 or self.world_size % rack_size:
-            raise ValueError("ranks_per_rack must divide world_size and be <= 72 (0 means one rack)")
+        if not 1 <= self.world_size <= 72 or not self.rank < self.world_size:
+            raise ValueError("world_size must be in [1, 72] and rank in [0, world_size)")
         if self.max_tokens < 1:
             raise ValueError("max_tokens must be positive")
         if any(value < 128 or value % 128 or value > (2**31 - 1) // 2 for value in (self.hidden, self.intermediate)):
@@ -114,13 +108,6 @@ class MegaMoEConfig:
             object.__setattr__(self, "activation_scale", 1.0)
         if self.mxfp8_quant_fast_math and self.activation_dtype != "mxfp8":
             raise ValueError("mxfp8_quant_fast_math requires activation_dtype='mxfp8'")
-        if self.inter_rack and (self.is_w8a16 or self.is_static_fp8 or self.compute_only):
-            raise ValueError("inter-rack MegaMoE requires routed MXFP4 weights and MXFP8 activations")
-
-    @property
-    def inter_rack(self) -> bool:
-        """Whether this configuration explicitly requires GPU-initiated InfiniBand rails."""
-        return 0 < self.ranks_per_rack < self.world_size
 
     @property
     def is_w8a16(self) -> bool:
@@ -159,7 +146,7 @@ class MegaMoE:
     """Routed SwiGLU experts with CUDA Graph-compatible MSCCL++ communication.
 
     Construction is collective, outside graph capture, on one SM100-family GPU per rank
-    and one active NVLink fabric per rack. ``fc1`` and ``fc2`` are packed uint8
+    in the same active NVLink fabric. ``fc1`` and ``fc2`` are packed uint8
     [local_experts, 2*I, H//2] and
     [local_experts, H, I//2], with the even K element in the lower nibble. The
     first I FC1 rows are gate and the second I rows are up. Scales are canonical
@@ -234,13 +221,11 @@ class MegaMoE:
             )
         ):
             raise ValueError("W8A16KernelConfig requires weight_dtype='mxfp8'")
-        if config.inter_rack and isinstance(selected, W4A8KernelConfig) and selected.hybrid:
-            raise ValueError("hybrid requires a single NVLink fabric")
         cluster_size = 2 if config.is_w8a16 else selected.cluster_size
         if config.sm_margin > torch.cuda.get_device_properties(self.device).multi_processor_count - cluster_size:
             raise ValueError(f"sm_margin must leave at least {cluster_size} SMs for the selected cluster")
         if isinstance(kernel, (W4A8KernelConfig, W8A16KernelConfig)):
-            kernel = compile_kernel(kernel, ranks_per_rack=config.ranks_per_rack if config.inter_rack else 0)
+            kernel = compile_kernel(kernel)
         self._kernel = kernel
         native_config = _mscclpp.CppMegaMoeConfig()
         for name in (
@@ -257,7 +242,6 @@ class MegaMoE:
             "compute_only",
             "swiglu_bf16_round",
             "mxfp8_quant_fast_math",
-            "ranks_per_rack",
         ):
             setattr(native_config, name, getattr(config, name))
         native_config.weight_dtype = (
@@ -375,17 +359,9 @@ class MegaMoE:
         return self._native.cta_count
 
     @property
-    def ranks_per_rack(self) -> int:
-        """Validated rack size; world_size on the single-rack path."""
-        return self._native.ranks_per_rack
-
-    @property
     def workspace_bytes(self) -> dict:
-        """Symmetric/private bytes plus network bytes on multiple racks, excluding weights."""
-        sizes = {"symmetric": self._native.symmetric_bytes, "private": self._native.private_bytes}
-        if self.config.inter_rack:
-            sizes["network"] = self._native.network_bytes
-        return sizes
+        """Symmetric/private byte sizes (packed weights are not included)."""
+        return {"symmetric": self._native.symmetric_bytes, "private": self._native.private_bytes}
 
     def input_view(self, num_tokens=None):
         """Return a zero-copy BF16 [T,H] Torch view that owns the native context.

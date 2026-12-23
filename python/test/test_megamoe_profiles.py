@@ -61,22 +61,16 @@ def test_offline_device_selection_does_not_query_cuda(monkeypatch):
     assert resolve_moe_kernel_config(_config(), device_name="GB300") == W4A8KernelConfig()
 
 
-@pytest.mark.parametrize("rack_size", [0, 4, 2])
-def test_packaged_profile_miss_suggests_supported_recovery(rack_size):
+def test_packaged_profile_miss_suggests_supported_recovery():
     from mscclpp_benchmark.moe_bench.backends.megamoe import MegaMoELayer
     from mscclpp_benchmark.moe_bench.config import MoEBenchConfig
 
-    cfg = MoEBenchConfig(backend="megamoe", world_size=4, ranks_per_rack=rack_size, moe_profile="")
+    cfg = MoEBenchConfig(backend="megamoe", world_size=4, moe_profile="")
     layer = MegaMoELayer(cfg, 0, None)
-    layer.mm_config = _config(ranks_per_rack=rack_size)
+    layer.mm_config = _config()
     with pytest.raises(RuntimeError) as exc:
         layer._resolve_kernel(profiles, "GB200")  # The packaged fixture contains only GB300.
-    message = str(exc.value)
-    if rack_size == 2:
-        assert "--autotune" not in message
-        assert "compatible --moe-profile <path>" in message and "built-in kernel" in message
-    else:
-        assert message.endswith("Re-run with --autotune to explore policies online, or omit --moe-profile.")
+    assert str(exc.value).endswith("Re-run with --autotune to explore policies online, or omit --moe-profile.")
 
 
 def test_detected_gpu_cannot_fall_back_to_other_gpu(monkeypatch):

@@ -269,24 +269,10 @@ def _config_from_build(build):
     raise ValueError("MegaMoE JIT manifest has an unsupported kernel kind")
 
 
-def _compile_definitions(config, ranks_per_rack=0):
+def _compile_definitions(config):
     is_w8 = _config_kind(config) == "w8a16"
     prefix = "W8" if is_w8 else "W4"
     definitions = ["-DMSCCLPP_MEGAMOE_JIT_W8=1"] if is_w8 else []
-    if type(ranks_per_rack) is not int or not 0 <= ranks_per_rack <= 72:
-        raise ValueError("ranks_per_rack must be an integer in [0, 72]")
-    if ranks_per_rack:
-        if is_w8:
-            raise ValueError("inter-rack MegaMoE requires W4A8")
-        if config.hybrid:
-            raise ValueError("hybrid requires a single NVLink fabric")
-        definitions.extend(
-            [
-                "-DUSE_IBVERBS",
-                "-DMSCCLPP_MEGAMOE_INTER_RACK=1",
-                f"-DMSCCLPP_MEGAMOE_JIT_RACK_SIZE={ranks_per_rack}",
-            ]
-        )
     for name, value in asdict(config).items():
         definitions.append(f"-DMSCCLPP_MEGAMOE_{prefix}_{name.upper()}={int(value)}")
     return definitions
@@ -433,7 +419,7 @@ def _load_cached(key, cache_dir, environment):
     ):
         raise ValueError(f"Stale or incompatible MegaMoE JIT manifest: {folder}")
     config = _config_from_build(build)
-    if build["definitions"] != _compile_definitions(config, build.get("ranks_per_rack", 0)):
+    if build["definitions"] != _compile_definitions(config):
         raise ValueError(f"Stale or incompatible MegaMoE JIT manifest: {folder}")
     module = folder / "kernel.so"
     if _file_hash(module) != manifest["module_sha256"]:
@@ -492,20 +478,18 @@ def _run(command, log, timeout):
             raise RuntimeError(f"MegaMoE JIT command failed ({process.returncode}); see {log.name}\n{output[-4000:]}")
 
 
-def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600, ranks_per_rack=0):
+def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600):
     """Compile one specialization once per host/cache, outside collective construction.
 
     Set ``MSCCLPP_MEGAMOE_NVCC`` (nvcc >=13.0) or ``CUDA_HOME`` if needed.
     ``MSCCLPP_MEGAMOE_CUDA_INCLUDE_DIRS`` supplies path-separated matching runtime
     include directories when compiler and runtime packages are installed separately.
-    For inter-rack use, pass the same positive ``ranks_per_rack`` as the context.
     """
     if not isinstance(config, (W4A8KernelConfig, W8A16KernelConfig)):
         raise TypeError("config must be W4A8KernelConfig or W8A16KernelConfig")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float("inf"):
         raise ValueError("timeout must be finite and positive")
     default = W8A16KernelConfig() if isinstance(config, W8A16KernelConfig) else W4A8KernelConfig()
-    definitions = _compile_definitions(config, ranks_per_rack)
     if config == default:
         return CompiledKernel(config, "", "builtin", True)
     environment = runtime_fingerprint()
@@ -553,8 +537,8 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600, ranks_per_
         for value in os.environ.get(name, "").split(os.pathsep)
         if value
     ]
+    definitions = _compile_definitions(config)
     build = {
-        "ranks_per_rack": ranks_per_rack,
         "version": _BUILD_FORMAT_VERSION,
         "kernel_kind": _config_kind(config),
         "config": asdict(config),
@@ -608,7 +592,6 @@ def compile_kernel(config, *, cache_dir=None, nvcc=None, timeout=600, ranks_per_
                 *extra_includes,
                 checkout_include,
                 include_root,
-                *((include_root / "host",) if ranks_per_rack else ()),
                 source_root,
                 source_root / "include",
                 *((scal_include,) if scal_include is not None else ()),

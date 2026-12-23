@@ -7,7 +7,6 @@
 
 #include "megamoe_jit.hpp"
 #include "megamoe_kernel.hpp"
-#include "megamoe_net.hpp"
 
 #if !defined(MSCCLPP_MEGAMOE_JIT_MODULE) || !MSCCLPP_MEGAMOE_JIT_MODULE
 #error "The MegaMoE JIT entrypoint must be built as a JIT module"
@@ -62,9 +61,6 @@ constexpr bool IsW8Jit = true;
 constexpr bool IsW8Jit = false;
 #endif
 constexpr WeightDtype JitWeightDtype = IsW8Jit ? WeightDtype::Mxfp8 : WeightDtype::Mxfp4;
-#ifndef MSCCLPP_MEGAMOE_JIT_RACK_SIZE
-#define MSCCLPP_MEGAMOE_JIT_RACK_SIZE 0
-#endif
 
 Config makeConfig(const MegaMoeJitConfigV1* c) {
   if (!c) throw std::invalid_argument("Invalid MegaMoE JIT configuration");
@@ -90,8 +86,7 @@ Config makeConfig(const MegaMoeJitConfigV1* c) {
                 bool(c->combineRouteWeights),
                 bool(c->computeOnly),
                 bool(c->swigluBf16Round),
-                bool(c->mxfp8QuantFastMath),
-                MSCCLPP_MEGAMOE_JIT_RACK_SIZE};
+                bool(c->mxfp8QuantFastMath)};
 }
 
 Weights makeWeights(const MegaMoeJitWeightsV1* weights) {
@@ -106,11 +101,19 @@ int jitPreflight(const MegaMoeJitConfigV1* config, MegaMoeJitLayoutV1* output, c
     auto layout = getSymmetricLayout(c);
     const size_t workspaceBytes = getPrivateWorkspaceBytes(c);
     auto resources = preflightKernel(c);
-    *output =
-        MegaMoeJitLayoutV1{layout.bytes,         layout.input,   layout.topkIds,        layout.topkWeights,
-                           layout.partialOutput, layout.epoch,   layout.peerSignals,    layout.expectedPeerSignals,
-                           layout.tokenCount,    workspaceBytes, resources.sharedBytes, resources.ctas,
-                           c.ranksPerRack};
+    *output = MegaMoeJitLayoutV1{layout.bytes,
+                                 layout.input,
+                                 layout.topkIds,
+                                 layout.topkWeights,
+                                 layout.partialOutput,
+                                 layout.epoch,
+                                 layout.peerSignals,
+                                 layout.expectedPeerSignals,
+                                 layout.tokenCount,
+                                 workspaceBytes,
+                                 resources.sharedBytes,
+                                 resources.ctas,
+                                 0};
   });
 }
 
@@ -122,29 +125,15 @@ int jitPack(const MegaMoeJitConfigV1* config, const MegaMoeJitWeightsV1* source,
   });
 }
 
-int jitCreateNet(const MegaMoeJitConfigV1* config, void* symmetric, const uint64_t* peers, void* workspace,
-                 const MegaMoeJitWeightsV1* weights, const MegaMoeJitNetV3* net, void** plan, char* error,
-                 size_t capacity) noexcept {
+int jitCreate(const MegaMoeJitConfigV1* config, void* symmetric, const uint64_t* peers, void* workspace,
+              const MegaMoeJitWeightsV1* weights, void** plan, char* error, size_t capacity) noexcept {
   if (plan) *plan = nullptr;
   return jitCall(error, capacity, [&] {
     if (!plan) throw std::invalid_argument("Null MegaMoE JIT plan output");
-    auto c = makeConfig(config);
-    NetPlan netPlan{};
-    if (net) {
-      netPlan = NetPlan{net->rackSize, net->buffer,    static_cast<const NetChannel*>(net->channels),
-                        net->qps,      net->rackBases, net->chunkTokens};
-      if (net->bufferBytes != getNetLayout(c, net->rackSize).bytes)
-        throw std::invalid_argument("MegaMoE JIT network workspace size does not match the module layout");
-    }
     auto result = std::make_unique<JitPlan>(
-        createKernelPlan(c, symmetric, peers, workspace, makeWeights(weights), net ? &netPlan : nullptr));
+        createKernelPlan(makeConfig(config), symmetric, peers, workspace, makeWeights(weights)));
     *plan = result.release();
   });
-}
-
-int jitCreate(const MegaMoeJitConfigV1* config, void* symmetric, const uint64_t* peers, void* workspace,
-              const MegaMoeJitWeightsV1* weights, void** plan, char* error, size_t capacity) noexcept {
-  return jitCreateNet(config, symmetric, peers, workspace, weights, nullptr, plan, error, capacity);
 }
 
 void jitDestroy(void* plan) noexcept { delete static_cast<JitPlan*>(plan); }
@@ -247,11 +236,3 @@ extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_launch
   return jitLaunchDirect(plan, input, inputScales, topkIds, topkWeights, numTokens, output, stream, kernelEntrySignal,
                          error, capacity);
 }
-
-#if MSCCLPP_MEGAMOE_INTER_RACK && MSCCLPP_MEGAMOE_JIT_RACK_SIZE > 0 && defined(USE_IBVERBS)
-extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_create_plan_net_v3(
-    const MegaMoeJitConfigV1* config, void* symmetric, const uint64_t* peerBases, void* workspace,
-    const MegaMoeJitWeightsV1* weights, const MegaMoeJitNetV3* net, void** plan, char* error, size_t capacity) {
-  return jitCreateNet(config, symmetric, peerBases, workspace, weights, net, plan, error, capacity);
-}
-#endif

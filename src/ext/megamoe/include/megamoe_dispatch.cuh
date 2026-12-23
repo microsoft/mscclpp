@@ -89,16 +89,12 @@ MSCCLPP_DEVICE_INLINE void resolveDispatchRouteSource(const KernelParams& params
   if constexpr (LocalGather) {
     resolveLocalGatherSource<IsBf16>(params, route, hidden, rowBytes, directInput, directInputScale, nRuntimeTokens,
                                      source, sourceScale);
-  } else if (params.net.isNet(route.srcRank)) {
-    // A network source's row sits in its forwarder's recvRows.
-    source = netRow(params.net, route.srcRank, route.tokenIdx);
-    sourceScale = source + hidden;
   } else {
     resolvePeerRouteSource<IsBf16>(params, route, hidden, rowBytes, source, sourceScale);
   }
 }
 
-// A warp's forward-scanning cursor over up to WARP_SIZE segments in tile order. Lane i describes expert
+// A warp's forward-scanning cursor over up to WARP_SIZE experts in tile order. Lane i describes position
 // batchFirstExpertIdx + i. A dispatch group is DispatchWarps consecutive rows of a tile, and only groups with live
 // rows are counted.
 struct DispatchCursor {
@@ -249,10 +245,6 @@ MSCCLPP_DEVICE_INLINE bool prefetchDispatchRow(const KernelParams& params, Stora
     if (route.srcRank < 0) {
       hasRow = false;
     } else {
-      // computeOnly gathers already-delivered rows locally, so it never reads network staging.
-      const bool fromNet = !LocalGather && params.net.isNet(route.srcRank);
-      const uint64_t epoch = workspace.control->epoch;
-      if (fromNet) netWaitRows(params.net, route.srcRank, route.tokenIdx, epoch);
       bulkFence();
 #pragma unroll
       for (int stage = 0; stage < NumStages; ++stage) {
@@ -262,15 +254,8 @@ MSCCLPP_DEVICE_INLINE bool prefetchDispatchRow(const KernelParams& params, Stora
                                                                      directInputScale);
         }
       }
-      // Owners weight network sources' rows even with combineRouteWeights: racks return weighted sums.
-      if (fromNet) {
-        workspace.routes[rowIdx].weight =
-            netRouteWeight(params.net, route.srcRank, route.tokenIdx * params.config.topK + route.slotIdx,
-                           params.config.maxTokens * params.config.topK, epoch);
-      } else if (!params.config.combineRouteWeights) {
+      if (!params.config.combineRouteWeights) {
         workspace.routes[rowIdx].weight = resolveRouteWeight<LocalGather>(params, route, directScores, nRuntimeTokens);
-      } else if (params.net.nNet) {
-        workspace.routes[rowIdx].weight = 1.0f;
       }
     }
   }
@@ -474,7 +459,7 @@ MSCCLPP_DEVICE_INLINE void stageExpertTokens(const KernelParams& params, Storage
   const int hidden = Hidden > 0 ? Hidden : params.config.hidden;
   const int rowBytes = hidden * ElemBytes;
   const int nChunks = (rowBytes + DispatchBytes - 1) / DispatchBytes;
-  const int nLocalExperts = routeSegments(params.executionExperts(), params.net.nNet != 0);
+  const int nLocalExperts = params.executionExperts();
   const DispatchCursor cursor =
       loadDispatchCursor<PartitionPolicy, Types::DispatchWarps>(params.workspace, nLocalExperts, 0, 0, laneIdx);
   stageExpertTokensWithPolicy<PublishPolicy, LocalGather, DispatchBytes>(

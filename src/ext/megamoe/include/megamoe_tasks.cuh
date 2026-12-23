@@ -66,45 +66,16 @@ concept TaskSchedulePolicy =
                               ScheduledTaskCoord>;
     };
 
-// Executes all FC1 tasks across every token tile before starting FC2 tasks. With an inter-rack path, the tiles of the
-// network segments [netFirstTileIdx, netEndTileIdx) go through FC2 right after their FC1, before the FC1 of the
-// local-rack tiles past them (routeSegmentAt), so their rack partial sums return to the sources while the rest runs
-// (megamoe_net.hpp): FC1 of tiles [0, netEnd), FC2 of the network tiles, FC1 of tiles [netEnd, n), then FC2 of the
-// local-rack tiles in tile order.
+// Executes all FC1 tasks across every token tile before starting FC2 tasks.
 struct SequentialTaskSchedulePolicy {
   template <class KernelParams>
   MSCCLPP_DEVICE_INLINE static ScheduledTaskCoord mapOrdinal(const KernelParams& params, int taskOrdinal,
                                                              int nTokenTiles, int nFc1Tiles, int nFc2Tiles) {
-    int tileIdx = 0;
-    int mTileIdx = 0;
-    if constexpr (!KernelParams::LocalExpert) {
-      if (params.net.nNet) {
-        const int netFirst = params.workspace.control->netFirstTileIdx;
-        const int netEnd = params.workspace.control->netEndTileIdx;
-        const int nLeadFc1Tasks = netEnd * nFc1Tiles;
-        const int nNetFc2Tasks = (netEnd - netFirst) * nFc2Tiles;
-        const int nRestFc1Tasks = (nTokenTiles - netEnd) * nFc1Tiles;
-        if (taskOrdinal < nLeadFc1Tasks) {
-          params.fc1TaskDivisor(tileIdx, mTileIdx, taskOrdinal);
-          return ScheduledTaskCoord{true, tileIdx, mTileIdx};
-        }
-        taskOrdinal -= nLeadFc1Tasks;
-        if (taskOrdinal < nNetFc2Tasks) {
-          params.fc2TaskDivisor(tileIdx, mTileIdx, taskOrdinal);
-          return ScheduledTaskCoord{false, netFirst + tileIdx, mTileIdx};
-        }
-        taskOrdinal -= nNetFc2Tasks;
-        if (taskOrdinal < nRestFc1Tasks) {
-          params.fc1TaskDivisor(tileIdx, mTileIdx, taskOrdinal);
-          return ScheduledTaskCoord{true, netEnd + tileIdx, mTileIdx};
-        }
-        params.fc2TaskDivisor(tileIdx, mTileIdx, taskOrdinal - nRestFc1Tasks);
-        return ScheduledTaskCoord{false, tileIdx < netFirst ? tileIdx : tileIdx + netEnd - netFirst, mTileIdx};
-      }
-    }
     const int nFc1Tasks = nTokenTiles * nFc1Tiles;
     const bool isFc1 = taskOrdinal < nFc1Tasks;
     const int layerOrdinal = isFc1 ? taskOrdinal : (taskOrdinal - nFc1Tasks);
+    int tileIdx = 0;
+    int mTileIdx = 0;
     (isFc1 ? params.fc1TaskDivisor : params.fc2TaskDivisor)(tileIdx, mTileIdx, layerOrdinal);
     // Match the interleaved policy's rank permutation on small split batches.
     // All roles resolve the same 16 FC2 tiles; FC1 and token order are unchanged.
@@ -236,7 +207,7 @@ template <class KernelParams>
 struct TaskScheduler {
   MSCCLPP_DEVICE_INLINE TaskScheduler(const KernelParams& params, const typename KernelParams::SharedStorage& storage,
                                       int clusterIdx, int nTasks, int nTokenTiles, int nLocalExperts)
-      : isInterleaved(!params.net.nNet && shouldInterleaveTasks<KernelParams>(nTokenTiles, nLocalExperts)),
+      : isInterleaved(shouldInterleaveTasks<KernelParams>(nTokenTiles, nLocalExperts)),
         params(params),
         storage(storage),
         numTokenTiles(nTokenTiles),
