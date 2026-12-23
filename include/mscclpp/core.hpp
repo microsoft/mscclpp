@@ -781,10 +781,6 @@ class Semaphore {
   std::shared_ptr<Impl> pimpl_;
 };
 
-/// Deprecated.
-template <typename T>
-using NonblockingFuture = std::shared_future<T>;
-
 /// A class that sets up all registered memories and connections between processes.
 ///
 /// A typical way to use this class:
@@ -891,11 +887,6 @@ class Communicator {
   ///
   void sendMemory(RegisteredMemory memory, int remoteRank, int tag = 0);
 
-  [[deprecated("Use sendMemory() instead. This will be removed in a future release.")]] void sendMemoryOnSetup(
-      RegisteredMemory memory, int remoteRank, int tag) {
-    sendMemory(memory, remoteRank, tag);
-  }
-
   /// Receive memory information from a corresponding sendMemory call on the remote side.
   ///
   /// This function returns a future immediately. The actual receive will be performed upon calling
@@ -919,12 +910,6 @@ class Communicator {
   /// @return A future of registered memory.
   ///
   std::shared_future<RegisteredMemory> recvMemory(int remoteRank, int tag = 0);
-
-  [[deprecated(
-      "Use recvMemory() instead. This will be removed in a future release.")]] NonblockingFuture<RegisteredMemory>
-  recvMemoryOnSetup(int remoteRank, int tag) {
-    return recvMemory(remoteRank, tag);
-  }
 
   /// Connect to a remote rank.
   ///
@@ -981,8 +966,6 @@ class Communicator {
   /// @param connection The connection to get the tag for.
   /// @return The tag the connection was made with.
   int tagOf(const Connection& connection);
-
-  [[deprecated("setup() is now no-op and no longer needed. This will be removed in a future release.")]] void setup() {}
 
  private:
   struct Impl;

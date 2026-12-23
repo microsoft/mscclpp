@@ -137,7 +137,7 @@ void UnixSocketServer::start() {
       if (abortFlag_ && *abortFlag_) {
         return;
       }
-      WARN(NET, "Unix socket server main loop exited with exception: ", e.what());
+      WARN(NET, "Unix socket server main loop exited with exception: ", std::string_view(e.what()));
       throw e;
     }
   });
@@ -196,7 +196,7 @@ void UnixSocketServer::mainLoop(int listenUnixSockFd) {
         break;
       }
       const int err = errno;
-      WARN(NET, "poll() failed on unix socket server: ", std::strerror(err));
+      WARN(NET, "poll() failed on unix socket server: ", std::string_view(std::strerror(err)));
       THROW(NET, SysError, err, "poll() failed on unix socket server");
     }
     if (rc == 0) {
@@ -221,7 +221,7 @@ void UnixSocketServer::mainLoop(int listenUnixSockFd) {
           break;
         }
         const int err = errno;
-        WARN(NET, "accept() failed for unix socket: ", std::strerror(err));
+        WARN(NET, "accept() failed for unix socket: ", std::string_view(std::strerror(err)));
         THROW(NET, SysError, err, "accept() failed for unix socket");
       }
     }

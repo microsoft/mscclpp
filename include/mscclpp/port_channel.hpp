@@ -245,12 +245,6 @@ struct PortChannel : public BasePortChannel {
     requires(Backend == PortChannelBackend::Host || Backend == PortChannelBackend::Device);
 };
 
-/// @deprecated Use BasePortChannel instead.
-[[deprecated("Use BasePortChannel instead.")]] typedef BasePortChannel BaseProxyChannel;
-
-/// @deprecated Use PortChannel instead.
-[[deprecated("Use PortChannel instead.")]] typedef PortChannel ProxyChannel;
-
 }  // namespace mscclpp
 
 #endif  // MSCCLPP_PORT_CHANNEL_HPP_

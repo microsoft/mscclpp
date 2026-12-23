@@ -46,10 +46,7 @@ void logEnv(const std::string& envName, const T& env) {
 namespace mscclpp {
 
 Env::Env()
-    : debug(readEnv<std::string>("MSCCLPP_DEBUG", "")),
-      debugSubsys(readEnv<std::string>("MSCCLPP_DEBUG_SUBSYS", "")),
-      debugFile(readEnv<std::string>("MSCCLPP_DEBUG_FILE", "")),
-      logLevel(readEnv<std::string>("MSCCLPP_LOG_LEVEL", "ERROR")),
+    : logLevel(readEnv<std::string>("MSCCLPP_LOG_LEVEL", "ERROR")),
       logSubsys(readEnv<std::string>("MSCCLPP_LOG_SUBSYS", "ALL")),
       logFile(readEnv<std::string>("MSCCLPP_LOG_FILE", "")),
       hcaDevices(readEnv<std::string>("MSCCLPP_HCA_DEVICES", "")),
@@ -75,9 +72,6 @@ std::shared_ptr<Env> env() {
   if (!logged) {
     logged = true;
     // cannot log inside the constructor because of circular dependency
-    logEnv("MSCCLPP_DEBUG", globalEnv->debug);
-    logEnv("MSCCLPP_DEBUG_SUBSYS", globalEnv->debugSubsys);
-    logEnv("MSCCLPP_DEBUG_FILE", globalEnv->debugFile);
     logEnv("MSCCLPP_LOG_LEVEL", globalEnv->logLevel);
     logEnv("MSCCLPP_LOG_SUBSYS", globalEnv->logSubsys);
     logEnv("MSCCLPP_LOG_FILE", globalEnv->logFile);

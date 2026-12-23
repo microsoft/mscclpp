@@ -143,10 +143,6 @@ class PortDevice2DeviceSemaphore {
   DeviceHandle deviceHandle() const;
 };
 
-/// @deprecated Use MemoryDevice2DeviceSemaphore instead.
-[[deprecated(
-    "Use MemoryDevice2DeviceSemaphore instead.")]] typedef MemoryDevice2DeviceSemaphore SmDevice2DeviceSemaphore;
-
 }  // namespace mscclpp
 
 #endif  // MSCCLPP_SEMAPHORE_HPP_
