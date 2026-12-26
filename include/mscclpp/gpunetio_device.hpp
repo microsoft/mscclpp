@@ -5,6 +5,7 @@
 #define MSCCLPP_GPUNETIO_DEVICE_HPP_
 
 #include <cstdint>
+#include <mscclpp/version.hpp>
 
 #include "assert_device.hpp"
 #include "device.hpp"

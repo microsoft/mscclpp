@@ -37,12 +37,6 @@ else()
     message(WARNING "Git not found, setting GIT_HASH to 'UNKNOWN'")
 endif()
 
-configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/include/mscclpp/version.hpp.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/include/mscclpp/version.hpp"
-    @ONLY
-)
-
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 
 # Options
@@ -62,6 +56,13 @@ option(MSCCLPP_ENABLE_COVERAGE "Enable code coverage" OFF)
 option(MSCCLPP_DISABLE_NB_LEAK_WARNINGS "Disable Nanobind leak warnings" ON)
 option(MSCCLPP_ROCM_USE_FNUZ_FP8 "Use ROCm FNUZ native FP8 types." ON)
 set(MSCCLPP_GPU_ARCHS "" CACHE STRING "Specify GPU architectures with delimiters (comma, space, or semicolon).")
+
+set(USE_IBVERBS ${MSCCLPP_USE_IB})
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/mscclpp/version.hpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/include/mscclpp/version.hpp"
+    @ONLY
+)
 
 if(MSCCLPP_BYPASS_GPU_CHECK)
     if(MSCCLPP_USE_CUDA)
