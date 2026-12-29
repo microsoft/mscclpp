@@ -250,6 +250,8 @@ __global__ void packW4A8WeightsKernel(Config c, Weights src, Weights dst, W4Scal
 template <bool FastMath>
 __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedInput, uint8_t* quantizedInputScale,
                                     int tokens, int hidden) {
+  // A preceding combine may trigger this grid before finishing its output.
+  hal::waitProgrammaticLaunchDependency();
   constexpr int ValuesPerThread = 8;
   constexpr int ThreadsPerBlockScale = 4;
   constexpr int BlockScalesPerCta = 128 / ThreadsPerBlockScale;
@@ -276,6 +278,8 @@ __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedI
 
 __global__ void quantizeInputStaticKernel(const __bfloat16* input, uint8_t* quantizedInput, float staticScale,
                                           int tokens, int hidden) {
+  // A static-FP8 context can also consume the preceding combine's BF16 output.
+  hal::waitProgrammaticLaunchDependency();
   constexpr int ValuesPerThread = 8;
   int col = (blockIdx.x * blockDim.x + threadIdx.x) * ValuesPerThread;
   if (col >= hidden) return;

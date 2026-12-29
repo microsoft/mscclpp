@@ -67,7 +67,7 @@ nb::tuple weightDlpacks(std::shared_ptr<MegaMoeContext> context) {
   return nb::make_tuple(makeDlpack2d(context, data[0], localExperts, int64_t(bytes[0] / localExperts), u8),
                         makeDlpack2d(context, data[1], localExperts, int64_t(bytes[1] / localExperts), u8),
                         makeDlpack2d(context, data[2], localExperts, int64_t(bytes[2] / localExperts), u8),
-                        makeDlpack2d(std::move(context), data[3], localExperts, int64_t(bytes[3] / localExperts), u8));
+                        makeDlpack2d(context, data[3], localExperts, int64_t(bytes[3] / localExperts), u8));
 }
 }  // namespace
 #endif

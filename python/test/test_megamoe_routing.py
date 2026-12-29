@@ -591,6 +591,62 @@ def test_native_w8a16_weight_stage_reuse(routing_runtime):
                 pytest.fail(f"W8A16 output changed on replay {replay}")
 
 
+def _check_dependent_forwards(runtime, case, producer, consumer, tokens):
+    """Compare x -> y -> z on one stream with and without an intervening wait."""
+    torch = runtime.torch
+    first = _buffers(runtime, producer)
+    second = _buffers(runtime, consumer)
+
+    def chain(*, wait=False):
+        y = _launch(producer, first, tokens, case.stream)
+        if wait:
+            case.stream.synchronize()
+        return consumer(
+            y,
+            second.ids[:tokens],
+            second.scores[:tokens],
+            output=second.guard[1 : tokens + 1],
+            stream=case.stream,
+        )
+
+    with torch.cuda.stream(case.stream):
+        _stage(first, _sample(producer.config, tokens, "hot_first"))
+        _stage(second, _sample(consumer.config, tokens, "mixed"))
+        expected = chain(wait=True).clone()
+    runtime.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    case.graphs.append(graph)
+    with torch.cuda.graph(graph, stream=case.stream):
+        chain()
+
+    for launch in (chain, graph.replay):
+        with torch.cuda.stream(case.stream):
+            # Both outputs are disjoint from their inputs. A premature read of y sees poison.
+            first.guard[1 : tokens + 1].fill_(float("nan"))
+            second.guard[1 : tokens + 1].fill_(float("nan"))
+            launch()
+        case.stream.synchronize()
+
+        def check():
+            assert torch.isfinite(expected).all() and torch.count_nonzero(expected) > 0
+            torch.testing.assert_close(second.guard[1 : tokens + 1], expected, rtol=0, atol=0)
+
+        runtime.collective(check)
+
+
+@pytest.mark.parametrize("static_second", [False, True])
+def test_native_w4a8_dependent_forwards(routing_runtime, static_second):
+    runtime = routing_runtime
+    config = runtime.config(65, local_experts=2, top_k=2)
+    weights = _host_weights(config)
+    with _native_case(runtime) as case:
+        producer = case.create(config, weights)
+        consumer = producer
+        if static_second:
+            consumer = case.create(replace(config, activation_dtype="fp8_static", activation_scale=1.0 / 1024), weights)
+        _check_dependent_forwards(runtime, case, producer, consumer, config.max_tokens - runtime.rank)
+
+
 @pytest.mark.parametrize("capacity,direct", [(33, False), (129, True), (512, True)])
 @pytest.mark.parametrize("top_k", [1, 2])
 def test_native_w4a8_chunk_readiness_graph_reuse(routing_runtime, capacity, direct, top_k):
