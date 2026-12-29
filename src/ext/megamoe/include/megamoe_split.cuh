@@ -27,9 +27,9 @@ template <class KernelParams>
 MSCCLPP_DEVICE_INLINE void rebaseRouteTags(const KernelParams& params, uint64_t epoch) {
   if ((epoch & 0x7fffffffu) != 0) return;
   const int routes = params.config.maxTokens * params.config.topK;
-  auto reset = [&](size_t offset, int count) {
+  auto reset = [&](size_t offset, size_t count) {
     auto* packets = at<mscclpp::LL8Packet>(params.local, offset);
-    for (int i = blockIdx.x * KernelParams::ThreadCount + threadIdx.x; i < count;
+    for (size_t i = size_t(blockIdx.x) * KernelParams::ThreadCount + threadIdx.x; i < count;
          i += gridDim.x * KernelParams::ThreadCount)
       packets[i].write(0, uint32_t(epoch - 1));
   };

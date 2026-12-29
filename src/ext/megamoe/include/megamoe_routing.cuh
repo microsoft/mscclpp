@@ -685,7 +685,11 @@ __device__ void prepareRoutes(const KernelParams& params, int numTokens, const i
                               const float* scores = nullptr) {
   const int firstChunkExpertId = prefetchFirstChunkRouteId(params, ids, numTokens * params.config.topK);
   const uint64_t epoch = nextRoutingEpoch(params);
-  if constexpr (KernelParams::SplitExpert) rebaseRouteTags(params, epoch);
+  // Sparse hybrid fallbacks (including capacity 40) can leave a header untouched for a full
+  // tag cycle. Rebase before any posts, on every participating CTA, even on empty ranks.
+  if constexpr (KernelParams::WeightMxfp4 && W4Hybrid) {
+    if (params.config.worldSize > 1) rebaseRouteTags(params, epoch);
+  }
   if constexpr (!FixedTokenCount) {
     broadcastTokenCount(params, numTokens, epoch);
   }
