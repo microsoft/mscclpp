@@ -13,7 +13,7 @@ pip install -e ".[moe-flashinfer]"   # adds FlashInfer + CUTLASS DSL MXFP8/MXFP4
 ```
 
 Runtime requirements by adapter:
-- **MSCCL++ EP (`--comm mscclpp-ep`)**: build MSCCL++ with `-DMSCCLPP_BUILD_EXT_EP=ON`; requires SM90+ GPUs in one CUDA IPC / MNNVL domain.
+- **MSCCL++ EP (`--comm mscclpp-ep`)**: build MSCCL++ with `-DMSCCLPP_BUILD_EXT_EP=ON`; requires SM90+ GPUs in one CUDA IPC / MNNVL domain (or 2–32 equal IPC domains, at most 128 ranks, connected by GPUNetIO for hierarchical latency `rank_major`).
 - **[MegaMoE](../../mscclpp/megamoe/README.md) (`--backend megamoe`)**: build with
   `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON` for SM100-family GPUs in one NVLink fabric.
   The built-in kernel is the default. See [MegaMoE options](#megamoe-options) for profiles.
@@ -60,6 +60,12 @@ torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
   --sm-margin 0 --autotune --moe-profile-out out/megamoe_profiles.json \
   --json-output out/megamoe_tuned.json
 
+# EPLB with replicas (the last expert slot of every rank is reserved for one) and BF16/fast-math W4A8 numerics
+torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
+  --backend megamoe --tokens 256 --hidden 4096 --intermediate 4352 --experts-per-rank 17 --top-k 7 \
+  --routing lognormal --lognormal-sigma 1.4 --expert-placement replicated --placement-noise 0.3 \
+  --combine-route-weights --swiglu-bf16-round --mxfp8-quant-fast-math --sm-margin 0
+
 # Multi-node launch via srun or mpirun (export MASTER_ADDR reachable by all nodes)
 MASTER_ADDR=<head-node-ip> MASTER_PORT=29500 \
   srun --nodes=4 --ntasks-per-node=8 python -m mscclpp_benchmark.moe_bench \
@@ -96,12 +102,14 @@ Same-GPU: 26.0% | Same-node: 100.0% | Idle receivers: 0 | Busiest: rank 1 (1.07x
 | `--tokens`, `--hidden`, `--intermediate` | `128`, `4096`, `4608` | `flashinfer` requires `hidden` and `intermediate` divisible by 128 |
 | `--experts-per-rank`, `--num-experts`, `--top-k` | `16`, `None`, `8` | `num_experts = experts_per_rank * world_size`; `--num-experts` must divide evenly by `world_size` |
 | `--routing`, `--volume`, `--frame` | `balanced`, `uniform`, `0` | `--volume ragged` shifts top/bottom quarters by `±max(1, tokens // 4)` while conserving total tokens |
-| `--expert-placement`, `--placement-noise` | `default`, `0.15` | `balanced` assigns skewed popularity-profile experts (`zipf`, `zipf_skewed`, `hot_experts`, `lognormal`) across ranks to reduce per-rank load imbalance while preserving per-expert skew; `--placement-noise` (`>= 0`) controls estimation noise (`0` = exact load packing) |
+| `--expert-placement`, `--placement-noise`, `--replica-fraction` | `default`, `0.15`, `0.5` | `balanced` assigns skewed popularity-profile experts (`zipf`, `zipf_skewed`, `hot_experts`, `lognormal`) across ranks to reduce per-rank load imbalance while preserving per-expert skew; `--placement-noise` (`>= 0`) controls estimation noise (`0` = exact load packing). `replicated` also models EPLB replicas: `--experts-per-rank` includes one replica slot per rank, and up to `--replica-fraction` of the ranks serve part of a hot expert homed on a busier rank |
 | `--comm`, `--comm-mode`, `--layout`, `--combine-mode` | `mscclpp-ep`, `latency`, auto, `rank_local_reduce` | `--comm` in `{mscclpp-ep, nccl-ep, deepep}`; `direct_send` requires `mscclpp-ep` + `latency` + `expert_major` or `deepep`; `nccl-ep` throughput requires even `capacity_tokens` and `--graph mlp\|none`; `deepep` supports `rank_major` (default) and `expert_major` |
-| `--dispatch-dtype`, `--combine-dtype`, `--fp8-scale`, `--fp8-input-mode`, `--comm-blocks` | `bf16`, `bf16`, `1.0`, `quantize`, `None` | EP wire-format and grid knobs (non-`bf16` requires `--compute none\|identity`). `fp8_e4m3_static`/`mxfp8_e4m3` require `mscclpp-ep` latency `rank_major` or `deepep` `rank_major`; `--combine-dtype fp8_e4m3_static` requires `mscclpp-ep` latency `rank_major` with static FP8 dispatch; `--fp8-input-mode prequantized` requires `mscclpp-ep` latency `rank_major` static FP8 or `deepep` non-`bf16`; `nccl-ep` `fp8_e4m3` requires latency `expert_major`; `--comm-blocks` accepts `N` or `D,C` for `mscclpp-ep` and scalar `N` (`num_sms`) for `deepep` |
+| `--dispatch-dtype`, `--combine-dtype`, `--combine-inter-domain-dtype`, `--fp8-scale`, `--fp8-input-mode`, `--comm-blocks`, `--qps-per-peer`, `--n-tokens-per-chunk` | `bf16`, `bf16`, `fp32`, `1.0`, `quantize`, `None`, `None`, `None` | EP wire-format, grid, and hierarchical RDMA knobs (non-`bf16` dispatch/combine requires `--compute none\|identity`). `fp8_e4m3_static`/`mxfp8_e4m3` require `mscclpp-ep` latency `rank_major` or `deepep` `rank_major`; `--combine-dtype fp8_e4m3_static` requires `mscclpp-ep` latency `rank_major` with static FP8 dispatch; `--combine-inter-domain-dtype bf16` requires `mscclpp-ep` latency `rank_major`; `--fp8-input-mode prequantized` requires `mscclpp-ep` latency `rank_major` static FP8 or `deepep` non-`bf16`; `nccl-ep` `fp8_e4m3` requires latency mode; `--comm-blocks` accepts `N` or `D,C` for `mscclpp-ep` and scalar `N` (`num_sms`) for `deepep`; `--qps-per-peer` sets `1`–`4` QPs/peer for `mscclpp-ep` or `num_qp_per_rank` for `nccl-ep`; `--n-tokens-per-chunk` sets `1`–`128` tokens/RDMA chunk for `mscclpp-ep` |
 | `--compute`, `--weight-dtype`, `--activation-dtype` | `flashinfer`, `mxfp4`, `mxfp8` | `--compute` in `{flashinfer, identity, none}`; `megamoe` supports `(mxfp4, mxfp8\|fp8_static)` and `(mxfp8, bf16)` (`--activation-scale` finite `> 0`, `fp8_static` only) |
 | `--input-mode` | `staged` | MegaMoE: `staged` or `direct`. |
-| `--combine-route-weights` / `--no-combine-route-weights` | `false` | Weight at combine time. |
+| `--combine-route-weights` / `--no-combine-route-weights` | `false` | Weight at combine time. This disables MegaMoE expert splitting. |
+| `--swiglu-bf16-round` | `false` | MegaMoE: round SwiGLU inputs and outputs through BF16. |
+| `--mxfp8-quant-fast-math` | `false` | MegaMoE: use fast math for MXFP8 quantization (requires `--activation-dtype mxfp8`). |
 | `--sm-margin`, `--gate-up-clamp` | `32`, `-1.0` | Reserved SMs and clamp (negative disables it). |
 | `--moe-profile` (`--w4-profile`) | `None` | [Select a MegaMoE policy](#megamoe-options). |
 | `--moe-profile-out` (`--w4-profile-out`) | `None` | Save the selected MegaMoE profile. |
@@ -134,6 +142,12 @@ For routed `--backend megamoe` workloads, choose one of these paths:
   Add `--moe-profile-out profiles.json` to save or replace the selected entry. This requires
   `--autotune` and a negative `--gate-up-clamp`. Use a separate path for `--json-output`.
 
+The three-stage search first filters W4A8 N128/N192/N208/N256 tiles by shared memory,
+including `activation_stages` below `load_stages` for tiles above N128. For W8A16 it filters
+N128/N160/N192 tiles by shared and tensor memory. It then compares schedules, followed by
+L2 cache policies and task order.
+
+`--expert-placement replicated` changes the benchmark routes. It does not enable splitting.
 To [split busy experts](../../mscclpp/megamoe/README.md#split-busy-experts-on-one-fabric),
 supply a compatible W4A8 profile with `"hybrid": true`. The built-in kernel and the autotuning
 search do not enable splitting. Match `max_tokens` to capacity, not average volume. For example,

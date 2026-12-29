@@ -109,13 +109,13 @@ struct W4A8CollectiveTypesT {
   static constexpr int AccumStages = numAccumStages(TileN_, TileK_);
   using WarpSchedule = W4A8WarpScheduleT<NumWarps, EpilogueWarps, DispatchWarps>;
   using Tiles = TileConfig<TileN_, TileK_>;
-  using Mainloop = W4A8Mainloop<TileN_, TileK_, LoadStages_, W4ClusterSize, BalancedTokenTiles>;
+  using Mainloop = W4A8Mainloop<TileN_, TileK_, LoadStages_, W4ActivationStages, W4ClusterSize, BalancedTokenTiles>;
   using Load = typename Mainloop::MainloopPipeline;
   using Accumulate = hal::AccumulatorPipeline<AccumStages, W4ClusterSize>;
   static_assert(NumWarps == 12 || NumWarps == 16);
   static_assert(LoadWarps == 1 || LoadWarps == 2);
   static_assert(EpilogueTokens == 16 || EpilogueTokens == 32);
-  static_assert(TileN_ % EpilogueTokens == 0);
+  static_assert(Tiles::N % EpilogueTokens == 0);
   static_assert(EpilogueWarps == 4 || EpilogueWarps == 8);
   static_assert(EpilogueRegisters >= 128 && EpilogueRegisters <= 224 && EpilogueRegisters % 8 == 0);
   static_assert(TransferRegisters >= 32 && TransferRegisters <= 128 && TransferRegisters % 32 == 0);

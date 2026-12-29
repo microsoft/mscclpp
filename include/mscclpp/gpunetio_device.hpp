@@ -22,7 +22,8 @@
 namespace mscclpp {
 
 namespace detail {
-struct alignas(16) GpuNetIoWqeSlot {
+// 64-byte alignment keeps every 64-byte BlueFlame WQE slot within a single 128-byte shared-memory line.
+struct alignas(64) GpuNetIoWqeSlot {
   uint64_t storage[8];
 };
 
@@ -167,7 +168,8 @@ struct GpuNetIoDeviceHandle {
     } else {
       const auto index =
           doca_gpu_dev_verbs_reserve_wq_slots<sharing, DOCA_GPUNETIO_VERBS_QP_SQ, DOCA_GPUNETIO_VERBS_CQ_64B>(q, 2);
-      submitPutWithAccumulateDb<sharing>(q, index, dstAddr, dst.key, srcAddr, src.key, size, accAddr, acc.key, value);
+      submitPutWithAccumulateDb<sharing>(q, index, dstAddr, dst.key, srcAddr, src.key, size, accAddr, acc.key,
+                                         atomicFetchAddr, atomicFetchKey, value);
     }
 #else
     MSCCLPP_ASSERT_DEVICE(false, "GPUNetIO is not enabled");
@@ -304,14 +306,17 @@ struct GpuNetIoDeviceHandle {
   }
 
   template <doca_gpu_dev_verbs_resource_sharing_mode Sharing>
-  __device__ __noinline__ void submitPutWithAccumulateDb(doca_gpu_dev_verbs_qp* q, uint64_t index, uint64_t dstAddr,
-                                                         uint32_t dstKey, uint64_t srcAddr, uint32_t srcKey,
-                                                         uint64_t size, uint64_t accAddr, uint32_t accKey,
-                                                         int64_t value) {
+  __device__ __noinline__ static void submitPutWithAccumulateDb(doca_gpu_dev_verbs_qp* q, uint64_t index,
+                                                                uint64_t dstAddr, uint32_t dstKey, uint64_t srcAddr,
+                                                                uint32_t srcKey, uint64_t size, uint64_t accAddr,
+                                                                uint32_t accKey, uint64_t atomicFetchAddr,
+                                                                uint32_t atomicFetchKey, int64_t value) {
     auto* wqe0 = doca_gpu_dev_verbs_get_wqe_ptr(q, index);
-    prepareWriteWqe(q, wqe0, index, dstAddr, dstKey, srcAddr, srcKey, size);
     auto* wqe1 = doca_gpu_dev_verbs_get_wqe_ptr(q, index + 1);
-    prepareAtomicWqe(q, wqe1, index + 1, accAddr, accKey, value);
+    prepareWriteWqe(q, wqe0, index, dstAddr, dstKey, srcAddr, srcKey, size);
+    doca_gpu_dev_verbs_wqe_prepare_atomic(q, wqe1, index + 1, DOCA_GPUNETIO_IB_MLX5_OPCODE_ATOMIC_FA,
+                                          DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE, accAddr, accKey, atomicFetchAddr,
+                                          atomicFetchKey, sizeof(uint64_t), static_cast<uint64_t>(value), 0);
     doca_gpu_dev_verbs_mark_wqes_ready<Sharing>(q, index, index + 1);
     submitDb<Sharing>(q, index + 2);
   }
@@ -354,10 +359,21 @@ struct GpuNetIoDeviceHandle {
                                                              [[maybe_unused]] uint64_t index,
                                                              [[maybe_unused]] doca_gpu_dev_verbs_wqe* sharedWqe) {
 #if MSCCLPP_BULK_AVAILABLE
-    bulkFence();
-    doca_gpu_dev_verbs_submit_bf<Sharing, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>(q, index + 1, sharedWqe);
-    bulkStoreCommit();
-    bulkStoreWaitSource();
+    if constexpr (Sharing == DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE) {
+      const uint64_t prodIndex = index + 1;
+      // Update sq_wqe_pi and dbrec before ringing BlueFlame so a missed BlueFlame write falls back to SQ fetch without
+      // DOCA submit_bf's redundant second doorbell MMIO write.
+      const unsigned long long int prevProdIndex = doca_gpu_dev_verbs_atomic_max<unsigned long long int, Sharing, true>(
+          reinterpret_cast<unsigned long long int*>(&q->sq_wqe_pi), static_cast<unsigned long long int>(prodIndex));
+      if (prevProdIndex < prodIndex) {
+        doca_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, DOCA_GPUNETIO_VERBS_QP_SQ>(
+            q, static_cast<uint32_t>(prodIndex));
+        bulkFence();
+        doca_gpu_dev_verbs_ring_bf<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>(q, sharedWqe);
+        bulkStoreCommit();
+        bulkStoreWaitSource();
+      }
+    }
 #else
     MSCCLPP_ASSERT_DEVICE(false, "BlueFlame requires SM90 bulk copy");
 #endif

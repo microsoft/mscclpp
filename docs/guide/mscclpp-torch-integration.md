@@ -87,7 +87,7 @@ def init_communicator():
 
 Use pre-built, optimized algorithms from MSCCL++. Best for standard collective operations.
 
-**Example:** [customized_comm_with_default_algo.py](../../examples/torch-integration/customized_comm_with_default_algo.py)
+**Example:** [customized_comm_with_default_algo.py](https://github.com/microsoft/mscclpp/blob/main/examples/torch-integration/customized_comm_with_default_algo.py)
 
 ### Step 1: Load Default Algorithms
 
@@ -161,7 +161,7 @@ MSCCLPP_MASTER_ADDR=<ip> MSCCLPP_MASTER_PORT=<port> \
 
 Define custom communication patterns using MSCCL++ Python DSL. No C++ required.
 
-**Example:** [customized_comm_with_dsl.py](../../examples/torch-integration/customized_comm_with_dsl.py)
+**Example:** [customized_comm_with_dsl.py](https://github.com/microsoft/mscclpp/blob/main/examples/torch-integration/customized_comm_with_dsl.py)
 
 ### Step 1: Define the Collective Program
 
@@ -291,7 +291,7 @@ MSCCLPP_MASTER_ADDR=<ip> MSCCLPP_MASTER_PORT=<port> \
 
 Write custom CUDA kernels for maximum performance and control.
 
-**Example:** [customized_allgather.py](../../examples/torch-integration/customized_allgather.py) + [customized_allgather.cu](../../examples/torch-integration/customized_allgather.cu)
+**Example:** [customized_allgather.py](https://github.com/microsoft/mscclpp/blob/main/examples/torch-integration/customized_allgather.py) + [customized_allgather.cu](https://github.com/microsoft/mscclpp/blob/main/examples/torch-integration/customized_allgather.cu)
 
 ### Step 1: Implement the CUDA Kernel and Algorithm Builder
 
@@ -438,7 +438,9 @@ algorithm.execute(
     executor=None,           # mscclpp.Executor (required for DSL algorithms)
     nblocks=0,               # Thread blocks (0 = auto)
     nthreads_per_block=0,    # Threads per block (0 = auto)
-    extras=None              # dict[str, int]: extra pointer parameters
+    symmetric_memory=False,  # True when buffers share a symmetric allocation offset across ranks
+    extras=None,             # dict[str, int]: extra pointer parameters
+    accum_dtype=None         # Optional mscclpp.DataType: accumulation data type
 )
 ```
 
@@ -467,7 +469,7 @@ stream_handle = torch.cuda.current_stream().cuda_stream
 | DSL | Custom patterns, no C++ needed | Executor |
 | Native | Custom kernels, max performance | `.cu` file with pybind11 |
 
-All examples are in [`examples/torch-integration/`](../../examples/torch-integration/).
+All examples are in [`examples/torch-integration/`](https://github.com/microsoft/mscclpp/tree/main/examples/torch-integration).
 
 ---
 
@@ -475,7 +477,7 @@ All examples are in [`examples/torch-integration/`](../../examples/torch-integra
 
 The default algorithms use a fixed heuristic to select algorithms based on message size. For production workloads, you can achieve significantly better performance by **auto-tuning** — benchmarking every candidate algorithm, block count, and thread count for each message size at startup, then using the fastest configuration at runtime.
 
-**Reference implementation:** MSCCL++ ships a ready-to-use autotuner in [`python/mscclpp_benchmark/bench_collective.py`](../../python/mscclpp_benchmark/bench_collective.py). It benchmarks every candidate algorithm, block count, and thread count per message size, writes the winning configuration to a JSON file, and can replay that file at runtime. The sections below explain the underlying mechanism; see that benchmark for the complete, maintained implementation.
+**Reference implementation:** MSCCL++ ships a ready-to-use autotuner in [`python/mscclpp_benchmark/bench_collective.py`](https://github.com/microsoft/mscclpp/blob/main/python/mscclpp_benchmark/bench_collective.py). It benchmarks every candidate algorithm, block count, and thread count per message size, writes the winning configuration to a JSON file, and can replay that file at runtime. The sections below explain the underlying mechanism; see that benchmark for the complete, maintained implementation.
 
 ### How It Works
 
@@ -611,8 +613,8 @@ At runtime, round the message size to the next power of two and look up the best
 def get_tuned_config(self, size):
     if size < 1024:
         target_size = 1024
-    elif size > 256 * 1024 * 1024:
-        target_size = 256 * 1024 * 1024
+    elif size > 128 * 1024 * 1024:
+        target_size = 128 * 1024 * 1024
     else:
         target_size = 1 << (size - 1).bit_length()
     return self.best_configs.get(target_size)

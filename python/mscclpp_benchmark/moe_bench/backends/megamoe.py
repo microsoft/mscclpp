@@ -132,6 +132,8 @@ class MegaMoELayer(MoELayerBackend):
             activation_dtype=cfg.activation_dtype,
             activation_scale=cfg.activation_scale,
             combine_route_weights=cfg.combine_route_weights,
+            swiglu_bf16_round=cfg.swiglu_bf16_round,
+            mxfp8_quant_fast_math=cfg.mxfp8_quant_fast_math,
         )
         device_name = (
             torch.cuda.get_device_name(self.device) if hasattr(torch, "cuda") and torch.cuda.is_available() else None
@@ -366,7 +368,11 @@ class MegaMoELayer(MoELayerBackend):
             gate, up = ((qx @ w1.T) * scale).chunk(2, dim=-1)
             if cfg.gate_up_clamp >= 0:
                 gate, up = gate.clamp(max=cfg.gate_up_clamp), up.clamp(-cfg.gate_up_clamp, cfg.gate_up_clamp)
+            if cfg.swiglu_bf16_round:
+                gate, up = gate.to(torch.bfloat16).float(), up.to(torch.bfloat16).float()
             h, sc = F.silu(gate) * up, all_s[tok, slot, None]
+            if cfg.swiglu_bf16_round:
+                h = h.to(torch.bfloat16).float()
             if cfg.is_w8a16:
                 h = (h if cfg.combine_route_weights else h * sc).to(torch.bfloat16).float()
                 res = (h @ w2.T).to(torch.bfloat16).float()

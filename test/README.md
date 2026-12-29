@@ -30,7 +30,7 @@ A lightweight, GTest-like test framework with MPI support for testing MSCCL++ C+
 
     ```bash
     cmake --build build -j
-    ./build/test/unit_tests --filter=MyFeatureTest
+    ./build/bin/unit_tests --filter=MyFeatureTest
     ```
 
 ### Multi-process test (mp_unit/)
@@ -61,7 +61,7 @@ A lightweight, GTest-like test framework with MPI support for testing MSCCL++ C+
 
     ```bash
     cmake --build build -j
-    mpirun -np 2 ./build/test/mp_unit_tests --filter=MyFeatureTest
+    mpirun -np 2 ./build/bin/mp_unit_tests --filter=MyFeatureTest
     ```
 
 ### Notes

@@ -4,7 +4,7 @@ The MSCCL++ DSL (Domain Specific Language) provides a high-level Python API for 
 
 ## Installation
 
-You can follow the same steps in the [Quick Start](quickstart).
+You can follow the same steps in the [Quick Start](../quickstart.md).
 
 After finishing the installation in the quick start section, you can add the following steps to install some default algorithms from the DSL:
 
@@ -141,7 +141,7 @@ channel.put(dst_chunk, src_chunk, tb=0)
 - `tb=0` assigns operations to thread block 0
 - `relaxed=True` uses relaxed memory ordering for performance
 
-For more advanced concepts like synchronization, scratch buffers, and pipelining, refer to the [full DSL documentation](py_api).
+For more advanced concepts like synchronization, scratch buffers, and pipelining, refer to the [full DSL documentation](../py_api.rst).
 
 ## Testing Your Algorithm
 
@@ -170,11 +170,11 @@ Now that you understand the basics:
 3. **Advanced Features**: Learn about scratch buffers, thread block groups, and packet-based communication
 
 For detailed API documentation and advanced features, refer to:
-- [Programming Guide](programming_guide)
-- [Tutorials](tutorials)
+- [Programming Guide](../programming_guide.rst)
+- [Tutorials](../tutorials.rst)
 
 ## Troubleshooting
 
-**Import Error**: If you see `ModuleNotFoundError: No module named 'mscclpp'`, ensure you've installed the package with `pip install .`
+**Import Error**: If you see `ModuleNotFoundError: No module named 'mscclpp'`, ensure you've installed the package with a platform extra such as `pip install ".[cuda12]"` (or `.[cuda13]`, `.[rocm6]`, `.[rocm7]`).
 
 For more help, please file an issue on the [GitHub repository](https://github.com/microsoft/mscclpp/issues).

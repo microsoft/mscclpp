@@ -63,9 +63,9 @@ def test_registry_cli_defaults_and_comm_blocks():
 
     argv = (
         "--num-experts 64 --comm mscclpp-ep --layout rank_major --compute none --dispatch-dtype fp8_e4m3_static "
-        "--combine-dtype fp8_e4m3_static --fp8-scale 2.5 --fp8-input-mode prequantized --comm-blocks 64,62 "
-        "--routing lognormal --expert-placement balanced --placement-noise 0.2 --graph layer --graph-batch 1 "
-        "--profile-kernels --flush-l2"
+        "--combine-dtype fp8_e4m3_static --combine-inter-domain-dtype bf16 --fp8-scale 2.5 --fp8-input-mode prequantized "
+        "--comm-blocks 64,62 --qps-per-peer 2 --n-tokens-per-chunk 16 --routing lognormal --expert-placement balanced "
+        "--placement-noise 0.2 --graph layer --graph-batch 1 --profile-kernels --flush-l2"
     ).split()
     cfg = config_from_args(p.parse_args(argv), world_size=8, gpus_per_node=8)
     assert (cfg.experts_per_rank, cfg.compute, cfg.dispatch_dtype, cfg.combine_dtype, cfg.comm_blocks) == (
@@ -75,6 +75,7 @@ def test_registry_cli_defaults_and_comm_blocks():
         "fp8_e4m3_static",
         (64, 62),
     )
+    assert (cfg.combine_inter_domain_dtype, cfg.qps_per_peer, cfg.n_tokens_per_chunk) == ("bf16", 2, 16)
     assert cfg.fp8_scale == pytest.approx(2.5) and cfg.expert_placement == "balanced"
     assert cfg.profile_kernels is True and cfg.flush_l2 is True
 
@@ -173,9 +174,31 @@ def test_config_validation_errors():
         ),
         ({"fp8_scale": 0.0}, "fp8_scale"),
         ({"fp8_scale": float("nan")}, "fp8_scale"),
+        ({"qps_per_peer": 0}, "qps_per_peer"),
+        ({"comm": "mscclpp-ep", "qps_per_peer": 5}, "qps-per-peer"),
+        ({"comm": "deepep", "compute": "none", "qps_per_peer": 2}, "qps-per-peer"),
+        ({"n_tokens_per_chunk": 129}, "n_tokens_per_chunk"),
+        ({"comm": "nccl-ep", "compute": "none", "n_tokens_per_chunk": 16}, "n-tokens-per-chunk"),
+        ({"combine_inter_domain_dtype": "fp16"}, "combine_inter_domain_dtype"),
+        (
+            {"comm": "mscclpp-ep", "layout": "expert_major", "compute": "none", "combine_inter_domain_dtype": "bf16"},
+            "combine-inter-domain-dtype",
+        ),
         ({"routing": "lognormal", "expert_placement": "invalid"}, "expert_placement"),
         ({"routing": "lognormal", "placement_noise": -0.1}, "placement_noise"),
         ({"routing": "balanced", "expert_placement": "balanced"}, "expert_placement='balanced'"),
+        ({"routing": "balanced", "expert_placement": "replicated"}, "expert_placement='replicated'"),
+        (
+            {"routing": "lognormal", "expert_placement": "replicated", "experts_per_rank": 1, "top_k": 1},
+            "experts_per_rank >= 2",
+        ),
+        ({"replica_fraction": 0.0}, "replica_fraction"),
+        ({"replica_fraction": 1.5}, "replica_fraction"),
+        ({"swiglu_bf16_round": True}, "only for --backend megamoe"),
+        (
+            {"backend": "megamoe", "activation_dtype": "fp8_static", "mxfp8_quant_fast_math": True},
+            "activation-dtype mxfp8",
+        ),
         ({"backend": "megamoe", "graph": "mlp"}, "megamoe"),
         ({"backend": "megamoe", "combine_mode": "direct_send"}, "direct_send"),
         ({"backend": "megamoe", "input_mode": "invalid"}, "input_mode"),
@@ -289,6 +312,27 @@ def test_ragged_volume_and_orthogonal_expert_placement():
     )
 
 
+@pytest.mark.parametrize("replica_fraction,max_replicas", [(0.25, 8), (0.5, 16), (1.0, 32)])
+def test_replicated_placement_shares_hot_experts(replica_fraction, max_replicas):
+    def slot_loads(**kw):
+        cfg = MoEBenchConfig(
+            world_size=32, gpus_per_node=4, tokens_per_rank=128, top_k=7, routing="lognormal", lognormal_sigma=1.3, **kw
+        )
+        ids = np.concatenate([generate_routing(cfg, r).topk_ids for r in range(cfg.world_size)])
+        assert (np.diff(np.sort(ids, axis=1), axis=1) > 0).all()
+        return np.bincount(ids.ravel(), minlength=cfg.num_experts).reshape(cfg.world_size, cfg.experts_per_rank)
+
+    balanced = slot_loads(experts_per_rank=8, expert_placement="balanced", placement_noise=0.0)
+    replicated = slot_loads(
+        experts_per_rank=9, expert_placement="replicated", placement_noise=0.0, replica_fraction=replica_fraction
+    )
+    assert replicated.sum() == balanced.sum()
+    # The last slot holds the replicas. The first eight keep every logical expert's home.
+    assert 0 < np.count_nonzero(replicated[:, 8]) <= max_replicas
+    assert replicated.sum(axis=1).max() < balanced.sum(axis=1).max()
+    assert np.count_nonzero(replicated[:, :8]) >= np.count_nonzero(balanced) - max_replicas
+
+
 def test_reference_compare_and_simulated_gemm_output():
     zeros = np.zeros((4, 8), dtype=np.float32)
     stats, first = compare_outputs(zeros, zeros, rtol=0.0, atol=0.0)
@@ -318,6 +362,8 @@ def test_reference_compare_and_simulated_gemm_output():
 
     assert simulated_gemm_output(x, dispatch_dtype="bf16") is x
     assert np.allclose(simulated_gemm_output(x * 2.5, dispatch_dtype="fp8_e4m3_static", fp8_scale=2.5), x, atol=1e-5)
+    q_pair = SimpleNamespace(scale=(2.5, 4.0), block_scales=None)
+    assert np.allclose(simulated_gemm_output(x * 2.5, dispatch_dtype="fp8_e4m3_static", quant=q_pair), x, atol=1e-5)
     q_b128 = SimpleNamespace(scale=None, block_scales=np.full((4, 1), 0.25, dtype=np.float32))
     assert np.allclose(simulated_gemm_output(x / 0.25, dispatch_dtype="fp8_e4m3", quant=q_b128), x, atol=1e-5)
     q_mx = SimpleNamespace(scale=None, block_scales=np.full((4, 4), 128, dtype=np.uint8))
@@ -375,7 +421,7 @@ def test_results_kernel_profile_json_and_env(tmp_path, monkeypatch):
 
 
 def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
-    from dataclasses import asdict, dataclass
+    from dataclasses import asdict, dataclass, replace
     from mscclpp_benchmark.moe_bench.backends.megamoe import MegaMoELayer
     from mscclpp_benchmark.moe_bench.backends.megamoe_autotune import (
         DEFAULT_SM100_OPTIN_SHARED_BYTES,
@@ -412,6 +458,7 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
         spread_cluster_scheduling: bool = False
         bulk_reduce_combine: bool = False
         dynamic_scheduling: bool = False
+        activation_stages: int = 0
 
     assert estimate_w4a8_shared_bytes(_StubW4Config(tile_n=192, load_stages=6, dispatch_chunk=4096)) == 207872
     assert estimate_w4a8_shared_bytes(_StubW4Config(tile_n=192, load_stages=7, dispatch_chunk=2560)) == 232448
@@ -419,13 +466,19 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
         estimate_w4a8_shared_bytes(_StubW4Config(tile_n=256, load_stages=6, dispatch_chunk=2048, dispatch_stages=2))
         == 227328
     )
+    split = _StubW4Config(tile_n=208, load_stages=7, dispatch_chunk=2048, activation_stages=6)
+    assert estimate_w4a8_shared_bytes(split) == 223232
+    assert estimate_w4a8_shared_bytes(replace(split, activation_stages=0)) > DEFAULT_SM100_OPTIN_SHARED_BYTES
 
     for hidden in (4096, 5120, 8192, 9216):
         s1 = stage1_skeleton_candidates(_StubW4Config, hidden, fixed_token_count=True)
-        assert {c.tile_n for c in s1} == {128, 192, 256}
+        assert {c.tile_n for c in s1} == {128, 192, 208, 256}
         assert all(estimate_w4a8_shared_bytes(c) <= DEFAULT_SM100_OPTIN_SHARED_BYTES for c in s1)
         assert any(c.tile_n == 192 and c.load_stages == 7 for c in s1)
         assert any(c.tile_n == 256 and c.load_stages == 6 and c.dispatch_stages == 2 for c in s1)
+        assert any((c.tile_n, c.load_stages, c.activation_stages) == (208, 7, 6) for c in s1)
+        assert all(c.activation_stages == 0 or c.activation_stages < c.load_stages for c in s1)
+        assert len({format_kernel_label(c) for c in s1}) == len(s1)
     assert any(
         c.tile_n == 192 and c.load_stages == 7 and c.dispatch_chunk == 2560
         for c in stage1_skeleton_candidates(_StubW4Config, 5120, fixed_token_count=True)
@@ -442,6 +495,9 @@ def test_megamoe_autotune_candidates_search_and_resolution(tmp_path):
     assert len(s2_wide) == 15
     assert {c.balanced_token_alignment for c in s2_wide if c.balanced_token_tiles} == {16}
     assert {c.dynamic_scheduling for c in s2_wide} == {False, True}
+    runner_ups = [replace(split, dispatch_chunk=4096), _StubW4Config(tile_n=256, load_stages=6)]
+    s2_multi = stage2_scheduler_candidates(_StubW4Config(tile_n=192, load_stages=7), runner_ups=runner_ups)
+    assert {(c.tile_n, c.load_stages, c.activation_stages) for c in s2_multi} == {(192, 7, 0), (208, 7, 6), (256, 6, 0)}
     s3 = stage3_cache_candidates(_StubW4Config(tile_n=256, load_stages=6, dispatch_chunk=2048, dispatch_stages=2))
     assert len(s3) == 5 and all(not c.bulk_reduce_combine for c in s3)
     assert all(not (c.cache_weights and c.adaptive_cache_weights) for c in s3)

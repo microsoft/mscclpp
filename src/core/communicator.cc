@@ -87,10 +87,11 @@ MSCCLPP_API_CPP void Communicator::sendMemory(RegisteredMemory memory, int remot
   if (remoteRank == bootstrap()->getRank()) {
     // Sending memory to self
     auto& locRecvMemList = pimpl_->localRecvMemories_[tag];
-    for (auto& locRecvMem : locRecvMemList) {
-      if (!locRecvMem.isReady()) {
-        // Found a local memory that is not ready, set the memory and return
-        locRecvMem.set(std::move(memory));
+    for (auto it = locRecvMemList.begin(); it != locRecvMemList.end(); ++it) {
+      if (!it->isReady()) {
+        // A receive is waiting for this memory. Its future is already handed out, so remove the entry
+        it->set(std::move(memory));
+        locRecvMemList.erase(it);
         return;
       }
     }

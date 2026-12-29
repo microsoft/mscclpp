@@ -8,7 +8,6 @@ import os
 import warnings
 
 
-from functools import wraps
 from ._version import __version__, __commit_id__
 
 if os.environ.get("MSCCLPP_HOME", None) is None:
@@ -96,7 +95,6 @@ __all__ = [
     "npkit",
     # Version information
     "__version__",
-    "version",
     "get_include",
     "get_lib",
     # Python API
@@ -114,7 +112,7 @@ def get_include() -> str:
 
 
 def get_lib() -> str:
-    """Return the directory that contains the MSCCL++ headers."""
+    """Return the directory that contains the MSCCL++ libraries."""
     return os.path.join(os.path.dirname(__file__), "lib")
 
 

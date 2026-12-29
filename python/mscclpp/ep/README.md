@@ -140,9 +140,10 @@ means one per valid route. Routing values are not read or validated on the host.
 RANK_MAJOR and throughput outputs include CUDA int32 `topk_ids` and FP32
 `weights` with shape `tokens.shape[:-1] + (K,)`. Latency IDs are global by
 default, with `invalid_token_expert_id` (default `num_experts`) marking dropped
-or non-local entries. Latency RANK_MAJOR can set `emit_local_expert_ids=True`
-to emit valid IDs in `[0, num_local_experts)` instead; its default invalid ID is
-`-1`. Throughput IDs are local to the destination rank, with `-1` marking
+or non-local entries. Latency RANK_MAJOR, including hierarchical inter-domain dispatch,
+can set `emit_local_expert_ids=True` to emit valid IDs in
+`[0, num_local_experts)` instead; its default invalid ID is `-1`.
+Input routing IDs remain global. Throughput IDs are local to the destination rank, with `-1` marking
 invalid routes in valid rows.
 
 Latency RANK_MAJOR must dispatch into the runtime-owned buffer. It also exposes
@@ -188,9 +189,13 @@ with latency `DIRECT_SEND` (either layout). The default is `True` for
   destination. Neither mode has a block-scale sideband.
 * Latency RANK_MAJOR combine input is BF16 by default. This means MM2 has
   already produced/dequantized BF16 output. Static-FP8 dispatch may instead set
-  `combine_format=DispatchDataType.FP8_E4M3_STATIC`; MM2 writes
-  `q = E4M3(real * S)` to `combine_input_buffer`, and combine computes
-  `FP32(q) * (1 / S)` with the existing dispatch scale. Combine never
+  `combine_format=DispatchDataType.FP8_E4M3_STATIC` and `scale=(S, C)` (or a
+  scalar `scale=S`); MM2 writes `q = E4M3(real * C)` to `combine_input_buffer`,
+  and combine computes `FP32(q) * (1 / C)`. Passing a scalar `scale=S` or
+  `scale=(S, None)` uses `S` for combine as well. An explicit combine scale must
+  be finite and positive with a finite float32 reciprocal, and is accepted only
+  for static-FP8 combine. Both scales are selected at dispatch and retained by
+  its handle. Combine never
   quantizes; it applies FP32 route weights only for `DIRECT_SEND`, accumulates
   in FP32, and writes BF16.
 * Throughput FP8 requires `torch.float8_e4m3fn` input and
@@ -275,10 +280,12 @@ Runtime views are reused by later operations, not independent results.
   input, routing, and weight values may change while their pointers, shapes,
   token count, and active capacity remain fixed. Every rank must replay
   collectives in the same order.
-* CUDA SM90+ and one IPC domain are required; HIP and inter-domain transports
-  are unsupported. The implementation accepts 1-64 ranks, not a claim of
-  hardware qualification of every 64-rank topology. Expert placement is even
-  and contiguous; top-k is 1-16; throughput allows at most 128 experts per rank.
+* CUDA SM90+ is required; HIP is unsupported. Within one CUDA IPC domain, both
+  modes accept 1-64 ranks. Latency `RANK_MAJOR` additionally spans 2-32 equal
+  IPC domains via GPUNetIO, with at most 64 ranks per domain and at most 128
+  ranks in total (not a claim of hardware qualification of every topology).
+  Expert placement is even and contiguous; top-k is 1-16; throughput allows at
+  most 128 experts per rank.
 * Latency hidden sizes are `256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2560, 4096, 4352, 5120, 5376, 6656, 7168, 8192, 8704, 9216`.
   Throughput combine always consumes BF16 and requires hidden size to be a
   multiple of 8 for 16-byte rows, regardless of the dispatch format. FP8 dispatch
@@ -286,13 +293,143 @@ Runtime views are reused by later operations, not independent results.
   Default dispatch/combine blocks are `(130, 128)` for latency or `(24, 32)` for
   throughput, clipped to SM count. Custom values must satisfy `D <= 130` and
   `1 <= C <= 128`; latency also requires `D >= R+2`, and latency RANK_MAJOR
-  combine requires `C > 1`. Native shared-memory, residency, and occupancy
+  combine requires `C > 1` (`C >= R` across domains). Native shared-memory, residency, and occupancy
   checks still apply. `num_blocks=(D, C)` sets the two grid sizes explicitly. A
   scalar `N` sets the dispatch grid to `N`; latency dispatch reserves two control
   blocks, so combine uses the remaining `N-2` worker blocks, while throughput
   uses `N` for both operations.
 * The API does not automatically overlap communication with expert computation
   or provide PyTorch autograd backward support.
+
+## Cross-domain hierarchical latency `RANK_MAJOR`
+
+Ranks form `N = worldSize / domainSize` contiguous, equal IPC domains (2–32
+domains, at most 64 ranks per domain and at most 128 ranks in total): rank `r` belongs to
+domain `r / domainSize` with local index `r % domainSize`. Inter-domain traffic
+flows only between *rail peers*, ranks with the same local index in different
+domains, so rank `r` has one RDMA *connection* to rail peer
+`d * domainSize + r % domainSize` in each remote domain `d` (`N - 1` connections).
+Every connection has its own RDMA send and receive buffers, control packets, and
+QPs, so hierarchical buffer memory and QPs per GPU grow linearly with `N - 1`.
+
+Cross-domain EP maps each GPU (`0`–`7`) to `Transport::RDMA0`–`RDMA7` using
+`MSCCLPP_HCA_DEVICES` when set, or the default `ibverbs` device order otherwise.
+`qps_per_peer` (`qpsPerPeer`, 1–4, default 4) sets the QPs per rail peer
+(connection), and `n_tokens_per_chunk` (`nTokensPerChunk`, 1–128, default 8) sets
+the tokens per RDMA chunk. Hierarchical dispatch and combine stripe each
+connection's chunks round-robin across that connection's QPs.
+
+### Hierarchical dispatch
+
+Latency `RANK_MAJOR` EP automatically uses the hierarchical algorithm when ranks span
+2–32 equal, fully IPC-mapped domains (`topk <= 16`; BF16, `FP8_E4M3_STATIC`, or
+`MXFP8_E4M3`). Each rank acts as the gateway for its rail peers: a token crosses
+a connection once, however many of its routes land in that connection's domain,
+and the rail peer forwards it over NVLink. A token routed to several remote
+domains is sent once per connection:
+
+- **Control block (block 0).** Counts routes, writes one self-validating `LL8Packet`
+  header per connection (`nRemoteTokens` and per-rank counts for the connection's
+  domain), publishes local intra-domain counts and completion signals, and posts
+  RDMA transfers. Warp `q` drives QP `q` and lane `l` drives connection `l`: QP 0
+  sends each connection's header (`Gateway::postPackets`), all QPs post their ready
+  chunks (`Gateway::postChunks`), and QP 0 signals each rail peer
+  (`Gateway::signalForwardComplete`) once its connection's local forwarding finishes.
+- **Forwarder blocks (`1 .. min((gridBlocks - 1) // 2, 16)`).** Each connection's
+  forwarder warps read its header (the connection's leader warp also relays the
+  per-rank counts to intra-domain peers),
+  wait for per-QP `qpSignals`, TMA-load incoming tokens, forward payloads and
+  metadata to intra-domain destinations (`Gateway::forward`), and cache routes for
+  combine. Forwarder warps are striped across forwarder blocks and dealt
+  round-robin to connections, so all connections drain concurrently. Each
+  connection's last forwarder warp publishes intra-domain readiness for its rail
+  peer as soon as that connection is forwarded (`Gateway::signalIntraDomain`).
+- **Producer blocks (remaining worker blocks).** Quantize or TMA-load input
+  tokens, enqueue compact remote tokens into each destination connection's RDMA
+  send buffer (`Gateway::enqueue`), and store intra-domain tokens directly.
+- **Receive.** Each worker block finalizes counts and padding metadata for a
+  subset of source ranks, waiting on intra-domain semaphores for intra-domain sources
+  and `Gateway::waitIntraDomain` for cross-domain sources.
+
+Dispatch returns without draining QPs. Each rail peer sends a completion signal
+(`Gateway::signalForwardComplete`) on its connection's QP 0 after that
+connection's forwarders finish, and the next Combine control block consumes every
+connection's completion (`Gateway::waitForwardComplete`) before the next Dispatch
+reuses the buffers.
+
+### Hierarchical combine
+
+Hierarchical combine uses gateway aggregation for both `RANK_LOCAL_REDUCE` and
+`DIRECT_SEND`. For each connection, the gateway reduces its domain's expert outputs
+for the rail peer's tokens in FP32 and streams compact partial sums back over RDMA
+in per-QP chunks (FP32 by default, or BF16 when `combine_inter_domain_dtype` /
+`combineInterDomainDtype` is set to BF16, which rounds each remote-domain partial sum).
+Each owner reduces its own intra-domain contributions in FP32, adds the returned
+remote-domain partial sums in ascending domain order, and casts to BF16 once
+(**FP32 addition grouping differs** from single-domain combine):
+
+- **Control block (block 0).** Exchanges intra-domain start signals, streams each
+  connection's ready reduced chunks over RDMA (`Gateway::postChunks`), resets dispatch
+  send counters, and waits for every rail peer's Dispatch completion.
+- **Worker blocks.** Split into two 16-warp groups. Gateway reductions run first:
+  warp groups are striped across worker blocks and dealt round-robin to connections,
+  so all connections reduce concurrently. Domain `d` rotates the assignment so group
+  slot `s` serves the connection to domain `(d + 1 + s) % N` (`Gateway::reduce`: each
+  connection's chunk 0 launches uncontested, and later chunks are paced so that each
+  connection keeps about its share of one grid wave of TMA loads in flight). Groups
+  then reduce local tokens and fuse every connection's remote partial sums directly
+  as chunks arrive (`Gateway::poll`/`wait`).
+
+Combine requires at least `worldSize` blocks and **exactly one fresh Dispatch
+before every Combine**, including CUDA graph replays.
+
+### Cross-round synchronization
+
+Each connection runs the same protocol independently. Rail peers (`A`, `B`) and `B`'s
+intra-domain peers (`B'`) alternate
+`Dispatch -> Combine` rounds on their bound CUDA streams using a monotonic
+per-round `flag` (shown below for `A -> B -> B'` dispatch and `B' -> B -> A`
+combine; the reverse direction is symmetric):
+
+```mermaid
+sequenceDiagram
+    participant A as Rank A (Domain 0)
+    participant B as Gateway Rank B (Domain 1)
+    participant B2 as Peer Rank B' (Domain 1)
+
+    loop Each round (monotonic flag)
+        Note over A,B2: Dispatch
+        Note over A: Reset local combine QP counters
+        A->>B: RDMA header (token counts, round flag)
+        A->>B: RDMA token chunks + increment dispatch QP counters
+        B->>B2: Write token count (round flag) + TMA-store tokens
+        Note over B: Last forwarder resets dispatch QP counters
+        B->>B2: Signal intra-domain payload ready (round flag)
+        B->>A: RDMA forward-complete signal
+
+        Note over A,B2: Stream boundary (expert compute)
+
+        Note over A,B2: Combine
+        B->>B2: Intra-domain ready signal
+        B2->>B: Intra-domain ready signal
+        B2-->>B: TMA-load expert outputs and reduce domain partials
+        B->>A: RDMA reduced chunks + increment combine QP counters
+        Note over B: Wait and reset forward-complete signal
+        Note over A: Wait for reduced chunks, wait and reset forward-complete signal
+    end
+```
+
+During `Dispatch`, `A` resets its combine QP counters before sending the
+round-tagged header and token chunks to `B`. Once `B`'s forwarder warps for the
+connection to `A` finish relaying `A`'s tokens to intra-domain peers (`B'`), the
+connection's last forwarder warp resets that connection's dispatch QP counters
+before `B` notifies `B'` (intra-domain ready) and `A` (RDMA forward-complete).
+During `Combine`,
+intra-domain peers synchronize before `B` gathers and reduces domain partials back
+to `A`, while each rank waits on and resets every rail peer's forward-complete signal
+before the stream can enter the
+next `Dispatch`—ensuring receive buffers and counters are never reused while
+prior-round transfers are in flight or before local resets complete.
 
 ## Unified EP benchmark
 
@@ -333,8 +470,33 @@ torchrun --standalone --nproc-per-node=8 -m mscclpp_benchmark.moe_bench \
 For multi-node `mpirun` or `srun` launches, set `MASTER_ADDR` to rank 0's IP or
 hostname reachable by every rank (`MASTER_PORT` defaults to `29500`).
 
-The MSCCL++ backend still requires SM90+ and one IPC domain; the benchmark does
-not add inter-domain transport support.
+The MSCCL++ backend requires SM90+. Hierarchical latency `rank_major` also supports
+2-32 equal NVLink/IPC domains (at most 128 ranks) connected by GPUNetIO. Set `MSCCLPP_HCA_DEVICES`
+to the GPU-index-ordered HCA list for the hosts; NCCL-EP uses its own
+`NCCL_IB_HCA`/GIN configuration. The benchmark records the discovered IPC domain
+size for MSCCL++ and the LSA-team count and GIN type for NCCL-EP in metadata.
+It does not emulate topology or override the NIC mapping automatically.
+
+For example, on 32 ranks split into two physical NVL16 domains, benchmark BF16
+rank-local aggregation with 16 experts per rank:
+
+```bash
+mpirun -np 32 -x MASTER_ADDR=<head-node-ip> -x MASTER_PORT=29500 \
+    python -m mscclpp_benchmark.moe_bench \
+    --backend unfused --comm mscclpp-ep --comm-mode latency --layout rank_major \
+    --combine-mode rank_local_reduce --compute none \
+    --dispatch-dtype bf16 --combine-dtype bf16 \
+    --tokens 64 --hidden 4096 --top-k 8 --num-experts 512 \
+    --qps-per-peer 4 --n-tokens-per-chunk 16 \
+    --graph layer --graph-batch 50 --check
+```
+
+Run the same command with `--comm nccl-ep` (without `--n-tokens-per-chunk`) for
+NCCL-EP. `--qps-per-peer` also sets NCCL-EP's QPs per rank; `--n-tokens-per-chunk`
+and `--combine-inter-domain-dtype` are MSCCL++-specific. Omitting these options
+preserves each backend's defaults. MSCCL++ hierarchical `--n-tokens-per-chunk`
+accepts any integer from 1 through 128, including non-powers-of-two; all ranks
+must use the same chunk setting.
 
 Key EP knobs in `moe_bench`:
 - `--comm-mode`: `latency` or `throughput` (ignored by `deepep`, which always uses `EPBuffer`).
@@ -346,9 +508,18 @@ Key EP knobs in `moe_bench`:
   `N` (`num_sms`) for `deepep`.
 - `--combine-mode`: `rank_local_reduce` or `direct_send` (for `mscclpp-ep`
   latency `expert_major` and `deepep` `allow_multiple_reduction=1` vs `0`).
+- `--qps-per-peer`: optional QPs per remote peer (`1`–`4` for `mscclpp-ep`
+  hierarchical, or positive integer `num_qp_per_rank` for `nccl-ep`).
+- `--n-tokens-per-chunk`: optional `1`–`128` tokens per RDMA chunk for
+  `mscclpp-ep` hierarchical latency.
+- `--combine-inter-domain-dtype`: `fp32` (default) or `bf16` inter-domain
+  partial-sum wire format for `mscclpp-ep` hierarchical latency `rank_major` combine.
 - `--dispatch-dtype`: `bf16` (default), `fp8_e4m3`, `fp8_e4m3_static`, or
   `mxfp8_e4m3`; paired with `--fp8-scale`, `--fp8-input-mode`
   (`quantize`/`prequantized`), and `--combine-dtype` (`bf16`/`fp8_e4m3_static`).
+  NCCL-EP supports `bf16` and `fp8_e4m3` in latency `expert_major` or `rank_major`
+  (NCCL-EP rank-major FP8 uses block scales and BF16 combine, whereas MSCCL++
+  rank-major maps `fp8_e4m3` to static scaling).
 - `--graph layer --graph-batch N`: captures `N` dispatch+combine pairs in one
   CUDA graph (MSCCL++ latency/throughput, NCCL-EP latency, and DeepEP with
   `EP_DISABLE_GIN=1`; `deepep` rejects `--graph layer` when `EP_DISABLE_GIN=0`).

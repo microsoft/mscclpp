@@ -80,7 +80,7 @@ Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   bytes = 0;
   const bool isW4 = c.weightDtype == WeightDtype::Mxfp4;
   const size_t tileM = isW4 ? W4TileM : 256;
-  const size_t tileN = isW4 ? W4TileN : W8TileN;
+  const size_t tileN = isW4 ? w4TilePitch(W4TileN) : W8TileN;
   const size_t effectiveTileN = isW4 ? W4A8CollectiveTypes::EffectiveTileN : W8TileN;
   const size_t tokenStride = isW4 ? W4TokenStride : W8TileN;
   constexpr size_t ScaleAtomRows = 128;

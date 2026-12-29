@@ -32,11 +32,13 @@ namespace mscclpp {
 
 #if defined(MSCCLPP_USE_CUDA) && defined(USE_IBVERBS)
 
-GpuNetIoDevice::GpuNetIoDevice(IbCtx& ibCtx) { MSCCLPP_DOCA_THROW(doca_verbs_dev_open(ibCtx.getPd(), &dev_)); }
+GpuNetIoDevice::GpuNetIoDevice(IbCtx& ibCtx) {
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_dev_open(ibCtx.getPd(), &dev_));
+}
 
 GpuNetIoDevice::~GpuNetIoDevice() {
-  for (auto& [id, gpu] : gpus_) (void)doca_gpu_destroy(gpu);
-  if (dev_) (void)doca_verbs_dev_close(dev_);
+  for (auto& [id, gpu] : gpus_) (void)GpuNetIo::doca_gpu_destroy(gpu);
+  if (dev_) (void)GpuNetIo::doca_verbs_dev_close(dev_);
 }
 
 doca_gpu_t* GpuNetIoDevice::gpu(int gpuId) {
@@ -46,7 +48,7 @@ doca_gpu_t* GpuNetIoDevice::gpu(int gpuId) {
   char pciBusId[32] = {};
   MSCCLPP_CUDATHROW(cudaDeviceGetPCIBusId(pciBusId, sizeof(pciBusId), gpuId));
   doca_gpu_t* gpu = nullptr;
-  MSCCLPP_DOCA_THROW(doca_gpu_create(pciBusId, &gpu));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_gpu_create(pciBusId, &gpu));
   gpus_.emplace(gpuId, gpu);
   return gpu;
 }
@@ -69,6 +71,14 @@ doca_verbs_mtu_size docaMtu(int mtu) {
       THROW(NET, Error, ErrorCode::InvalidUsage, "unsupported IB MTU ", mtu, " for GPUNetIO");
   }
 }
+
+struct AhAttrDeleter {
+  void operator()(doca_verbs_ah_attr_t* attr) const { (void)GpuNetIo::doca_verbs_ah_attr_destroy(attr); }
+};
+
+struct QpAttrDeleter {
+  void operator()(doca_verbs_qp_attr_t* attr) const { (void)GpuNetIo::doca_verbs_qp_attr_destroy(attr); }
+};
 
 }  // namespace
 
@@ -106,81 +116,80 @@ GpuNetIoQp::GpuNetIoQp(IbCtx& ibCtx, int gpuId, int port, int gidIndex)
   attr.cq_collapsed = false;
   attr.enable_umem_cpu = false;
   attr.ordering_semantic = DOCA_VERBS_QP_ORDERING_SEMANTIC_IBTA;
-  MSCCLPP_DOCA_THROW(doca_gpu_verbs_create_qp_hl(&attr, &qp_));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_get_qpn(qp_->qp, &info_.qpn));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_gpu_verbs_create_qp_hl(&attr, &qp_));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_get_qpn(qp_->qp, &info_.qpn));
 }
 
 GpuNetIoQp::~GpuNetIoQp() {
   if (qp_) {
     CudaDeviceGuard deviceGuard(gpuId_);
-    (void)doca_gpu_verbs_destroy_qp_hl(qp_);
+    (void)GpuNetIo::doca_gpu_verbs_destroy_qp_hl(qp_);
   }
 }
 
 void GpuNetIoQp::connect(const IbQpInfo& remote) {
   doca_verbs_ah_attr_t* ah = nullptr;
-  MSCCLPP_DOCA_THROW(doca_verbs_ah_attr_create(device_->dev_, &ah));
-  std::unique_ptr<doca_verbs_ah_attr_t, decltype(&doca_verbs_ah_attr_destroy)> ahGuard(ah, doca_verbs_ah_attr_destroy);
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_ah_attr_create(device_->dev_, &ah));
+  std::unique_ptr<doca_verbs_ah_attr_t, AhAttrDeleter> ahGuard(ah);
   doca_verbs_gid gid;
   std::memcpy(gid.raw, &remote.spn, sizeof(remote.spn));
   std::memcpy(gid.raw + sizeof(remote.spn), &remote.iid, sizeof(remote.iid));
-  MSCCLPP_DOCA_THROW(doca_verbs_ah_attr_set_gid(ah, gid));
-  MSCCLPP_DOCA_THROW(doca_verbs_ah_attr_set_dlid(ah, remote.lid));
-  MSCCLPP_DOCA_THROW(doca_verbs_ah_attr_set_sl(ah, 0));
-  MSCCLPP_DOCA_THROW(doca_verbs_ah_attr_set_sgid_index(ah, gidIndex_));
-  MSCCLPP_DOCA_THROW(doca_verbs_ah_attr_set_hop_limit(ah, 255));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_ah_attr_set_gid(ah, gid));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_ah_attr_set_dlid(ah, remote.lid));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_ah_attr_set_sl(ah, 0));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_ah_attr_set_sgid_index(ah, gidIndex_));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_ah_attr_set_hop_limit(ah, 255));
   if (remote.linkLayer == IBV_LINK_LAYER_INFINIBAND && !info_.isGrh && !remote.isGrh) {
-    MSCCLPP_DOCA_THROW(doca_verbs_ah_attr_set_addr_type(ah, DOCA_VERBS_ADDR_TYPE_IB_NO_GRH));
+    MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_ah_attr_set_addr_type(ah, DOCA_VERBS_ADDR_TYPE_IB_NO_GRH));
   } else if (remote.linkLayer == IBV_LINK_LAYER_INFINIBAND) {
-    MSCCLPP_DOCA_THROW(doca_verbs_ah_attr_set_addr_type(ah, DOCA_VERBS_ADDR_TYPE_IB_GRH));
+    MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_ah_attr_set_addr_type(ah, DOCA_VERBS_ADDR_TYPE_IB_GRH));
   } else {
-    MSCCLPP_DOCA_THROW(doca_verbs_ah_attr_set_addr_type(ah, DOCA_VERBS_ADDR_TYPE_IPv6));
+    MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_ah_attr_set_addr_type(ah, DOCA_VERBS_ADDR_TYPE_IPv6));
   }
 
   doca_verbs_qp_attr_t* attr = nullptr;
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_create(&attr));
-  std::unique_ptr<doca_verbs_qp_attr_t, decltype(&doca_verbs_qp_attr_destroy)> attrGuard(attr,
-                                                                                         doca_verbs_qp_attr_destroy);
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_create(&attr));
+  std::unique_ptr<doca_verbs_qp_attr_t, QpAttrDeleter> attrGuard(attr);
   auto* qp = qp_->qp;
 
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_next_state(attr, DOCA_VERBS_QP_STATE_INIT));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_port_num(attr, port_));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_allow_remote_write(attr, 1));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_allow_remote_read(attr, 1));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_atomic_mode(attr, DOCA_VERBS_QP_ATOMIC_MODE_IB_SPEC));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_modify(qp, attr,
-                                          DOCA_VERBS_QP_ATTR_NEXT_STATE | DOCA_VERBS_QP_ATTR_ALLOW_REMOTE_WRITE |
-                                              DOCA_VERBS_QP_ATTR_ALLOW_REMOTE_READ | DOCA_VERBS_QP_ATTR_ATOMIC_MODE |
-                                              DOCA_VERBS_QP_ATTR_PKEY_INDEX | DOCA_VERBS_QP_ATTR_PORT_NUM));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_next_state(attr, DOCA_VERBS_QP_STATE_INIT));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_port_num(attr, port_));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_allow_remote_write(attr, 1));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_allow_remote_read(attr, 1));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_atomic_mode(attr, DOCA_VERBS_QP_ATOMIC_MODE_IB_SPEC));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_modify(
+      qp, attr,
+      DOCA_VERBS_QP_ATTR_NEXT_STATE | DOCA_VERBS_QP_ATTR_ALLOW_REMOTE_WRITE | DOCA_VERBS_QP_ATTR_ALLOW_REMOTE_READ |
+          DOCA_VERBS_QP_ATTR_ATOMIC_MODE | DOCA_VERBS_QP_ATTR_PKEY_INDEX | DOCA_VERBS_QP_ATTR_PORT_NUM));
 
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_next_state(attr, DOCA_VERBS_QP_STATE_RTR));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_rq_psn(attr, 0));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_dest_qp_num(attr, remote.qpn));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_path_mtu(attr, docaMtu(std::min(info_.mtu, remote.mtu))));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_ah_attr(attr, ah));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_min_rnr_timer(attr, 12));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_max_dest_rd_atomic(attr, 1));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_modify(qp, attr,
-                                          DOCA_VERBS_QP_ATTR_NEXT_STATE | DOCA_VERBS_QP_ATTR_RQ_PSN |
-                                              DOCA_VERBS_QP_ATTR_DEST_QP_NUM | DOCA_VERBS_QP_ATTR_PATH_MTU |
-                                              DOCA_VERBS_QP_ATTR_AH_ATTR | DOCA_VERBS_QP_ATTR_MIN_RNR_TIMER |
-                                              DOCA_VERBS_QP_ATTR_MAX_DEST_RD_ATOMIC));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_next_state(attr, DOCA_VERBS_QP_STATE_RTR));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_rq_psn(attr, 0));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_dest_qp_num(attr, remote.qpn));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_path_mtu(attr, docaMtu(std::min(info_.mtu, remote.mtu))));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_ah_attr(attr, ah));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_min_rnr_timer(attr, 12));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_max_dest_rd_atomic(attr, 1));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_modify(qp, attr,
+                                                    DOCA_VERBS_QP_ATTR_NEXT_STATE | DOCA_VERBS_QP_ATTR_RQ_PSN |
+                                                        DOCA_VERBS_QP_ATTR_DEST_QP_NUM | DOCA_VERBS_QP_ATTR_PATH_MTU |
+                                                        DOCA_VERBS_QP_ATTR_AH_ATTR | DOCA_VERBS_QP_ATTR_MIN_RNR_TIMER |
+                                                        DOCA_VERBS_QP_ATTR_MAX_DEST_RD_ATOMIC));
 
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_next_state(attr, DOCA_VERBS_QP_STATE_RTS));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_sq_psn(attr, 0));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_ack_timeout(attr, 18));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_retry_cnt(attr, 7));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_rnr_retry(attr, 7));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_attr_set_max_rd_atomic(attr, 1));
-  MSCCLPP_DOCA_THROW(doca_verbs_qp_modify(qp, attr,
-                                          DOCA_VERBS_QP_ATTR_NEXT_STATE | DOCA_VERBS_QP_ATTR_SQ_PSN |
-                                              DOCA_VERBS_QP_ATTR_ACK_TIMEOUT | DOCA_VERBS_QP_ATTR_RETRY_CNT |
-                                              DOCA_VERBS_QP_ATTR_RNR_RETRY | DOCA_VERBS_QP_ATTR_MAX_QP_RD_ATOMIC));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_next_state(attr, DOCA_VERBS_QP_STATE_RTS));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_sq_psn(attr, 0));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_ack_timeout(attr, 18));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_retry_cnt(attr, 7));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_rnr_retry(attr, 7));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_attr_set_max_rd_atomic(attr, 1));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_verbs_qp_modify(
+      qp, attr,
+      DOCA_VERBS_QP_ATTR_NEXT_STATE | DOCA_VERBS_QP_ATTR_SQ_PSN | DOCA_VERBS_QP_ATTR_ACK_TIMEOUT |
+          DOCA_VERBS_QP_ATTR_RETRY_CNT | DOCA_VERBS_QP_ATTR_RNR_RETRY | DOCA_VERBS_QP_ATTR_MAX_QP_RD_ATOMIC));
 
   // Publish the QP to GPU memory; the copy is owned and released by DOCA together with the QP.
   CudaDeviceGuard deviceGuard(gpuId_);
   doca_gpu_dev_verbs_qp* devQp = nullptr;
-  MSCCLPP_DOCA_THROW(doca_gpu_verbs_get_qp_dev(qp_->qp_gverbs, &devQp));
+  MSCCLPP_DOCA_THROW(GpuNetIo::doca_gpu_verbs_get_qp_dev(qp_->qp_gverbs, &devQp));
   deviceQp_ = devQp;
 }
 

@@ -197,16 +197,38 @@ kernel = compile_kernel(policy)
 moe = MegaMoE(config, communicator, fc1, fc1_scale, fc2, fc2_scale, kernel=kernel)
 ```
 
-W4A8 accepts `tile_n=128` (default), `192` or `256`. You can also configure
-`load_stages`, `dispatch_chunk` (including `2560`), `balanced_token_tiles`,
-`offload_output_store`, `spread_cluster_scheduling` and `bulk_reduce_combine`.
-[Hybrid policies](#split-busy-experts-on-one-fabric) have additional constraints.
+W4A8 accepts `tile_n=128` (default), `192`, `208` or `256`. Dynamic N is
+internal to every kernel: activation TMA descriptors select tighter sub-tile
+loads for smaller blocks, and MMA rows round up to a multiple of 16. Other
+policy knobs—including `load_stages`, `dispatch_chunk` (including `2560`),
+`balanced_token_tiles`, `offload_output_store`, `spread_cluster_scheduling`,
+and `bulk_reduce_combine`—are independently configurable across all supported
+`tile_n` values.
+[Hybrid policies](#split-busy-experts-on-one-fabric) require N192 or N256.
+
+For W4A8, `activation_stages` can make the activation ring shallower than the
+`load_stages` weight ring. The default, 0, keeps them equal; a smaller ring
+needs `load_warps=2`. The freed shared memory lets N208 tiles keep seven weight
+stages:
+
+```python
+policy = W4A8KernelConfig(
+    tile_n=208,
+    load_stages=7,
+    activation_stages=6,
+    dispatch_chunk=2048,
+    balanced_token_tiles=True,
+)
+```
+
+Autotuning considers N208 and can try `activation_stages` below `load_stages`
+for tiles above N128. The search does not enable `hybrid`.
 
 For W4A8 and W8A16, set `balanced_token_tiles=True` and
 `balanced_token_alignment=16` or `32` to align the non-final token tiles of a
-multi-tile expert. The default is 32 rows, except for W4A8 N256, whose 240-row
-cap requires 16. Autotuning compares greedy tiling with each valid balanced
-alignment. Saved profiles include the selected alignment.
+multi-tile expert. The default is 32 rows. W4A8 N208 and N256 (with a 240-row
+cap for N256) require 16. Stage 2 of autotuning compares greedy tiling with each
+valid balanced alignment and saves the selected alignment in the profile JSON.
 
 W4A8 and W8A16 use static scheduling by default. Set `dynamic_scheduling=True`
 to assign work as resources become available. With either scheduler,

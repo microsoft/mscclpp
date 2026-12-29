@@ -133,11 +133,12 @@ MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadState l
     loadPipe.consumerWait(loadState);
     waitNs += traceKernelClock() - start;
     const int stage = loadState.index();
+    const int actStage = Mainloop::activationStage(loadState);
     start = traceKernelClock();
     if (issuer) {
       copyW4Scale<ClusterSize, TileK, 1>(inputs.sharedScaleA, inputs.scaleA, stage);
       if constexpr (KernelParams::Activation == ActivationDtype::Mxfp8) {
-        copyW4Scale<ClusterSize, TileK, NumSfbRowAtoms>(inputs.sharedScaleB, inputs.scaleB, stage);
+        copyW4Scale<ClusterSize, TileK, NumSfbRowAtoms>(inputs.sharedScaleB, inputs.scaleB, actStage);
       }
 #pragma unroll
       for (int k = 0; k < TileK / 32; ++k) {
@@ -145,8 +146,8 @@ MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadState l
         const uint32_t scaleB = w4MmaScale<NumSfbRowAtoms>(tileScaleB, k);
         const uint32_t instruction = w4Instruction<ClusterSize>(validRows, scaleA, scaleB);
         hal::issueMmaBlockScaled<ClusterSize>(destination, w4MmaData<TileK, 128>(inputs.dataA, stage, k),
-                                              w4MmaData<TileK, Mainloop::CtaTileN>(inputs.dataB, stage, k), instruction,
-                                              scaleA, scaleB, k == 0 ? accumulate : 1u);
+                                              w4MmaData<TileK, Mainloop::CtaTileN>(inputs.dataB, actStage, k),
+                                              instruction, scaleA, scaleB, k == 0 ? accumulate : 1u);
       }
     }
     accumulate = 1;

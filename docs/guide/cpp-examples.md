@@ -12,7 +12,7 @@ Check out our [tutorials](../tutorials) for step-by-step guides on using MSCCL++
 mscclpp-test is a set of C++ implementation examples. It requires MPI on the system, and the path should be provided via `MPI_HOME` environment variable to the CMake build system.
 
 ```bash
-$ MPI_HOME=/path/to/mpi cmake -DCMAKE_BUILD_TYPE=Release ..
+$ MPI_HOME=/path/to/mpi cmake -DCMAKE_BUILD_TYPE=Release -DMSCCLPP_BUILD_TESTS=ON ..
 $ make -j allgather_test_perf allreduce_test_perf
 ```
 

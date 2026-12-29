@@ -95,7 +95,7 @@ MegaMoeJitWeightsV1 jitWeights(const Weights& weights) {
 }
 
 bool validW4Metadata(const MegaMoeJitApiV1& api) {
-  const bool tileN = api.tileN == 128 || api.tileN == 192 || api.tileN == 256;
+  const bool tileN = api.tileN == 128 || api.tileN == 192 || api.tileN == 208 || api.tileN == 256;
   const bool tileK = api.tileK == 128 || api.tileK == 256 || api.tileK == 512;
   const bool transfer = api.transferRegisters == 32 || api.transferRegisters == 64 || api.transferRegisters == 96 ||
                         api.transferRegisters == 128;
@@ -109,7 +109,7 @@ bool validW4Metadata(const MegaMoeJitApiV1& api) {
   return (api.clusterSize == 1 || api.clusterSize == 2) && api.tileM == 128 * api.clusterSize && tileN && tileK &&
          api.loadStages >= 2 && api.loadStages <= 10 && (api.numWarps == 12 || api.numWarps == 16) && transfer &&
          (api.loadWarps == 1 || api.loadWarps == 2) && (api.epilogueTokens == 16 || api.epilogueTokens == 32) &&
-         api.tileN % api.epilogueTokens == 0 && (api.epilogueWarps == 4 || api.epilogueWarps == 8) &&
+         w4TilePitch(api.tileN) % api.epilogueTokens == 0 && (api.epilogueWarps == 4 || api.epilogueWarps == 8) &&
          api.epilogueRegisters >= 128 && api.epilogueRegisters <= 224 && api.epilogueRegisters % 8 == 0 &&
          dispatchChunk && api.dispatchChunk % api.tileK == 0 &&
          (api.dispatchWarps == 2 || api.dispatchWarps == 4 || api.dispatchWarps == 8) &&
