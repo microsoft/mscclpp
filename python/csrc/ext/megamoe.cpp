@@ -5,6 +5,8 @@
 
 #ifdef MSCCLPP_BUILD_EXT_MEGAMOE
 #include <dlpack/dlpack.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 
@@ -135,6 +137,7 @@ void register_megamoe(nb::module_& m) {
       .def_prop_ro("kernel_epilogue_tokens", &MegaMoeContext::kernelEpilogueTokens)
       .def_prop_ro("kernel_epilogue_warps", &MegaMoeContext::kernelEpilogueWarps)
       .def_prop_ro("kernel_epilogue_registers", &MegaMoeContext::kernelEpilogueRegisters)
+      .def_prop_ro("kernel_routing", &MegaMoeContext::kernelRouting)
       .def_prop_ro("kernel_dispatch_chunk", &MegaMoeContext::kernelDispatchChunk)
       .def_prop_ro("kernel_dispatch_warps", &MegaMoeContext::kernelDispatchWarps)
       .def_prop_ro("kernel_dispatch_stages", &MegaMoeContext::kernelDispatchStages)

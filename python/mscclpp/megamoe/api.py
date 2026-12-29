@@ -275,7 +275,15 @@ class MegaMoE:
 
     @property
     def effective_kernel_config(self):
-        """Actual tile and pipeline values used by the native kernel."""
+        """Effective kernel settings for this context.
+
+        For W4A8, ``hybrid`` is the request and ``split_eligible`` says whether the
+        kernel can split experts. See ``HelperRows`` in a level-1 trace for rows
+        actually shared. ``routing_mode`` is ``ordinary``.
+
+        Raises ``RuntimeError`` for hybrid JIT modules without routing metadata.
+        Recompile the module to read these settings.
+        """
         policy = {
             "tile_m": self._native.kernel_tile_m,
             "tile_n": self._native.kernel_tile_n,
@@ -306,6 +314,13 @@ class MegaMoE:
             policy["transform_stages"] = self._native.kernel_transform_stages
         else:
             policy["activation_stages"] = self.kernel_config.activation_stages or policy["load_stages"]
+            policy["hybrid"] = self.kernel_config.hybrid
+            routing = self._native.kernel_routing
+            if routing is None:
+                if policy["hybrid"]:
+                    raise RuntimeError("MegaMoE JIT module lacks hybrid routing metadata; recompile it")
+                routing = False, "ordinary"
+            policy["split_eligible"], policy["routing_mode"] = routing
         return policy
 
     @property
@@ -362,7 +377,7 @@ class MegaMoE:
 
     @property
     def workspace_bytes(self) -> dict:
-        """Symmetric/private byte sizes (packed weights are not included)."""
+        """Symmetric and private bytes, including any expert copies but not the rank's own packed weights."""
         return {"symmetric": self._native.symmetric_bytes, "private": self._native.private_bytes}
 
     def input_view(self, num_tokens=None):

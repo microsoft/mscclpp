@@ -19,6 +19,7 @@
 #define MSCCLPP_MEGAMOE_JIT_ENTRYPOINT "mscclpp_megamoe_jit_get_api_v1"
 #define MSCCLPP_MEGAMOE_JIT_FIXED_TOKEN_COUNT_ENTRYPOINT "mscclpp_megamoe_jit_fixed_token_count_v1"
 #define MSCCLPP_MEGAMOE_JIT_OPTIMIZATION_FLAGS_ENTRYPOINT "mscclpp_megamoe_jit_optimization_flags_v1"
+#define MSCCLPP_MEGAMOE_JIT_ROUTING_FLAGS_ENTRYPOINT "mscclpp_megamoe_jit_routing_flags_v1"
 #define MSCCLPP_MEGAMOE_JIT_LAUNCH_DIRECT_ENTRYPOINT "mscclpp_megamoe_jit_launch_direct_v1"
 #define MSCCLPP_MEGAMOE_JIT_W8_TRANSFORM_STAGES_ENTRYPOINT "mscclpp_megamoe_jit_w8_transform_stages_v1"
 #define MSCCLPP_MEGAMOE_JIT_EXPERT_MAJOR_TASKS 1u
@@ -31,6 +32,9 @@
 #define MSCCLPP_MEGAMOE_JIT_BALANCED_TOKEN_ALIGNMENT_16 128u
 #define MSCCLPP_MEGAMOE_JIT_DYNAMIC_SCHEDULING 256u
 #define MSCCLPP_MEGAMOE_JIT_ID_CAPACITY 65
+
+// Optional W4A8 routing query for a preflighted configuration. SPLIT means eligible, not that rows moved.
+#define MSCCLPP_MEGAMOE_JIT_ROUTING_SPLIT 1u
 
 typedef struct MegaMoeJitConfigV1 {
   int32_t rank;
@@ -126,6 +130,9 @@ extern "C" {
 __attribute__((visibility("default"))) const MegaMoeJitApiV1* mscclpp_megamoe_jit_get_api_v1(void);
 __attribute__((visibility("default"))) int mscclpp_megamoe_jit_fixed_token_count_v1(void);
 __attribute__((visibility("default"))) uint32_t mscclpp_megamoe_jit_optimization_flags_v1(void);
+__attribute__((visibility("default"))) int mscclpp_megamoe_jit_routing_flags_v1(const MegaMoeJitConfigV1* config,
+                                                                                uint32_t* flags, char* error,
+                                                                                size_t capacity);
 __attribute__((visibility("default"))) int mscclpp_megamoe_jit_launch_direct_v1(
     void* plan, const void* input, const uint8_t* inputScales, const int32_t* topkIds, const float* topkWeights,
     int32_t numTokens, void* output, void* stream, uint32_t* kernelEntrySignal, char* error, size_t capacity);

@@ -15,12 +15,15 @@ precision modes:
 
 ## Requirements
 
-- NVIDIA SM100-family GPU (compute capability 10.0, 10.3 or 10.7)
+- NVIDIA SM100-family GPU
 - CUDA toolkit and `nvcc` 13.0 or newer
-- One rank per GPU in the same active NVLink fabric (up to 72 ranks)
+- One rank per GPU in the same active NVLink fabric
 
-Build with `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON`. For uneven routing, you can
-[split busy experts on one fabric](#split-busy-experts-on-one-fabric).
+Build with `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON`. For a multi-node run, build one
+wheel and distribute it unchanged to every node. Use the same compiler paths,
+versions, flags and CUDA driver version for JIT compilation. All ranks must
+use the same kernel ID. Building a wheel independently on each node can
+produce different IDs even with identical source and policy.
 
 ## Weights and configuration
 
@@ -37,6 +40,13 @@ The low nibble stores the even K element. For W8A16, FC1 and FC2 values are
 `float8_e4m3fn` tensors with shapes `[local_experts, 2 * intermediate, hidden]`
 and `[local_experts, hidden, intermediate]`. E8M0 scales for both modes are
 canonical row-major `uint8` tensors with shape `[local_experts, M, K // 32]`.
+
+Pass these canonical tensors to `MegaMoE` and `update_weights`. Even for MXFP4,
+the four buffers from `weight_views()` use an internal packed layout, not the
+canonical input layout.
+Copy all four slices of an expert together only between ranks using the same
+build, workload configuration and policy. Equal sizes do not guarantee the
+same layout. Repack from canonical weights when switching policies.
 
 ```python
 from mscclpp.megamoe import MegaMoEConfig
@@ -56,9 +66,8 @@ fc1, fc1_scale = quantize_mxfp4(fc1_fp32)
 fc2, fc2_scale = quantize_mxfp4(fc2_fp32)
 ```
 
-By default, every rank uses the built-in kernel. Construct the context
-collectively outside CUDA Graph capture. Use the same configuration and policy
-on all ranks except for `rank`:
+Construction is collective and must happen outside CUDA Graph capture.
+Use the same configuration and policy on all ranks except for `rank`:
 
 ```python
 from mscclpp.megamoe import MegaMoE
@@ -68,9 +77,7 @@ output = moe(inputs, topk_ids, topk_weights)
 ```
 
 `inputs` and outputs are BF16. Routing IDs are int32; `-1` masks an unused slot.
-Routing weights are float32. For `T` input rows, use `inputs` of shape `[T, hidden]`
-and routing IDs and weights of shape `[T, top_k]`. Every rank must participate
-in the same order, even with zero rows. Keep `T` at or below `max_tokens`.
+Routing weights are float32.
 
 Optional numerical alignment flags on `MegaMoEConfig` (both default to `False`):
 
@@ -91,7 +98,7 @@ Optional numerical alignment flags on `MegaMoEConfig` (both default to `False`):
 When routing is uneven, less busy ranks can process some of a busy expert's rows.
 This is **off by default**. Set `hybrid=True` in a W4A8 policy on every rank.
 MegaMoE decides how much work to share from the current routes on each call,
-including graph replays. It may share none. The input and weight formats stay the same.
+including graph replays. It may share none. Expert ownership does not change.
 
 Splitting requires all of the following:
 
@@ -99,11 +106,13 @@ Splitting requires all of the following:
 - `hidden=4096`, `intermediate=6656`, MXFP4 weights and MXFP8 activations.
   Leave `activation_scale` unset and `compute_only` and `combine_route_weights` false.
 - A per-rank **capacity** (`max_tokens`) of 80, 160, 320, 640 or 1280.
-  The actual number of input rows can vary by rank and call.
+  Live row counts can vary. Every rank participates, even with zero rows.
 
-An eligible hybrid context reserves about **83 MiB per rank** for expert copies
-plus extra token workspace, even if no work moves. Other valid W4A8 workloads,
-including capacity 40, run without splitting or that reservation.
+An eligible context reserves about **83 MiB per rank** for an incoming expert
+copy and a private copy for tracking weight changes, plus extra token workspace.
+This is in addition to the rank's own weights, even when no rows move.
+Other valid W4A8 workloads, including capacity 40, run without splitting
+or that reservation.
 W8A16 rejects hybrid policies.
 
 On each rank, select the local GPU and use its weights for four experts.
@@ -138,15 +147,25 @@ matching W4A8 entry's `config`, not its `match`. Invalid flag combinations raise
 - Leave `fixed_token_count`, `dynamic_scheduling`, `expert_major_tasks` and
   `bulk_reduce_combine` false.
 
-`moe.kernel_config.hybrid` shows the requested policy, not whether work moved.
-In a [level-1 trace](#benchmark), open the `Routing` event for CTA 0, warp 0 on
-each rank. `HelperRows` shows how many assigned rows belong to another rank's
-expert. For example, `16/120` means 16 of 120 rows. A missing field is not a
-zero count.
+### Check whether work moved
+
+For W4A8, `moe.kernel_config` is the requested policy. Read
+`moe.effective_kernel_config` or the benchmark's `metadata.kernel_config`:
+
+- `hybrid` (bool) is true if the policy requested splitting.
+- `split_eligible` (bool) says whether this context can split experts.
+- `routing_mode` describes how routes are exchanged. It is `ordinary` even
+  when the context can split experts.
+
+Eligible calls may move no rows. To check a particular call, inspect
+the `Routing` event for CTA 0, warp 0 on each rank in a [level-1 trace](#benchmark).
+For example, `HelperRows` of `576/960` means 576 of the 960 rows assigned to
+this rank belong to another rank's expert (three full N192 tiles). A missing
+field is not a zero count.
 
 ## Load an existing JSON profile
 
-Passing a policy directly does not require a profile. To reuse a profile
+`MegaMoE` uses the built-in kernel unless you pass `kernel=`. To reuse a profile
 saved by `moe_bench --moe-profile-out` (not the `--json-output` benchmark report),
 run this on each rank after selecting its CUDA device, before graph capture:
 
@@ -163,17 +182,23 @@ Use the `MegaMoEConfig` and weights for your workload. The resolver returns a
 `weight_dtype="mxfp8"`. Passing the policy directly to `MegaMoE` compiles or
 reuses the cached kernel at construction time, without running autotuning.
 
-Profiles group entries by GPU model. The entry must match `weight_dtype`,
-`world_size`, `max_tokens`, `hidden`, `intermediate`, `local_experts` and
-`top_k` exactly. Profiles require an unclamped activation: a negative
-`gate_up_clamp` in Python and `"gate_up_clamp": "negative"` in JSON.
-If an entry omits `weight_dtype`, it defaults to `"mxfp4"`.
+Version 1 profiles group entries by GPU model. Within that GPU's section,
+`weight_dtype`, `world_size`, `max_tokens`, `hidden`, `intermediate`,
+`local_experts`, `top_k`, and `gate_up_clamp` (currently unclamped only) must
+match exactly. If an entry omits `weight_dtype`, it defaults to `"mxfp4"`.
+Use a negative `gate_up_clamp` in Python and `"gate_up_clamp": "negative"` in JSON.
 If no entry matches, the resolver raises `MoEKernelProfileMismatchError`.
-Choose a matching entry or omit `kernel=` to use the built-in kernel.
-A match alone does not enable splitting: `hybrid` defaults to false.
 
 Omit `profile_path` to use the packaged profile. For offline lookup, pass
 `device_name` explicitly instead of querying CUDA.
+
+The packaged GB200 profile covers only capacities 320, 640 and 1280. It does
+not enable splitting. Use a separate external file for hybrid entries.
+Strict v1 readers that predate `hybrid` reject the entire file if any entry
+contains this key, even when false or unrelated to the requested workload.
+
+A profile selects a policy, not a fixed implementation. Recheck eligibility
+and workspace requirements when changing releases.
 
 ## Kernel policy and JIT
 
@@ -197,7 +222,7 @@ kernel = compile_kernel(policy)
 moe = MegaMoE(config, communicator, fc1, fc1_scale, fc2, fc2_scale, kernel=kernel)
 ```
 
-W4A8 accepts `tile_n=128` (default), `192`, `208` or `256`. Dynamic N is
+`tile_n` defaults to `128` and accepts `128`, `192`, `208`, or `256`. Dynamic N is
 internal to every kernel: activation TMA descriptors select tighter sub-tile
 loads for smaller blocks, and MMA rows round up to a multiple of 16. Other
 policy knobs—including `load_stages`, `dispatch_chunk` (including `2560`),
@@ -230,16 +255,18 @@ multi-tile expert. The default is 32 rows. W4A8 N208 and N256 (with a 240-row
 cap for N256) require 16. Stage 2 of autotuning compares greedy tiling with each
 valid balanced alignment and saves the selected alignment in the profile JSON.
 
-W4A8 and W8A16 use static scheduling by default. Set `dynamic_scheduling=True`
-to assign work as resources become available. With either scheduler,
-routed W4A8 can overlap FC1 and FC2 on large batches when
-`dispatch_warps >= 4`. W8A16 runs FC1 and FC2 sequentially.
+Set `dynamic_scheduling=True` in `W4A8KernelConfig` or `W8A16KernelConfig` to
+let each cluster claim routed GEMM tasks from a GPU-local counter. A dedicated
+warp resolves each task once and shares its 16-byte descriptor with the
+consumer warps through a two-slot queue. The default is static grid-stride
+scheduling. With either scheduler, routed W4A8 can interleave FC1 and FC2
+for sufficiently large batches with at least four dispatch warps. W8A16
+runs FC1 and FC2 sequentially.
 
 JIT environment variables:
 
 - `MSCCLPP_MEGAMOE_NVCC`: path to `nvcc` (>=13.0); defaults to `$CUDA_HOME/bin/nvcc`.
-- `MSCCLPP_MEGAMOE_CUDA_INCLUDE_DIRS`: path-separated runtime include directories
-  when the compiler and runtime packages are installed separately.
+- `MSCCLPP_MEGAMOE_CUDA_INCLUDE_DIRS`: path-separated runtime include directories when compiler and runtime packages are installed separately.
 - `MSCCLPP_MEGAMOE_CACHE_DIR`: directory for the content-addressed JIT cache.
 
 `fixed_token_count=True` is intended for captured decode where every rank uses
@@ -251,14 +278,13 @@ Weight values and their E8M0 scales support three L2 cache policies:
 | --- | --- | --- |
 | Static streaming (default) | Both cache flags false | Evict-first for every expert |
 | Static retention | `cache_weights=True` | Normal for every expert |
-| Adaptive retention | `adaptive_cache_weights=True` | Normal above one tile; else evict-first |
+| Adaptive retention | `adaptive_cache_weights=True` | Normal above one tile; otherwise evict-first |
 
-Use at most one of `cache_weights` and `adaptive_cache_weights`. Adaptive
+`cache_weights` and `adaptive_cache_weights` are mutually exclusive. Adaptive
 selection counts all rows assigned to the expert on this rank for the current
-call, not just the rows in the final tile. Changing the cache policy does not
-change tile sizes or task order.
-This option is independent of `expert_major_tasks` and disabled by default;
-compare policies on the same workload before enabling it.
+call, not just the rows in the final tile. Within ordinary routing, changing
+the cache policy does not change tile sizes or task order. Adaptive retention
+is independent of `expert_major_tasks` and disabled by default.
 
 ```python
 kernel = compile_kernel(W4A8KernelConfig(adaptive_cache_weights=True))
@@ -276,18 +302,19 @@ torchrun --standalone --nproc-per-node=4 -m mscclpp_benchmark.moe_bench \
   --sm-margin 0 --moe-profile profiles.json --check
 ```
 
-Omit both `--moe-profile` and `--autotune` for the built-in kernel. A missing
-profile or unmatched workload is an error without autotuning.
-Add `--autotune --moe-profile-out profiles.json` to search on a miss and save
-the result.
+With `--moe-profile profiles.json` alone, a missing file or unmatched workload
+is an error. Add `--autotune --moe-profile-out profiles.json` to search on a
+miss and save the result for the next run. Omit both `--moe-profile` and
+`--autotune` to benchmark the built-in kernel.
 
 Use `--routing` (`balanced`, `zipf`, `zipf_skewed`, `hot_experts`, or
-`lognormal` with `--lognormal-sigma` and `--expert-placement balanced`)
-to compare routing distributions. Use `--activation-dtype fp8_static` with
-optional `--activation-scale` for static FP8 activations and FP8 combine,
-or `--weight-dtype mxfp8 --activation-dtype bf16` for W8A16.
-`--combine-route-weights` applies routing weights during combine and
-disables expert splitting.
+`lognormal` with `--lognormal-sigma`
+and `--expert-placement balanced`) to benchmark skewed routing distributions.
+Use `--activation-dtype fp8_static` with optional `--activation-scale` for
+static-scaled FP8 E4M3 activations and FP8 combine, `--weight-dtype mxfp8
+--activation-dtype bf16` for W8A16, or `--combine-route-weights` to apply
+routing weights during combine rather than in FC1/FC2. The latter disables
+expert splitting.
 
 For a Perfetto trace, set `NVCC_APPEND_FLAGS=-DMSCCLPP_MEGAMOE_TRACE=1` before
 compiling a non-default JIT policy and pass `--trace-out trace.json.gz`.

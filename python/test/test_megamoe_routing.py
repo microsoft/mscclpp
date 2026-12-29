@@ -3,14 +3,16 @@
 
 """Routing regressions, with native tests gated by MSCCLPP_TEST_MEGAMOE_ROUTING=1.
 
-Run with ``python -m pytest --noconftest python/test/test_megamoe_routing.py``.
-For two or four NVLink-connected SM100-family GPUs, use ``torchrun --nnodes=1
---master-addr=127.0.0.1 --master-port=29500 --nproc-per-node=2 --module pytest --noconftest``
-with the same file. Gloo is
-only used for multi-rank rendezvous and the CPU oracle; MSCCL++ uses MASTER_PORT+1.
+Use ``python -m pytest --noconftest --import-mode=importlib python/test/test_megamoe_routing.py``
+to test the installed package. For two or four NVLink-connected SM100-family GPUs,
+use ``torchrun --nnodes=1 --master-addr=127.0.0.1 --master-port=29500 --nproc-per-node=2
+--module pytest`` with the same pytest arguments. Gloo handles rendezvous and CPU
+checks; MSCCL++ uses MASTER_PORT+1.
 Set MSCCLPP_TEST_MEGAMOE_JIT=1 as well to exercise non-builtin specializations.
 The configuration-selection tests also support EP32 across eight four-GPU nodes;
-select them with ``-k configuration_selection``.
+select them with ``-k configuration_selection``. On 32 ranks in one NVLink fabric,
+set both flags and use ``-k ep32_hybrid`` for the hybrid suite or
+``-k ep32_hybrid_helper_rows`` for just the level-1 trace checks.
 """
 
 from contextlib import contextmanager
@@ -861,12 +863,50 @@ def test_native_w4a8_configuration_selection_graph_reuse(
                 _check_output(runtime, storage, sample, expected)
 
 
+def _check_helper_rows(runtime, recorder, ids, pattern):
+    from mscclpp.megamoe.trace import COUNT_FLAG, TRACE_PHASES
+
+    def local_counts():
+        events, counts = recorder.read()
+        # CTA 0, warp 0 records (borrowed rows, all assigned rows) once, even when idle.
+        track = events[0, : counts[0]]
+        rows = track[track["code"] == (COUNT_FLAG | TRACE_PHASES.index("HelperRows"))]
+        assert len(rows) == 1, f"expected one HelperRows counter, got {len(rows)}"
+        borrowed, assigned = int(rows[0]["ts"]), int(rows[0]["payload"])
+        assert 0 <= borrowed <= assigned
+        return borrowed, assigned, int((ids >= 0).sum())
+
+    # Report any local trace error on every rank before gathering the counts.
+    local = runtime.collective(local_counts)
+    counts = [None] * runtime.world
+    runtime.dist.all_gather_object(counts, local)
+    borrowed, assigned, live = map(sum, zip(*counts))
+    assert assigned == live, (pattern, counts)
+    if pattern == "masked":
+        assert borrowed == assigned == 0, counts
+    else:
+        # Only the hot expert's owner keeps any non-borrowed rows.
+        owner = 0 if pattern == "hot_first" else runtime.world - 1
+        assert 0 < borrowed < live, (pattern, counts)
+        assert counts[owner][:2] == (0, live - borrowed), (pattern, counts)
+
+
 @_JIT_ONLY
 @pytest.mark.parametrize("capacity,tile_n,stages", [(80, 192, 6), (320, 192, 6), (1280, 256, 5)])
 def test_native_w4a8_ep32_hybrid_graph_reuse(configuration_runtime, capacity, tile_n, stages):
+    _check_ep32_hybrid(configuration_runtime, capacity, tile_n, stages)
+
+
+@_JIT_ONLY
+def test_native_w4a8_ep32_hybrid_helper_rows(configuration_runtime, monkeypatch):
+    monkeypatch.setenv("NVCC_APPEND_FLAGS", "-DMSCCLPP_MEGAMOE_TRACE=1", prepend=" ")
+    _check_ep32_hybrid(configuration_runtime, 320, 192, 6, trace=True)
+
+
+def _check_ep32_hybrid(runtime, capacity, tile_n, stages, *, trace=False):
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
-    runtime, torch = configuration_runtime, configuration_runtime.torch
+    torch = runtime.torch
     if runtime.world != 32:
         pytest.skip("hybrid splitting requires EP32")
     config = replace(runtime.config(capacity, local_experts=4, top_k=8), sm_margin=32)
@@ -880,17 +920,33 @@ def test_native_w4a8_ep32_hybrid_graph_reuse(configuration_runtime, capacity, ti
         dispatch_stages=2 if tile_n == 256 else 1,
     )
     kernel = runtime.collective(lambda: compile_kernel(policy))
-    weights = _host_weights(config)
+    if trace:
+        from mscclpp.megamoe.trace import TraceRecorder
+
+        recorder = runtime.collective(lambda: TraceRecorder(kernel.path))
+    weights = runtime.collective(lambda: _host_weights(config))
+    # Even this short ragged batch gives a single hot expert 2,688 rows, enough to split.
     tokens = 9 + runtime.rank % 4
     with _native_case(runtime) as case:
         context = case.create(config, weights, kernel)
 
-        def check_replica_workspace():
-            partial = capacity * config.top_k * config.hidden * 2
+        def check_plan(ctx, expect_replica):
+            partial = ctx.config.max_tokens * config.top_k * config.hidden * 2
             replica = sum(tensor[0].nbytes for tensor in weights)
-            assert context.workspace_bytes["symmetric"] >= partial + replica
+            assert ctx.workspace_bytes["symmetric"] >= partial
+            assert (ctx.workspace_bytes["symmetric"] >= partial + replica) == expect_replica
+            effective = ctx.effective_kernel_config
+            assert effective.get("hybrid") is True
+            assert effective.get("split_eligible") is expect_replica
+            assert effective.get("routing_mode") == "ordinary"
+            assert effective["epilogue_registers"] == ctx.kernel_config.epilogue_registers == 224
 
-        runtime.collective(check_replica_workspace)
+        runtime.collective(lambda: check_plan(context, True))
+        if trace:
+            # The same policy still requests hybrid at 40, but cannot split.
+            unsplit = case.create(replace(config, max_tokens=40), weights, kernel)
+            runtime.collective(lambda: check_plan(unsplit, False))
+
         storage = _buffers(runtime, context)
         with torch.cuda.stream(case.stream):
             _stage(storage, _sample(config, tokens, "hot_first"))
@@ -901,28 +957,48 @@ def test_native_w4a8_ep32_hybrid_graph_reuse(configuration_runtime, capacity, ti
         with torch.cuda.graph(graph, stream=case.stream):
             _launch(context, storage, tokens, case.stream)
 
-        # Repeat the donor, replace every packed plane in place, go idle, then
-        # change donors. Duplicated IDs deliberately have distinct slot scores.
-        for step, pattern in enumerate(("hot_first", "hot_first", "masked", "hot_last", "hot_first", "hot_last")):
-            if step == 1:
-                for tensor in weights:
-                    tensor[0].copy_(tensor[1])
-                with torch.cuda.stream(case.stream):
-                    for plane in context.weight_views():
-                        plane[0].copy_(plane[1])
-            sample = _sample(config, tokens, pattern)
-            if step == 5:
-                # Shift load to a former helper and mask individual slots.
+        def replay(pattern, *, mask_slots=False):
+            ref_tokens = 3 if trace else tokens
+            sample = _sample(config, ref_tokens, pattern)
+            if mask_slots:
                 _, ids, scores = sample
                 ids[:, 0] = 0
                 ids[:, 1::2] = -1
                 scores[ids == -1] = float("nan")
             expected = _routing_reference(config, sample, weights)
+            if trace:
+                # Repeat independent rows to trigger splitting without a large CPU reference.
+                rows = torch.arange(tokens) % ref_tokens
+                sample = tuple(tensor[rows] for tensor in sample)
+                expected = expected[rows]
+                runtime.collective(recorder.reset)
+                # The trace reset uses the default stream, not the graph's replay stream.
+                case.stream.wait_stream(torch.cuda.default_stream(runtime.device))
             with torch.cuda.stream(case.stream):
                 _stage(storage, sample)
                 graph.replay()
             case.stream.synchronize()
+            if trace:
+                _check_helper_rows(runtime, recorder, sample[1], pattern)
             _check_output(runtime, storage, sample, expected)
+
+        replay("hot_first")
+
+        # Keep the donor and slot scores fixed while replacing all four packed planes.
+        def replace_weights():
+            for tensor in weights:
+                tensor[0].copy_(tensor[1])
+            with torch.cuda.stream(case.stream):
+                for plane in context.weight_views():
+                    plane[0].copy_(plane[1])
+
+        runtime.collective(replace_weights)
+        replay("hot_first")
+        replay("masked")
+        replay("hot_last")
+        if not trace:
+            replay("hot_first")
+            replay("hot_last", mask_slots=True)
 
 
 @_JIT_ONLY

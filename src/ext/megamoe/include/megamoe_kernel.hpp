@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "megamoe_jit.hpp"
 #include "megamoe_specialization.hpp"
 
 namespace mscclpp::megamoe {
@@ -69,6 +70,10 @@ constexpr bool useSplitExpert(const Config& c) {
          c.hidden == 4096 && c.intermediate == 6656 &&
          (c.maxTokens == 80 || c.maxTokens == WaveSplitMaxTokens || c.maxTokens == 320 || c.maxTokens == 640 ||
           c.maxTokens == 1280);
+}
+
+constexpr uint32_t w4RoutingFlags(const Config& c) {
+  return useSplitExpert(c) ? MSCCLPP_MEGAMOE_JIT_ROUTING_SPLIT : 0u;
 }
 
 struct SymmetricLayout {

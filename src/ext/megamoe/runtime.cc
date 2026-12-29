@@ -214,6 +214,19 @@ struct JitModule {
       throw std::invalid_argument("MegaMoE JIT module has an incomplete function table");
     this->api = api;
   }
+
+  std::optional<uint32_t> routingFlags(const MegaMoeJitConfigV1& config) const {
+    (void)dlerror();
+    auto query = reinterpret_cast<decltype(&mscclpp_megamoe_jit_routing_flags_v1)>(
+        dlsym(handle, MSCCLPP_MEGAMOE_JIT_ROUTING_FLAGS_ENTRYPOINT));
+    if (dlerror() || !query) return std::nullopt;
+    char error[ErrorCapacity]{};
+    uint32_t flags = ~0u;
+    checkJit(query(&config, &flags, error, sizeof(error)), error, "routing flags");
+    if (flags & ~MSCCLPP_MEGAMOE_JIT_ROUTING_SPLIT)
+      throw std::invalid_argument("MegaMoE JIT module declares invalid routing flags");
+    return flags;
+  }
 };
 
 struct JitPlan {
@@ -238,7 +251,7 @@ size_t product(std::initializer_list<size_t> factors) {
 
 struct RankInfo {
   std::array<int, 13> config;
-  std::array<int, 23> specialization;
+  std::array<int, 24> specialization;
   char kernelId[MSCCLPP_MEGAMOE_JIT_ID_CAPACITY]{};
   size_t symmetricBytes = 0;
   size_t privateBytes = 0;
@@ -341,6 +354,7 @@ void stage(void* destination, const void* source, size_t bytes, cudaStream_t str
 struct MegaMoeContext::Impl {
   Config config;
   std::string kernelId = "builtin";
+  std::optional<uint32_t> routingFlags;
   KernelResources resources;
   int device = -1;
   SymmetricLayout layout;
@@ -407,6 +421,7 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
       p.layout = getSymmetricLayout(c);
       p.workspaceBytes = getPrivateWorkspaceBytes(c);
       p.resources = preflightKernel(c);
+      if (c.weightDtype == WeightDtype::Mxfp4) p.routingFlags = w4RoutingFlags(c);
     } else {
       // Even rejected modules must stay mapped until Impl synchronizes: CUDA
       // may still have deferred registration work referencing their host stubs.
@@ -442,6 +457,7 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
           p.resources.ctas < p.module->api->clusterSize || p.resources.ctas % p.module->api->clusterSize ||
           layout.reserved)
         throw std::invalid_argument("MegaMoE JIT preflight returned invalid workspace or occupancy metadata");
+      if (c.weightDtype == WeightDtype::Mxfp4) p.routingFlags = p.module->routingFlags(config);
     }
     info = rankInfo(c, p.device);
     info.specialization = {kernelTileM(),
@@ -466,7 +482,8 @@ MegaMoeContext::MegaMoeContext(std::shared_ptr<Communicator> comm, const Config&
                            int(kernelSpreadClusterScheduling()),
                            int(kernelDynamicScheduling()),
                            int(kernelBulkReduceCombine()),
-                           kernelClusterSize()};
+                           kernelClusterSize(),
+                           p.routingFlags ? int(*p.routingFlags) : -1};
     std::memcpy(info.kernelId, p.kernelId.c_str(), p.kernelId.size() + 1);
     info.symmetricBytes = p.layout.bytes;
     info.privateBytes = p.workspaceBytes;
@@ -602,6 +619,11 @@ int MegaMoeContext::kernelEpilogueTokens() const {
 int MegaMoeContext::kernelEpilogueWarps() const {
   if (impl_->module) return impl_->module->api->epilogueWarps;
   return config().weightDtype == WeightDtype::Mxfp4 ? W4EpilogueWarps : 4;
+}
+std::optional<std::pair<bool, std::string>> MegaMoeContext::kernelRouting() const {
+  if (!impl_->routingFlags) return std::nullopt;
+  const auto flags = *impl_->routingFlags;
+  return std::make_pair(bool(flags & MSCCLPP_MEGAMOE_JIT_ROUTING_SPLIT), "ordinary");
 }
 int MegaMoeContext::kernelEpilogueRegisters() const {
   if (impl_->module) return impl_->module->api->epilogueRegisters;
