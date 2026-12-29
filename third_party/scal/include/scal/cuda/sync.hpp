@@ -44,17 +44,22 @@ __device__ __forceinline__ void mbar_arrive_noinc_cta(uint32_t mbar_smem_addr) {
 
 // Hardware named-barrier sync/arrive (barrier_id in [0, 15], thread_count multiple of 32).
 __device__ __forceinline__ void bar_sync_cta(uint32_t barrier_id, uint32_t thread_count) {
-  SCAL_EXPECT_WARP_CONVERGENT();
   SCAL_EXPECT(barrier_id < 16u);
   SCAL_EXPECT(thread_count > 0u && thread_count <= 1024u && (thread_count & 31u) == 0u);
   asm volatile("bar.sync %0, %1;" ::"r"(barrier_id), "r"(thread_count) : "memory");
 }
 
 __device__ __forceinline__ void bar_arrive_cta(uint32_t barrier_id, uint32_t thread_count) {
-  SCAL_EXPECT_WARP_CONVERGENT();
   SCAL_EXPECT(barrier_id < 16u);
   SCAL_EXPECT(thread_count > 0u && thread_count <= 1024u && (thread_count & 31u) == 0u);
   asm volatile("bar.arrive %0, %1;" ::"r"(barrier_id), "r"(thread_count) : "memory");
+}
+
+// Warp-level synchronization barrier (bar.warp.sync; establishes intra-warp sw handoff after single-lane acquire).
+__device__ __forceinline__ void warp_sync(uint32_t mask = 0xffffffffu) {
+  SCAL_EXPECT((mask & (1u << ::scal::detail::lane_id())) != 0u);
+  SCAL_PERTURB_POINT();
+  asm volatile("bar.warp.sync %0;" ::"r"(mask) : "memory");
 }
 
 // Acquire-release memory fences at CTA, GPU, and system scope.

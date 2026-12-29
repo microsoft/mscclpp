@@ -18,8 +18,10 @@ namespace scal::cuda::sm100 {
 using sm90::multimem_ld_reduce_bf16x8;
 using sm90::multimem_ld_reduce_f16x8;
 using sm90::multimem_ld_reduce_f32x4;
-using sm90::multimem_red_add_u64_sys;
+using sm90::multimem_red_add_relaxed_u64_sys;
+using sm90::multimem_red_add_release_u64_sys;
 using sm90::multimem_store_bf16x8;
+using sm90::multimem_store_f16x8;
 using sm90::multimem_store_f32x4;
 
 // 128-bit NVLS multicast load+reduce-add of 16 packed FP8 E4M3 elements (optional .acc::f16 accumulator).
@@ -62,6 +64,14 @@ __device__ __forceinline__ void multimem_store_e4m3x16(void* mc_ptr, const uint3
   SCAL_EXPECT_PTR_ALIGNED(mc_ptr, 16u);
   SCAL_PERTURB_POINT();
   asm volatile("multimem.st.relaxed.sys.global.v4.e4m3x4 [%0], {%1,%2,%3,%4};" ::"l"(mc_ptr), "r"(val[0]), "r"(val[1]),
+               "r"(val[2]), "r"(val[3])
+               : "memory");
+}
+
+__device__ __forceinline__ void multimem_store_e5m2x16(void* mc_ptr, const uint32_t (&val)[4]) {
+  SCAL_EXPECT_PTR_ALIGNED(mc_ptr, 16u);
+  SCAL_PERTURB_POINT();
+  asm volatile("multimem.st.relaxed.sys.global.v4.e5m2x4 [%0], {%1,%2,%3,%4};" ::"l"(mc_ptr), "r"(val[0]), "r"(val[1]),
                "r"(val[2]), "r"(val[3])
                : "memory");
 }

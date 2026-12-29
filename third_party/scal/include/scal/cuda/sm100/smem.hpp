@@ -17,7 +17,15 @@ namespace scal::cuda::sm100 {
 
 using sm90::smem_atom_add_u32_cta;
 using sm90::smem_atom_exch_u32_cta;
+using sm90::smem_load_acq_u32_cta;
+using sm90::smem_load_relaxed_u32_cta;
 using sm90::smem_red_add_u32_cta;
+using sm90::smem_store_async_b32_cluster;
+using sm90::smem_store_async_b32x2_cluster;
+using sm90::smem_store_async_b32x4_cluster;
+using sm90::smem_store_async_b64_cluster;
+using sm90::smem_store_relaxed_u32_cta;
+using sm90::smem_store_release_u32_cta;
 
 // Hardware bulk zero-initialization of CTA shared memory (size must be a multiple of 8 bytes, PTX 8.6+).
 __device__ __forceinline__ void smem_zero_cta(uint32_t smem_dst, uint64_t bytes) {

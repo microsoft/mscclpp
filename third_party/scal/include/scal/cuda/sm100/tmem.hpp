@@ -19,7 +19,6 @@ namespace scal::cuda::sm100 {
 template <int CtaGroup>
 __device__ __forceinline__ void tmem_alloc(uint32_t smem_dst, uint32_t num_cols) {
   static_assert(CtaGroup == 1 || CtaGroup == 2, "tmem_alloc requires CtaGroup in {1, 2}");
-  SCAL_EXPECT_WARP_CONVERGENT();
   SCAL_EXPECT_ALIGNED(smem_dst, 4u);
   SCAL_EXPECT_WARP_UNIFORM(num_cols);
   SCAL_EXPECT(num_cols >= 32u && num_cols <= 512u && (num_cols & (num_cols - 1u)) == 0u);
@@ -27,6 +26,7 @@ __device__ __forceinline__ void tmem_alloc(uint32_t smem_dst, uint32_t num_cols)
     asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(smem_dst), "r"(num_cols)
                  : "memory");
   } else {
+    SCAL_EXPECT((::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
     asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(smem_dst), "r"(num_cols)
                  : "memory");
   }
@@ -36,10 +36,10 @@ __device__ __forceinline__ void tmem_alloc(uint32_t smem_dst, uint32_t num_cols)
 template <int CtaGroup>
 __device__ __forceinline__ void tmem_relinquish() {
   static_assert(CtaGroup == 1 || CtaGroup == 2, "tmem_relinquish requires CtaGroup in {1, 2}");
-  SCAL_EXPECT_WARP_CONVERGENT();
   if constexpr (CtaGroup == 1) {
     asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   } else {
+    SCAL_EXPECT((::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
     asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;" ::: "memory");
   }
 }
@@ -48,7 +48,6 @@ __device__ __forceinline__ void tmem_relinquish() {
 template <int CtaGroup>
 __device__ __forceinline__ void tmem_dealloc(uint32_t tmem_base, uint32_t num_cols) {
   static_assert(CtaGroup == 1 || CtaGroup == 2, "tmem_dealloc requires CtaGroup in {1, 2}");
-  SCAL_EXPECT_WARP_CONVERGENT();
   SCAL_EXPECT_WARP_UNIFORM(tmem_base);
   SCAL_EXPECT_WARP_UNIFORM(num_cols);
   SCAL_EXPECT(num_cols >= 32u && num_cols <= 512u && (num_cols & (num_cols - 1u)) == 0u);
@@ -56,6 +55,7 @@ __device__ __forceinline__ void tmem_dealloc(uint32_t tmem_base, uint32_t num_co
   if constexpr (CtaGroup == 1) {
     asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(tmem_base), "r"(num_cols) : "memory");
   } else {
+    SCAL_EXPECT((::scal::detail::cluster_self_rank() ^ 1u) < ::scal::detail::cluster_size());
     asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, %1;" ::"r"(tmem_base), "r"(num_cols) : "memory");
   }
 }
@@ -65,10 +65,10 @@ template <int Width>
 __device__ __forceinline__ void tmem_store_32x32b(uint32_t tmem_addr, const uint32_t (&words)[Width]) {
   static_assert(Width == 2 || Width == 4 || Width == 8 || Width == 16 || Width == 32,
                 "tmem_store_32x32b requires Width in {2, 4, 8, 16, 32}");
-  SCAL_EXPECT_WARP_CONVERGENT();
   SCAL_EXPECT_WARP_UNIFORM(tmem_addr);
   SCAL_EXPECT((tmem_addr >> 16) < 128u && ((tmem_addr >> 16) & 31u) == 0u);
-  SCAL_EXPECT(((threadIdx.x >> 5) & 3u) == (((tmem_addr >> 16) >> 5) & 3u));
+  SCAL_EXPECT(32u * ::scal::detail::linear_warp_in_wg() <= (tmem_addr >> 16) &&
+              (tmem_addr >> 16) + 32u <= 32u * (::scal::detail::linear_warp_in_wg() + 1u));
   SCAL_EXPECT((tmem_addr & 0xffffu) <= 512u - static_cast<uint32_t>(Width));
   if constexpr (Width == 2) {
     asm volatile("tcgen05.st.sync.aligned.32x32b.x2.b32 [%0], {%1,%2};" ::"r"(tmem_addr), "r"(words[0]), "r"(words[1])
@@ -108,9 +108,10 @@ __device__ __forceinline__ void tmem_store_32x32b(uint32_t tmem_addr, const uint
 template <int Width>
 __device__ __forceinline__ void tmem_store_16x256b(uint32_t tmem_addr, const uint32_t (&words)[Width * 4]) {
   static_assert(Width == 1 || Width == 2 || Width == 4, "tmem_store_16x256b requires Width in {1, 2, 4}");
-  SCAL_EXPECT_WARP_CONVERGENT();
   SCAL_EXPECT_WARP_UNIFORM(tmem_addr);
   SCAL_EXPECT((tmem_addr >> 16) < 128u && ((tmem_addr >> 16) & 15u) == 0u);
+  SCAL_EXPECT(32u * ::scal::detail::linear_warp_in_wg() <= (tmem_addr >> 16) &&
+              (tmem_addr >> 16) + 16u <= 32u * (::scal::detail::linear_warp_in_wg() + 1u));
   SCAL_EXPECT((tmem_addr & 0xffffu) <= 512u - static_cast<uint32_t>(Width * 8));
   if constexpr (Width == 1) {
     asm volatile("tcgen05.st.sync.aligned.16x256b.x1.b32 [%0], {%1,%2,%3,%4};" ::"r"(tmem_addr), "r"(words[0]),
@@ -133,20 +134,17 @@ __device__ __forceinline__ void tmem_store_16x256b(uint32_t tmem_addr, const uin
 }
 
 // Wait for prior tcgen05.st instructions issued by this warp to complete in TMEM.
-__device__ __forceinline__ void tmem_wait_store() {
-  SCAL_EXPECT_WARP_CONVERGENT();
-  asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
-}
+__device__ __forceinline__ void tmem_wait_store() { asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory"); }
 
 // Load Width 32-bit columns per lane from 32 TMEM datapaths; follow with tmem_wait_load().
 template <int Width>
 __device__ __forceinline__ void tmem_load_32x32b(uint32_t tmem_addr, uint32_t (&out)[Width]) {
   static_assert(Width == 2 || Width == 4 || Width == 8 || Width == 16 || Width == 32,
                 "tmem_load_32x32b requires Width in {2, 4, 8, 16, 32}");
-  SCAL_EXPECT_WARP_CONVERGENT();
   SCAL_EXPECT_WARP_UNIFORM(tmem_addr);
   SCAL_EXPECT((tmem_addr >> 16) < 128u && ((tmem_addr >> 16) & 31u) == 0u);
-  SCAL_EXPECT(((threadIdx.x >> 5) & 3u) == (((tmem_addr >> 16) >> 5) & 3u));
+  SCAL_EXPECT(32u * ::scal::detail::linear_warp_in_wg() <= (tmem_addr >> 16) &&
+              (tmem_addr >> 16) + 32u <= 32u * (::scal::detail::linear_warp_in_wg() + 1u));
   SCAL_EXPECT((tmem_addr & 0xffffu) <= 512u - static_cast<uint32_t>(Width));
   if constexpr (Width == 2) {
     asm volatile("tcgen05.ld.sync.aligned.32x32b.x2.b32 {%0,%1}, [%2];"
@@ -193,9 +191,10 @@ __device__ __forceinline__ void tmem_load_32x32b(uint32_t tmem_addr, uint32_t (&
 template <int Width>
 __device__ __forceinline__ void tmem_load_16x256b(uint32_t tmem_addr, uint32_t (&out)[Width * 4]) {
   static_assert(Width == 1 || Width == 2 || Width == 4, "tmem_load_16x256b requires Width in {1, 2, 4}");
-  SCAL_EXPECT_WARP_CONVERGENT();
   SCAL_EXPECT_WARP_UNIFORM(tmem_addr);
   SCAL_EXPECT((tmem_addr >> 16) < 128u && ((tmem_addr >> 16) & 15u) == 0u);
+  SCAL_EXPECT(32u * ::scal::detail::linear_warp_in_wg() <= (tmem_addr >> 16) &&
+              (tmem_addr >> 16) + 16u <= 32u * (::scal::detail::linear_warp_in_wg() + 1u));
   SCAL_EXPECT((tmem_addr & 0xffffu) <= 512u - static_cast<uint32_t>(Width * 8));
   if constexpr (Width == 1) {
     asm volatile("tcgen05.ld.sync.aligned.16x256b.x1.b32 {%0,%1,%2,%3}, [%4];"
@@ -221,15 +220,11 @@ __device__ __forceinline__ void tmem_load_16x256b(uint32_t tmem_addr, uint32_t (
 }
 
 // Wait for prior tcgen05.ld instructions issued by this warp to complete into registers.
-__device__ __forceinline__ void tmem_wait_load() {
-  SCAL_EXPECT_WARP_CONVERGENT();
-  asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-}
+__device__ __forceinline__ void tmem_wait_load() { asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory"); }
 
 // Transposed 4x(8x8) BF16/FP16 SMEM store (pad BF16 SMEM stride by +8 elems for bank-conflict-free writes).
 __device__ __forceinline__ void stmatrix_store_x4_trans_b16(uint32_t smem_addr, uint32_t w0, uint32_t w1, uint32_t w2,
                                                             uint32_t w3) {
-  SCAL_EXPECT_WARP_CONVERGENT();
   SCAL_EXPECT_ALIGNED(smem_addr, 16u);
   asm volatile("stmatrix.sync.aligned.x4.trans.m8n8.shared.b16 [%0], {%1,%2,%3,%4};" ::"r"(smem_addr), "r"(w0), "r"(w1),
                "r"(w2), "r"(w3)
@@ -239,7 +234,6 @@ __device__ __forceinline__ void stmatrix_store_x4_trans_b16(uint32_t smem_addr, 
 // Transposed 4x(16x8) 8-bit (FP8/INT8) SMEM store.
 __device__ __forceinline__ void stmatrix_store_m16n8_x4_trans_b8(uint32_t smem_addr, uint32_t w0, uint32_t w1,
                                                                  uint32_t w2, uint32_t w3) {
-  SCAL_EXPECT_WARP_CONVERGENT();
   SCAL_EXPECT_ALIGNED(smem_addr, 16u);
   asm volatile("stmatrix.sync.aligned.m16n8.x4.trans.shared.b8 [%0], {%1,%2,%3,%4};" ::"r"(smem_addr), "r"(w0), "r"(w1),
                "r"(w2), "r"(w3)

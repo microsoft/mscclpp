@@ -44,11 +44,19 @@ __device__ __forceinline__ void multimem_ld_reduce_f32x4(const void* mc_ptr, uin
                : "memory");
 }
 
-// 128-bit NVLS multicast broadcast stores (BF16x8, FP32x4).
+// 128-bit NVLS multicast broadcast stores (BF16x8, FP16x8, FP32x4).
 __device__ __forceinline__ void multimem_store_bf16x8(void* mc_ptr, const uint32_t (&val)[4]) {
   SCAL_EXPECT_PTR_ALIGNED(mc_ptr, 16u);
   SCAL_PERTURB_POINT();
   asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};" ::"l"(mc_ptr), "r"(val[0]), "r"(val[1]),
+               "r"(val[2]), "r"(val[3])
+               : "memory");
+}
+
+__device__ __forceinline__ void multimem_store_f16x8(void* mc_ptr, const uint32_t (&val)[4]) {
+  SCAL_EXPECT_PTR_ALIGNED(mc_ptr, 16u);
+  SCAL_PERTURB_POINT();
+  asm volatile("multimem.st.relaxed.sys.global.v4.f16x2 [%0], {%1,%2,%3,%4};" ::"l"(mc_ptr), "r"(val[0]), "r"(val[1]),
                "r"(val[2]), "r"(val[3])
                : "memory");
 }
@@ -61,16 +69,17 @@ __device__ __forceinline__ void multimem_store_f32x4(void* mc_ptr, const uint32_
                : "memory");
 }
 
-// NVLS switch group-barrier arrival: atomic multicast add on shared arrival counter (release or relaxed).
-template <bool Release = true>
-__device__ __forceinline__ void multimem_red_add_u64_sys(void* mc_ptr, uint64_t val = 1ull) {
+// NVLS switch group-barrier arrival: atomic multicast add on shared arrival counter (release / relaxed).
+__device__ __forceinline__ void multimem_red_add_release_u64_sys(void* mc_ptr, uint64_t val = 1ull) {
   SCAL_EXPECT_PTR_ALIGNED(mc_ptr, 8u);
   SCAL_PERTURB_POINT();
-  if constexpr (Release) {
-    asm volatile("multimem.red.release.sys.global.add.u64 [%0], %1;" ::"l"(mc_ptr), "l"(val) : "memory");
-  } else {
-    asm volatile("multimem.red.relaxed.sys.global.add.u64 [%0], %1;" ::"l"(mc_ptr), "l"(val) : "memory");
-  }
+  asm volatile("multimem.red.release.sys.global.add.u64 [%0], %1;" ::"l"(mc_ptr), "l"(val) : "memory");
+}
+
+__device__ __forceinline__ void multimem_red_add_relaxed_u64_sys(void* mc_ptr, uint64_t val = 1ull) {
+  SCAL_EXPECT_PTR_ALIGNED(mc_ptr, 8u);
+  SCAL_PERTURB_POINT();
+  asm volatile("multimem.red.relaxed.sys.global.add.u64 [%0], %1;" ::"l"(mc_ptr), "l"(val) : "memory");
 }
 
 }  // namespace scal::cuda::sm90

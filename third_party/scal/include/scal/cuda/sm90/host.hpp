@@ -31,16 +31,13 @@ inline cudaError_t tmap_encode_host(CUtensorMap* out, void* global_addr, CUtenso
   using TensorMapEncodeTiledFn = CUresult (*)(
       CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*, const cuuint32_t*,
       const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
-  static TensorMapEncodeTiledFn fn = nullptr;
-  if (!fn) {
-    cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
-    void* ptr = nullptr;
-    const cudaError_t qerr = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &ptr, 12000u, 0ull, &status);
-    if (qerr != cudaSuccess || status != cudaDriverEntryPointSuccess || !ptr) {
-      return (qerr != cudaSuccess) ? qerr : cudaErrorNotSupported;
-    }
-    fn = reinterpret_cast<TensorMapEncodeTiledFn>(ptr);
+  cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
+  void* ptr = nullptr;
+  const cudaError_t qerr = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &ptr, 12000u, 0ull, &status);
+  if (qerr != cudaSuccess || status != cudaDriverEntryPointSuccess || !ptr) {
+    return (qerr != cudaSuccess) ? qerr : cudaErrorNotSupported;
   }
+  const auto fn = reinterpret_cast<TensorMapEncodeTiledFn>(ptr);
   cuuint64_t cu_dims[Rank];
   cuuint64_t cu_strides[Rank - 1];
   cuuint32_t cu_box[Rank];
