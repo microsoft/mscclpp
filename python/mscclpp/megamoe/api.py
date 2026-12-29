@@ -387,7 +387,10 @@ class MegaMoE:
         internal packed weight buffers while keeping the native context alive. Each
         expert slice ``view[e]`` is contiguous and self-contained, enabling in-place
         P2P expert migration or replication (e.g., EPLB) without repacking or
-        recapturing CUDA Graphs.
+        recapturing CUDA Graphs. Copy all four slices together between ranks with
+        the same workload configuration and kernel policy. The packed byte order
+        can differ across policies; use canonical weights with ``update_weights``
+        when the layouts differ.
         """
         import torch
 

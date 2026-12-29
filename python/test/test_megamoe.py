@@ -581,12 +581,17 @@ def test_native_w4a8_wide_tile_n_and_bulk_reduce_combine_option(
     scores = torch.rand((300, 4), device=device, dtype=torch.float32)
     scores /= scores.sum(dim=-1, keepdim=True)
     output = torch.empty_like(inputs)
-    for tokens in (300, 241, 240, 209, 208, 33, 1, 0):
-        context(inputs[:tokens], ids[:tokens], scores[:tokens], output=output[:tokens])
-        torch.cuda.synchronize()
-        if tokens > 0:
-            expected = _reference(config, inputs[:tokens], ids[:tokens], scores[:tokens], weights)
-            torch.testing.assert_close(output[:tokens], expected, rtol=0.05, atol=0.02)
+    # Put one route per token on each of four experts so their final 16-column
+    # accumulator chunk is exercised with one live row and with all 16 live.
+    full = 240 if tile_n == 256 else tile_n
+    concentrated = ids[:1].expand_as(ids).contiguous()
+    for routes, sizes in ((ids, (300, 241, 240, 209, 208, 33, 1, 0)), (concentrated, (full - 15, full))):
+        for tokens in sizes:
+            context(inputs[:tokens], routes[:tokens], scores[:tokens], output=output[:tokens])
+            torch.cuda.synchronize()
+            if tokens > 0:
+                expected = _reference(config, inputs[:tokens], routes[:tokens], scores[:tokens], weights)
+                torch.testing.assert_close(output[:tokens], expected, rtol=0.05, atol=0.02)
     del context
 
 

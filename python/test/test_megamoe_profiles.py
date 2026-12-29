@@ -5,6 +5,7 @@
 
 from copy import deepcopy
 import json
+from pathlib import Path
 
 import pytest
 from mscclpp.megamoe import (
@@ -45,6 +46,25 @@ def synthetic_profiles(tmp_path, monkeypatch):
         )
     monkeypatch.setattr(profiles, "DEFAULT_PROFILE_PATH", path)
     monkeypatch.setattr(profiles, "_current_gpu_name", lambda: "NVIDIA GB300")
+
+
+def test_ep32_hybrid_example_is_an_explicit_profile():
+    path = Path(__file__).resolve().parents[2] / "examples/megamoe/gb200_ep32_hybrid.json"
+    for capacity in (40, 80, 160, 320, 640, 1280):
+        cfg = _config(capacity, 32, intermediate=6656, top_k=8)
+        policy = resolve_moe_kernel_config(cfg, profile_path=path, device_name="NVIDIA GB200")
+        assert policy == W4A8KernelConfig(
+            hybrid=True,
+            tile_n=256 if capacity in (320, 1280) else 192,
+            load_stages=6,
+            dispatch_chunk=4096 if capacity in (40, 80) else 2048,
+            dispatch_stages=1 if capacity in (40, 80, 320, 1280) else 2,
+            balanced_token_tiles=True,
+            offload_output_store=True,
+            spread_cluster_scheduling=True,
+        )
+    with pytest.raises(MoEKernelProfileMismatchError):
+        resolve_moe_kernel_config(_config(128, 32, intermediate=6656, top_k=8), profile_path=path, device_name="GB200")
 
 
 @pytest.mark.parametrize("device_name", ["GB300", "NVIDIA GB300"])

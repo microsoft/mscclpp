@@ -10,7 +10,8 @@ with the same file. Gloo is
 only used for multi-rank rendezvous and the CPU oracle; MSCCL++ uses MASTER_PORT+1.
 Set MSCCLPP_TEST_MEGAMOE_JIT=1 as well to exercise non-builtin specializations.
 The configuration-selection tests also support EP32 across eight four-GPU nodes;
-select them with ``-k configuration_selection``.
+select them with ``-k configuration_selection``. Use ``-k ep32_hybrid`` with both
+flags for EP32 hybrid routing on a single NVLink fabric.
 """
 
 from contextlib import contextmanager
@@ -18,6 +19,7 @@ from dataclasses import replace
 from datetime import timedelta
 import gc
 import os
+from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 
@@ -257,14 +259,15 @@ def _native_case(runtime):
         runtime.barrier()
 
 
-def _buffers(runtime, context, direct=False):
+def _buffers(runtime, context, direct=False, *, id_offset=0):
     torch, config = runtime.torch, context.config
     inputs = (
         context.input_view()
         if direct
         else torch.empty((config.max_tokens, config.hidden), dtype=torch.bfloat16, device=runtime.device)
     )
-    ids = torch.empty((config.max_tokens, config.top_k), dtype=torch.int32, device=runtime.device)
+    ids = torch.empty(config.max_tokens * config.top_k + id_offset, dtype=torch.int32, device=runtime.device)
+    ids = ids[id_offset:].view(config.max_tokens, config.top_k)
     scores = torch.empty_like(ids, dtype=torch.float32)
     guard = torch.empty((config.max_tokens + 2, config.hidden), dtype=torch.bfloat16, device=runtime.device)
     return SimpleNamespace(
@@ -591,6 +594,62 @@ def test_native_w8a16_weight_stage_reuse(routing_runtime):
                 pytest.fail(f"W8A16 output changed on replay {replay}")
 
 
+def _check_dependent_forwards(runtime, case, producer, consumer, tokens):
+    """Compare x -> y -> z on one stream with and without an intervening wait."""
+    torch = runtime.torch
+    first = _buffers(runtime, producer)
+    second = _buffers(runtime, consumer)
+
+    def chain(*, wait=False):
+        y = _launch(producer, first, tokens, case.stream)
+        if wait:
+            case.stream.synchronize()
+        return consumer(
+            y,
+            second.ids[:tokens],
+            second.scores[:tokens],
+            output=second.guard[1 : tokens + 1],
+            stream=case.stream,
+        )
+
+    with torch.cuda.stream(case.stream):
+        _stage(first, _sample(producer.config, tokens, "hot_first"))
+        _stage(second, _sample(consumer.config, tokens, "mixed"))
+        expected = chain(wait=True).clone()
+    runtime.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    case.graphs.append(graph)
+    with torch.cuda.graph(graph, stream=case.stream):
+        chain()
+
+    for launch in (chain, graph.replay):
+        with torch.cuda.stream(case.stream):
+            # Both outputs are disjoint from their inputs. A premature read of y sees poison.
+            first.guard[1 : tokens + 1].fill_(float("nan"))
+            second.guard[1 : tokens + 1].fill_(float("nan"))
+            launch()
+        case.stream.synchronize()
+
+        def check():
+            assert torch.isfinite(expected).all() and torch.count_nonzero(expected) > 0
+            torch.testing.assert_close(second.guard[1 : tokens + 1], expected, rtol=0, atol=0)
+
+        runtime.collective(check)
+
+
+@pytest.mark.parametrize("static_second", [False, True])
+def test_native_w4a8_dependent_forwards(routing_runtime, static_second):
+    runtime = routing_runtime
+    config = runtime.config(65, local_experts=2, top_k=2)
+    weights = _host_weights(config)
+    with _native_case(runtime) as case:
+        producer = case.create(config, weights)
+        consumer = producer
+        if static_second:
+            consumer = case.create(replace(config, activation_dtype="fp8_static", activation_scale=1.0 / 1024), weights)
+        _check_dependent_forwards(runtime, case, producer, consumer, config.max_tokens - runtime.rank)
+
+
 @pytest.mark.parametrize("capacity,direct", [(33, False), (129, True), (512, True)])
 @pytest.mark.parametrize("top_k", [1, 2])
 def test_native_w4a8_chunk_readiness_graph_reuse(routing_runtime, capacity, direct, top_k):
@@ -806,67 +865,151 @@ def test_native_w4a8_configuration_selection_graph_reuse(
 
 
 @_JIT_ONLY
-@pytest.mark.parametrize("capacity,tile_n,stages", [(80, 192, 6), (320, 192, 6), (1280, 256, 5)])
-def test_native_w4a8_ep32_hybrid_graph_reuse(configuration_runtime, capacity, tile_n, stages):
+@pytest.mark.parametrize(
+    "variant,capacity",
+    [(variant, capacity) for variant in ("sparse", "tuned") for capacity in (40, 80, 160, 320, 640, 1280)]
+    + [("shallow-ring", 40), ("shallow-ring", 320), ("shallow-n192", 320)]
+    + [(variant, capacity) for variant in ("panels", "single-cluster") for capacity in (40, 80, 320)],
+)
+def test_native_w4a8_ep32_hybrid_graph_reuse(configuration_runtime, variant, capacity):
+    from mscclpp.megamoe import resolve_moe_kernel_config
     from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
 
     runtime, torch = configuration_runtime, configuration_runtime.torch
     if runtime.world != 32:
-        pytest.skip("hybrid splitting requires EP32")
-    config = replace(runtime.config(capacity, local_experts=4, top_k=8), sm_margin=32)
-    policy = W4A8KernelConfig(
-        tile_n=tile_n,
-        load_stages=stages,
-        balanced_token_tiles=True,
-        offload_output_store=True,
-        hybrid=True,
-        dispatch_chunk=2048 if tile_n == 256 else 4096,
-        dispatch_stages=2 if tile_n == 256 else 1,
-    )
+        pytest.skip("hybrid routing requires EP32")
+    # Send at least 30,720 routes to one expert to overflow the packed cache on a single cluster.
+    overflow = capacity == 640 or (capacity == 320 and variant == "single-cluster")
+    # One cluster revisits earlier stripes and can exhaust the static task table.
+    small_grid = overflow or variant == "single-cluster"
+    sm_margin = torch.cuda.get_device_properties(runtime.device).multi_processor_count - 2 if small_grid else 32
+    config = replace(runtime.config(capacity, local_experts=4, top_k=8), sm_margin=sm_margin)
+    if variant == "sparse":
+        wide = capacity == 1280
+        policy = W4A8KernelConfig(
+            tile_n=256 if wide else 192,
+            load_stages=5 if wide else 6,
+            balanced_token_tiles=True,
+            offload_output_store=True,
+            hybrid=True,
+            dispatch_chunk=2048 if wide else 4096,
+            dispatch_stages=2 if wide else 1,
+        )
+    else:
+        path = Path(__file__).resolve().parents[2] / "examples/megamoe/gb200_ep32_hybrid.json"
+        policy = resolve_moe_kernel_config(config, profile_path=path, device_name="GB200")
+        if variant in ("panels", "shallow-n192"):
+            # Keep the two-stage N192 alternative at 320 as well as at the two short capacities.
+            policy = replace(policy, tile_n=192, balanced_token_alignment=32, dispatch_chunk=2048, dispatch_stages=2)
+        if variant in ("shallow-ring", "shallow-n192"):
+            policy = replace(policy, activation_stages=5)
+    striped = variant in ("tuned", "single-cluster") and capacity in (40, 80)
+    panels = variant == "panels" or (variant in ("tuned", "single-cluster") and not striped)
     kernel = runtime.collective(lambda: compile_kernel(policy))
     weights = _host_weights(config)
-    tokens = 9 + runtime.rank % 4
+    short = 9 + runtime.rank % 4
+    full_ranks = 30_720 // (capacity * config.top_k) if overflow else 2
+    tail = capacity if runtime.rank >= runtime.world - full_ranks else runtime.rank % 4
     with _native_case(runtime) as case:
         context = case.create(config, weights, kernel)
 
-        def check_replica_workspace():
+        def check_plan(ctx, expect_replica):
             partial = capacity * config.top_k * config.hidden * 2
             replica = sum(tensor[0].nbytes for tensor in weights)
-            assert context.workspace_bytes["symmetric"] >= partial + replica
+            assert ctx.workspace_bytes["symmetric"] >= partial
+            assert (ctx.workspace_bytes["symmetric"] >= partial + replica) == expect_replica
+            assert ctx.effective_kernel_config["tile_n"] == policy.tile_n
+            assert ctx.effective_kernel_config["dispatch_stages"] == policy.dispatch_stages
+            if small_grid:
+                assert ctx.cta_count == 2
 
-        runtime.collective(check_replica_workspace)
-        storage = _buffers(runtime, context)
-        with torch.cuda.stream(case.stream):
-            _stage(storage, _sample(config, tokens, "hot_first"))
-            _launch(context, storage, tokens, case.stream)
-        runtime.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        case.graphs.append(graph)
-        with torch.cuda.graph(graph, stream=case.stream):
-            _launch(context, storage, tokens, case.stream)
+        runtime.collective(lambda: check_plan(context, capacity != 40 or striped))
+        if variant == "tuned" and capacity == 40:
+            # Keep the same JIT module. Each numerical override must disable the short reservation.
+            for flag in ("swiglu_bf16_round", "mxfp8_quant_fast_math"):
+                other = case.create(replace(config, **{flag: True}), weights, kernel)
+                runtime.collective(lambda ctx=other: check_plan(ctx, False))
 
-        # Repeat the donor, replace every packed plane in place, go idle, then
-        # change donors. Duplicated IDs deliberately have distinct slot scores.
-        for step, pattern in enumerate(("hot_first", "hot_first", "masked", "hot_last", "hot_first", "hot_last")):
-            if step == 1:
-                for tensor in weights:
-                    tensor[0].copy_(tensor[1])
-                with torch.cuda.stream(case.stream):
-                    for plane in context.weight_views():
-                        plane[0].copy_(plane[1])
-            sample = _sample(config, tokens, pattern)
-            if step == 5:
-                # Shift load to a former helper and mask individual slots.
+        # Contiguous int32 IDs need not be aligned for a four-ID load.
+        storage = _buffers(runtime, context, id_offset=runtime.rank % 2)
+        graphs = {}
+        for tokens in (short, tail):
+            with torch.cuda.stream(case.stream):
+                _stage(storage, _sample(config, tokens, "masked"))
+                _launch(context, storage, tokens, case.stream)
+            runtime.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            case.graphs.append(graph)
+            with torch.cuda.graph(graph, stream=case.stream):
+                _launch(context, storage, tokens, case.stream)
+            graphs[tokens] = graph
+
+        def replay(tokens, pattern, *, mask_slots=False, score_scale=1.0, partial_helper=False):
+            ref_tokens = min(tokens, 16)
+            sample = _sample(config, ref_tokens, pattern)
+            sample[2].mul_(score_scale)
+            if partial_helper:
+                # Keep one local expert active ahead of the borrowed interval.
+                # One masked slot makes the global hot count odd across both packets.
+                _, ids, scores = sample
+                ids[0, 0] = runtime.rank * config.local_experts + 1
+                if runtime.rank == 0:
+                    ids[-1, -1] = -1
+                    scores[-1, -1] = float("nan")
+            if mask_slots:
+                # Keep one route to the first expert and three to the last, spanning both packets.
                 _, ids, scores = sample
                 ids[:, 0] = 0
                 ids[:, 1::2] = -1
                 scores[ids == -1] = float("nan")
             expected = _routing_reference(config, sample, weights)
+            if tokens > ref_tokens:
+                # Repeat independent rows after the CPU all-gather, keeping the last token distinct.
+                rows = torch.arange(tokens) % (ref_tokens - 1)
+                rows[-1] = ref_tokens - 1
+                sample = tuple(tensor[rows] for tensor in sample)
+                expected = expected[rows]
             with torch.cuda.stream(case.stream):
                 _stage(storage, sample)
-                graph.replay()
+                graphs[tokens].replay()
             case.stream.synchronize()
             _check_output(runtime, storage, sample, expected)
+
+        replay(tail, "mixed")
+        replay(short, "hot_first", score_scale=-0.5)
+        # Same live rows, IDs, donor and pointers. Only the scores change between replays.
+        replay(short, "hot_first")
+
+        # Repack the same hot expert without recapturing. Only the panel path stores
+        # the first 128 rows of K128 together instead of keeping FC2 row-major.
+        def update_and_check_layout():
+            for tensor in weights:
+                tensor[0].copy_(tensor[2])
+            with torch.cuda.stream(case.stream):
+                canonical = [weight.to(runtime.device) for weight in weights]
+                context.update_weights(*canonical, stream=case.stream)
+                prefix = context.weight_views()[2][0, : 128 * 64].cpu()
+            fc2 = weights[2][0]
+            expected = fc2[:128, :64].flatten() if panels else fc2.flatten()[: 128 * 64]
+            torch.testing.assert_close(prefix, expected)
+
+        runtime.collective(update_and_check_layout)
+        replay(short, "hot_first")
+        # Refresh all four weight planes without changing the donor or the scores of its duplicated slots.
+        for tensor in weights:
+            tensor[0].copy_(tensor[1])
+        with torch.cuda.stream(case.stream):
+            for plane in context.weight_views():
+                plane[0].copy_(plane[1])
+        replay(short, "hot_first")
+        replay(short, "masked")
+        replay(tail, "hot_last")
+        replay(short, "hot_first")
+        if striped:
+            replay(short, "hot_last", partial_helper=True)
+        replay(short, "hot_last", mask_slots=True)
+        if variant == "tuned" or (variant == "panels" and capacity == 320):
+            _check_dependent_forwards(runtime, case, context, context, short)
 
 
 @_JIT_ONLY

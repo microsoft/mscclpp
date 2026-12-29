@@ -40,6 +40,19 @@ struct W4ScaleLayout {
 };
 static_assert(sizeof(W4ScaleLayout) == 20 && alignof(W4ScaleLayout) == 4);
 
+// One 8 KiB value panel per SFA atom. Fold K128 blocks into the row axis
+// within an expert, leaving the expert pitch and TMA's FP4 expansion intact.
+struct W4WeightPanels {
+  __host__ __device__ static constexpr int firstRow(const W4ScaleLayout& shape, int mBlock, int kBlock) {
+    return (mBlock * shape.kBlocks + kBlock) * 128;
+  }
+
+  static CUtensorMap makeMap(const void* data, int m, int k, int experts, bool packed) {
+    if (!packed) return hal::makeDataMap<4, true, 128>(data, m, k, experts, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+    return hal::makeDataMap<4, true, 128>(data, m * (k / 128), 128, experts, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+  }
+};
+
 // SM100f Major-K SMEM descriptor formed in 16-byte units via SCAL's 32-bit low-word helpers.
 // Offsets are non-negative, 16-byte aligned, and within 256 KB SMEM, so they cannot carry out of the low 32 bits.
 __host__ __device__ constexpr uint64_t w4SmemDescriptor16(uint32_t base, uint32_t offset16, bool scale) {
@@ -105,6 +118,7 @@ struct W4A8Mainloop {
     W4ScaleLayout layout_SFA{};
     const void* ptr_SFB = nullptr;
     W4ScaleLayout layout_SFB{};
+    bool packed = false;
   };
 
   struct alignas(128) TensorStorage {
@@ -128,6 +142,22 @@ struct W4A8Mainloop {
   static constexpr uint32_t ActivationTransactionBytes = EffectiveTileN * TileK + SfbTransactionBytes;
   static constexpr uint32_t TmaTransactionBytes = WeightTransactionBytes + ActivationTransactionBytes;
 
+  // Fold region and K block into B's otherwise broadcast expert coordinate.
+  // Loads cover consecutive rows in one plane; a dispatch store spans 16 planes.
+  template <int Rows, int Blocks = 1>
+  static CUtensorMap makePanelMap(const void* ptr, int poolRows, int k) {
+    using B = W4ActivationPanels;
+    static_assert(Blocks == 1 || (Rows == 1 && Blocks * B::K == PackedInputRecord::Bytes));
+    assert(poolRows > 0 && poolRows % W4TokenStride == 0 && k % (Blocks * B::K) == 0);
+    const size_t rows = B::paddedRows(poolRows);
+    const cuuint64_t extent[] = {B::K, B::Rows, (rows / B::Rows) * (k / B::K)};
+    constexpr cuuint64_t stride[] = {B::K, B::Rows * B::K};
+    constexpr cuuint32_t box[] = {B::K, Rows, Blocks};
+    constexpr auto swizzle = Blocks == 1 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE;
+    return hal::encodeTensorMap(ptr, CU_TENSOR_MAP_DATA_TYPE_UINT8, extent, stride, box, swizzle, rows * k, 1,
+                                CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+  }
+
   template <int... SubTileNs>
   struct SubtileActivationTmaSet {
     static constexpr int Count = int(sizeof...(SubTileNs));
@@ -135,6 +165,8 @@ struct W4A8Mainloop {
     CUtensorMap descriptors[Count];
 
     static SubtileActivationTmaSet make(const ProblemShape& shape, const Arguments& args) {
+      if (args.packed)
+        return SubtileActivationTmaSet{{makePanelMap<SubTileNs / ClusterSize>(args.ptr_B, shape.n, shape.k)...}};
       return SubtileActivationTmaSet{
           {hal::makeActivationSubtileMap<1, ClusterSize, SubTileNs>(args.ptr_B, shape.n, shape.k, shape.l)...}};
     }
@@ -186,6 +218,7 @@ struct W4A8Mainloop {
     W4ScaleLayout layout_SFA;
     W4ScaleLayout layout_SFB;
     std::conditional_t<W4Hybrid, Replica, EmptyStorage> replica;
+    std::conditional_t<W4PackedPolicy, CUtensorMap, EmptyStorage> tmaStoreB;
   };
 
   // Activation buffer slot of a pipeline step. Weights use state.index().
@@ -203,6 +236,11 @@ struct W4A8Mainloop {
 
   __host__ __device__ static constexpr int mmaRows(int validRows) { return (validRows + 15) / 16 * 16; }
 
+  // Both scale issue and consumption use the physical tile origin and the live MMA extent.
+  __host__ __device__ static constexpr bool fitsFirstSfbAtom(int tile, int validRows) {
+    return (tile * TilePitch) % 128 + mmaRows(validRows) <= 128;
+  }
+
   // Aligns the TMEM SFB base column to tile `tileBlock`'s starting row within its first 128-row scale-factor atom.
   __host__ __device__ static constexpr uint32_t sliceScaleFactorB(uint32_t scaleB, int tileBlock) {
     constexpr uint32_t ScaleAtomRows = 128u;
@@ -219,6 +257,7 @@ struct W4A8Mainloop {
     auto samePlane = [](W4ScaleLayout a, W4ScaleLayout b) {
       return a.rows == b.rows && a.kBlocks == b.kBlocks && a.rowStride == b.rowStride;
     };
+    if (args.packed && (!W4PackedPolicy || m % 128 || TileK != W4ActivationPanels::K)) return false;
     return k % 128 == 0 && samePlane(W4ScaleLayout::make(m, k, experts, false), args.layout_SFA) &&
            samePlane(W4ScaleLayout::make(n, k, experts, true), args.layout_SFB);
   }
@@ -226,8 +265,9 @@ struct W4A8Mainloop {
   static Params to_underlying_arguments(const ProblemShape& shape, const Arguments& args, void*) {
     auto [m, n, k, experts] = shape;
     Params params{};
-    params.tmaLoadA = hal::makeDataMap<4, true, 128>(args.ptr_A, m, k, experts, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-    params.tmaLoadB = hal::makeDataMap<8, false, CtaTileN>(args.ptr_B, n, k, experts);
+    params.tmaLoadA = W4WeightPanels::makeMap(args.ptr_A, m, k, experts, args.packed);
+    params.tmaLoadB = args.packed ? makePanelMap<CtaTileN>(args.ptr_B, n, k)
+                                  : hal::makeDataMap<8, false, CtaTileN>(args.ptr_B, n, k, experts);
     params.tmaLoadSFA = hal::makeW4ScaleMap<TileK, ClusterSize, true, 1>(args.ptr_SFA, m, k, experts,
                                                                          CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
     params.tmaLoadSFB = hal::makeW4ScaleMap<TileK, ClusterSize, false, NumSfbRowAtoms>(args.ptr_SFB, n, k, experts);
@@ -263,7 +303,8 @@ struct W4A8Mainloop {
     }
   }
 
-  template <int Operands = 0, ActivationDtype ActDtype = ActivationDtype::Mxfp8, bool Split = false>
+  template <int Operands = 0, ActivationDtype ActDtype = ActivationDtype::Mxfp8, bool Split = false,
+            bool Packed = false, bool ShortSfb = false>
   MSCCLPP_DEVICE_INLINE MainloopPipelineState load(MainloopPipeline pipe, MainloopPipelineState state,
                                                    TensorStorage& shared, TaskCoord coord, int kFirst, int kTiles,
                                                    int validRows, bool weightEvictNormal) const {
@@ -274,20 +315,29 @@ struct W4A8Mainloop {
     const auto* sfaDesc = &params_.tmaLoadSFA;
     if constexpr (Split) {
       if (expert == 4) {
-        // Replica maps have one plane. Broadcast B/SFB maps also bounds-check the expert coordinate.
+        // Replica maps have one plane. SFB and ordinary B also bounds-check the expert coordinate.
         expert = 0;
         aDesc = &params_.replica.data;
         sfaDesc = &params_.replica.scales;
       }
     }
     const int ctaIdx = int(ctaRank_);
-    const int weightRow = (m * ClusterSize + ctaIdx) * 128;
-    const int activationRow = hal::activationTmaRow<TilePitch, ClusterSize>(n, ctaIdx, validRows);
+    const int weightBlock = m * ClusterSize + ctaIdx;
+    using B = W4ActivationPanels;
+    static_assert(!Packed || (ActivationStages == LoadStages && TileN == TilePitch && TilePitch == W4TokenStride &&
+                              TileK == B::K && ActDtype == ActivationDtype::Mxfp8));
+    // The second CTA starts at half the live MMA extent, not half the descriptor box.
+    const int activationRow =
+        hal::activationTmaRow<TilePitch, ClusterSize>(Packed ? n % B::Tiles : n, ctaIdx, validRows);
     const auto weightHint = weightEvictNormal ? CacheHint::EvictNormal : CacheHint::EvictFirst;
     const CUtensorMap* bDesc = &params_.tmaLoadB;
     uint32_t actTxBytes = ActivationTransactionBytes;
     params_.subtileTmaB.select(validRows, bDesc, actTxBytes);
     if constexpr (ActDtype == ActivationDtype::Fp8Static) actTxBytes -= SfbTransactionBytes;
+    static_assert(!ShortSfb || (Operands == 2 && TileN == 192 && TileK == 128 && ClusterSize == 2));
+    // Omitting CTA 1's multicast removes one 512-byte delivery per CTA, not a producer arrival.
+    const bool oneSfb = ShortSfb && fitsFirstSfbAtom(n, validRows);
+    if (oneSfb) actTxBytes -= SfbTransactionBytes / NumSfbRowAtoms;
     const uint32_t txBytes =
         Operands == 1 ? WeightTransactionBytes : (Operands == 2 ? actTxBytes : WeightTransactionBytes + actTxBytes);
 
@@ -311,8 +361,12 @@ struct W4A8Mainloop {
         if constexpr (Operands != 2) {
 #pragma unroll
           for (int box = 0; box < TileK / 128; ++box) {
-            hal::issueTma<ClusterSize>(aDesc, barrier, shared.smem_A,
-                                       hal::dataTmaTile<TileK, 128>(stage, box, weightRow, kFirst, expert), weightHint);
+            auto tile = hal::dataTmaTile<TileK, 128>(stage, box, weightBlock * 128, kFirst, expert);
+            if constexpr (Packed) {
+              tile.c0 = 0;
+              tile.c1 = W4WeightPanels::firstRow(params_.layout_SFA, weightBlock, kFirst);
+            }
+            hal::issueTma<ClusterSize>(aDesc, barrier, shared.smem_A, tile, weightHint);
           }
           hal::issueTma<ClusterSize>(sfaDesc, barrier, shared.smem_SFA,
                                      hal::w4ScaleTmaTile<TileK, ClusterSize, true>(stage, ctaIdx, m, kFirst, expert),
@@ -321,15 +375,20 @@ struct W4A8Mainloop {
         if constexpr (Operands != 1) {
 #pragma unroll
           for (int box = 0; box < TileK / 128; ++box) {
-            hal::issueTma<ClusterSize>(bDesc, barrier, shared.smem_B,
-                                       hal::dataTmaTile<TileK, CtaTileN>(actStage, box, activationRow, kFirst, expert),
-                                       CacheHint::EvictLast);
+            auto tile = hal::dataTmaTile<TileK, CtaTileN>(actStage, box, activationRow, kFirst, expert);
+            if constexpr (Packed) {
+              tile.c0 = 0;
+              tile.c2 = B::plane(n, params_.layout_SFB.kBlocks, kFirst);
+            }
+            hal::issueTma<ClusterSize>(bDesc, barrier, shared.smem_B, tile, CacheHint::EvictLast);
           }
           if constexpr (ActDtype == ActivationDtype::Mxfp8) {
-            hal::issueTma<ClusterSize, ClusterSize == 2>(
-                &params_.tmaLoadSFB, barrier, shared.smem_SFB,
-                hal::w4ScaleTmaTile<TileK, ClusterSize, false, TilePitch>(actStage, ctaIdx, n, kFirst, expert),
-                CacheHint::EvictLast, uint16_t((1u << ClusterSize) - 1u));
+            if (!oneSfb || ctaIdx == 0) {
+              hal::issueTma<ClusterSize, ClusterSize == 2>(
+                  &params_.tmaLoadSFB, barrier, shared.smem_SFB,
+                  hal::w4ScaleTmaTile<TileK, ClusterSize, false, TilePitch>(actStage, ctaIdx, n, kFirst, expert),
+                  CacheHint::EvictLast, uint16_t((1u << ClusterSize) - 1u));
+            }
           }
         }
       }

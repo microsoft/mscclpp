@@ -47,7 +47,9 @@ class MegaMoeContext {
   ///
   /// Each buffer is laid out as `[localExperts, bytesPerExpert]` in uint8 with contiguous,
   /// self-contained expert slices for in-place peer-to-peer expert migration without repacking
-  /// or recapturing CUDA Graphs. Buffers remain owned by this context.
+  /// or recapturing CUDA Graphs. Move all four slices together between ranks using the same
+  /// configuration and kernel policy; equal sizes do not guarantee the same packed layout.
+  /// Buffers remain owned by this context.
   Weights weights() const;
   /// Return the byte sizes of the four internal packed weight buffers `[fc1, fc1Scale, fc2, fc2Scale]`.
   std::array<size_t, 4> weightBytes() const;

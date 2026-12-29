@@ -99,11 +99,12 @@ Splitting requires all of the following:
 - `hidden=4096`, `intermediate=6656`, MXFP4 weights and MXFP8 activations.
   Leave `activation_scale` unset and `compute_only` and `combine_route_weights` false.
 - A per-rank **capacity** (`max_tokens`) of 80, 160, 320, 640 or 1280.
-  The actual number of input rows can vary by rank and call.
+  Capacity 40 also qualifies with the [striped policy](#opt-in-to-packed-routing-on-one-fabric)
+  and default numerical settings. The actual input row count can vary by rank and call.
 
 An eligible hybrid context reserves about **83 MiB per rank** for expert copies
-plus extra token workspace, even if no work moves. Other valid W4A8 workloads,
-including capacity 40, run without splitting or that reservation.
+plus extra token workspace, even if no work moves. Other valid W4A8 workloads
+run without splitting or that reservation.
 W8A16 rejects hybrid policies.
 
 On each rank, select the local GPU and use its weights for four experts.
@@ -174,6 +175,45 @@ A match alone does not enable splitting: `hybrid` defaults to false.
 
 Omit `profile_path` to use the packaged profile. For offline lookup, pass
 `device_name` explicitly instead of querying CUDA.
+
+### Opt in to packed routing on one fabric
+
+Pass [`examples/megamoe/gb200_ep32_hybrid.json`](../../../examples/megamoe/gb200_ep32_hybrid.json)
+as `profile_path` on every rank. This GB200 example is separate from the
+packaged profile. Use the [hybrid workload](#split-busy-experts-on-one-fabric)
+with MXFP8 activations, a negative `gate_up_clamp` and scores applied before
+combine. Choose by **capacity**, not the live row count:
+
+| `max_tokens` | `tile_n` | `balanced_token_alignment` | `dispatch_chunk` | `dispatch_stages` | Routing and splitting |
+| --- | --- | --- | --- | --- | --- |
+| 40 | 192 | 32 | 4096 | 1 | Striped IDs, 32-row chunks with a partial tail |
+| 80 | 192 | 32 | 4096 | 1 | Striped IDs, whole tiles |
+| 160, 640 | 192 | 32 | 2048 | 2 | Panelized weights, whole tiles |
+| 320, 1280 | 256 | 16 | 2048 | 1 | Panelized weights, whole tiles |
+
+In addition to the hybrid constraints, use `load_stages=6`, `activation_stages=0`
+or `6` (equal rings), `spread_cluster_scheduling=True`, `transfer_registers=128`,
+`epilogue_registers=224` and both weight-cache flags off.
+
+At capacity 320, the example uses the same N256 policy as capacity 1280:
+up to 240 live rows per tile and one dispatch stage. The two-stage N192
+policy shown for 640 also supports panelized weights at 320. Both panel
+policies support either or both numerical flags. A shallower activation
+ring uses ordinary weight storage and can still split eligible experts.
+
+At 40 and 80, the 4096-byte policy keeps ordinary weight storage. Helpers
+locate their own rows from the packed IDs. This requires `swiglu_bf16_round`
+and `mxfp8_quant_fast_math` both false. With either flag enabled or a shallower
+activation ring, this policy uses ordinary routing: no replica at 40 and
+ordinary splitting at 80. The 2048-byte N192 policy still uses panelized
+weights at both 40 and 80, with no replica at 40 and splitting at 80.
+
+Pass canonical weights to construction and `update_weights` as usual.
+`weight_views()` exposes contiguous, self-contained expert slices, not a
+portable weight format. Copy all four slices together between ranks using
+the same workload configuration and kernel policy. Equal buffer sizes do
+not imply compatible byte order; repack from canonical weights when changing
+policies.
 
 ## Kernel policy and JIT
 

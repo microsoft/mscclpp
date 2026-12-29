@@ -50,9 +50,13 @@ class W4A8KernelConfig:
     ``dynamic_scheduling`` lets each cluster claim routed GEMM tasks from a device-local counter.
     ``hybrid=True`` enables hot-expert splitting and local hot-first ordering for
     routed EP32 MXFP4/MXFP8 H4096/I6656, four experts/rank, top-8, route scores
-    applied before combine and capacities 80/160/320/640/1280. Other workloads
-    use the ordinary kernel. Requires static balanced ragged two-CTA N192/256
-    K128 with two loaders, slot combine and four spare output-offload warps.
+    applied before combine and capacities 80/160/320/640/1280. The GB200
+    example policies use packed IDs with equal weight and activation ring
+    depths and a negative clamp. At 40 and 80 the 4096-byte example uses
+    striped routing with the ordinary weight layout when both numerical
+    flags are off. Only this case reserves a replica at 40. Hybrid requires
+    static balanced ragged two-CTA N192/256 K128 with two loaders, slot
+    combine and four spare output-offload warps.
     ``bulk_reduce_combine`` combines FC2 outputs in-place via BF16 TMA bulk-reduce
     stores using a 2-slot ring buffer instead of a separate FP32 combine pass
     (applies to W4A8 MXFP8 when ``not compute_only``, ``not combine_route_weights``,

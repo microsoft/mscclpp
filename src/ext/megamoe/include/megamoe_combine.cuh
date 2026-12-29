@@ -311,6 +311,65 @@ __device__ void joinAndCombineOutputs(const KernelParams& params, int nTokens, _
   traceKernel(KernelTracePhase::Combine, false);
 }
 
+// Single-fabric dense EP32: FC2 has already applied each score and rounded the partial to BF16.
+// One warp owns 256 adjacent features, with no partial vectors or cross-warp reduction.
+template <int Threads, bool TriggerNext>
+__global__ __launch_bounds__(Threads,
+                             1024 / Threads) void combineStandalonePackedKernel(const uint4* __restrict__ partial,
+                                                                                const int32_t* __restrict__ routeIds,
+                                                                                __bfloat16* __restrict__ output,
+                                                                                int tokens) {
+  using Layout = PackedPartialLayout;
+  constexpr unsigned Slots = Layout::Slots;
+  constexpr unsigned Elements = mscclpp::bf16x8::Size;
+  constexpr unsigned Vectors = Layout::Hidden / Elements;
+  // Striped IDs use ordinary contiguous [token][slot][feature] partials.
+  constexpr unsigned SlotStride = W4StripePolicy ? Vectors : Layout::Stripe / Elements;
+  constexpr unsigned TokenTasks = Vectors / WARP_SIZE;
+  const unsigned warps = (W4StripePolicy ? blockDim.x : Threads) / WARP_SIZE;
+  static_assert(TokenTasks == 16 && Threads % WARP_SIZE == 0);
+  const unsigned lane = threadIdx.x % WARP_SIZE;
+  const unsigned tasks = tokens * TokenTasks;
+  const unsigned stride = gridDim.x * warps;
+  unsigned task = W4StripePolicy ? (threadIdx.x / WARP_SIZE) * gridDim.x + blockIdx.x
+                                 : blockIdx.x * warps + threadIdx.x / WARP_SIZE;
+  // Repeat the eight IDs across the warp (one coalesced sector). Only IDs can be read before the peer join.
+  auto loadId = [&](unsigned t) { return t < tasks ? routeIds[(t / TokenTasks) * Slots + lane % Slots] : -1; };
+  int id = loadId(task);
+  hal::waitProgrammaticLaunchDependency();
+  if constexpr (TriggerNext) {
+    if (threadIdx.x == 0) hal::triggerProgrammaticLaunchCompletion();
+  }
+  const bool aligned = (reinterpret_cast<uintptr_t>(output) & 15) == 0;
+  for (; task < tasks; task += stride) {
+    const unsigned token = task / TokenTasks;
+    const unsigned first = (task % TokenTasks) * WARP_SIZE + lane;
+    const uint4* source = partial + (W4StripePolicy ? token * Slots * Vectors + first
+                                                    : Layout::offset(token, 0, first * Elements) / Elements);
+    // Use the same range as packed routing; a rejected ID has no current partial.
+    const uint32_t mask = __ballot_sync(0xffffffffu, unsigned(id) < 128);
+    id = loadId(task + stride);  // Defer the next ballot until after this stripe's reduction.
+
+    mscclpp::bf16x8 raw[Slots];
+    if (mask == 0xffffffffu) {
+#pragma unroll
+      for (int slot = 0; slot < Slots; ++slot) raw[slot].storage = __ldcg(source + slot * SlotStride);
+    } else {
+#pragma unroll
+      for (int slot = 0; slot < Slots; ++slot) {
+        raw[slot].storage = (mask & (1u << slot)) ? __ldcg(source + slot * SlotStride) : make_uint4(0, 0, 0, 0);
+      }
+    }
+    mscclpp::f32x8 sum;
+    hal::zeroFloat8(sum);
+#pragma unroll
+    for (int slot = 0; slot < Slots; ++slot) {
+      hal::accumulateWeightedFloat8<false>(sum, mscclpp::to<mscclpp::f32x8>(raw[slot]), 1.0f);
+    }
+    storeCombined(output + (token * Vectors + first) * Elements, sum, aligned);
+  }
+}
+
 template <int Threads, bool CombineRouteWeights, bool TriggerNext = false>
 __global__ __launch_bounds__(Threads, 1024 / Threads) void combineStandaloneKernel(
     const uint4* __restrict__ partial, const int32_t* __restrict__ routeIds, const float* __restrict__ routeWeights,
