@@ -25,6 +25,51 @@ def _config(**overrides):
     return MegaMoEConfig(**fields)
 
 
+def test_effective_kernel_config_routing():
+    from unittest.mock import Mock
+
+    from mscclpp.megamoe import MegaMoE
+    from mscclpp.megamoe.jit import CompiledKernel, load_cached_kernel
+
+    moe = MegaMoE.__new__(MegaMoE)
+    moe.config = _config()
+    moe._kernel = load_cached_kernel("builtin")
+    moe._native = Mock(kernel_routing=(False, "ordinary"), kernel_epilogue_registers=224)
+    builtin = moe.effective_kernel_config
+    assert builtin["hybrid"] is False and builtin["split_eligible"] is False
+    assert builtin["routing_mode"] == "ordinary"
+
+    policy = W4A8KernelConfig(
+        hybrid=True, tile_n=192, load_stages=6, balanced_token_tiles=True, offload_output_store=True
+    )
+    moe._kernel = CompiledKernel(policy, "/cached/kernel.so", "a" * 64, cache_hit=True)
+    # Hold the request fixed: the adapter must report the native result, not predict it.
+    for eligible, mode, registers in (
+        (False, "ordinary", 224),
+        (True, "ordinary", 224),
+        (True, "striped", 192),
+        (False, "panelized", 224),
+    ):
+        moe._native.kernel_routing = eligible, mode
+        moe._native.kernel_epilogue_registers = registers
+        effective = moe.effective_kernel_config
+        assert effective["hybrid"] is True and effective["split_eligible"] is eligible
+        assert effective["routing_mode"] == mode
+        assert effective["epilogue_registers"] == registers and moe.kernel_config.epilogue_registers == 224
+
+    moe._native.kernel_routing = None
+    with pytest.raises(RuntimeError, match="recompile"):
+        _ = moe.effective_kernel_config
+    moe._kernel = CompiledKernel(W4A8KernelConfig(load_stages=7), "/legacy/kernel.so", "b" * 64, cache_hit=True)
+    legacy = moe.effective_kernel_config
+    assert legacy["hybrid"] is False and legacy["split_eligible"] is False and legacy["routing_mode"] == "ordinary"
+
+    moe.config = _config(weight_dtype="mxfp8")
+    moe._kernel = load_cached_kernel("builtin", weight_dtype="mxfp8")
+    w4_only = {"activation_stages", "hybrid", "split_eligible", "routing_mode"}
+    assert set(moe.effective_kernel_config) == (set(builtin) - w4_only) | {"transform_stages"}
+
+
 def test_config_dimensions_and_policy():
     config = _config(sm_margin=32)
     assert config.local_experts == 16
@@ -1150,6 +1195,15 @@ def test_native_w8a16_swiglu_bf16_round(tmp_path):
     stream.synchronize()
     assert torch.equal(out_jit.view(torch.uint16), out_builtin.view(torch.uint16))
     del graph, ctx_jit, ctx_builtin
+
+
+def test_perfetto_scheduler_warp():
+    from mscclpp.megamoe.trace import warp_role_name
+
+    assert warp_role_name(7) == "Scheduler / reserved"
+    assert warp_role_name(7, kernel_kind="w8") == "Scheduler / reserved"
+    assert warp_role_name(7, epilogue_warps=8) == "Epilogue 7"
+    assert warp_role_name(11, epilogue_warps=8) == "Scheduler / reserved"
 
 
 def test_perfetto_trace_export_and_phase_enum_parity(tmp_path):

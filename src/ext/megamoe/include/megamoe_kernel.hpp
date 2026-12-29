@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "megamoe_jit.hpp"
 #include "megamoe_specialization.hpp"
 
 namespace mscclpp::megamoe {
@@ -101,6 +102,14 @@ constexpr bool usePackedRoutes(const Config& c) {
   if constexpr (W4TileN == 256) return c.maxTokens == 320 || c.maxTokens == PackedRouteMaxTokens;
   // The 2 KiB policy at capacity 40 still uses packed I/O without a replica.
   return c.maxTokens == 40 || (useSplitExpert(c) && c.maxTokens < PackedRouteMaxTokens);
+}
+
+constexpr int W4StripedEpilogueRegisters = 192;
+
+constexpr uint32_t w4RoutingFlags(const Config& c) {
+  return (useSplitExpert(c) ? MSCCLPP_MEGAMOE_JIT_ROUTING_SPLIT : 0u) |
+         (useStripedRoutes(c) ? MSCCLPP_MEGAMOE_JIT_ROUTING_STRIPED : 0u) |
+         (usePackedRoutes(c) ? MSCCLPP_MEGAMOE_JIT_ROUTING_PANELIZED : 0u);
 }
 
 struct SymmetricLayout {

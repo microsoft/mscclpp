@@ -535,7 +535,7 @@ struct KernelParameters {
   static constexpr bool StripedRoutes = Packed && W4StripePolicy;
   // For the smallest capacity, skip the second activation-scale atom when the MMA extent fits.
   static constexpr bool ShortSfb = StripedRoutes && !Waves;
-  static constexpr int EpilogueRegisters = StripedRoutes ? 192 : Types::EpilogueRegisters;
+  static constexpr int EpilogueRegisters = StripedRoutes ? W4StripedEpilogueRegisters : Types::EpilogueRegisters;
   static constexpr bool SplitExpert = Split;
   static constexpr bool WaveSplit = Waves;
   template <class T>

@@ -5,6 +5,8 @@
 
 #ifdef MSCCLPP_BUILD_EXT_MEGAMOE
 #include <dlpack/dlpack.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 
@@ -67,7 +69,7 @@ nb::tuple weightDlpacks(std::shared_ptr<MegaMoeContext> context) {
   return nb::make_tuple(makeDlpack2d(context, data[0], localExperts, int64_t(bytes[0] / localExperts), u8),
                         makeDlpack2d(context, data[1], localExperts, int64_t(bytes[1] / localExperts), u8),
                         makeDlpack2d(context, data[2], localExperts, int64_t(bytes[2] / localExperts), u8),
-                        makeDlpack2d(std::move(context), data[3], localExperts, int64_t(bytes[3] / localExperts), u8));
+                        makeDlpack2d(context, data[3], localExperts, int64_t(bytes[3] / localExperts), u8));
 }
 }  // namespace
 #endif
@@ -135,6 +137,7 @@ void register_megamoe(nb::module_& m) {
       .def_prop_ro("kernel_epilogue_tokens", &MegaMoeContext::kernelEpilogueTokens)
       .def_prop_ro("kernel_epilogue_warps", &MegaMoeContext::kernelEpilogueWarps)
       .def_prop_ro("kernel_epilogue_registers", &MegaMoeContext::kernelEpilogueRegisters)
+      .def_prop_ro("kernel_routing", &MegaMoeContext::kernelRouting)
       .def_prop_ro("kernel_dispatch_chunk", &MegaMoeContext::kernelDispatchChunk)
       .def_prop_ro("kernel_dispatch_warps", &MegaMoeContext::kernelDispatchWarps)
       .def_prop_ro("kernel_dispatch_stages", &MegaMoeContext::kernelDispatchStages)
