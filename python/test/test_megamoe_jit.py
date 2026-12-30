@@ -54,6 +54,8 @@ from mscclpp.megamoe import jit
         {"spread_cluster_scheduling": 1},
         {"dynamic_scheduling": 1},
         {"bulk_reduce_combine": 1},
+        {"hybrid": 1},
+        {"hybrid": True},
         {"cluster_size": 0},
         {"cluster_size": 3},
         {"cluster_size": True},
@@ -62,6 +64,22 @@ from mscclpp.megamoe import jit
 def test_w4a8_kernel_config_rejects_invalid(fields):
     with pytest.raises(ValueError):
         jit.W4A8KernelConfig(**fields)
+
+
+@pytest.mark.parametrize("tile_n,stages", [(192, 6), (256, 5)])
+def test_hybrid_requires_live_replica_producers(tile_n, stages):
+    fields = dict(tile_n=tile_n, load_stages=stages, balanced_token_tiles=True, hybrid=True)
+    for invalid in (
+        dict(),
+        dict(offload_output_store=True, dynamic_scheduling=True),
+        dict(offload_output_store=True, bulk_reduce_combine=True),
+        dict(epilogue_warps=8, transfer_registers=96, epilogue_registers=168),
+    ):
+        with pytest.raises(ValueError, match="hybrid"):
+            jit.W4A8KernelConfig(**fields, **invalid)
+    policy = jit.W4A8KernelConfig(**fields, offload_output_store=True)
+    assert "-DMSCCLPP_MEGAMOE_W4_HYBRID=1" in jit._compile_definitions(policy)
+    assert jit.W4A8KernelConfig().hybrid is False
 
 
 def test_default_and_tuned_policies_validate():
@@ -188,6 +206,7 @@ def test_compile_is_cached_and_uses_every_policy_flag(compiler_fixture):
         "-DMSCCLPP_MEGAMOE_W4_SPREAD_CLUSTER_SCHEDULING=0",
         "-DMSCCLPP_MEGAMOE_W4_DYNAMIC_SCHEDULING=0",
         "-DMSCCLPP_MEGAMOE_W4_BULK_REDUCE_COMBINE=0",
+        "-DMSCCLPP_MEGAMOE_W4_HYBRID=0",
         "-DMSCCLPP_MEGAMOE_W4_CLUSTER_SIZE=2",
     }
     for command in commands[:-1]:

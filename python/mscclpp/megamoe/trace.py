@@ -35,6 +35,7 @@ TRACE_PHASES = (
     "TransformFc2",
     "Activation",
     "Fc1Store",
+    "HelperRows",
 )
 
 TRACE_CTAS = 2
@@ -89,6 +90,8 @@ class TraceRecorder:
 
 
 def warp_role_name(warp_idx, *, kernel_kind="w4", epilogue_warps=4, load_warps=2, dispatch_warps=4, num_warps=16):
+    if warp_idx == (7 if kernel_kind == "w8" else epilogue_warps + 3):
+        return "Scheduler / reserved"
     if kernel_kind == "w8":
         if warp_idx < 4:
             return f"Epilogue {warp_idx}"

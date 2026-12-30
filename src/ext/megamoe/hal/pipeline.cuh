@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstdint>
 #include <mscclpp/device.hpp>
+#include <scal/cuda/sm100/sync.hpp>
 
 #include "hal/tcgen05.cuh"
 
@@ -103,7 +104,7 @@ MSCCLPP_DEVICE_INLINE void stageArriveCta(const uint64_t* bar) {
 
 MSCCLPP_DEVICE_INLINE void stageArriveLeader(const uint64_t* bar) {
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-  scal::cuda::sm100::mbar_arrive_relaxed_cluster_leader_cta2(addr);
+  scal::cuda::sm100::mbar_arrive_relaxed_cluster(addr, 0);
 }
 
 template <int ClusterSize>
@@ -147,7 +148,7 @@ MSCCLPP_DEVICE_INLINE void stageWaitCluster(const uint64_t* bar, uint32_t phase)
   } else {
     static_assert(ClusterSize == 2);
     const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-    scal::cuda::sm100::mbar_wait_parity_acquire_cluster(addr, phase);
+    scal::cuda::sm100::mbar_wait_parity_cluster(addr, phase);
   }
 }
 

@@ -65,6 +65,31 @@ struct Control {
   uint32_t residentGridSyncState;
   int slotDirtyTokens[BulkReduceRingDepth];
   uint32_t nextTask;
+  int donateExpert;
+  static constexpr int MaxHelpers = 6;
+  unsigned helperStart[MaxHelpers];  // suffix row << 5 | rank; unused entries are zero
+  int copyWarpsDone[2];              // One reporting warp per CTA for stripes, all copy warps otherwise.
+  unsigned helperMask;
+  unsigned fullMask;
+  uint64_t shadowEpoch;
+};
+
+// The peer replica and donor's private shadow have identical packed layouts,
+// including the scale bytes consumed directly by W4ScaleLayout.
+struct alignas(128) SplitWeights {
+  static constexpr int Plane = 4096 * 6656;
+  uint8_t fc1[Plane];
+  uint8_t fc1Scale[Plane / 16];
+  uint8_t fc2[Plane / 2];
+  uint8_t fc2Scale[Plane / 32];
+};
+
+struct alignas(256) SplitInbox {
+  static constexpr int MaxRows = 8192;
+  uint32_t loads[32];
+  uint64_t ready[2];
+  alignas(128) uint32_t routes[MaxRows];
+  SplitWeights weights;
 };
 
 // Routing exchanges a rank's routes in chunks of one route per kernel thread; even an empty batch has one chunk.
@@ -216,6 +241,75 @@ struct TaskQueueStorage {
   uint4 descriptors[Stages];
 };
 
+// Packed EP32 sends two aligned records per token. Only the first carries scores,
+// in source slot order. Include the padding in both the load and its barrier.
+struct alignas(128) PackedInputRecord {
+  static constexpr int Hidden = 4096;
+  static constexpr int Bytes = 2048;
+  static constexpr int Groups = Bytes / 32;
+  uint8_t data[Bytes];
+  uint8_t scales[Groups];
+  float scores[8];
+};
+static_assert(sizeof(PackedInputRecord) == 2176 && offsetof(PackedInputRecord, scores) % 16 == 0);
+
+struct PackedInputRow {
+  static constexpr int Chunks = PackedInputRecord::Hidden / PackedInputRecord::Bytes;
+  PackedInputRecord chunks[Chunks];
+};
+
+// Packed EP32 peer returns: [token][feature stripe][route slot][feature in stripe].
+// The two FC2 CTAs still send contiguous 128-feature halves, without padding the symmetric buffer.
+struct PackedPartialLayout {
+  static constexpr unsigned Hidden = PackedInputRecord::Hidden;
+  static constexpr unsigned Slots = 8;
+  static constexpr unsigned Stripe = 256;
+  static_assert(Hidden % Stripe == 0 && Stripe % 128 == 0);
+
+  __host__ __device__ static constexpr unsigned offset(unsigned token, unsigned slot, unsigned feature) {
+    return ((token * (Hidden / Stripe) + feature / Stripe) * Slots + slot) * Stripe + feature % Stripe;
+  }
+};
+
+// Encode the BF16 stripe-zero base once at routing, with the EP32 rank
+// in its free low bits. This same word goes through the shared cache,
+// helper inbox (plus one for the sentinel), private pool and FC2 queue.
+struct PackedRouteWord {
+  using Layout = PackedPartialLayout;
+  uint32_t bits;
+  static_assert(Layout::Stripe % WARP_SIZE == 0 && Layout::Slots == 8);
+  static_assert(PackedRouteMaxTokens <= UINT32_MAX / (Layout::Hidden * Layout::Slots));
+
+  __host__ __device__ static constexpr PackedRouteWord make(unsigned rank, unsigned route) {
+    return {Layout::offset(route / Layout::Slots, route % Layout::Slots, 0) + rank};
+  }
+  __host__ __device__ constexpr int rank() const { return bits % WARP_SIZE; }
+  __host__ __device__ constexpr int token() const { return bits / (Layout::Hidden * Layout::Slots); }
+  __host__ __device__ constexpr int slot() const { return bits / Layout::Stripe % Layout::Slots; }
+  __host__ __device__ constexpr unsigned offset(unsigned feature) const {
+    return (bits & ~(WARP_SIZE - 1u)) + Layout::offset(0, 0, feature);
+  }
+};
+
+struct alignas(8) PackedRoute {
+  PackedRouteWord source;
+  float weight;
+};
+
+// Private activation values: [region][K128 block][tile in region][token][128 bytes].
+// K32 scales and route indices retain the physical row pitch (256, not 240, at N256).
+struct W4ActivationPanels {
+  static constexpr int K = 128;
+  static constexpr int Tiles = 8;
+  static constexpr int Rows = Tiles * W4TokenStride;
+
+  static constexpr size_t paddedRows(size_t rows) { return (rows + Rows - 1) / Rows * Rows; }
+  __host__ __device__ static constexpr int row(int tile, int physicalRow) { return physicalRow - tile / Tiles * Rows; }
+  __host__ __device__ static constexpr int plane(int tile, int kBlocks, int block) {
+    return tile / Tiles * kBlocks + block;
+  }
+};
+
 struct Workspace {
   Control* control;
   int* routingCountsPerExpert;
@@ -225,12 +319,16 @@ struct Workspace {
   int* hiddenReadyFlags;
   int* inputChunkReadyFlags;
   Route* routes;
+  // Packed EP32 replaces routes with two planes indexed by the same physical row.
+  PackedRouteWord* routeWords;
+  float* routeScores;
   TokenTile* tokenTiles;
   uint8_t* inputActivations;
   uint8_t* inputScales;
   uint8_t* hiddenActivations;
   uint8_t* hiddenScales;
   int numPoolRows;
+  SplitWeights* shadow;
 };
 
 template <class Tiles>
@@ -283,6 +381,14 @@ struct DispatchStorage {
   TaskQueueStorage taskQueue;
 };
 
+template <class Types>
+struct PackedDispatchStorage {
+  static_assert(Types::DispatchChunk == PackedInputRecord::Bytes && Types::DispatchWarps == 4);
+  static constexpr int NumStages = Types::DispatchStages;
+  PackedInputRecord records[Types::DispatchWarps][NumStages];
+  BulkBarrier barriers[Types::DispatchWarps][NumStages];
+};
+
 struct EmptyStorage {};
 
 // FC2 BF16 rows are padded by 16 bytes so transposing stmatrix row writes are bank-conflict free.
@@ -295,6 +401,25 @@ struct alignas(128) EpilogueStorage {
     float scratch[64 * Tokens];
     __bfloat16 packed[Tokens * PackedRowStride];
     uint8_t packedFp8[Tokens * PackedFp8RowStride];
+  };
+};
+
+// Transpose up to 64 FC1 rows or queue two independent 32-row FC2 chunks.
+// Only the BF16 data leaves the CTA. The destination occupies the first word of the skew.
+constexpr int Fc1ScratchStride = PackedRowStride / 2;
+struct alignas(16) PackedOutputRow {
+  __bfloat16 data[128];
+  PackedRouteWord destination;
+};
+static_assert(sizeof(PackedOutputRow) == PackedRowStride * sizeof(__bfloat16));
+static_assert(sizeof(PackedOutputRow) == Fc1ScratchStride * sizeof(float));
+
+struct alignas(128) PackedEpilogueStorage {
+  static constexpr int Slots = 2;
+  static constexpr int Tokens = 32;
+  union {
+    float scratch[Slots * Tokens * Fc1ScratchStride];
+    PackedOutputRow packed[Slots * Tokens];
   };
 };
 
@@ -341,11 +466,21 @@ struct alignas(8) OutputOffloadTask {
 
 static_assert(sizeof(OutputOffloadTask) == sizeof(uint64_t));
 
-template <WeightDtype WeightType, class Types>
+// Immutable cluster-strided tasks. Each CTA publishes its own descriptors in batches,
+// independently of the subsequent activation waits. One input chunk per task.
+struct StripeTaskTable {
+  static constexpr int Capacity = 64;
+  static_assert(Capacity % WARP_SIZE == 0);
+  uint4 descriptors[Capacity];
+  uint64_t decoded[Capacity / WARP_SIZE];
+  uint64_t ready[Capacity];
+};
+
+template <WeightDtype WeightType, class Types, bool Packed = false>
 struct KernelSharedStorage;
 
-template <class Types>
-struct alignas(1024) KernelSharedStorage<WeightDtype::Mxfp4, Types> {
+template <class Types, bool Packed>
+struct alignas(1024) KernelSharedStorage<WeightDtype::Mxfp4, Types, Packed> {
   // Routing finishes before GEMM uses these buffers; pipeline state and dispatch flags remain separate.
   union {
     typename Types::Mainloop::TensorStorage tensors;
@@ -355,9 +490,13 @@ struct alignas(1024) KernelSharedStorage<WeightDtype::Mxfp4, Types> {
   typename Types::Accumulate::SharedStorage accumulated;
   uint32_t tmem;
   hal::ClusterBarrier tmemReady;
-  EpilogueStorage<Types::EpilogueTokens> epilogue;
-  DispatchStorage<Types> dispatch;
-  OutputOffloadTask outputOffloadTask;
+  std::conditional_t<Packed, PackedEpilogueStorage, EpilogueStorage<Types::EpilogueTokens>> epilogue;
+  std::conditional_t<Packed && W4PackedPolicy, PackedDispatchStorage<Types>, DispatchStorage<Types>> dispatch;
+  // Striped stores decode the same task stream as the epilogue, with no task-word handoff.
+  union {
+    std::conditional_t<Packed, OutputOffloadTask[PackedEpilogueStorage::Slots], OutputOffloadTask> outputOffloadTask;
+    std::conditional_t<Packed && W4StripePolicy, StripeTaskTable, EmptyStorage> stripeTasks;
+  };
 };
 
 template <class Types>
@@ -376,19 +515,43 @@ struct alignas(1024) KernelSharedStorage<WeightDtype::Mxfp8, Types> {
   std::conditional_t<Types::LocalExpert, EmptyStorage, DispatchStorage<Types>> dispatch;
 };
 
-template <class Types, bool Borrowed = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8>
+// Device view only. The collective gate fixes these values before launch, including
+// the numerical modes. The number of live input rows remains a per-rank argument.
+template <int Capacity>
+struct StripeConfig {
+  int rank;
+  static constexpr int maxTokens = Capacity, hidden = 4096, intermediate = 6656;
+  static constexpr int worldSize = 32, numExperts = 128, topK = 8;
+  static constexpr bool computeOnly = false, combineRouteWeights = false;
+  static constexpr bool swigluBf16Round = false, mxfp8QuantFastMath = false;
+  static constexpr float gateUpClamp = -1.f, activationScale = 1.f;
+};
+
+template <class Types, bool Borrowed = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8, bool Split = false,
+          bool Waves = false, bool Packed = false>
 struct KernelParameters {
+  // Packed selects a dense ID exchange. Its JIT policy selects one of two disjoint layouts.
+  static constexpr bool PackedRoutes = Packed && W4PackedPolicy;
+  static constexpr bool StripedRoutes = Packed && W4StripePolicy;
+  // For the smallest capacity, skip the second activation-scale atom when the MMA extent fits.
+  static constexpr bool ShortSfb = StripedRoutes && !Waves;
+  static constexpr int EpilogueRegisters = StripedRoutes ? W4StripedEpilogueRegisters : Types::EpilogueRegisters;
+  static constexpr bool SplitExpert = Split;
+  static constexpr bool WaveSplit = Waves;
   template <class T>
   using Resource = std::conditional_t<Borrowed, const T&, T>;
   using Collective = Types;
   using Tiles = typename Types::Tiles;
   static constexpr WeightDtype WeightType = Types::WeightMxfp4 ? WeightDtype::Mxfp4 : WeightDtype::Mxfp8;
-  using SharedStorage = KernelSharedStorage<WeightType, Types>;
+  using SharedStorage = KernelSharedStorage<WeightType, Types, Packed>;
   static constexpr int ThreadCount = Types::NumWarps * WARP_SIZE;
   static constexpr bool WeightMxfp4 = Types::WeightMxfp4;
   static constexpr bool LocalExpert = Types::LocalExpert;
   static constexpr ActivationDtype Activation = ActDtype;
-  Config config;
+  // Virtual expert 4 participates in dispatch and both task streams, never in route ownership.
+  MSCCLPP_DEVICE_INLINE int executionExperts() const { return Split ? 5 : config.numExperts / config.worldSize; }
+
+  std::conditional_t<StripedRoutes, StripeConfig<Waves ? 80 : 40>, Config> config;
   Resource<SymmetricLayout> symmetric;
   Resource<Workspace> workspace;
   void* local;
@@ -420,12 +583,23 @@ MSCCLPP_DEVICE_INLINE void signalKernelEntry(uint32_t* kernelEntrySignal) {
   }
 }
 
-template <int Hidden, int Intermediate, ActivationDtype ActDtype = ActivationDtype::Bf16, class KernelParams>
+template <int Hidden, int Intermediate, ActivationDtype ActDtype = ActivationDtype::Bf16, bool Split = false,
+          bool Waves = false, bool Packed = false, class KernelParams>
 MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
-  Config configuration = parameters.config;
-  configuration.hidden = Hidden;
-  configuration.intermediate = Intermediate;
-  using View = KernelParameters<typename KernelParams::Collective, true, ActDtype>;
+  using View = KernelParameters<typename KernelParams::Collective, true, ActDtype, Split, Waves, Packed>;
+  const auto configuration = [&] {
+    if constexpr (View::StripedRoutes) {
+      using Policy = decltype(View::config);
+      static_assert(Split && KernelParams::WeightMxfp4 && ActDtype == ActivationDtype::Mxfp8 &&
+                    Hidden == Policy::hidden && Intermediate == Policy::intermediate);
+      return Policy{parameters.config.rank};
+    } else {
+      Config config = parameters.config;
+      config.hidden = Hidden;
+      config.intermediate = Intermediate;
+      return config;
+    }
+  }();
   return View{configuration,
               parameters.symmetric,
               parameters.workspace,
@@ -442,6 +616,15 @@ MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
 // RouteSegmentBatch segment bounds and bases, and three CTA words, rounded up to an even count so the 8-byte cached
 // routes stay aligned.
 constexpr int RouteSegmentBatch = WARP_SIZE;
+
+MSCCLPP_DEVICE_INLINE int warpInclusivePrefixSum(int value, int laneIdx) {
+#pragma unroll
+  for (int distance = 1; distance < WARP_SIZE; distance *= 2) {
+    const int other = __shfl_up_sync(0xffffffff, value, distance);
+    if (laneIdx >= distance) value += other;
+  }
+  return value;
+}
 
 __host__ __device__ constexpr size_t numRoutingScratchHeaderInts(int localExperts, int worldSize) {
   return (4 * size_t(localExperts) + 2 * size_t(worldSize) + 2 * RouteSegmentBatch + 3 + 1) / 2 * 2;

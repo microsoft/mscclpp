@@ -228,6 +228,14 @@ extern "C" __attribute__((visibility("default"))) uint32_t mscclpp_megamoe_jit_o
 extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_w8_transform_stages_v1() {
   return mscclpp::megamoe::W8TransformStages;
 }
+#else
+extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_routing_flags_v1(
+    const MegaMoeJitConfigV1* config, uint32_t* flags, char* error, size_t capacity) {
+  return jitCall(error, capacity, [&] {
+    if (!flags) throw std::invalid_argument("Null MegaMoE JIT routing flags output");
+    *flags = mscclpp::megamoe::w4RoutingFlags(makeConfig(config));
+  });
+}
 #endif
 
 extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_jit_launch_direct_v1(

@@ -75,6 +75,13 @@ Workspace localWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   return w;
 }
 
+// Packed split planning reduces all physical experts. Only local experts and
+// the optional helper occupy tiles, flags and activation buffers.
+int routingCounters(const Config& c) {
+  if (usePackedRoutes(c) && useSplitExpert(c)) return c.numExperts;
+  return c.numExperts / c.worldSize + int(useSplitExpert(c));
+}
+
 Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   Workspace w{};
   bytes = 0;
@@ -86,7 +93,7 @@ Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   constexpr size_t ScaleAtomRows = 128;
   const size_t rowsAlign = isW4 ? std::lcm(tileN, ScaleAtomRows) : tileN;
   const size_t elemBytes = isW4 ? sizeof(uint8_t) : sizeof(__bfloat16);
-  const size_t experts = c.numExperts / c.worldSize;
+  const size_t experts = c.numExperts / c.worldSize + int(useSplitExpert(c));
   const size_t routes = size_t(c.worldSize) * c.maxTokens * c.topK;
   const int inputChunks =
       isW4 ? numInputChunks<W4A8CollectiveTypes>(c.hidden) : numInputChunks<W8A16CollectiveTypesT<false>>(c.hidden);
@@ -102,7 +109,7 @@ Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
     throw std::invalid_argument("MegaMoE routing workspace exceeds 32-bit tile indexing");
 
   w.control = at<Control>(base, appendRegion(bytes, sizeof(Control)));
-  w.routingCountsPerExpert = at<int>(base, appendRegion(bytes, experts * sizeof(int)));
+  w.routingCountsPerExpert = at<int>(base, appendRegion(bytes, routingCounters(c) * sizeof(int)));
   w.firstRouteIdxPerExpert = at<int>(base, appendRegion(bytes, experts * sizeof(int)));
   w.numTokensPerExpert = at<int>(base, appendRegion(bytes, experts * sizeof(int)));
   w.inputReadyFlags = at<int>(base, appendRegion(bytes, rows / tileN * ReadyFlagStride * sizeof(int)));
@@ -110,12 +117,21 @@ Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   if (inputChunks > 1)
     w.inputChunkReadyFlags =
         at<int>(base, appendRegion(bytes, rows / tileN * (inputChunks - 1) * ReadyFlagStride * sizeof(int)));
-  w.routes = at<Route>(base, appendRegion(bytes, rows * sizeof(Route)));
+  const bool packed = usePackedRoutes(c);
+  if (packed) {
+    w.routeWords = at<PackedRouteWord>(base, appendRegion(bytes, rows * sizeof(PackedRouteWord)));
+    w.routeScores = at<float>(base, appendRegion(bytes, rows * sizeof(float)));
+  } else {
+    w.routes = at<Route>(base, appendRegion(bytes, rows * sizeof(Route)));
+  }
   w.tokenTiles = at<TokenTile>(base, appendRegion(bytes, rows / tileN * sizeof(TokenTile)));
-  w.inputActivations = at<uint8_t>(base, appendRegion(bytes, activationRows * c.hidden * elemBytes));
+  // Only private value planes need a complete last eight-tile region.
+  const size_t valueRows = packed ? W4ActivationPanels::paddedRows(activationRows) : activationRows;
+  w.inputActivations = at<uint8_t>(base, appendRegion(bytes, valueRows * c.hidden * elemBytes));
   if (isW4) w.inputScales = at<uint8_t>(base, appendRegion(bytes, blockScaleBytes(activationRows, c.hidden)));
-  w.hiddenActivations = at<uint8_t>(base, appendRegion(bytes, activationRows * c.intermediate * elemBytes));
+  w.hiddenActivations = at<uint8_t>(base, appendRegion(bytes, valueRows * c.intermediate * elemBytes));
   if (isW4) w.hiddenScales = at<uint8_t>(base, appendRegion(bytes, blockScaleBytes(activationRows, c.intermediate)));
+  if (useSplitExpert(c)) w.shadow = at<SplitWeights>(base, appendRegion(bytes, sizeof(SplitWeights)));
   w.numPoolRows = int(rows);
   bytes = aligned(bytes);
   return w;
@@ -151,6 +167,39 @@ MSCCLPP_DEVICE_INLINE void packWeightValues(const Config& c, const Weights& src,
     uint8_t value = src.fc2[i];
     if constexpr (FtzFp4) value = hal::ftzMxfp4(value, src.fc2Scale[i / 16]);
     dst.fc2[i] = value;
+  }
+}
+
+// Copy one K32 group (16 packed bytes) with its scale. Gate/up interleaving
+// changes only the source row; the pair of nibbles in each byte stays in order.
+template <bool Fc1>
+MSCCLPP_DEVICE_INLINE void packW4Panels(const uint8_t* src, const uint8_t* srcScale, uint8_t* dst, uint8_t* dstScale,
+                                        W4ScaleLayout layout, bool ftz, size_t idx, size_t stride) {
+  const int rows = layout.rows * 128;
+  const int groupsPerRow = layout.kBlocks * 4;
+  const size_t groups = size_t(layout.experts) * layout.expertStride;
+  const bool aligned = ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15) == 0;
+  for (size_t i = idx; i < groups; i += stride) {
+    const int k32 = i % groupsPerRow;
+    const size_t row = i / groupsPerRow;
+    const int m = row % rows;
+    const int expert = row / rows;
+    const size_t base = size_t(expert) * layout.expertStride;
+    const int srcRow = Fc1 ? canonicalFc1Row(m, rows / 2) : m;
+    const size_t source = base + srcRow * groupsPerRow + k32;
+    const int panelRow = W4WeightPanels::firstRow(layout, m / 128, k32 / 4) + m % 128;
+    const size_t destination = base + panelRow * 4 + k32 % 4;
+    const uint8_t scale = srcScale[source];
+    dstScale[layout(m, k32 * 32, expert)] = scale;
+    if (aligned && !ftz) {
+      reinterpret_cast<uint4*>(dst)[destination] = reinterpret_cast<const uint4*>(src)[source];
+    } else {
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        uint8_t value = src[source * 16 + j];
+        dst[destination * 16 + j] = ftz ? hal::ftzMxfp4(value, scale) : value;
+      }
+    }
   }
 }
 
@@ -216,9 +265,18 @@ __global__ void packWeightsKernel(Config c, Weights src, Weights dst) {
 }
 
 __global__ void packW4A8WeightsKernel(Config c, Weights src, Weights dst, W4ScaleLayout fc1ScaleLayout,
-                                      W4ScaleLayout fc2ScaleLayout) {
+                                      W4ScaleLayout fc2ScaleLayout, bool packed) {
   size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   size_t stride = size_t(gridDim.x) * blockDim.x;
+  if constexpr (W4PackedPolicy) {
+    if (packed) {
+      packW4Panels<true>(src.fc1, src.fc1Scale, dst.fc1, dst.fc1Scale, fc1ScaleLayout, c.mxfp8QuantFastMath, idx,
+                         stride);
+      packW4Panels<false>(src.fc2, src.fc2Scale, dst.fc2, dst.fc2Scale, fc2ScaleLayout, c.mxfp8QuantFastMath, idx,
+                          stride);
+      return;
+    }
+  }
   int experts = c.numExperts / c.worldSize;
   size_t fc1Rows = size_t(experts) * 2 * c.intermediate;
   size_t fc2Rows = size_t(experts) * c.hidden;
@@ -247,9 +305,12 @@ __global__ void packW4A8WeightsKernel(Config c, Weights src, Weights dst, W4Scal
   }
 }
 
-template <bool FastMath>
+template <bool FastMath, bool Packed = false>
 __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedInput, uint8_t* quantizedInputScale,
-                                    int tokens, int hidden) {
+                                    int tokens, int hidden, const float* scores) {
+  // A preceding combine may trigger this grid before finishing its output.
+  // Either the input or the packed scores can depend on that output.
+  hal::waitProgrammaticLaunchDependency();
   constexpr int ValuesPerThread = 8;
   constexpr int ThreadsPerBlockScale = 4;
   constexpr int BlockScalesPerCta = 128 / ThreadsPerBlockScale;
@@ -262,20 +323,34 @@ __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedI
   for (int token = blockIdx.y; token < tokens; token += gridDim.y) {
     auto values = input + size_t(token) * hidden + block * 32 + lane * ValuesPerThread;
     int4 packed = *reinterpret_cast<const int4*>(values);
+    const bool carryScore = Packed && blockIdx.x == 0 && threadIdx.x < 8;
+    const float score = carryScore ? scores[token * 8 + threadIdx.x] : 0.f;
     mscclpp::bf16x8 packedValues = mscclpp::bit_cast<mscclpp::bf16x8>(packed);
     mscclpp::f32x8 decoded = mscclpp::to<mscclpp::f32x8>(packedValues);
 
     float maximum = hal::warpSubgroupMaxAbs<ThreadsPerBlockScale>(decoded);
     uint8_t scale = hal::quantizeE8M0Scale<FastMath>(maximum);
     auto quantized = hal::quantizeE4M3<FastMath>(decoded, hal::inverseE8M0Scale<FastMath>(scale));
-    auto output = quantizedInput + size_t(token) * hidden + block * 32 + lane * ValuesPerThread;
-    *reinterpret_cast<uint2*>(output) = quantized.storage;
-    if (lane == 0) quantizedInputScale[size_t(token) * scaleStride + block] = scale;
+    if constexpr (Packed) {
+      using Record = PackedInputRecord;
+      auto& row = reinterpret_cast<PackedInputRow*>(quantizedInput)[token];
+      auto& record = row.chunks[block / Record::Groups];
+      const int localGroup = block % Record::Groups;
+      *reinterpret_cast<uint2*>(record.data + localGroup * 32 + lane * ValuesPerThread) = quantized.storage;
+      if (lane == 0) record.scales[localGroup] = scale;
+      if (carryScore) row.chunks[0].scores[threadIdx.x] = score;
+    } else {
+      auto output = quantizedInput + size_t(token) * hidden + block * 32 + lane * ValuesPerThread;
+      *reinterpret_cast<uint2*>(output) = quantized.storage;
+      if (lane == 0) quantizedInputScale[size_t(token) * scaleStride + block] = scale;
+    }
   }
 }
 
 __global__ void quantizeInputStaticKernel(const __bfloat16* input, uint8_t* quantizedInput, float staticScale,
                                           int tokens, int hidden) {
+  // A static-FP8 context can also consume the preceding combine's BF16 output.
+  hal::waitProgrammaticLaunchDependency();
   constexpr int ValuesPerThread = 8;
   int col = (blockIdx.x * blockDim.x + threadIdx.x) * ValuesPerThread;
   if (col >= hidden) return;
@@ -311,6 +386,7 @@ P makeParameters(const Config& c, void* symmetric, const uint64_t* peers, void* 
   p.stepTaskDivisor = hal::TaskDivmod(nFc1Tiles + nFc2Tiles);
   size_t bytes;
   p.workspace = workspaceLayout(c, workspace, bytes);
+  const bool packed = usePackedRoutes(c);
   int experts = c.numExperts / c.worldSize;
   auto make = [&](int m, int k, int rows, uint8_t* weight, uint8_t* weightScale, void* input,
                   uint8_t* inputScale = nullptr) {
@@ -319,6 +395,7 @@ P makeParameters(const Config& c, void* symmetric, const uint64_t* peers, void* 
     args.ptr_A = weight;
     args.ptr_B = input;
     if constexpr (P::WeightMxfp4) {
+      args.packed = packed;
       args.ptr_SFA = weightScale;
       args.layout_SFA = makeW4ScaleLayout<typename P::Collective>(m, rows, k, experts, false);
       args.ptr_SFB = inputScale;
@@ -345,6 +422,30 @@ P makeParameters(const Config& c, void* symmetric, const uint64_t* peers, void* 
                  p.workspace.inputActivations, p.workspace.inputScales);
     p.fc2 = make(c.hidden, c.intermediate, activationRows, weights.fc2, weights.fc2Scale, p.workspace.hiddenActivations,
                  p.workspace.hiddenScales);
+    if constexpr (W4PackedPolicy) {
+      if (packed) {
+        p.fc1.tmaStoreB = Mainloop::template makePanelMap<1, PackedInputRecord::Bytes / W4ActivationPanels::K>(
+            p.workspace.inputActivations, activationRows, c.hidden);
+      }
+    }
+    if constexpr (W4Hybrid) {
+      if (useSplitExpert(c)) {
+        auto* inbox = at<SplitInbox>(symmetric, p.symmetric.splitInbox);
+        auto initReplica = [&](auto& loop, int m, int k, void* data, void* scales, void* replicaData,
+                               void* replicaScales) {
+          constexpr auto promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_256B;
+          loop.replica.packedA = data;
+          loop.replica.packedSFA = scales;
+          loop.replica.data = W4WeightPanels::makeMap(replicaData, m, k, 1, packed);
+          loop.replica.scales =
+              hal::makeW4ScaleMap<P::Tiles::K, P::Tiles::ClusterSize, true, 1>(replicaScales, m, k, 1, promotion);
+        };
+        initReplica(p.fc1, 2 * c.intermediate, c.hidden, weights.fc1, weights.fc1Scale, inbox->weights.fc1,
+                    inbox->weights.fc1Scale);
+        initReplica(p.fc2, c.hidden, c.intermediate, weights.fc2, weights.fc2Scale, inbox->weights.fc2,
+                    inbox->weights.fc2Scale);
+      }
+    }
   } else {
     void* fc1Input = P::LocalExpert ? at<__bfloat16>(symmetric, p.symmetric.input)
                                     : reinterpret_cast<void*>(p.workspace.inputActivations);
@@ -413,7 +514,7 @@ void validateConfig(const Config& c) {
     const size_t maxScratchInts = c.weightDtype == WeightDtype::Mxfp4
                                       ? sizeof(W4A8Parameters::SharedStorage::routing) / sizeof(int)
                                       : sizeof(W8A16Parameters::SharedStorage::routing) / sizeof(int);
-    if (numRoutingScratchHeaderInts(c.numExperts / c.worldSize, c.worldSize) > maxScratchInts)
+    if (numRoutingScratchHeaderInts(routingCounters(c), c.worldSize) > maxScratchInts)
       throw std::invalid_argument("MegaMoE local experts exceed the specialization's routing scratch");
   }
   if (c.weightDtype == WeightDtype::Mxfp4) {
@@ -452,11 +553,14 @@ SymmetricLayout getSymmetricLayout(const Config& c) {
     layout.routingPackets =
         appendRegion(layout.bytes, size_t(c.worldSize) * c.maxTokens * c.topK * sizeof(mscclpp::LL8Packet));
   }
-  if (c.weightDtype == WeightDtype::Mxfp4) {
+  if (usePackedRoutes(c)) {
+    layout.quantizedInput = appendRegion(layout.bytes, size_t(c.maxTokens) * sizeof(PackedInputRow));
+  } else if (c.weightDtype == WeightDtype::Mxfp4) {
     layout.quantizedInput = appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * c.hidden);
     layout.quantizedInputScale =
         appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * sourceScaleStride(c.hidden));
   }
+  if (useSplitExpert(c)) layout.splitInbox = appendRegion(layout.bytes, sizeof(SplitInbox));
   layout.bytes = aligned(layout.bytes);
   return layout;
 }
@@ -480,12 +584,22 @@ void packWeights(const Config& c, const Weights& source, const Weights& destinat
     if (fc1ScaleLayout.bytes() != size_t(experts) * 2 * c.intermediate * (c.hidden / 32) ||
         fc2ScaleLayout.bytes() != size_t(experts) * c.hidden * (c.intermediate / 32))
       throw std::invalid_argument("MegaMoE W4A8 weight-scale layout size is unsupported");
-    packW4A8WeightsKernel<<<256, 256, 0, stream>>>(c, source, destination, fc1ScaleLayout, fc2ScaleLayout);
+    packW4A8WeightsKernel<<<256, 256, 0, stream>>>(c, source, destination, fc1ScaleLayout, fc2ScaleLayout,
+                                                   usePackedRoutes(c));
     MSCCLPP_CUDATHROW(cudaGetLastError());
     return;
   }
   packWeightsKernel<<<256, 256, 0, stream>>>(c, source, destination);
   MSCCLPP_CUDATHROW(cudaGetLastError());
+}
+
+template <class P>
+size_t w4SharedBytes(const Config& c) {
+  if constexpr (W4PackedPolicy || W4StripePolicy) {
+    if (usePackedRoutes(c) || useStripedRoutes(c))
+      return sizeof(KernelSharedStorage<WeightDtype::Mxfp4, typename P::Collective, true>);
+  }
+  return sizeof(typename P::SharedStorage);
 }
 
 KernelResources preflightKernel(const Config& c) {
@@ -522,9 +636,9 @@ KernelResources preflightKernel(const Config& c) {
   if (c.weightDtype == WeightDtype::Mxfp4) {
 #if MSCCLPP_MEGAMOE_COMPILE_W4
     constexpr int W4EntryRegisters = KernelLaunchConfig<WeightDtype::Mxfp4>::EntryRegisters;
-    configure(w4a8KernelEntry(c), W4A8Parameters::ThreadCount, W4EntryRegisters, sizeof(W4A8Parameters::SharedStorage));
-    configure(w4a8KernelEntry(c, true), W4A8Parameters::ThreadCount, W4EntryRegisters,
-              sizeof(W4A8Parameters::SharedStorage));
+    const size_t sharedBytes = w4SharedBytes<W4A8Parameters>(c);
+    configure(w4a8KernelEntry(c), W4A8Parameters::ThreadCount, W4EntryRegisters, sharedBytes);
+    configure(w4a8KernelEntry(c, true), W4A8Parameters::ThreadCount, W4EntryRegisters, sharedBytes);
 #endif
     return resources;
   }
@@ -573,6 +687,7 @@ std::shared_ptr<KernelPlan> createKernelPlan(const Config& c, void* symmetric, c
 int kernelPlanCtaCount(const KernelPlan& plan) { return plan.ctas; }
 size_t kernelPlanSharedBytes(const KernelPlan& plan) { return plan.sharedBytes; }
 
+template <bool PackedPolicy, bool StripePolicy = false>
 void launchStandaloneCombine(const Config& config, void* local, const SymmetricLayout& symmetric, int planCtas,
                              const int32_t* ids, const float* scores, int tokens, void* output, cudaStream_t stream,
                              bool triggerNext) {
@@ -588,16 +703,45 @@ void launchStandaloneCombine(const Config& config, void* local, const SymmetricL
   cudaLaunchAttribute combineAttr[1]{};
   combineAttr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   combineAttr[0].val.programmaticStreamSerializationAllowed = 1;
-  const hal::TaskDivmod tokenTaskDivisor(tokenTasks);
-  auto launch = [&]<int Threads, bool CombineRouteWeights, bool TriggerNext>() {
-    constexpr int WarpsPerCta = Threads / WARP_SIZE;
-    const int combineCtas = std::min(planCtas, std::max(1, (tokens * tokenTasks + WarpsPerCta - 1) / WarpsPerCta));
+  auto makeCombineLaunch = [&](int threads) {
+    const int warps = threads / WARP_SIZE;
+    const int combineCtas = std::min(planCtas, std::max(1, (tokens * tokenTasks + warps - 1) / warps));
     cudaLaunchConfig_t combineLaunch{};
     combineLaunch.gridDim = dim3(combineCtas);
-    combineLaunch.blockDim = dim3(Threads);
+    combineLaunch.blockDim = dim3(threads);
     combineLaunch.stream = stream;
     combineLaunch.attrs = combineAttr;
     combineLaunch.numAttrs = 1;
+    return combineLaunch;
+  };
+  if constexpr (PackedPolicy || StripePolicy) {
+    if (usePackedRoutes(config) || useStripedRoutes(config)) {
+      auto launchPacked = [&]<int Threads>(int threads = Threads) {
+        auto combineLaunch = makeCombineLaunch(threads);
+        auto kernel =
+            triggerNext ? combineStandalonePackedKernel<Threads, true> : combineStandalonePackedKernel<Threads, false>;
+        MSCCLPP_CUDATHROW(cudaLaunchKernelEx(&combineLaunch, kernel, partial, routeIds, outBf16, tokens));
+      };
+      // Spread short rows across the available SMs without exceeding the plan's CTA budget.
+      const int tasks = tokens * tokenTasks;
+      if constexpr (StripePolicy) {
+        const int warps = std::min(16, (tasks + planCtas - 1) / planCtas);
+        launchPacked.template operator()<512>(warps * WARP_SIZE);
+      } else if (tasks <= 4 * planCtas) {
+        launchPacked.template operator()<128>();
+      } else if (tasks <= 8 * planCtas) {
+        launchPacked.template operator()<256>();
+      } else if (tasks <= 16 * planCtas) {
+        launchPacked.template operator()<512>();
+      } else {
+        launchPacked.template operator()<1024>();
+      }
+      return;
+    }
+  }
+  const hal::TaskDivmod tokenTaskDivisor(tokenTasks);
+  auto launch = [&]<int Threads, bool CombineRouteWeights, bool TriggerNext>() {
+    auto combineLaunch = makeCombineLaunch(Threads);
     MSCCLPP_CUDATHROW(
         cudaLaunchKernelEx(&combineLaunch, combineStandaloneKernel<Threads, CombineRouteWeights, TriggerNext>, partial,
                            routeIds, routeWeights, outBf16, tokens, vectors, tokenTaskDivisor, config.topK));
@@ -661,10 +805,15 @@ void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, cons
                                            at<uint8_t>(params.local, params.symmetric.quantizedInput),
                                            params.config.activationScale, tokens, params.config.hidden));
     } else {
-      auto quantizeKernel = params.config.mxfp8QuantFastMath ? quantizeInputKernel<true> : quantizeInputKernel<false>;
+      const bool packed = usePackedRoutes(params.config);
+      const bool fast = params.config.mxfp8QuantFastMath;
+      auto quantizeKernel = fast ? quantizeInputKernel<true> : quantizeInputKernel<false>;
+      if (packed)
+        quantizeKernel = fast ? quantizeInputKernel<true, W4PackedPolicy> : quantizeInputKernel<false, W4PackedPolicy>;
+      auto* scales = packed ? nullptr : at<uint8_t>(params.local, params.symmetric.quantizedInputScale);
       MSCCLPP_CUDATHROW(cudaLaunchKernelEx(
-          &quantizeLaunch, quantizeKernel, source, at<uint8_t>(params.local, params.symmetric.quantizedInput),
-          at<uint8_t>(params.local, params.symmetric.quantizedInputScale), tokens, params.config.hidden));
+          &quantizeLaunch, quantizeKernel, source, at<uint8_t>(params.local, params.symmetric.quantizedInput), scales,
+          tokens, params.config.hidden, scores ? scores : at<float>(params.local, params.symmetric.topkWeights)));
     }
   }
   std::array<cudaLaunchAttribute, 4> launchAttributes{};
@@ -697,8 +846,8 @@ void launchW4A8(const std::shared_ptr<KernelPlan>& plan, const void* input, cons
       static_cast<__bfloat16*>(output), kernelEntrySignal, directInput, directInputScales, ids, scores));
   if (params.config.weightDtype == WeightDtype::Mxfp4 && params.config.activationDtype == ActivationDtype::Mxfp8 &&
       !useBulkReduceCombine(params.config)) {
-    launchStandaloneCombine(params.config, params.local, params.symmetric, plan->ctas, ids, scores, tokens, output,
-                            stream, triggerNextQuantize);
+    launchStandaloneCombine<W4PackedPolicy, W4StripePolicy>(params.config, params.local, params.symmetric, plan->ctas,
+                                                            ids, scores, tokens, output, stream, triggerNextQuantize);
   }
 }
 #endif
@@ -776,8 +925,8 @@ void launchW8A16Mode(const std::shared_ptr<KernelPlan>& plan, const int32_t* ids
       };
       const bool triggerNext =
           disjoint(ids, routingBytes, output, outputBytes) && disjoint(scores, routingBytes, output, outputBytes);
-      launchStandaloneCombine(params.config, params.local, params.symmetric, plan->ctas, ids, scores, tokens, output,
-                              stream, triggerNext);
+      launchStandaloneCombine<false>(params.config, params.local, params.symmetric, plan->ctas, ids, scores, tokens,
+                                     output, stream, triggerNext);
     }
   }
 }

@@ -25,7 +25,8 @@ extern "C" __attribute__((visibility("default"))) int mscclpp_megamoe_w4_trace_c
 }
 #endif
 
-template <int Hidden, int Intermediate, bool FixedTokenCount = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8>
+template <int Hidden, int Intermediate, bool FixedTokenCount = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8,
+          bool Split = false, bool Waves = false, bool Packed = false>
 __global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
                              1) void megaMoeW4A8(__grid_constant__ const W4A8Parameters parameters, int nTokens,
                                                  __bfloat16* output, uint32_t* kernelEntrySignal, const void* input,
@@ -34,12 +35,15 @@ __global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
   using Types = typename Parameters::Collective;
   using Schedule = typename Types::WarpSchedule;
   using LaunchConfig = KernelLaunchConfig<WeightDtype::Mxfp4>;
-  static_assert(
-      LaunchConfig::validRegisterBudget(Types::EpilogueWarps, Types::EpilogueRegisters, Types::TransferRegisters));
-
   extern __shared__ __align__(1024) char rawSharedStorage[];
-  auto& sharedStorage = *reinterpret_cast<typename Parameters::SharedStorage*>(rawSharedStorage);
-  auto params = makeKernelView<Hidden, Intermediate, ActDtype>(parameters);
+  auto params = makeKernelView<Hidden, Intermediate, ActDtype, Split, Waves, Packed>(parameters);
+  using View = decltype(params);
+  using Storage = typename View::SharedStorage;
+  static_assert(
+      LaunchConfig::validRegisterBudget(Types::EpilogueWarps, View::EpilogueRegisters, Types::TransferRegisters));
+  static_assert(!Packed || ((W4PackedPolicy || W4StripePolicy) && Hidden == 4096 && Intermediate == 6656 &&
+                            ActDtype == ActivationDtype::Mxfp8 && !FixedTokenCount && sizeof(Storage) <= 227 * 1024));
+  auto& sharedStorage = *reinterpret_cast<Storage*>(rawSharedStorage);
   const KernelThreadLocation threadLoc = makeKernelThreadLocation<Parameters::Tiles::ClusterSize>();
 
   // 1. Signal kernel entry and initialize pipelines, TMEM, and dispatch barriers.
@@ -52,11 +56,12 @@ __global__ __launch_bounds__(KernelLaunchConfig<WeightDtype::Mxfp4>::NumThreads,
   initW4A8StaticScaleStage<ActDtype, Types>(sharedStorage);
 
   // 3. Execute warp-specialized roles.
-  dispatchW4A8WarpRole<Types>(threadLoc.warpIdx, [&]<WarpRole Role>() {
+  dispatchW4A8WarpRole<View>(threadLoc.warpIdx, [&]<WarpRole Role>() {
     if constexpr (Role == WarpRole::Dispatch) {
       runDispatchRole<Hidden, Types::DispatchChunk, Types::DispatchStages>(params, sharedStorage, threadLoc.warpIdx,
                                                                            nTokens, input, inputScales, scores);
     } else if constexpr (Role == WarpRole::OutputOffload) {
+      if constexpr (Split) pushExpertReplica<Schedule>(params, threadLoc.warpIdx, threadLoc.laneIdx);
       runOutputStoreOffloadRole<Schedule>(params, sharedStorage, threadLoc.warpIdx, threadLoc.laneIdx, Hidden, output,
                                           nTokens);
     } else if constexpr (Role == WarpRole::Scheduler) {
@@ -92,11 +97,44 @@ constexpr W4A8KernelRegistration registerW4A8Kernel() {
           megaMoeW4A8<Hidden, Intermediate, W4FixedTokenCount, ActivationDtype::Fp8Static>};
 }
 
+// Do not instantiate packed roles for other JIT policies (even other hybrid policies).
+template <bool Enabled>
+W4A8KernelEntry packedKernelEntry(const Config& config) {
+  if constexpr (Enabled && W4StripePolicy) {
+    if (useStripedRoutes(config)) {
+      // The two stripe widths and planners specialize the same kernel. The 80-row
+      // configuration uses wave splitting; 40 uses chunk splitting.
+      if (config.maxTokens == 80) return megaMoeW4A8<4096, 6656, false, ActivationDtype::Mxfp8, true, true, Enabled>;
+      return megaMoeW4A8<4096, 6656, false, ActivationDtype::Mxfp8, true, false, Enabled>;
+    }
+  } else if constexpr (Enabled) {
+    if (usePackedRoutes(config)) {
+      if constexpr (W4TileN == 192) {
+        if (!useSplitExpert(config))
+          return megaMoeW4A8<4096, 6656, false, ActivationDtype::Mxfp8, false, false, Enabled>;
+        if (config.maxTokens <= WaveSplitMaxTokens)
+          return megaMoeW4A8<4096, 6656, false, ActivationDtype::Mxfp8, true, true, Enabled>;
+      }
+      return megaMoeW4A8<4096, 6656, false, ActivationDtype::Mxfp8, true, false, Enabled>;
+    }
+  }
+  return nullptr;
+}
+
 W4A8KernelEntry w4a8KernelEntry(const Config& config, bool capturing) {
   static constexpr std::array kernels{registerW4A8Kernel<4096, 4352>(), registerW4A8Kernel<4096, 4608>(),
                                       registerW4A8Kernel<4096, 5120>(), registerW4A8Kernel<4096, 6656>(),
                                       registerW4A8Kernel<5120, 2688>(), registerW4A8Kernel<8192, 4096>(),
                                       registerW4A8Kernel<9216, 4096>(), registerW4A8Kernel<9216, 4608>()};
+#if MSCCLPP_MEGAMOE_W4_HYBRID
+  constexpr bool PackedIds = W4PackedPolicy || W4StripePolicy;
+  if (auto packed = packedKernelEntry<PackedIds>(config)) return packed;
+  if (useSplitExpert(config)) {
+    if (config.maxTokens <= WaveSplitMaxTokens)
+      return megaMoeW4A8<4096, 6656, false, ActivationDtype::Mxfp8, true, true>;
+    return megaMoeW4A8<4096, 6656, false, ActivationDtype::Mxfp8, true>;
+  }
+#endif
   const bool staticFp8 = config.activationDtype == ActivationDtype::Fp8Static;
   for (const auto& kernel : kernels) {
     if (kernel.matches(config))

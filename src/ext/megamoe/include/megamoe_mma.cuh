@@ -25,15 +25,17 @@ MSCCLPP_DEVICE_INLINE Pipeline makeAccumulatorPipeline(typename Pipeline::Shared
   return Pipeline(storage, params);
 }
 
-template <int ClusterSize, int TileK, int NumRowAtoms = 1>
+template <int ClusterSize, int TileK, int NumRowAtoms = 1, int CopyRowAtoms = NumRowAtoms>
 MSCCLPP_DEVICE_INLINE void copyW4Scale(uint32_t source, uint32_t target, int stage) {
   static_assert(ClusterSize == 1 || ClusterSize == 2);
   static_assert(NumRowAtoms == 1 || NumRowAtoms == 2);
+  static_assert(CopyRowAtoms >= 1 && CopyRowAtoms <= NumRowAtoms);
   constexpr int KBlocks = TileK / 128;
 #pragma unroll
   for (int kBlock = 0; kBlock < KBlocks; ++kBlock) {
+    // Shorten only the copy, not the physical stage or TMEM block stride.
 #pragma unroll
-    for (int rowAtom = 0; rowAtom < NumRowAtoms; ++rowAtom) {
+    for (int rowAtom = 0; rowAtom < CopyRowAtoms; ++rowAtom) {
       const uint64_t desc = w4UtccpSource<TileK, NumRowAtoms>(source, stage, rowAtom * KBlocks + kBlock);
       const uint32_t tmem = target + uint32_t((kBlock * NumRowAtoms + rowAtom) * 4);
       hal::copyScaleAtomToTmem<ClusterSize>(tmem, desc);
@@ -104,8 +106,8 @@ MSCCLPP_DEVICE_INLINE W8MmaStates<Local> mmaW8A16Tiles(
   return {currentLoad, currentTransform, accumulateState};
 }
 
-template <class KernelParams, class LoadPipeline, class LoadState, class AccumulatePipeline, class AccumulateState,
-          class MmaInputs>
+template <class KernelParams, bool OneSfb = false, class LoadPipeline, class LoadState, class AccumulatePipeline,
+          class AccumulateState, class MmaInputs>
 MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadState loadState, AccumulatePipeline& accPipe,
                                              AccumulateState accState, uint32_t destination, const MmaInputs& inputs,
                                              int kTiles, int validRows, int tileBlock) {
@@ -113,6 +115,12 @@ MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadState l
   constexpr int ClusterSize = KernelParams::Tiles::ClusterSize;
   constexpr int TileK = KernelParams::Tiles::K;
   constexpr int NumSfbRowAtoms = Mainloop::NumSfbRowAtoms;
+  if constexpr (!OneSfb && KernelParams::ShortSfb) {
+    if (Mainloop::fitsFirstSfbAtom(tileBlock, validRows))
+      return mmaW4A8Tiles<KernelParams, true>(loadPipe, loadState, accPipe, accState, destination, inputs, kTiles,
+                                              validRows, tileBlock);
+  }
+  constexpr int CopySfbRowAtoms = OneSfb ? 1 : NumSfbRowAtoms;
   const uint32_t tileScaleB = Mainloop::sliceScaleFactorB(inputs.scaleB, tileBlock);
   traceKernel(KernelTracePhase::AccumulatorFree, true, accState.index());
   accPipe.producerAcquire(accState);
@@ -138,7 +146,7 @@ MSCCLPP_DEVICE_INLINE LoadState mmaW4A8Tiles(LoadPipeline& loadPipe, LoadState l
     if (issuer) {
       copyW4Scale<ClusterSize, TileK, 1>(inputs.sharedScaleA, inputs.scaleA, stage);
       if constexpr (KernelParams::Activation == ActivationDtype::Mxfp8) {
-        copyW4Scale<ClusterSize, TileK, NumSfbRowAtoms>(inputs.sharedScaleB, inputs.scaleB, actStage);
+        copyW4Scale<ClusterSize, TileK, NumSfbRowAtoms, CopySfbRowAtoms>(inputs.sharedScaleB, inputs.scaleB, actStage);
       }
 #pragma unroll
       for (int k = 0; k < TileK / 32; ++k) {

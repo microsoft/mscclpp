@@ -66,17 +66,38 @@ concept TaskSchedulePolicy =
                               ScheduledTaskCoord>;
     };
 
+// Packed N192 non-wave splits use static, tile-major tasks with fixed GEMM dimensions.
+template <class KernelParams>
+constexpr bool UseWarpTilePlan = KernelParams::PackedRoutes && KernelParams::SplitExpert && !KernelParams::WaveSplit &&
+                                 KernelParams::Tiles::N == 192;
+
 // Executes all FC1 tasks across every token tile before starting FC2 tasks.
 struct SequentialTaskSchedulePolicy {
   template <class KernelParams>
   MSCCLPP_DEVICE_INLINE static ScheduledTaskCoord mapOrdinal(const KernelParams& params, int taskOrdinal,
-                                                             int nTokenTiles, int nFc1Tiles, int /*nFc2Tiles*/) {
+                                                             int nTokenTiles, int nFc1Tiles, int nFc2Tiles) {
     const int nFc1Tasks = nTokenTiles * nFc1Tiles;
     const bool isFc1 = taskOrdinal < nFc1Tasks;
     const int layerOrdinal = isFc1 ? taskOrdinal : (taskOrdinal - nFc1Tasks);
     int tileIdx = 0;
     int mTileIdx = 0;
-    (isFc1 ? params.fc1TaskDivisor : params.fc2TaskDivisor)(tileIdx, mTileIdx, layerOrdinal);
+    if constexpr (UseWarpTilePlan<KernelParams>) {
+      // Keep both constant divisors visible instead of indexing the run-time divider table.
+      if (isFc1) {
+        tileIdx = unsigned(taskOrdinal) / nFc1Tiles;
+        mTileIdx = taskOrdinal - tileIdx * nFc1Tiles;
+      } else {
+        tileIdx = unsigned(taskOrdinal - nFc1Tasks) / nFc2Tiles;
+        mTileIdx = layerOrdinal - tileIdx * nFc2Tiles;
+      }
+    } else {
+      (isFc1 ? params.fc1TaskDivisor : params.fc2TaskDivisor)(tileIdx, mTileIdx, layerOrdinal);
+    }
+    // Match the interleaved policy's rank permutation on small split batches.
+    // All roles resolve the same 16 FC2 tiles; FC1 and token order are unchanged.
+    if constexpr (KernelParams::SplitExpert) {
+      if (!isFc1) mTileIdx ^= params.config.rank & (nFc2Tiles - 1);
+    }
     return ScheduledTaskCoord{isFc1, tileIdx, mTileIdx};
   }
 };
@@ -169,6 +190,15 @@ MSCCLPP_DEVICE_INLINE void initTaskQueue(const KernelParams& params, Storage& st
       const bool waitForFollower = ClusterSize == 2 && blockIdx.x % ClusterSize == 0;
       hal::stageInitPair(storage.dispatch.taskQueue.barriers, 1, LocalReaders + waitForFollower);
     }
+  } else if constexpr (KernelParams::StripedRoutes) {
+    // Initialize before the common pipeline init fence and routing join.
+    if (warpIdx == Types::WarpSchedule::SchedulerWarp) {
+      auto& table = storage.stripeTasks;
+      const int lane = threadIdx.x % WARP_SIZE;
+      if (lane < StripeTaskTable::Capacity / WARP_SIZE) hal::stageInit(&table.decoded[lane], 1);
+#pragma unroll
+      for (int i = lane; i < StripeTaskTable::Capacity; i += WARP_SIZE) hal::stageInit(&table.ready[i], 1);
+    }
   }
 }
 
@@ -198,6 +228,30 @@ struct TaskDescriptor {
 };
 static_assert(sizeof(TaskDescriptor) == sizeof(uint4));
 
+// Each FC1 chunk and each FC2 tile consumes one device-scope publication.
+template <bool Lookahead = false, class KernelParams>
+MSCCLPP_DEVICE_INLINE void waitTaskData(const KernelParams& params, const Task& task, int chunk) {
+  using Types = typename KernelParams::Collective;
+  if (task.isFc1) {
+    hal::waitAtLeast(inputChunkReadyFlag<Types>(params.workspace, params.config.hidden, task.tileIdx, chunk),
+                     task.tokenTile.numTokens);
+  } else {
+    auto* flag = params.workspace.hiddenReadyFlags + size_t(task.tileIdx) * ReadyFlagStride;
+    const int goal = numFc1Completions<KernelParams>(params.config.intermediate);
+    if constexpr (Lookahead) {
+      // FC2 can be many FC1 tasks away; back off on incomplete tiles.
+      auto pending = [&] {
+        if (atomicLoad<int, scopeDevice>(flag, memoryOrderAcquire) >= goal) return false;
+        __nanosleep(256);
+        return true;
+      };
+      POLL_MAYBE_JAILBREAK(pending(), SpinLimit);
+    } else {
+      hal::waitAtLeast(flag, goal);
+    }
+  }
+}
+
 template <class KernelParams>
 struct TaskScheduler {
   MSCCLPP_DEVICE_INLINE TaskScheduler(const KernelParams& params, const typename KernelParams::SharedStorage& storage,
@@ -207,7 +261,23 @@ struct TaskScheduler {
         storage(storage),
         numTokenTiles(nTokenTiles),
         numTasks(nTasks),
-        nextId(clusterIdx) {}
+        nextId(clusterIdx) {
+    if constexpr (UseWarpTilePlan<KernelParams>) {
+      // Routing published these immutable descriptors before the compute roles started.
+      static_assert(!KernelParams::Collective::DynamicScheduling && !KernelParams::Collective::ExpertMajorTasks);
+      const int lane = threadIdx.x % WARP_SIZE;
+      if (nTokenTiles <= WARP_SIZE && lane < nTokenTiles)
+        laneTile = mscclpp::bit_cast<uint64_t>(params.workspace.tokenTiles[lane]);
+    }
+  }
+
+  MSCCLPP_DEVICE_INLINE bool cached() const {
+    if constexpr (KernelParams::StripedRoutes) {
+      static_assert(numInputChunks<typename KernelParams::Collective>(decltype(KernelParams::config)::hidden) == 1);
+      return numTasks <= StripeTaskTable::Capacity * (gridDim.x / KernelParams::Tiles::ClusterSize);
+    }
+    return false;
+  }
 
   MSCCLPP_DEVICE_INLINE bool nextTask(int& id, Task& task, int numTokens = 0) {
     // Clusters with no initial work have no scheduler warp publishing to their queue.
@@ -222,6 +292,15 @@ struct TaskScheduler {
       task = descriptor.task();
     } else {
       id = int(nextId);
+      if constexpr (KernelParams::StripedRoutes) {
+        if (cached()) {
+          const auto& table = storage.stripeTasks;
+          if (slot % WARP_SIZE == 0) hal::stageWait(&table.decoded[slot / WARP_SIZE], 0);
+          task = mscclpp::bit_cast<TaskDescriptor>(table.descriptors[slot++]).task();
+          nextId += gridDim.x / KernelParams::Tiles::ClusterSize;
+          return true;
+        }
+      }
       task = hasPrefetchedTask ? prefetchedTask : taskAt(id, numTokens);
       hasPrefetchedTask = false;
       nextId += gridDim.x / KernelParams::Tiles::ClusterSize;
@@ -229,10 +308,22 @@ struct TaskScheduler {
     return true;
   }
 
+  // The scheduler relays the device acquire through a one-shot CTA barrier.
+  MSCCLPP_DEVICE_INLINE void waitActivation(const Task& task, int chunk, int laneIdx) const {
+    if constexpr (KernelParams::StripedRoutes) {
+      if (cached()) {
+        hal::stageWait(&storage.stripeTasks.ready[slot - 1], 0);
+        return;
+      }
+    }
+    if (laneIdx == 0) waitTaskData(params, task, chunk);
+    __syncwarp();
+  }
+
   // Resolve the next static task without advancing. The scheduler warp handles dynamic lookahead.
   MSCCLPP_DEVICE_INLINE void prefetch(int numTokens = 0) {
     if constexpr (!KernelParams::Collective::DynamicScheduling) {
-      if (nextId >= numTasks) return;
+      if (cached() || nextId >= numTasks) return;
       prefetchedTask = taskAt(int(nextId), numTokens);
       hasPrefetchedTask = true;
     }
@@ -247,6 +338,16 @@ struct TaskScheduler {
             params, taskOrdinal, numTokenTiles, fc1Tiles, fc2Tiles, numTokens);
       }
     }
+    if constexpr (UseWarpTilePlan<KernelParams>) {
+      // Static lookahead and consumption are warp-uniform. Broadcast the full descriptor,
+      // including the borrowed expert index and weight eviction hint, without a per-task load.
+      const auto coord =
+          SequentialTaskSchedulePolicy::mapOrdinal(params, taskOrdinal, numTokenTiles, fc1Tiles, fc2Tiles);
+      const auto tile = numTokenTiles <= WARP_SIZE
+                            ? mscclpp::bit_cast<TokenTile>(__shfl_sync(0xffffffff, laneTile, coord.tileIdx))
+                            : params.workspace.tokenTiles[coord.tileIdx];
+      return Task{coord.isFc1, coord.tileIdx, coord.mTileIdx, tile};
+    }
     return resolveScheduledTask<SequentialTaskSchedulePolicy>(params, taskOrdinal, numTokenTiles, fc1Tiles, fc2Tiles,
                                                               numTokens);
   }
@@ -259,6 +360,8 @@ struct TaskScheduler {
   const int numTokenTiles;
   const uint32_t numTasks;
   uint32_t nextId;
+  uint64_t laneTile = 0;
+  int slot = 0;
   Task prefetchedTask;
   bool hasPrefetchedTask = false;
   TaskQueueStorage::PipelineState state;
@@ -289,6 +392,35 @@ MSCCLPP_DEVICE_INLINE void runTaskScheduler(const KernelParams& params, Storage&
                                             const KernelThreadLocation& loc, int nTasks) {
   constexpr int ClusterSize = KernelParams::Tiles::ClusterSize;
   if (loc.clusterIdx >= nTasks) return;
+  if constexpr (KernelParams::StripedRoutes) {
+    // Publish all descriptors first: no task may depend on a later FC1 completion
+    // just to learn its ordinal. Both CTAs decode in their own shared memory.
+    const TaskScheduler scheduler(params, storage, loc.clusterIdx, nTasks, params.workspace.control->numTokenTiles,
+                                  params.executionExperts());
+    if (!scheduler.cached()) return;
+    auto& table = storage.stripeTasks;
+    const int stride = gridDim.x / ClusterSize;
+#pragma unroll 1
+    for (int base = 0; loc.clusterIdx + base * stride < nTasks; base += WARP_SIZE) {
+      const int slot = base + loc.laneIdx;
+      const int ordinal = loc.clusterIdx + slot * stride;
+      if (ordinal < nTasks) {
+        const auto descriptor = TaskDescriptor::make(ordinal, scheduler.taskAt(ordinal));
+        table.descriptors[slot] = mscclpp::bit_cast<uint4>(descriptor);
+      }
+      __syncwarp();
+      if (loc.laneIdx == 0) hal::stageArriveCta(&table.decoded[base / WARP_SIZE]);
+    }
+    if (loc.laneIdx == 0) {
+#pragma unroll 1
+      for (int slot = 0; loc.clusterIdx + slot * stride < nTasks; ++slot) {
+        const Task task = mscclpp::bit_cast<TaskDescriptor>(table.descriptors[slot]).task();
+        waitTaskData<true>(params, task, 0);
+        hal::stageArriveCta(&table.ready[slot]);
+      }
+    }
+    return;
+  }
   auto& queue = storage.dispatch.taskQueue;
   if (loc.ctaIdx != 0) {
     if (loc.laneIdx == 0) forwardTaskReleases(queue, nTasks);

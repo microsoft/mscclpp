@@ -3,14 +3,17 @@
 
 """Routing regressions, with native tests gated by MSCCLPP_TEST_MEGAMOE_ROUTING=1.
 
-Run with ``python -m pytest --noconftest python/test/test_megamoe_routing.py``.
-For two or four NVLink-connected SM100-family GPUs, use ``torchrun --nnodes=1
---master-addr=127.0.0.1 --master-port=29500 --nproc-per-node=2 --module pytest --noconftest``
-with the same file. Gloo is
-only used for multi-rank rendezvous and the CPU oracle; MSCCL++ uses MASTER_PORT+1.
+Use ``python -m pytest --noconftest --import-mode=importlib python/test/test_megamoe_routing.py``
+to test the installed package. For two or four NVLink-connected SM100-family GPUs,
+use ``torchrun --nnodes=1 --master-addr=127.0.0.1 --master-port=29500 --nproc-per-node=2
+--module pytest`` with the same pytest arguments. Gloo handles rendezvous and CPU
+checks; MSCCL++ uses MASTER_PORT+1.
 Set MSCCLPP_TEST_MEGAMOE_JIT=1 as well to exercise non-builtin specializations.
 The configuration-selection tests also support EP32 across eight four-GPU nodes;
-select them with ``-k configuration_selection``.
+select them with ``-k configuration_selection``. On 32 ranks in one NVLink fabric,
+set both flags and use ``-k ep32_hybrid`` for the hybrid suite or
+``-k ep32_hybrid_helper_rows`` for just the level-1 trace checks.
+Include ``examples/megamoe/gb200_ep32_hybrid.json`` in the source tree on every rank.
 """
 
 from contextlib import contextmanager
@@ -18,6 +21,7 @@ from dataclasses import replace
 from datetime import timedelta
 import gc
 import os
+from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 
@@ -257,14 +261,15 @@ def _native_case(runtime):
         runtime.barrier()
 
 
-def _buffers(runtime, context, direct=False):
+def _buffers(runtime, context, direct=False, *, id_offset=0):
     torch, config = runtime.torch, context.config
     inputs = (
         context.input_view()
         if direct
         else torch.empty((config.max_tokens, config.hidden), dtype=torch.bfloat16, device=runtime.device)
     )
-    ids = torch.empty((config.max_tokens, config.top_k), dtype=torch.int32, device=runtime.device)
+    ids = torch.empty(config.max_tokens * config.top_k + id_offset, dtype=torch.int32, device=runtime.device)
+    ids = ids[id_offset:].view(config.max_tokens, config.top_k)
     scores = torch.empty_like(ids, dtype=torch.float32)
     guard = torch.empty((config.max_tokens + 2, config.hidden), dtype=torch.bfloat16, device=runtime.device)
     return SimpleNamespace(
@@ -591,6 +596,62 @@ def test_native_w8a16_weight_stage_reuse(routing_runtime):
                 pytest.fail(f"W8A16 output changed on replay {replay}")
 
 
+def _check_dependent_forwards(runtime, case, producer, consumer, tokens):
+    """Compare x -> y -> z on one stream with and without an intervening wait."""
+    torch = runtime.torch
+    first = _buffers(runtime, producer)
+    second = _buffers(runtime, consumer)
+
+    def chain(*, wait=False):
+        y = _launch(producer, first, tokens, case.stream)
+        if wait:
+            case.stream.synchronize()
+        return consumer(
+            y,
+            second.ids[:tokens],
+            second.scores[:tokens],
+            output=second.guard[1 : tokens + 1],
+            stream=case.stream,
+        )
+
+    with torch.cuda.stream(case.stream):
+        _stage(first, _sample(producer.config, tokens, "hot_first"))
+        _stage(second, _sample(consumer.config, tokens, "mixed"))
+        expected = chain(wait=True).clone()
+    runtime.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    case.graphs.append(graph)
+    with torch.cuda.graph(graph, stream=case.stream):
+        chain()
+
+    for launch in (chain, graph.replay):
+        with torch.cuda.stream(case.stream):
+            # Both outputs are disjoint from their inputs. A premature read of y sees poison.
+            first.guard[1 : tokens + 1].fill_(float("nan"))
+            second.guard[1 : tokens + 1].fill_(float("nan"))
+            launch()
+        case.stream.synchronize()
+
+        def check():
+            assert torch.isfinite(expected).all() and torch.count_nonzero(expected) > 0
+            torch.testing.assert_close(second.guard[1 : tokens + 1], expected, rtol=0, atol=0)
+
+        runtime.collective(check)
+
+
+@pytest.mark.parametrize("static_second", [False, True])
+def test_native_w4a8_dependent_forwards(routing_runtime, static_second):
+    runtime = routing_runtime
+    config = runtime.config(65, local_experts=2, top_k=2)
+    weights = _host_weights(config)
+    with _native_case(runtime) as case:
+        producer = case.create(config, weights)
+        consumer = producer
+        if static_second:
+            consumer = case.create(replace(config, activation_dtype="fp8_static", activation_scale=1.0 / 1024), weights)
+        _check_dependent_forwards(runtime, case, producer, consumer, config.max_tokens - runtime.rank)
+
+
 @pytest.mark.parametrize("capacity,direct", [(33, False), (129, True), (512, True)])
 @pytest.mark.parametrize("top_k", [1, 2])
 def test_native_w4a8_chunk_readiness_graph_reuse(routing_runtime, capacity, direct, top_k):
@@ -803,6 +864,220 @@ def test_native_w4a8_configuration_selection_graph_reuse(
                         graphs[nominal].replay()
                 case.stream.synchronize()
                 _check_output(runtime, storage, sample, expected)
+
+
+def _check_helper_rows(runtime, recorder, ids, pattern):
+    from mscclpp.megamoe.trace import COUNT_FLAG, TRACE_PHASES
+
+    def local_counts():
+        events, counts = recorder.read()
+        # CTA 0, warp 0 records (borrowed rows, all assigned rows) once, even when idle.
+        track = events[0, : counts[0]]
+        rows = track[track["code"] == (COUNT_FLAG | TRACE_PHASES.index("HelperRows"))]
+        assert len(rows) == 1, f"expected one HelperRows counter, got {len(rows)}"
+        borrowed, assigned = int(rows[0]["ts"]), int(rows[0]["payload"])
+        assert 0 <= borrowed <= assigned
+        return borrowed, assigned, int((ids >= 0).sum())
+
+    # Report any local trace error on every rank before gathering the counts.
+    local = runtime.collective(local_counts)
+    counts = [None] * runtime.world
+    runtime.dist.all_gather_object(counts, local)
+    borrowed, assigned, live = map(sum, zip(*counts))
+    assert assigned == live, (pattern, counts)
+    if pattern == "masked":
+        assert borrowed == assigned == 0, counts
+    else:
+        # Only the hot expert's owner keeps any non-borrowed rows.
+        owner = 0 if pattern == "hot_first" else runtime.world - 1
+        assert 0 < borrowed < live, (pattern, counts)
+        assert counts[owner][:2] == (0, live - borrowed), (pattern, counts)
+
+
+@_JIT_ONLY
+@pytest.mark.parametrize(
+    "variant,capacity",
+    [(variant, capacity) for variant in ("sparse", "tuned") for capacity in (40, 80, 160, 320, 640, 1280)]
+    + [("shallow-ring", 40), ("shallow-ring", 320), ("shallow-n192", 320)]
+    + [(variant, capacity) for variant in ("panels", "single-cluster") for capacity in (40, 80, 320)],
+)
+def test_native_w4a8_ep32_hybrid_graph_reuse(configuration_runtime, variant, capacity):
+    _check_ep32_hybrid(configuration_runtime, variant, capacity)
+
+
+@_JIT_ONLY
+@pytest.mark.parametrize("variant,capacity", [("sparse", 320), ("tuned", 40), ("tuned", 320)])
+def test_native_w4a8_ep32_hybrid_helper_rows(configuration_runtime, monkeypatch, variant, capacity):
+    monkeypatch.setenv("NVCC_APPEND_FLAGS", "-DMSCCLPP_MEGAMOE_TRACE=1", prepend=" ")
+    _check_ep32_hybrid(configuration_runtime, variant, capacity, trace=True)
+
+
+def _check_ep32_hybrid(runtime, variant, capacity, *, trace=False):
+    from mscclpp.megamoe import resolve_moe_kernel_config
+    from mscclpp.megamoe.jit import W4A8KernelConfig, compile_kernel
+
+    torch = runtime.torch
+    if runtime.world != 32:
+        pytest.skip("hybrid routing requires EP32")
+    # Send at least 30,720 routes to one expert to overflow the packed cache on a single cluster.
+    overflow = capacity == 640 or (capacity == 320 and variant == "single-cluster")
+    # One cluster revisits earlier stripes and can exhaust the static task table.
+    small_grid = overflow or variant == "single-cluster"
+    sm_margin = torch.cuda.get_device_properties(runtime.device).multi_processor_count - 2 if small_grid else 32
+    config = replace(runtime.config(capacity, local_experts=4, top_k=8), sm_margin=sm_margin)
+    if variant == "sparse":
+        wide = capacity == 1280
+        policy = W4A8KernelConfig(
+            tile_n=256 if wide else 192,
+            load_stages=5 if wide else 6,
+            balanced_token_tiles=True,
+            offload_output_store=True,
+            hybrid=True,
+            dispatch_chunk=2048 if wide else 4096,
+            dispatch_stages=2 if wide else 1,
+        )
+    else:
+        path = Path(__file__).resolve().parents[2] / "examples/megamoe/gb200_ep32_hybrid.json"
+        policy = runtime.collective(lambda: resolve_moe_kernel_config(config, profile_path=path, device_name="GB200"))
+        if variant in ("panels", "shallow-n192"):
+            # Keep the two-stage N192 alternative at 320 as well as at the two short capacities.
+            policy = replace(policy, tile_n=192, balanced_token_alignment=32, dispatch_chunk=2048, dispatch_stages=2)
+        if variant in ("shallow-ring", "shallow-n192"):
+            policy = replace(policy, activation_stages=5)
+    striped = variant in ("tuned", "single-cluster") and capacity in (40, 80)
+    panels = variant == "panels" or (variant in ("tuned", "single-cluster") and not striped)
+    kernel = runtime.collective(lambda: compile_kernel(policy))
+    if trace:
+        from mscclpp.megamoe.trace import TraceRecorder
+
+        recorder = runtime.collective(lambda: TraceRecorder(kernel.path))
+    weights = runtime.collective(lambda: _host_weights(config))
+    # Even this short ragged batch gives a single hot expert 2,688 rows, enough to split.
+    short = 9 + runtime.rank % 4
+    full_ranks = 30_720 // (capacity * config.top_k) if overflow else 2
+    tail = capacity if runtime.rank >= runtime.world - full_ranks else runtime.rank % 4
+    with _native_case(runtime) as case:
+        context = case.create(config, weights, kernel)
+
+        def check_plan(ctx, expect_replica, mode):
+            partial = capacity * config.top_k * config.hidden * 2
+            replica = sum(tensor[0].nbytes for tensor in weights)
+            assert ctx.workspace_bytes["symmetric"] >= partial
+            assert (ctx.workspace_bytes["symmetric"] >= partial + replica) == expect_replica
+            effective = ctx.effective_kernel_config
+            assert effective["tile_n"] == policy.tile_n
+            assert effective["dispatch_stages"] == policy.dispatch_stages
+            assert effective.get("hybrid") is True
+            assert effective.get("split_eligible") is expect_replica
+            assert effective.get("routing_mode") == mode
+            assert ctx.kernel_config.epilogue_registers == 224
+            assert effective["epilogue_registers"] == (192 if mode == "striped" else 224)
+            if small_grid:
+                assert ctx.cta_count == 2
+
+        mode = "striped" if striped else "panelized" if panels else "ordinary"
+        runtime.collective(lambda: check_plan(context, capacity != 40 or striped, mode))
+        if variant == "tuned" and capacity == 40:
+            # Keep the same JIT module. Each numerical override must disable the short reservation.
+            for flag in ("swiglu_bf16_round", "mxfp8_quant_fast_math"):
+                other = case.create(replace(config, **{flag: True}), weights, kernel)
+                runtime.collective(lambda ctx=other: check_plan(ctx, False, "ordinary"))
+
+        # Contiguous int32 IDs need not be aligned for a four-ID load.
+        storage = _buffers(runtime, context, id_offset=runtime.rank % 2)
+        graphs = {}
+        counts = (short,) if trace else (short, tail)
+        for tokens in counts:
+            with torch.cuda.stream(case.stream):
+                _stage(storage, _sample(config, tokens, "masked"))
+                _launch(context, storage, tokens, case.stream)
+            runtime.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            case.graphs.append(graph)
+            with torch.cuda.graph(graph, stream=case.stream):
+                _launch(context, storage, tokens, case.stream)
+            graphs[tokens] = graph
+
+        def replay(tokens, pattern, *, mask_slots=False, score_scale=1.0, partial_helper=False):
+            ref_tokens = min(tokens, 3 if trace else 16)
+            sample = _sample(config, ref_tokens, pattern)
+            sample[2].mul_(score_scale)
+            if partial_helper:
+                # Keep one local expert active ahead of the borrowed interval.
+                # One masked slot makes the global hot count odd across both packets.
+                _, ids, scores = sample
+                ids[0, 0] = runtime.rank * config.local_experts + 1
+                if runtime.rank == 0:
+                    ids[-1, -1] = -1
+                    scores[-1, -1] = float("nan")
+            if mask_slots:
+                # Keep one route to the first expert and three to the last, spanning both packets.
+                _, ids, scores = sample
+                ids[:, 0] = 0
+                ids[:, 1::2] = -1
+                scores[ids == -1] = float("nan")
+            expected = _routing_reference(config, sample, weights)
+            if tokens > ref_tokens:
+                # Repeat independent rows after the CPU all-gather, keeping the last token distinct.
+                rows = torch.arange(tokens) % (ref_tokens - 1)
+                rows[-1] = ref_tokens - 1
+                sample = tuple(tensor[rows] for tensor in sample)
+                expected = expected[rows]
+            if trace:
+                runtime.collective(recorder.reset)
+                # The trace reset uses the default stream, not the graph's replay stream.
+                case.stream.wait_stream(torch.cuda.default_stream(runtime.device))
+            with torch.cuda.stream(case.stream):
+                _stage(storage, sample)
+                graphs[tokens].replay()
+            case.stream.synchronize()
+            if trace:
+                _check_helper_rows(runtime, recorder, sample[1], pattern)
+            _check_output(runtime, storage, sample, expected)
+
+        if not trace:
+            replay(tail, "mixed")
+            # Same live rows, IDs, donor and pointers. Only the scores change between replays.
+            replay(short, "hot_first", score_scale=-0.5)
+        replay(short, "hot_first")
+
+        # Repack the same hot expert without recapturing. Only the panel path stores
+        # the first 128 rows of K128 together instead of keeping FC2 row-major.
+        def update_and_check_layout():
+            for tensor in weights:
+                tensor[0].copy_(tensor[2])
+            with torch.cuda.stream(case.stream):
+                canonical = [weight.to(runtime.device) for weight in weights]
+                context.update_weights(*canonical, stream=case.stream)
+                prefix = context.weight_views()[2][0, : 128 * 64].cpu()
+            fc2 = weights[2][0]
+            expected = fc2[:128, :64].flatten() if panels else fc2.flatten()[: 128 * 64]
+            torch.testing.assert_close(prefix, expected)
+
+        runtime.collective(update_and_check_layout)
+        replay(short, "hot_first")
+
+        # Keep the donor and slot scores fixed while replacing all four packed planes.
+        def replace_weights():
+            for tensor in weights:
+                tensor[0].copy_(tensor[1])
+            with torch.cuda.stream(case.stream):
+                for plane in context.weight_views():
+                    plane[0].copy_(plane[1])
+
+        runtime.collective(replace_weights)
+        replay(short, "hot_first")
+        replay(short, "masked")
+        if trace:
+            replay(short, "hot_last")
+            return
+        replay(tail, "hot_last")
+        replay(short, "hot_first")
+        if striped:
+            replay(short, "hot_last", partial_helper=True)
+        replay(short, "hot_last", mask_slots=True)
+        if variant == "tuned" or (variant == "panels" and capacity == 320):
+            _check_dependent_forwards(runtime, case, context, context, short)
 
 
 @_JIT_ONLY

@@ -2,7 +2,7 @@
 
 End-to-end distributed Mixture-of-Experts (MoE) layer and expert-parallel (EP) communication benchmark supporting:
 - **Unfused MoE layers** (`--backend unfused`): combines a communication adapter (`mscclpp-ep` latency/throughput with configurable `--combine-mode`, wire dtypes, and block grid; `nccl-ep`; or `deepep` EPBuffer) with a local expert MLP adapter (`flashinfer` MXFP8/MXFP4 SwiGLU grouped GEMM, `identity` for exact verification, or `none` for comm-only dispatch+combine benchmarking).
-- **Fused single-kernel MoE layers** (`--backend megamoe`): runs `mscclpp.megamoe` directly when MSCCL++ is built with `MSCCLPP_BUILD_EXT_MEGAMOE=ON`.
+- **Fused MoE layers** (`--backend megamoe`): runs `mscclpp.megamoe` directly when MSCCL++ is built with `MSCCLPP_BUILD_EXT_MEGAMOE=ON`.
 - **Custom backends**: register additional MoE implementations by subclassing `MoELayerBackend` and calling `register_backend(name, factory)`.
 
 ## Installation & Prerequisites
@@ -14,7 +14,9 @@ pip install -e ".[moe-flashinfer]"   # adds FlashInfer + CUTLASS DSL MXFP8/MXFP4
 
 Runtime requirements by adapter:
 - **MSCCL++ EP (`--comm mscclpp-ep`)**: build MSCCL++ with `-DMSCCLPP_BUILD_EXT_EP=ON`; requires SM90+ GPUs in one CUDA IPC / MNNVL domain (or 2–32 equal IPC domains, at most 128 ranks, connected by GPUNetIO for hierarchical latency `rank_major`).
-- **MSCCL++ MegaMoE (`--backend megamoe`)**: build MSCCL++ with `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON` (SM100+ GPUs). Uses builtin AOT kernels by default; pass `--moe-profile` (or `--w4-profile`) or `--autotune` to select a W4A8/W8A16 JIT profile.
+- **[MegaMoE](../../mscclpp/megamoe/README.md) (`--backend megamoe`)**: build with
+  `-DMSCCLPP_BUILD_EXT_MEGAMOE=ON` for SM100-family GPUs in one NVLink fabric.
+  The built-in kernel is the default. See [MegaMoE options](#megamoe-options) for profiles.
 - **FlashInfer compute (`--compute flashinfer`)**: Blackwell SM100+ GPUs, CUDA >= 13.0, and `hidden` / `intermediate` divisible by 128 (MXFP8 activations, MXFP4 weights).
 - **NCCL-EP (`--comm nccl-ep`)**: install `nccl4py` (`nccl.core` / `nccl.ep`) separately; throughput mode requires even `capacity_tokens` and `--graph mlp` or `--graph none`.
 - **DeepEP (`--comm deepep`)**: install `deep_ep` (DeepEP V2.5 `EPBuffer`) separately; ignores `--comm-mode`, defaults to `rank_major` layout (supports `rank_major` and `expert_major`), maps scalar `--comm-blocks N` to `num_sms`, and requires `EP_DISABLE_GIN=1` (default) for `--graph layer`.
@@ -103,14 +105,55 @@ Same-GPU: 26.0% | Same-node: 100.0% | Idle receivers: 0 | Busiest: rank 1 (1.07x
 | `--comm`, `--comm-mode`, `--layout`, `--combine-mode` | `mscclpp-ep`, `latency`, auto, `rank_local_reduce` | `--comm` in `{mscclpp-ep, nccl-ep, deepep}`; `direct_send` requires `mscclpp-ep` + `latency` + `expert_major` or `deepep`; `nccl-ep` throughput requires even `capacity_tokens` and `--graph mlp\|none`; `deepep` supports `rank_major` (default) and `expert_major` |
 | `--dispatch-dtype`, `--combine-dtype`, `--combine-inter-domain-dtype`, `--fp8-scale`, `--fp8-input-mode`, `--comm-blocks`, `--qps-per-peer`, `--n-tokens-per-chunk` | `bf16`, `bf16`, `fp32`, `1.0`, `quantize`, `None`, `None`, `None` | EP wire-format, grid, and hierarchical RDMA knobs (non-`bf16` dispatch/combine requires `--compute none\|identity`). `fp8_e4m3_static`/`mxfp8_e4m3` require `mscclpp-ep` latency `rank_major` or `deepep` `rank_major`; `--combine-dtype fp8_e4m3_static` requires `mscclpp-ep` latency `rank_major` with static FP8 dispatch; `--combine-inter-domain-dtype bf16` requires `mscclpp-ep` latency `rank_major`; `--fp8-input-mode prequantized` requires `mscclpp-ep` latency `rank_major` static FP8 or `deepep` non-`bf16`; `nccl-ep` `fp8_e4m3` requires latency mode; `--comm-blocks` accepts `N` or `D,C` for `mscclpp-ep` and scalar `N` (`num_sms`) for `deepep`; `--qps-per-peer` sets `1`–`4` QPs/peer for `mscclpp-ep` or `num_qp_per_rank` for `nccl-ep`; `--n-tokens-per-chunk` sets `1`–`128` tokens/RDMA chunk for `mscclpp-ep` |
 | `--compute`, `--weight-dtype`, `--activation-dtype` | `flashinfer`, `mxfp4`, `mxfp8` | `--compute` in `{flashinfer, identity, none}`; `megamoe` supports `(mxfp4, mxfp8\|fp8_static)` and `(mxfp8, bf16)` (`--activation-scale` finite `> 0`, `fp8_static` only) |
-| `--input-mode`, `--combine-route-weights` / `--no-combine-route-weights`, `--swiglu-bf16-round`, `--mxfp8-quant-fast-math`, `--sm-margin`, `--gate-up-clamp`, `--moe-profile` (`--w4-profile`), `--moe-profile-out` (`--w4-profile-out`), `--trace-out`, `--cache-dir`, `--bootstrap-port`, `--bootstrap-retries` | `staged`, `false`, `false`, `false`, `32`, `-1.0`, `None`, `None`, `None`, `None`, `None`, `3` | MegaMoE options; omit `--moe-profile` for builtin AOT kernels; `--moe-profile-out` writes/merges the winning W4A8/W8A16 policy in profile JSON format (requires `--backend megamoe --autotune` and unclamped activation); `--trace-out` exports a per-warp Perfetto flame graph (`.json`/`.json.gz`, requires `-DMSCCLPP_MEGAMOE_TRACE=1/2` build); `--bootstrap-retries` sets bounded `TcpBootstrap.initialize` attempts (`>= 1`) |
+| `--input-mode`, `--combine-route-weights` / `--no-combine-route-weights`, `--swiglu-bf16-round`, `--mxfp8-quant-fast-math`, `--sm-margin`, `--gate-up-clamp`, `--moe-profile` (`--w4-profile`), `--moe-profile-out` (`--w4-profile-out`), `--trace-out`, `--cache-dir`, `--bootstrap-port`, `--bootstrap-retries` | `staged`, `false`, `false`, `false`, `32`, `-1.0`, `None`, `None`, `None`, `None`, `None`, `3` | [MegaMoE options](#megamoe-options); omit `--moe-profile` and `--autotune` for builtin AOT kernels; `--moe-profile-out` writes/merges the winning W4A8/W8A16 policy in profile JSON format (requires `--backend megamoe --autotune` and unclamped activation); `--trace-out` exports a per-warp Perfetto flame graph (`.json`/`.json.gz`, requires `-DMSCCLPP_MEGAMOE_TRACE=1/2` build); `--bootstrap-retries` sets bounded `TcpBootstrap.initialize` attempts (`>= 1`) |
 | `--autotune` / `--no-autotune` | `false` | Runs FlashInfer warmup autotuning for `--compute flashinfer`; for `--backend megamoe` checks the profile JSON (`--moe-profile` or packaged) for W4A8 or W8A16 and on miss runs a 3-stage online search (W4A8: SMEM-pruned N128/N192/N208/N256 skeletons, including `activation_stages` below `load_stages` for tiles above N128, + scheduler + L2 cache/order; W8A16: SMEM/TMEM-pruned N128/N160/N192 skeletons + scheduler + L2 cache/order) (rejected for `--compute identity` and `--compute none`) |
 | `--graph`, `--graph-batch`, `--graph-timing` | `layer`, `10`, `isolated` | `graph` in `{none, mlp, layer}` (`mlp` is rejected for `megamoe`, `deepep`, and `mscclpp-ep` latency `expert_major` FP8); `steady-state` requires `--graph layer` |
 | `--warmup`, `--iterations`, `--seed` | `10`, `50`, `42` | `warmup >= 0`, `iterations >= 1` |
 | `--profile-kernels` / `--no-profile-kernels` | `false` | Runs a separate bounded post-timing Kineto CUDA kernel pass (`min(iterations, 20)` iterations), printing dispatch/combine aggregates and top-10 kernels and writing `kernel_profile` to JSON |
 | `--flush-l2` / `--no-flush-l2` | `false` | Flushes 256 MB L2 buffer before each timed iteration (outside the CUDA event bracket) and before each profiled iteration (with cross-rank barrier under `--profile-kernels`). With `--graph layer`, requires `--graph-batch 1` |
-| `--check` / `--no-check`, `--rtol`, `--atol` | `false`, `0.05`, `0.01` | Verifies initial input, mutated input, and post-timing replay with BF16 partial rounding slack (`2^-6`) |
+| `--check` / `--no-check`, `--rtol`, `--atol` | `false`, `0.05`, `0.01` | Verifies initial input, mutated input, and post-timing replay. Only unfused checks with a reference magnitude add BF16 rounding slack (`2^-6` times that magnitude). |
 | `--json-output` | `None` | Writes the structured JSON summary from rank 0 |
+
+### MegaMoE options
+
+For routed `--backend megamoe` workloads, use [one wheel on all ranks](../../mscclpp/megamoe/README.md#requirements).
+Omit `--moe-profile` and `--autotune` for the built-in kernel. A bare `--moe-profile` selects
+the packaged profile. Its GB200 entries cover only capacities 320, 640 and 1280 and do not
+enable splitting.
+
+To [split busy experts](../../mscclpp/megamoe/README.md#split-busy-experts-on-one-fabric),
+use a separate [external profile](../../mscclpp/megamoe/README.md#load-an-existing-json-profile)
+with `"hybrid": true` in the matching W4A8 `config`. Match `max_tokens` to capacity, not average
+volume. From the checkout root, pass the [GB200 example](../../../examples/megamoe/gb200_ep32_hybrid.json)
+unchanged on all 32 ranks in one NVLink fabric. These options select panelized routing at
+capacity 320:
+
+```text
+--backend megamoe --moe-profile examples/megamoe/gb200_ep32_hybrid.json --tokens 256 --volume ragged
+--hidden 4096 --intermediate 6656 --experts-per-rank 4 --top-k 8 --routing lognormal
+```
+
+See [packed routing](../../mscclpp/megamoe/README.md#opt-in-to-packed-routing-on-one-fabric)
+for the six capacities, numerical settings and weight layouts. For striped routing,
+`metadata.kernel_config.epilogue_registers` reports 192 although the policy requests 224.
+
+- Without `--autotune`, a missing file or unmatched workload stops the run. With it, a matching
+  profile takes precedence. The search on a miss does not enable splitting.
+- `--combine-route-weights` disables splitting. Both `--swiglu-bf16-round` and
+  `--mxfp8-quant-fast-math` default to off. The latter requires `--activation-dtype mxfp8`.
+- `--expert-placement replicated` changes the generated routes, not the kernel policy.
+  The benchmark reuses one routing pattern per run. `--check` changes inputs, not routes.
+  `fixed_token_count` governs row counts, not route selection. Set it to false for hybrid
+  policies and for `--graph layer` with unequal row counts.
+- In the JSON report, `metadata.kernel_selection` identifies the policy source
+  (`builtin_aot`, `packaged_profile`, `moe_profile` or `autotuned`). For this example, expect
+  `moe_profile` and a JIT key in `metadata.kernel_id`.
+- For W4A8, `metadata.kernel_config` reports the request (`hybrid`), eligibility
+  (`split_eligible`) and `routing_mode`. Here both booleans are true and the mode is
+  `panelized`. None of these fields proves that work moved.
+- Traffic and expert loads describe the original routing. To see helper assignments, inspect
+  [`HelperRows`](../../mscclpp/megamoe/README.md#check-whether-work-moved) in a level-1 trace.
+  `--trace-out` records a separate invocation after timing; level 2 omits counts.
 
 ## Routing Presets
 

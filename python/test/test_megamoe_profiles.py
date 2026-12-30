@@ -5,6 +5,7 @@
 
 from copy import deepcopy
 import json
+from pathlib import Path
 
 import pytest
 from mscclpp.megamoe import (
@@ -45,6 +46,25 @@ def synthetic_profiles(tmp_path, monkeypatch):
         )
     monkeypatch.setattr(profiles, "DEFAULT_PROFILE_PATH", path)
     monkeypatch.setattr(profiles, "_current_gpu_name", lambda: "NVIDIA GB300")
+
+
+def test_ep32_hybrid_example_is_an_explicit_profile():
+    path = Path(__file__).resolve().parents[2] / "examples/megamoe/gb200_ep32_hybrid.json"
+    for capacity in (40, 80, 160, 320, 640, 1280):
+        cfg = _config(capacity, 32, intermediate=6656, top_k=8)
+        policy = resolve_moe_kernel_config(cfg, profile_path=path, device_name="NVIDIA GB200")
+        assert policy == W4A8KernelConfig(
+            hybrid=True,
+            tile_n=256 if capacity in (320, 1280) else 192,
+            load_stages=6,
+            dispatch_chunk=4096 if capacity in (40, 80) else 2048,
+            dispatch_stages=1 if capacity in (40, 80, 320, 1280) else 2,
+            balanced_token_tiles=True,
+            offload_output_store=True,
+            spread_cluster_scheduling=True,
+        )
+    with pytest.raises(MoEKernelProfileMismatchError):
+        resolve_moe_kernel_config(_config(128, 32, intermediate=6656, top_k=8), profile_path=path, device_name="GB200")
 
 
 @pytest.mark.parametrize("device_name", ["GB300", "NVIDIA GB300"])
@@ -227,6 +247,10 @@ def test_autotune_save_moe_profile_entry_supports_w4a8_and_w8a16_in_same_file(tm
             expert_placement="balanced",
         )
 
+        # A strict v1 reader validates the entire file, even for a W8 lookup.
+        entries = json.loads(path.read_text())["GB200"]["entries"]
+        assert all("hybrid" not in entry["config"] for entry in entries)
+
     loaded = profiles._load_profiles(path)
     assert len(loaded["GB200"]["entries"]) == 3
     assert resolve_moe_kernel_config(cfg_w4_128, profile_path=path, device_name="GB200") == kcfg_w4_a2
@@ -241,6 +265,23 @@ def test_autotune_save_moe_profile_entry_supports_w4a8_and_w8a16_in_same_file(tm
         policy = resolve_moe_kernel_config(config, profile_path=path, device_name="GB200")
         assert policy.balanced_token_alignment == alignment
         assert policy.dynamic_scheduling is False
+
+
+def test_profile_merge_omits_retained_hybrid_false_but_preserves_opt_in(tmp_path):
+    path = tmp_path / "merge.json"
+    # Reproduce a previous writer that serialized all defaults.
+    path.write_text(json.dumps(profiles._load_profiles()))
+    cfg = _config(320, 32, intermediate=6656, top_k=8)
+    policy = W4A8KernelConfig(
+        tile_n=192, load_stages=6, balanced_token_tiles=True, offload_output_store=True, hybrid=True
+    )
+    save_moe_profile_entry(
+        path, mm_config=cfg, kernel_config=policy, device_name="GB200", routing="lognormal", expert_placement="balanced"
+    )
+    saved = json.loads(path.read_text())
+    assert all("hybrid" not in entry["config"] for entry in saved["GB300"]["entries"])
+    assert saved["GB200"]["entries"][0]["config"]["hybrid"] is True
+    assert resolve_moe_kernel_config(cfg, profile_path=path, device_name="GB200") == policy
 
 
 def test_legacy_w4a8_profile_kind_and_omitted_weight_dtype_still_load(tmp_path):

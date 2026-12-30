@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "megamoe_jit.hpp"
 #include "megamoe_specialization.hpp"
 
 namespace mscclpp::megamoe {
@@ -50,6 +51,67 @@ struct Config {
   bool mxfp8QuantFastMath = false;
 };
 
+// Explicit JIT opt-in. A mismatched policy must fail at build time rather than silently losing replica producers.
+#ifndef MSCCLPP_MEGAMOE_W4_HYBRID
+#define MSCCLPP_MEGAMOE_W4_HYBRID 0
+#endif
+constexpr bool W4Hybrid = MSCCLPP_MEGAMOE_W4_HYBRID != 0;
+static_assert(
+    !W4Hybrid ||
+        (W4BalancedTokenTiles && !W4FixedTokenCount && W4OffloadOutputStore && W4ClusterSize == 2 && W4LoadWarps == 2 &&
+         W4TileK == 128 && !W4BulkReduceCombine && (W4TileN == 192 || W4TileN == 256) && !W4ExpertMajorTasks &&
+         !useDynamicScheduling(WeightDtype::Mxfp4) && W4NumWarps - W4A8WarpSchedule::DispatchEnd == 4),
+    "Hybrid EP32 requires balanced, ragged static N192/256 K128 with two loaders, four offload warps and slot combine");
+
+constexpr int WaveSplitMaxTokens = 160;
+constexpr int PackedRouteMaxTokens = 1280;
+
+constexpr bool hybridEp32(const Config& c) {
+  return W4Hybrid && c.weightDtype == WeightDtype::Mxfp4 && c.activationDtype == ActivationDtype::Mxfp8 &&
+         !c.computeOnly && !c.combineRouteWeights && c.worldSize == 32 && c.numExperts == 128 && c.topK == 8 &&
+         c.hidden == 4096 && c.intermediate == 6656;
+}
+
+// Both optimized policies exchange packed IDs. Only the 2 KiB policy uses panelized
+// weights and input records. The 4 KiB policy dispatches ordinary rows and scores.
+constexpr bool W4TunedHybrid = W4Hybrid && W4LoadStages == 6 && W4ActivationStages == W4LoadStages &&
+                               W4TransferRegisters == 128 && W4EpilogueRegisters == 224 && W4SpreadClusterScheduling &&
+                               !W4CacheWeights && !W4AdaptiveCacheWeights;
+constexpr bool W4StripePolicy = W4TunedHybrid && W4TileN == 192 && W4BalancedTokenAlignment == 32 &&
+                                W4DispatchChunk == 4096 && W4DispatchStages == 1;
+
+constexpr bool useStripedRoutes(const Config& c) {
+  return W4StripePolicy && hybridEp32(c) && (c.maxTokens == 40 || c.maxTokens == 80) && c.gateUpClamp < 0.f &&
+         !c.swigluBf16Round && !c.mxfp8QuantFastMath;
+}
+
+constexpr bool useSplitExpert(const Config& c) {
+  if (useStripedRoutes(c)) return true;
+  return hybridEp32(c) && (c.maxTokens == 80 || c.maxTokens == WaveSplitMaxTokens || c.maxTokens == 320 ||
+                           c.maxTokens == 640 || c.maxTokens == PackedRouteMaxTokens);
+}
+
+// Keep packing, TMA maps, workspace layout and kernel selection on the same policy.
+// Striped and sparse routes both keep the ordinary weight layout.
+constexpr bool W4PackedPolicy = W4TunedHybrid && W4DispatchChunk == 2048 &&
+                                ((W4TileN == 192 && W4BalancedTokenAlignment == 32 && W4DispatchStages == 2) ||
+                                 (W4TileN == 256 && W4BalancedTokenAlignment == 16 && W4DispatchStages == 1));
+
+constexpr bool usePackedRoutes(const Config& c) {
+  if (!W4PackedPolicy || !hybridEp32(c) || c.gateUpClamp >= 0) return false;
+  if constexpr (W4TileN == 256) return c.maxTokens == 320 || c.maxTokens == PackedRouteMaxTokens;
+  // The 2 KiB policy at capacity 40 still uses packed I/O without a replica.
+  return c.maxTokens == 40 || (useSplitExpert(c) && c.maxTokens < PackedRouteMaxTokens);
+}
+
+constexpr int W4StripedEpilogueRegisters = 192;
+
+constexpr uint32_t w4RoutingFlags(const Config& c) {
+  return (useSplitExpert(c) ? MSCCLPP_MEGAMOE_JIT_ROUTING_SPLIT : 0u) |
+         (useStripedRoutes(c) ? MSCCLPP_MEGAMOE_JIT_ROUTING_STRIPED : 0u) |
+         (usePackedRoutes(c) ? MSCCLPP_MEGAMOE_JIT_ROUTING_PANELIZED : 0u);
+}
+
 struct SymmetricLayout {
   size_t bytes = 0;
   size_t input = 0;
@@ -66,6 +128,7 @@ struct SymmetricLayout {
   size_t routedInputReady = 0;
   size_t routingHeaders = 0;
   size_t routingPackets = 0;
+  size_t splitInbox = 0;
 };
 
 struct Weights {

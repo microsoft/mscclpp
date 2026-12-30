@@ -48,7 +48,8 @@ enum class KernelTracePhase : uint32_t {
   TransformFc1,
   TransformFc2,
   Activation,
-  Fc1Store
+  Fc1Store,
+  HelperRows
 };
 
 #if MSCCLPP_MEGAMOE_TRACE
