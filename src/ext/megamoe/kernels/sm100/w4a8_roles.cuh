@@ -4,6 +4,8 @@
 #ifndef MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W4A8_ROLES_CUH_
 #define MSCCLPP_EXT_MEGAMOE_KERNELS_SM100_W4A8_ROLES_CUH_
 
+#include <scal/cuda/sm100/gmem.hpp>
+
 #include "hal/pipeline.cuh"
 #include "hal/tcgen05.cuh"
 #include "kernels/sm100/collective.cuh"
@@ -36,6 +38,86 @@ MSCCLPP_DEVICE_INLINE auto makeW4A8LoadPipeline(Storage& storage, int warpIdx) {
   return pipeline;
 }
 
+// When local work hides the refresh, only publish after both layers.
+template <class KernelParams>
+constexpr bool PublishFc1Early = KernelParams::Tiles::N < 256;
+
+// Offload warps have no FC2 stores during the FC1 prologue. Stripe the
+// donor's four contiguous packed planes across them before serving stores.
+template <class Schedule, class KernelParams>
+MSCCLPP_DEVICE_INLINE void pushExpertReplica(const KernelParams& params, int warpIdx, int laneIdx) {
+  constexpr int CopyWarps = Schedule::NumWarps - Schedule::DispatchEnd;
+  static_assert(CopyWarps == 4 && UseOutputOffload<Schedule, 0, KernelParams>);
+  const int warp = warpIdx - (Schedule::NumWarps - CopyWarps);
+  auto* control = params.workspace.control;
+  const int expert = control->donateExpert;
+  if (expert < 0) return;
+  const unsigned helpers = control->helperMask;
+  const unsigned full = control->fullMask;
+  const int totalWarps = gridDim.x * CopyWarps;
+  const int tid = (blockIdx.x * CopyWarps + warp) * WARP_SIZE + laneIdx;
+  const int stride = totalWarps * WARP_SIZE;
+  auto& shadow = *params.workspace.shadow;
+  auto copy = [&](size_t planeOffset, auto& saved, const void* base) {
+    // Packed weights have dedicated allocations. Issue both stripes of a
+    // warp's read batch before testing any 32-byte sector for changes.
+    constexpr int Batch = 2;
+    constexpr int Bytes = 32;
+    static_assert(sizeof(saved) % (WARP_SIZE * Batch * Bytes) == 0);
+    const auto* src = static_cast<const uint8_t*>(base) + expert * sizeof(saved);
+#pragma unroll 1
+    for (int i = (tid - laneIdx) * Batch + laneIdx; i < int(sizeof(saved) / Bytes); i += stride * Batch) {
+      uint32_t a[Batch][8], b[Batch][8];
+#pragma unroll
+      for (int k = 0; k < Batch; ++k) {
+        const int offset = (i + k * WARP_SIZE) * Bytes;
+        scal::cuda::sm100::gmem_load_256b_u32(src + offset, a[k]);
+        if (helpers != full) scal::cuda::sm100::gmem_load_256b_u32(saved + offset, b[k]);
+      }
+#pragma unroll
+      for (int k = 0; k < Batch; ++k) {
+        unsigned delta = 0;
+        if (helpers != full) {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) delta |= a[k][j] ^ b[k][j];
+        }
+        // Compare once regardless of fan-out. New recipients need even
+        // sectors identical to the shadow; continuing ones only need deltas.
+        unsigned targets = delta ? helpers : full;
+        if (targets) {
+          const int offset = (i + k * WARP_SIZE) * Bytes;
+          scal::cuda::sm100::gmem_store_256b_u32(saved + offset, a[k]);
+#pragma unroll 1
+          do {
+            auto* dest = peerAt<SplitInbox>(params, __ffs(targets) - 1, params.symmetric.splitInbox);
+            auto* plane = reinterpret_cast<uint8_t*>(&dest->weights) + planeOffset;
+            scal::cuda::sm100::gmem_store_256b_u32(plane + offset, a[k]);
+            targets &= targets - 1;
+          } while (targets);
+        }
+      }
+    }
+  };
+  auto publish = [&](int layer) {
+    __syncwarp();
+    // The last warp acquires all stores before publishing to every helper.
+    if (laneIdx == 0 &&
+        atomicFetchAdd<int, scopeSystem>(control->copyWarpsDone + layer, 1, memoryOrderAcqRel) == totalWarps - 1) {
+      if (layer == 1) control->shadowEpoch = control->epoch;
+      for (unsigned pending = helpers; pending; pending &= pending - 1) {
+        auto* dest = peerAt<SplitInbox>(params, __ffs(pending) - 1, params.symmetric.splitInbox);
+        hal::storeRelease<uint64_t, scopeSystem>(dest->ready + layer, control->epoch);
+      }
+    }
+  };
+  copy(offsetof(SplitWeights, fc1), shadow.fc1, params.fc1.replica.packedA);
+  copy(offsetof(SplitWeights, fc1Scale), shadow.fc1Scale, params.fc1.replica.packedSFA);
+  if constexpr (PublishFc1Early<KernelParams>) publish(0);
+  copy(offsetof(SplitWeights, fc2), shadow.fc2, params.fc2.replica.packedA);
+  copy(offsetof(SplitWeights, fc2Scale), shadow.fc2Scale, params.fc2.replica.packedSFA);
+  publish(1);
+}
+
 template <class KernelParams, class Storage>
 MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& sharedStorage,
                                            typename KernelParams::Collective::Load& loadPipeline,
@@ -54,7 +136,20 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
   const int numClusters = gridDim.x / KernelParams::Tiles::ClusterSize;
   int taskId;
   Task task;
+  unsigned replicaReady = 0;
   while (scheduler.nextTask(taskId, task)) {
+    if constexpr (KernelParams::SplitExpert) {
+      const int layer = PublishFc1Early<KernelParams> && task.isFc1 ? 0 : 1;
+      if ((Types::LoadWarps == 1 || warpIdx == Schedule::LoadWarp) && task.tokenTile.expertIdx == 4 &&
+          !(replicaReady & (1u << layer))) {
+        auto* inbox = at<SplitInbox>(params.local, params.symmetric.splitInbox);
+        if (laneIdx == 0)
+          hal::waitAtLeast<uint64_t, scopeSystem>(inbox->ready + layer, params.workspace.control->epoch);
+        __syncwarp();
+        scal::cuda::sm100::fence_async_global();
+        replicaReady |= 1u << layer;
+      }
+    }
     const bool weightEvictNormal =
         (Types::LoadWarps == 1 || warpIdx == Schedule::LoadWarp) && task.tokenTile.weightEvictNormal();
     if (!task.isFc1 && (Types::LoadWarps == 1 || warpIdx == Schedule::ActivationLoadWarp)) {
@@ -74,13 +169,13 @@ MSCCLPP_DEVICE_INLINE void runW4A8LoadRole(const KernelParams& params, Storage& 
       auto run = [&](auto& loop) {
         if constexpr (Types::LoadWarps == 2) {
           if (warpIdx == Schedule::LoadWarp)
-            return loop.template load<1, ActDtype>(loadPipeline, state, shared, coord, first, count,
-                                                   task.tokenTile.numTokens, weightEvictNormal);
-          return loop.template load<2, ActDtype>(loadPipeline, state, shared, coord, first, count,
-                                                 task.tokenTile.numTokens, weightEvictNormal);
+            return loop.template load<1, ActDtype, KernelParams::SplitExpert>(
+                loadPipeline, state, shared, coord, first, count, task.tokenTile.numTokens, weightEvictNormal);
+          return loop.template load<2, ActDtype, KernelParams::SplitExpert>(
+              loadPipeline, state, shared, coord, first, count, task.tokenTile.numTokens, weightEvictNormal);
         } else {
-          return loop.template load<0, ActDtype>(loadPipeline, state, shared, coord, first, count,
-                                                 task.tokenTile.numTokens, weightEvictNormal);
+          return loop.template load<0, ActDtype, KernelParams::SplitExpert>(
+              loadPipeline, state, shared, coord, first, count, task.tokenTile.numTokens, weightEvictNormal);
         }
       };
       state = task.isFc1 ? run(fc1) : run(fc2);
@@ -193,7 +288,7 @@ MSCCLPP_DEVICE_INLINE W4A8ComputeContext<KernelParams> makeW4A8ComputeContext(co
   const int intermediate = params.config.intermediate;
   const int numTokenTiles = params.workspace.control->numTokenTiles;
   const int numTasks = numTokenTiles * (numFc1Tiles<KernelParams>(intermediate) + numFc2Tiles<KernelParams>(hidden));
-  const int numLocalExperts = params.config.numExperts / params.config.worldSize;
+  const int numLocalExperts = params.executionExperts();
   return W4A8ComputeContext<KernelParams>{Mainloop(params.fc1, ctaIdx), Mainloop(params.fc2, ctaIdx), numTokenTiles,
                                           numTasks, numLocalExperts};
 }

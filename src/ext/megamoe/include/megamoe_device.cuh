@@ -65,6 +65,31 @@ struct Control {
   uint32_t residentGridSyncState;
   int slotDirtyTokens[BulkReduceRingDepth];
   uint32_t nextTask;
+  int donateExpert;
+  static constexpr int MaxHelpers = 6;
+  unsigned helperStart[MaxHelpers];  // suffix row << 5 | rank; unused entries are zero
+  int copyWarpsDone[2];
+  unsigned helperMask;
+  unsigned fullMask;
+  uint64_t shadowEpoch;
+};
+
+// The peer replica and donor's private shadow have identical packed layouts,
+// including the scale bytes consumed directly by W4ScaleLayout.
+struct alignas(128) SplitWeights {
+  static constexpr int Plane = 4096 * 6656;
+  uint8_t fc1[Plane];
+  uint8_t fc1Scale[Plane / 16];
+  uint8_t fc2[Plane / 2];
+  uint8_t fc2Scale[Plane / 32];
+};
+
+struct alignas(256) SplitInbox {
+  static constexpr int MaxRows = 8192;
+  uint32_t loads[32];
+  uint64_t ready[2];
+  alignas(128) uint32_t routes[MaxRows];
+  SplitWeights weights;
 };
 
 // Routing exchanges a rank's routes in chunks of one route per kernel thread; even an empty batch has one chunk.
@@ -231,6 +256,7 @@ struct Workspace {
   uint8_t* hiddenActivations;
   uint8_t* hiddenScales;
   int numPoolRows;
+  SplitWeights* shadow;
 };
 
 template <class Tiles>
@@ -376,8 +402,11 @@ struct alignas(1024) KernelSharedStorage<WeightDtype::Mxfp8, Types> {
   std::conditional_t<Types::LocalExpert, EmptyStorage, DispatchStorage<Types>> dispatch;
 };
 
-template <class Types, bool Borrowed = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8>
+template <class Types, bool Borrowed = false, ActivationDtype ActDtype = ActivationDtype::Mxfp8, bool Split = false,
+          bool Waves = false>
 struct KernelParameters {
+  static constexpr bool SplitExpert = Split;
+  static constexpr bool WaveSplit = Waves;
   template <class T>
   using Resource = std::conditional_t<Borrowed, const T&, T>;
   using Collective = Types;
@@ -388,6 +417,9 @@ struct KernelParameters {
   static constexpr bool WeightMxfp4 = Types::WeightMxfp4;
   static constexpr bool LocalExpert = Types::LocalExpert;
   static constexpr ActivationDtype Activation = ActDtype;
+  // Virtual expert 4 participates in dispatch and both task streams, never in route ownership.
+  MSCCLPP_DEVICE_INLINE int executionExperts() const { return Split ? 5 : config.numExperts / config.worldSize; }
+
   Config config;
   Resource<SymmetricLayout> symmetric;
   Resource<Workspace> workspace;
@@ -420,12 +452,13 @@ MSCCLPP_DEVICE_INLINE void signalKernelEntry(uint32_t* kernelEntrySignal) {
   }
 }
 
-template <int Hidden, int Intermediate, ActivationDtype ActDtype = ActivationDtype::Bf16, class KernelParams>
+template <int Hidden, int Intermediate, ActivationDtype ActDtype = ActivationDtype::Bf16, bool Split = false,
+          bool Waves = false, class KernelParams>
 MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
   Config configuration = parameters.config;
   configuration.hidden = Hidden;
   configuration.intermediate = Intermediate;
-  using View = KernelParameters<typename KernelParams::Collective, true, ActDtype>;
+  using View = KernelParameters<typename KernelParams::Collective, true, ActDtype, Split, Waves>;
   return View{configuration,
               parameters.symmetric,
               parameters.workspace,
@@ -442,6 +475,15 @@ MSCCLPP_DEVICE_INLINE auto makeKernelView(const KernelParams& parameters) {
 // RouteSegmentBatch segment bounds and bases, and three CTA words, rounded up to an even count so the 8-byte cached
 // routes stay aligned.
 constexpr int RouteSegmentBatch = WARP_SIZE;
+
+MSCCLPP_DEVICE_INLINE int warpInclusivePrefixSum(int value, int laneIdx) {
+#pragma unroll
+  for (int distance = 1; distance < WARP_SIZE; distance *= 2) {
+    const int other = __shfl_up_sync(0xffffffff, value, distance);
+    if (laneIdx >= distance) value += other;
+  }
+  return value;
+}
 
 __host__ __device__ constexpr size_t numRoutingScratchHeaderInts(int localExperts, int worldSize) {
   return (4 * size_t(localExperts) + 2 * size_t(worldSize) + 2 * RouteSegmentBatch + 3 + 1) / 2 * 2;

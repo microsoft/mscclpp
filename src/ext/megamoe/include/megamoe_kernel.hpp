@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "megamoe_jit.hpp"
 #include "megamoe_specialization.hpp"
 
 namespace mscclpp::megamoe {
@@ -50,6 +51,31 @@ struct Config {
   bool mxfp8QuantFastMath = false;
 };
 
+// Explicit JIT opt-in. A mismatched policy must fail at build time rather than silently losing replica producers.
+#ifndef MSCCLPP_MEGAMOE_W4_HYBRID
+#define MSCCLPP_MEGAMOE_W4_HYBRID 0
+#endif
+constexpr bool W4Hybrid = MSCCLPP_MEGAMOE_W4_HYBRID != 0;
+static_assert(
+    !W4Hybrid ||
+        (W4BalancedTokenTiles && !W4FixedTokenCount && W4OffloadOutputStore && W4ClusterSize == 2 && W4LoadWarps == 2 &&
+         W4TileK == 128 && !W4BulkReduceCombine && (W4TileN == 192 || W4TileN == 256) && !W4ExpertMajorTasks &&
+         !useDynamicScheduling(WeightDtype::Mxfp4) && W4NumWarps - W4A8WarpSchedule::DispatchEnd == 4),
+    "Hybrid EP32 requires balanced, ragged static N192/256 K128 with two loaders, four offload warps and slot combine");
+
+constexpr int WaveSplitMaxTokens = 160;
+constexpr bool useSplitExpert(const Config& c) {
+  return W4Hybrid && c.weightDtype == WeightDtype::Mxfp4 && c.activationDtype == ActivationDtype::Mxfp8 &&
+         !c.computeOnly && !c.combineRouteWeights && c.worldSize == 32 && c.numExperts == 128 && c.topK == 8 &&
+         c.hidden == 4096 && c.intermediate == 6656 &&
+         (c.maxTokens == 80 || c.maxTokens == WaveSplitMaxTokens || c.maxTokens == 320 || c.maxTokens == 640 ||
+          c.maxTokens == 1280);
+}
+
+constexpr uint32_t w4RoutingFlags(const Config& c) {
+  return useSplitExpert(c) ? MSCCLPP_MEGAMOE_JIT_ROUTING_SPLIT : 0u;
+}
+
 struct SymmetricLayout {
   size_t bytes = 0;
   size_t input = 0;
@@ -66,6 +92,7 @@ struct SymmetricLayout {
   size_t routedInputReady = 0;
   size_t routingHeaders = 0;
   size_t routingPackets = 0;
+  size_t splitInbox = 0;
 };
 
 struct Weights {

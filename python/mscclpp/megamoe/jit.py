@@ -48,6 +48,11 @@ class W4A8KernelConfig:
     ``spread_cluster_scheduling`` requests ``cudaClusterSchedulingPolicySpread``
     across GPCs at launch.
     ``dynamic_scheduling`` lets each cluster claim routed GEMM tasks from a device-local counter.
+    ``hybrid=True`` enables hot-expert splitting and local hot-first ordering for
+    routed EP32 MXFP4/MXFP8 H4096/I6656, four experts/rank, top-8, route scores
+    applied before combine and capacities 80/160/320/640/1280. Other workloads
+    use the ordinary kernel. Requires static balanced ragged two-CTA N192/256
+    K128 with two loaders, slot combine and four spare output-offload warps.
     ``bulk_reduce_combine`` combines FC2 outputs in-place via BF16 TMA bulk-reduce
     stores using a 2-slot ring buffer instead of a separate FP32 combine pass
     (applies to W4A8 MXFP8 when ``not compute_only``, ``not combine_route_weights``,
@@ -80,6 +85,7 @@ class W4A8KernelConfig:
     balanced_token_alignment: int | None = None
     dynamic_scheduling: bool = False
     activation_stages: int = 0
+    hybrid: bool = False
 
     def __post_init__(self):
         if self.balanced_token_alignment is None:
@@ -126,6 +132,7 @@ class W4A8KernelConfig:
             "spread_cluster_scheduling",
             "bulk_reduce_combine",
             "dynamic_scheduling",
+            "hybrid",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be bool")
@@ -147,6 +154,19 @@ class W4A8KernelConfig:
             raise ValueError(
                 "offload_output_store requires epilogue_warps=4, epilogue_tokens=32, "
                 "dispatch_warps>=4, and at least 4 spare warps"
+            )
+        if self.hybrid and not (
+            self.balanced_token_tiles
+            and self.offload_output_store
+            and not (
+                self.dynamic_scheduling or self.fixed_token_count or self.expert_major_tasks or self.bulk_reduce_combine
+            )
+            and self.tile_n in (192, 256)
+            and self.tile_k == 128
+            and self.cluster_size == self.load_warps == 2
+        ):
+            raise ValueError(
+                "hybrid requires static balanced ragged N192/256 K128 with two CTAs, two loaders, offload and slot combine"
             )
         threads = self.num_warps * 32
         epilogue_threads = self.epilogue_warps * 32

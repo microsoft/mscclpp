@@ -5,6 +5,7 @@
 #define MSCCLPP_EXT_MEGAMOE_ROUTING_CUH_
 
 #include "megamoe_device.cuh"
+#include "megamoe_split.cuh"
 
 namespace mscclpp::megamoe {
 
@@ -20,15 +21,6 @@ __host__ __device__ constexpr int floorLog2(int value) {
   int log2 = 0;
   while ((1 << (log2 + 1)) <= value) ++log2;
   return log2;
-}
-
-MSCCLPP_DEVICE_INLINE int warpInclusivePrefixSum(int value, int laneIdx) {
-#pragma unroll
-  for (int distance = 1; distance < WARP_SIZE; distance *= 2) {
-    const int other = __shfl_up_sync(0xffffffff, value, distance);
-    if (laneIdx >= distance) value += other;
-  }
-  return value;
 }
 
 MSCCLPP_DEVICE_INLINE void resolveRouteDestination(int expertId, int worldSize, int numLocalExperts, int& dstRank,
@@ -126,7 +118,7 @@ MSCCLPP_DEVICE_INLINE RoutingScratch initRoutingScratch(const KernelParams& para
   using SharedStorage = typename KernelParams::SharedStorage;
   extern __shared__ __align__(1024) char rawSharedStorage[];
   auto& sharedStorage = *reinterpret_cast<SharedStorage*>(rawSharedStorage);
-  const int numLocalExperts = params.config.numExperts / params.config.worldSize;
+  const int numLocalExperts = params.executionExperts();
   const RoutingScratch scratch = makeRoutingScratch(sharedStorage, numLocalExperts, params.config.worldSize);
 #pragma unroll 1
   for (int expertIdx = threadIdx.x; expertIdx < numLocalExperts; expertIdx += KernelParams::ThreadCount) {
@@ -219,7 +211,9 @@ __device__ void processSourceRouteChunks(const KernelParams& params, int numToke
 
     if constexpr (Publish) {
       const bool isRemote = dstRank >= 0 && dstRank != config.rank;
-      const bool sendRemoteWeight = isRemote && !config.combineRouteWeights;
+      // A route local to its original owner can become remote after the load exchange.
+      const bool sendRemoteWeight =
+          (isRemote || (KernelParams::SplitExpert && dstRank >= 0)) && !config.combineRouteWeights;
       if (routeIdx < numRoutes && (shouldStageScores || sendRemoteWeight)) {
         const float weight = scores ? scores[routeIdx] : localScores[routeIdx];
         if (shouldStageScores) localScores[routeIdx] = weight;
@@ -380,12 +374,29 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingS
 
   const auto& workspace = params.workspace;
   const int laneIdx = threadIdx.x % WARP_SIZE;
-  const int numLocalExperts = params.config.numExperts / params.config.worldSize;
+  const int numLocalExperts = params.executionExperts();
   int numPrecedingTiles = 0;
 
   for (int baseExpertIdx = 0; baseExpertIdx < numLocalExperts; baseExpertIdx += WARP_SIZE) {
-    const int expertIdx = baseExpertIdx + laneIdx;
-    const int numExpertTokens = expertIdx < numLocalExperts ? workspace.routingCountsPerExpert[expertIdx] : 0;
+    const int orderIdx = baseExpertIdx + laneIdx;
+    int expertIdx = orderIdx;
+    int numExpertTokens = expertIdx < numLocalExperts ? workspace.routingCountsPerExpert[expertIdx] : 0;
+    if constexpr (KernelParams::SplitExpert) {
+      // Four-way bitonic sort: hot local experts first, low ID wins ties.
+      // Leave the borrowed expert last to hide its weight transfer.
+      if (laneIdx < 4) {
+        int key = (numExpertTokens << 2) | (3 - laneIdx);
+        auto compare = [&](int distance, bool high) {
+          const int peer = __shfl_xor_sync(0xf, key, distance);
+          key = high ? max(key, peer) : min(key, peer);
+        };
+        compare(1, laneIdx == 0 || laneIdx == 3);
+        compare(2, laneIdx < 2);
+        compare(1, !(laneIdx & 1));
+        expertIdx = 3 - (key & 3);
+        numExpertTokens = key >> 2;
+      }
+    }
     const int numExpertTiles = PartitionPolicy::numTiles(numExpertTokens);
     const int maxTokensPerTile = PartitionPolicy::numTokensPerTile(numExpertTokens);
 
@@ -393,9 +404,10 @@ __device__ int buildTokenTileMetadata(const KernelParams& params, const RoutingS
     const int firstTileIdx = numPrecedingTiles + inclusiveTileEnd - numExpertTiles;
     const int numWarpTiles = __shfl_sync(0xffffffff, inclusiveTileEnd, WARP_SIZE - 1);
 
-    if (expertIdx < numLocalExperts && blockIdx.x == 0) {
-      workspace.firstRouteIdxPerExpert[expertIdx] = firstTileIdx * RoutingTileN;
-      workspace.numTokensPerExpert[expertIdx] = numExpertTokens;
+    // Dispatch scans in tile order; route placement and weights use true expert IDs.
+    if (orderIdx < numLocalExperts && blockIdx.x == 0) {
+      workspace.firstRouteIdxPerExpert[orderIdx] = firstTileIdx * RoutingTileN;
+      workspace.numTokensPerExpert[orderIdx] = numExpertTokens;
     }
     if (expertIdx < numLocalExperts && scratch) {
       if constexpr (PartitionPolicy::HasUniformFullTiles) {
@@ -459,6 +471,10 @@ MSCCLPP_DEVICE_INLINE void buildRoutingTilePlan(const KernelParams& params, cons
   const auto& workspace = params.workspace;
   reserveGlobalExpertOffsets(params, scratch);
   hal::syncResidentGrid(&workspace.control->residentGridSyncState, gridDim.x);
+  if constexpr (KernelParams::SplitExpert) {
+    if (blockIdx.x == 0 && threadIdx.x < WARP_SIZE) planExpertSplit(params, scratch.segmentEntryEnds);
+    hal::syncResidentGrid(&workspace.control->residentGridSyncState, gridDim.x);
+  }
   if (threadIdx.x < WARP_SIZE) {
     const int numTokenTiles = buildTokenTileMetadata(params, &scratch);
     if (threadIdx.x == 0) {
@@ -481,14 +497,39 @@ MSCCLPP_DEVICE_INLINE int routeWriteIdx(const RoutingScratch& scratch, int exper
 }
 
 template <class KernelParams>
+MSCCLPP_DEVICE_INLINE void writePlacedRoute(const KernelParams& params, const RoutingScratch& scratch, int expert,
+                                            int position, uint32_t route, int numTokens) {
+  if constexpr (KernelParams::SplitExpert) {
+    const auto& w = params.workspace;
+    if (expert == w.control->donateExpert) {
+      const int suffix = position - w.routingCountsPerExpert[expert];
+      if (suffix >= 0) {
+        // Independent loads avoid a dependent range scan on the donor.
+        unsigned segment = w.control->helperStart[0];
+        if (w.control->helperStart[1]) {
+#pragma unroll
+          for (int i = 1; i < Control::MaxHelpers; ++i) {
+            const unsigned entry = w.control->helperStart[i];
+            if ((entry >> 5) <= unsigned(suffix)) segment = max(segment, entry);
+          }
+        }
+        auto* dest = peerAt<SplitInbox>(params, segment & 31, params.symmetric.splitInbox);
+        hal::storeRelease<uint32_t, scopeSystem>(dest->routes + (suffix - (segment >> 5)), route + 1);
+        return;
+      }
+    }
+  }
+  params.workspace.routes[routeWriteIdx<KernelParams>(scratch, expert, position)] = makeRoute(params, route, numTokens);
+}
+
+template <class KernelParams>
 MSCCLPP_DEVICE_INLINE void writeCachedRoutes(const KernelParams& params, const RoutingScratch& scratch,
                                              int numCachedRoutes, int numTokens = 0) {
 #pragma unroll 1
   for (int slot = threadIdx.x; slot < numCachedRoutes; slot += KernelParams::ThreadCount) {
     const CachedRoute entry = scratch.cachedRoutes[slot];
-    const int dst = routeWriteIdx<KernelParams>(scratch, entry.expertIdx,
-                                                scratch.routeOffsetPerExpert[entry.expertIdx] + entry.rowInExpert);
-    params.workspace.routes[dst] = makeRoute(params, entry.routeIdx, numTokens);
+    writePlacedRoute(params, scratch, entry.expertIdx,
+                     scratch.routeOffsetPerExpert[entry.expertIdx] + entry.rowInExpert, entry.routeIdx, numTokens);
   }
 }
 
@@ -497,8 +538,7 @@ MSCCLPP_DEVICE_INLINE void placeRoute(const KernelParams& params, const RoutingS
                                       uint32_t globalRouteIdx, int laneIdx, int numTokens = 0) {
   const int position = reserveSharedSlotsByKey(scratch.routeOffsetPerExpert, expertIdx, laneIdx);
   if (position >= 0) {
-    params.workspace.routes[routeWriteIdx<KernelParams>(scratch, expertIdx, position)] =
-        makeRoute(params, globalRouteIdx, numTokens);
+    writePlacedRoute(params, scratch, expertIdx, position, globalRouteIdx, numTokens);
   }
 }
 
@@ -510,6 +550,16 @@ MSCCLPP_DEVICE_INLINE void finalizeRoutingStage(const KernelParams& params) {
   bulkFence();
 #endif
   hal::syncResidentGrid(&workspace.control->residentGridSyncState, gridDim.x);
+#if MSCCLPP_MEGAMOE_TRACE == 1
+  if constexpr (KernelParams::SplitExpert) {
+    // Record the materialized replica rows and total dispatched rows once per rank.
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      const int* counts = workspace.numTokensPerExpert;
+      traceKernelCount(KernelTracePhase::HelperRows, counts[4],
+                       counts[0] + counts[1] + counts[2] + counts[3] + counts[4]);
+    }
+  }
+#endif
 #pragma unroll 1
   for (int expertIdx = blockIdx.x * KernelParams::ThreadCount + threadIdx.x; expertIdx < numLocalExperts;
        expertIdx += gridDim.x * KernelParams::ThreadCount) {
@@ -635,6 +685,11 @@ __device__ void prepareRoutes(const KernelParams& params, int numTokens, const i
                               const float* scores = nullptr) {
   const int firstChunkExpertId = prefetchFirstChunkRouteId(params, ids, numTokens * params.config.topK);
   const uint64_t epoch = nextRoutingEpoch(params);
+  // Sparse hybrid fallbacks (including capacity 40) can leave a header untouched for a full
+  // tag cycle. Rebase before any posts, on every participating CTA, even on empty ranks.
+  if constexpr (KernelParams::WeightMxfp4 && W4Hybrid) {
+    if (params.config.worldSize > 1) rebaseRouteTags(params, epoch);
+  }
   if constexpr (!FixedTokenCount) {
     broadcastTokenCount(params, numTokens, epoch);
   }
@@ -649,6 +704,15 @@ __device__ void prepareRoutes(const KernelParams& params, int numTokens, const i
   collectDistributedRoutes<FixedTokenCount>(params, scratch, numTokens, ids, scores, epoch, firstChunkExpertId);
   buildRoutingTilePlan(params, scratch);
   materializeDistributedRoutes<FixedTokenCount>(params, scratch, numTokens, ids, scores, epoch, firstChunkExpertId);
+  if constexpr (KernelParams::SplitExpert) {
+    auto* inbox = at<SplitInbox>(params.local, params.symmetric.splitInbox);
+    const int count = params.workspace.routingCountsPerExpert[4];
+    for (int row = blockIdx.x * KernelParams::ThreadCount + threadIdx.x; row < count;
+         row += gridDim.x * KernelParams::ThreadCount) {
+      const auto route = consumeSplitWord(inbox->routes + row);
+      params.workspace.routes[routeWriteIdx<KernelParams>(scratch, 4, row)] = makeRoute(params, route);
+    }
+  }
   finalizeRoutingStage(params);
 }
 

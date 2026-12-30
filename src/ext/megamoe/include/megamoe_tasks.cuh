@@ -70,13 +70,18 @@ concept TaskSchedulePolicy =
 struct SequentialTaskSchedulePolicy {
   template <class KernelParams>
   MSCCLPP_DEVICE_INLINE static ScheduledTaskCoord mapOrdinal(const KernelParams& params, int taskOrdinal,
-                                                             int nTokenTiles, int nFc1Tiles, int /*nFc2Tiles*/) {
+                                                             int nTokenTiles, int nFc1Tiles, int nFc2Tiles) {
     const int nFc1Tasks = nTokenTiles * nFc1Tiles;
     const bool isFc1 = taskOrdinal < nFc1Tasks;
     const int layerOrdinal = isFc1 ? taskOrdinal : (taskOrdinal - nFc1Tasks);
     int tileIdx = 0;
     int mTileIdx = 0;
     (isFc1 ? params.fc1TaskDivisor : params.fc2TaskDivisor)(tileIdx, mTileIdx, layerOrdinal);
+    // Match the interleaved policy's rank permutation on small split batches.
+    // All roles resolve the same 16 FC2 tiles; FC1 and token order are unchanged.
+    if constexpr (KernelParams::SplitExpert) {
+      if (!isFc1) mTileIdx ^= params.config.rank & (nFc2Tiles - 1);
+    }
     return ScheduledTaskCoord{isFc1, tileIdx, mTileIdx};
   }
 };

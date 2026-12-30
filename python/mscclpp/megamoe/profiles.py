@@ -41,6 +41,7 @@ _W4A8_OPTIONAL_CONFIG = (
     "bulk_reduce_combine",
     "dynamic_scheduling",
     "activation_stages",
+    "hybrid",
 )
 _W8A16_OPTIONAL_CONFIG = (
     "fixed_token_count",

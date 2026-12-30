@@ -259,6 +259,14 @@ MSCCLPP_DEVICE_INLINE void activateFc1Chunk(const KernelParams& params, const Ta
   if (lastChunk) finalizeFc1TaskStores<EpilogueThreads>();
 }
 
+// The relaxed accumulator wait orders TMEM, not dispatch's global score stores.
+// Each FC2 reader warp acquires the final-chunk releases for every live row of this physical tile.
+MSCCLPP_DEVICE_INLINE void acquireFc2Routes(const Workspace& workspace, const Task& task) {
+  if (threadIdx.x % WARP_SIZE == 0)
+    hal::waitAtLeast(workspace.inputReadyFlags + size_t(task.tileIdx) * ReadyFlagStride, task.tokenTile.numTokens);
+  __syncwarp();
+}
+
 template <int ReadTokens, int LocalMode, class KernelParams>
 MSCCLPP_DEVICE_INLINE void loadFc2RouteWeights(const KernelParams& params, const Task& task, int tokenOffset,
                                                int validRows, int firstToken, int laneIdx,
@@ -292,7 +300,10 @@ MSCCLPP_DEVICE_INLINE void loadFc2RouteWeights(const KernelParams& params, const
   const Route* base = params.workspace.routes + baseRow;
 #pragma unroll
   for (int g = 0; g < ReadTokens / 8; ++g) {
-    weights[g] = make_float2(base[g * 8].weight * scale, base[g * 8 + 1].weight * scale);
+    // The dispatch count covers live rows only. Padding may still hold scores from an earlier replay.
+    const int tok = firstToken + g * 8 + laneToken;
+    weights[g] = make_float2(tok < validRows ? base[g * 8].weight * scale : 0.0f,
+                             tok + 1 < validRows ? base[g * 8 + 1].weight * scale : 0.0f);
   }
 }
 
@@ -599,7 +610,6 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
   constexpr int EpilogueWarps = Schedule::EpilogueEnd - Schedule::EpilogueBegin;
   constexpr int EpilogueThreads = EpilogueWarps * WARP_SIZE;
   constexpr int ReaderGroups = EpilogueThreads / CtaTileM;
-  constexpr int ReadTokens = ChunkTokens / ReaderGroups;
   constexpr bool OffloadOutput = UseOutputOffload<Schedule, LocalMode, KernelParams>;
   int warpIdx = threadIdx.x / WARP_SIZE;
   int laneIdx = threadIdx.x % WARP_SIZE;
@@ -614,9 +624,13 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
     hal::stageArriveCluster(&sharedStorage.dispatch.taskQueue.barriers.emptyBarrier[slot], 0, /*forward=*/false);
   }
   traceKernel(KernelTracePhase::EpilogueReady, false, int(task.isFc1));
-  for (int tokenOffset = 0; tokenOffset < task.tokenTile.numTokens; tokenOffset += ChunkTokens) {
-    int validRows = min(int(ChunkTokens), task.tokenTile.numTokens - tokenOffset);
-    bool lastChunk = tokenOffset + ChunkTokens >= task.tokenTile.numTokens;
+  if constexpr (KernelParams::WeightMxfp4) {
+    if (!task.isFc1 && !params.config.combineRouteWeights) acquireFc2Routes(params.workspace, task);
+  }
+  auto consumeChunk = [&]<int Tokens>(int tokenOffset) {
+    constexpr int ReadTokens = Tokens / ReaderGroups;
+    int validRows = min(int(Tokens), task.tokenTile.numTokens - tokenOffset);
+    bool lastChunk = tokenOffset + Tokens >= task.tokenTile.numTokens;
     int readerGroup = threadIdx.x / CtaTileM;
     if (task.isFc1) {
       uint32_t values[ReadTokens];
@@ -627,11 +641,11 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
       }
       if (lastChunk) pipeline.consumerRelease(state);
       traceKernel(KernelTracePhase::ActivationQuantize, true, tokenOffset);
-      activateFc1Chunk<EpilogueThreads, ChunkTokens, LocalMode, FastMath>(
-          params, task, sharedStorage, values, tokenOffset, validRows, intermediate, lastChunk,
-          OffloadOutput ? false : interleaved);
+      activateFc1Chunk<EpilogueThreads, Tokens, LocalMode, FastMath>(params, task, sharedStorage, values, tokenOffset,
+                                                                     validRows, intermediate, lastChunk,
+                                                                     OffloadOutput ? false : interleaved);
       traceKernel(KernelTracePhase::ActivationQuantize, false, tokenOffset);
-      continue;
+      return;
     }
     // FC2 reads both 16-lane halves of the warp's TMEM lane quarter as stmatrix fragments.
     uint32_t accumulator[2][ReadTokens / 2];
@@ -668,6 +682,20 @@ MSCCLPP_DEVICE_INLINE void epilogue(const KernelParams& params, const Task& task
                                                  laneIdx, finalOutput, nTokens);
       traceKernel(KernelTracePhase::Fc2Store, false, tokenOffset);
     }
+  };
+
+  // TMEM stages are 208 or 240 columns on the wide W4 paths, not the 256-row workspace pitch.
+  // Two reader groups already skip the inactive half; a single group must narrow both FC1 and FC2.
+  constexpr int StageTokens = KernelParams::Collective::EffectiveTileN;
+  for (int tokenOffset = 0; tokenOffset < task.tokenTile.numTokens; tokenOffset += ChunkTokens) {
+    if constexpr (ReaderGroups == 1 && StageTokens % ChunkTokens != 0) {
+      static_assert(StageTokens % ChunkTokens == 16);
+      if (tokenOffset + ChunkTokens > StageTokens) {
+        consumeChunk.template operator()<16>(tokenOffset);
+        break;
+      }
+    }
+    consumeChunk.template operator()<ChunkTokens>(tokenOffset);
   }
   ++state;
   if (task.isFc1 && threadIdx.x == 0) {
@@ -683,7 +711,7 @@ MSCCLPP_DEVICE_INLINE void runEpilogueRole(const KernelParams& params, Storage& 
   hal::regAlloc<KernelParams::Collective::EpilogueRegisters>();
   typename Accumulate::PipelineState state;
   const int numTokenTiles = numTaskTokenTiles(params, nTokens);
-  const int numLocalExperts = params.config.numExperts / params.config.worldSize;
+  const int numLocalExperts = params.executionExperts();
   TaskScheduler scheduler(params, sharedStorage, clusterIdx, nTasks, numTokenTiles, numLocalExperts);
   const bool interleaved = scheduler.isInterleaved;
   constexpr bool OffloadOutput = UseOutputOffload<Schedule, LocalMode, KernelParams>;

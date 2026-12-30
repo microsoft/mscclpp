@@ -35,6 +35,35 @@ __device__ __forceinline__ void smem_atom_exch_u32_cta(uint32_t smem_addr, uint3
   asm volatile("atom.relaxed.cta.shared.exch.b32 _, [%0], %1;" ::"r"(smem_addr), "r"(val) : "memory");
 }
 
+// Explicit-order CTA-scope 32-bit shared::cta loads and stores (acquire/release/relaxed).
+__device__ __forceinline__ uint32_t smem_load_acq_u32_cta(uint32_t smem_addr) {
+  SCAL_EXPECT_ALIGNED(smem_addr, 4u);
+  SCAL_PERTURB_POINT();
+  uint32_t out;
+  asm volatile("ld.acquire.cta.shared::cta.u32 %0, [%1];" : "=r"(out) : "r"(smem_addr) : "memory");
+  return out;
+}
+
+__device__ __forceinline__ uint32_t smem_load_relaxed_u32_cta(uint32_t smem_addr) {
+  SCAL_EXPECT_ALIGNED(smem_addr, 4u);
+  SCAL_PERTURB_POINT();
+  uint32_t out;
+  asm volatile("ld.relaxed.cta.shared::cta.u32 %0, [%1];" : "=r"(out) : "r"(smem_addr) : "memory");
+  return out;
+}
+
+__device__ __forceinline__ void smem_store_release_u32_cta(uint32_t smem_addr, uint32_t val) {
+  SCAL_EXPECT_ALIGNED(smem_addr, 4u);
+  SCAL_PERTURB_POINT();
+  asm volatile("st.release.cta.shared::cta.u32 [%0], %1;" ::"r"(smem_addr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void smem_store_relaxed_u32_cta(uint32_t smem_addr, uint32_t val) {
+  SCAL_EXPECT_ALIGNED(smem_addr, 4u);
+  SCAL_PERTURB_POINT();
+  asm volatile("st.relaxed.cta.shared::cta.u32 [%0], %1;" ::"r"(smem_addr), "r"(val) : "memory");
+}
+
 }  // namespace scal::cuda
 
 #endif  // SCAL_CUDA_SMEM_HPP_

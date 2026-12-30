@@ -6,7 +6,9 @@
 
 #include <array>
 #include <mscclpp/core.hpp>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "megamoe_kernel.hpp"
 
@@ -55,9 +57,9 @@ class MegaMoeContext {
   int ctaCount() const;
   /// Return the dynamic shared memory bytes per CTA.
   size_t sharedBytes() const;
-  /// Return the registered symmetric workspace size in bytes.
+  /// Return registered symmetric bytes, including space for incoming expert copies.
   size_t symmetricBytes() const;
-  /// Return the private workspace size in bytes, excluding weights.
+  /// Return private workspace bytes, including space for expert copies but not owned weights.
   size_t privateBytes() const;
   /// Return the specialization digest, or "builtin" for the builtin module.
   const std::string& kernelId() const;
@@ -83,8 +85,10 @@ class MegaMoeContext {
   int kernelEpilogueTokens() const;
   /// Return the W4A8 epilogue warp count.
   int kernelEpilogueWarps() const;
-  /// Return the W4A8 epilogue register budget.
+  /// Return the effective W4A8 epilogue register budget.
   int kernelEpilogueRegisters() const;
+  /// Return W4A8 split eligibility and routing mode, or nullopt for older JIT modules and W8A16.
+  std::optional<std::pair<bool, std::string>> kernelRouting() const;
   /// Return the W4A8 dispatch chunk in bytes.
   int kernelDispatchChunk() const;
   /// Return the W4A8 dispatch warp count.

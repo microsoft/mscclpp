@@ -94,7 +94,7 @@ MSCCLPP_DEVICE_INLINE void resolveDispatchRouteSource(const KernelParams& params
   }
 }
 
-// A warp's forward-scanning cursor over up to WARP_SIZE consecutive local experts. Lane i describes expert
+// A warp's forward-scanning cursor over up to WARP_SIZE experts in tile order. Lane i describes position
 // batchFirstExpertIdx + i. A dispatch group is DispatchWarps consecutive rows of a tile, and only groups with live
 // rows are counted.
 struct DispatchCursor {
@@ -459,7 +459,7 @@ MSCCLPP_DEVICE_INLINE void stageExpertTokens(const KernelParams& params, Storage
   const int hidden = Hidden > 0 ? Hidden : params.config.hidden;
   const int rowBytes = hidden * ElemBytes;
   const int nChunks = (rowBytes + DispatchBytes - 1) / DispatchBytes;
-  const int nLocalExperts = params.config.numExperts / params.config.worldSize;
+  const int nLocalExperts = params.executionExperts();
   const DispatchCursor cursor =
       loadDispatchCursor<PartitionPolicy, Types::DispatchWarps>(params.workspace, nLocalExperts, 0, 0, laneIdx);
   stageExpertTokensWithPolicy<PublishPolicy, LocalGather, DispatchBytes>(

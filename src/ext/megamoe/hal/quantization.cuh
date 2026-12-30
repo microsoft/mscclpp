@@ -113,7 +113,16 @@ MSCCLPP_DEVICE_INLINE uint32_t expandE8M0ScalePair(uint8_t scale) {
 
 template <class Arch = ActiveArch>
 MSCCLPP_DEVICE_INLINE uint32_t decodeScaledPairWithExpandedScale(uint16_t weights, uint32_t expandedScale) {
-  return scal::cuda::sm100::math_mul_bf16x2(scal::cuda::sm100::cvt_e4m3x2_to_bf16x2(weights), expandedScale);
+  // Preserve MegaMoE's original 13.3 cutover and exact widening sequence on earlier toolkits.
+#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 3)
+  const uint32_t pair = scal::cuda::sm100::cvt_e4m3x2_to_bf16x2(weights);
+#else
+  const uint32_t packed = scal::cuda::sm100::cvt_e4m3x2_to_f16x2(weights);
+  const float lo = scal::cuda::sm100::cvt_f16_to_f32(uint16_t(packed));
+  const float hi = scal::cuda::sm100::cvt_f16_to_f32(uint16_t(packed >> 16));
+  const uint32_t pair = scal::cuda::sm100::cvt_f32x2_to_bf16x2(lo, hi);
+#endif
+  return scal::cuda::sm100::math_mul_bf16x2(pair, expandedScale);
 }
 
 }  // namespace mscclpp::megamoe::hal

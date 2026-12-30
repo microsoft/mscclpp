@@ -86,7 +86,7 @@ Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   constexpr size_t ScaleAtomRows = 128;
   const size_t rowsAlign = isW4 ? std::lcm(tileN, ScaleAtomRows) : tileN;
   const size_t elemBytes = isW4 ? sizeof(uint8_t) : sizeof(__bfloat16);
-  const size_t experts = c.numExperts / c.worldSize;
+  const size_t experts = c.numExperts / c.worldSize + int(useSplitExpert(c));
   const size_t routes = size_t(c.worldSize) * c.maxTokens * c.topK;
   const int inputChunks =
       isW4 ? numInputChunks<W4A8CollectiveTypes>(c.hidden) : numInputChunks<W8A16CollectiveTypesT<false>>(c.hidden);
@@ -116,6 +116,7 @@ Workspace routedWorkspaceLayout(const Config& c, void* base, size_t& bytes) {
   if (isW4) w.inputScales = at<uint8_t>(base, appendRegion(bytes, blockScaleBytes(activationRows, c.hidden)));
   w.hiddenActivations = at<uint8_t>(base, appendRegion(bytes, activationRows * c.intermediate * elemBytes));
   if (isW4) w.hiddenScales = at<uint8_t>(base, appendRegion(bytes, blockScaleBytes(activationRows, c.intermediate)));
+  if (useSplitExpert(c)) w.shadow = at<SplitWeights>(base, appendRegion(bytes, sizeof(SplitWeights)));
   w.numPoolRows = int(rows);
   bytes = aligned(bytes);
   return w;
@@ -250,6 +251,8 @@ __global__ void packW4A8WeightsKernel(Config c, Weights src, Weights dst, W4Scal
 template <bool FastMath>
 __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedInput, uint8_t* quantizedInputScale,
                                     int tokens, int hidden) {
+  // A preceding combine may trigger this grid before finishing its output.
+  hal::waitProgrammaticLaunchDependency();
   constexpr int ValuesPerThread = 8;
   constexpr int ThreadsPerBlockScale = 4;
   constexpr int BlockScalesPerCta = 128 / ThreadsPerBlockScale;
@@ -276,6 +279,8 @@ __global__ void quantizeInputKernel(const __bfloat16* input, uint8_t* quantizedI
 
 __global__ void quantizeInputStaticKernel(const __bfloat16* input, uint8_t* quantizedInput, float staticScale,
                                           int tokens, int hidden) {
+  // A static-FP8 context can also consume the preceding combine's BF16 output.
+  hal::waitProgrammaticLaunchDependency();
   constexpr int ValuesPerThread = 8;
   int col = (blockIdx.x * blockDim.x + threadIdx.x) * ValuesPerThread;
   if (col >= hidden) return;
@@ -345,6 +350,24 @@ P makeParameters(const Config& c, void* symmetric, const uint64_t* peers, void* 
                  p.workspace.inputActivations, p.workspace.inputScales);
     p.fc2 = make(c.hidden, c.intermediate, activationRows, weights.fc2, weights.fc2Scale, p.workspace.hiddenActivations,
                  p.workspace.hiddenScales);
+    if constexpr (W4Hybrid) {
+      if (useSplitExpert(c)) {
+        auto* inbox = at<SplitInbox>(symmetric, p.symmetric.splitInbox);
+        auto initReplica = [&](auto& loop, int m, int k, void* data, void* scales, void* replicaData,
+                               void* replicaScales) {
+          constexpr auto promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_256B;
+          loop.replica.packedA = data;
+          loop.replica.packedSFA = scales;
+          loop.replica.data = hal::makeDataMap<4, true, 128>(replicaData, m, k, 1, promotion);
+          loop.replica.scales =
+              hal::makeW4ScaleMap<P::Tiles::K, P::Tiles::ClusterSize, true, 1>(replicaScales, m, k, 1, promotion);
+        };
+        initReplica(p.fc1, 2 * c.intermediate, c.hidden, weights.fc1, weights.fc1Scale, inbox->weights.fc1,
+                    inbox->weights.fc1Scale);
+        initReplica(p.fc2, c.hidden, c.intermediate, weights.fc2, weights.fc2Scale, inbox->weights.fc2,
+                    inbox->weights.fc2Scale);
+      }
+    }
   } else {
     void* fc1Input = P::LocalExpert ? at<__bfloat16>(symmetric, p.symmetric.input)
                                     : reinterpret_cast<void*>(p.workspace.inputActivations);
@@ -413,7 +436,7 @@ void validateConfig(const Config& c) {
     const size_t maxScratchInts = c.weightDtype == WeightDtype::Mxfp4
                                       ? sizeof(W4A8Parameters::SharedStorage::routing) / sizeof(int)
                                       : sizeof(W8A16Parameters::SharedStorage::routing) / sizeof(int);
-    if (numRoutingScratchHeaderInts(c.numExperts / c.worldSize, c.worldSize) > maxScratchInts)
+    if (numRoutingScratchHeaderInts(c.numExperts / c.worldSize + int(useSplitExpert(c)), c.worldSize) > maxScratchInts)
       throw std::invalid_argument("MegaMoE local experts exceed the specialization's routing scratch");
   }
   if (c.weightDtype == WeightDtype::Mxfp4) {
@@ -457,6 +480,7 @@ SymmetricLayout getSymmetricLayout(const Config& c) {
     layout.quantizedInputScale =
         appendRegion(layout.bytes, rankMultiplier * size_t(c.maxTokens) * sourceScaleStride(c.hidden));
   }
+  if (useSplitExpert(c)) layout.splitInbox = appendRegion(layout.bytes, sizeof(SplitInbox));
   layout.bytes = aligned(layout.bytes);
   return layout;
 }

@@ -74,6 +74,7 @@ install(FILES
     include/megamoe_mma.cuh
     include/megamoe_routing.cuh
     include/megamoe_specialization.hpp
+    include/megamoe_split.cuh
     include/megamoe_tasks.cuh
     include/megamoe_trace.cuh
     DESTINATION "${MEGAMOE_JIT_INSTALL_DIR}/include")
